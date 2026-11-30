@@ -896,7 +896,8 @@ static bool link_wl_unsupported(const char *arg) {
     static const char *const k_bad[] = {
         "-T,", "--script", "--version-script", "--dynamic-list",
         "--retain-symbols-file", "--just-symbols", "-exported_symbols_list",
-        "-order_file", "-Map", "--dependency-file"
+        "-order_file", "-Map", "-map", "--dependency-file", "--output-def",
+        "--output-exp", "--object_path_lto", "--pdb"
     };
     for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); ++i) {
         if (strstr(arg, k_bad[i]) != NULL) {
@@ -964,6 +965,11 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
                 break;
             }
             continue;
+        }
+        if (strcmp(a, "-save-temps") == 0 ||
+            strncmp(a, "-save-temps=", 12U) == 0) {
+            bad = true;
+            break;
         }
         if (a[0] == '-') {
             continue;
