@@ -1,8 +1,9 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="FastCi" width="72" height="72">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <img alt="FastCi — Cross-Platform Acceleration Engine for Modern CI/CD" src="assets/banner-light.svg" width="100%">
+  </picture>
 </p>
-
-<h1 align="center">FastCi</h1>
 
 <p align="center">
   <a href="https://github.com/seregonwar/FastCi/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/seregonwar/FastCi/actions/workflows/ci.yml/badge.svg?branch=main"></a>
