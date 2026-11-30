@@ -90,14 +90,14 @@ Every push to `main` runs reproducible cross-platform benchmarks across **all 6 
 
 ### Live Numbers (`main`)
 
-| Benchmark / Workload | Latest Result |
+| Benchmark | Latest Result |
 | --- | --- |
-| **CMake + Ninja** — 32 C11 TUs, compiler wrapper clean restore | <a href="docs/benchmarks.md"><img alt="CMake+Ninja restore" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fcmake-fastci.json&label=restore"></a> |
-| **Cargo** — 3-crate Rust workspace, `RUSTC_WRAPPER` clean restore | <a href="docs/benchmarks.md"><img alt="Cargo restore" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fcargo-fastci.json&label=restore"></a> |
-| **Java / Gradle** — 24 classes, DAG CAS restore (bypasses JVM startup) | <a href="docs/benchmarks.md"><img alt="Gradle DAG restore" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fgradle-fastci.json&label=DAG%20CAS"></a> |
-| **Linux x64 (Fil-C + SaRCAsm)** — 12-job multi-stage DAG warm run | <a href="docs/benchmarks.md"><img alt="Fil-C 12-job DAG" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Ffilc-dag.json&label=warm%20DAG"></a> |
-| **Windows x64 (MSVC + MASM64)** — 12-job multi-stage DAG warm run | <a href="docs/benchmarks.md"><img alt="Windows MASM64 DAG" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fwindows-dag.json&label=warm%20DAG"></a> |
-| **Peak Memory Footprint** — warm 12-job DAG | <a href="docs/benchmarks.md"><img alt="Peak RSS" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Frss.json&label=peak%20RSS"></a> |
+| **CMake + Ninja** (32 C11 TUs) | <a href="docs/benchmarks.md"><img alt="CMake+Ninja restore" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fcmake-fastci.json&label=wrap"></a> |
+| **Cargo** (3 crates, `RUSTC_WRAPPER`) | <a href="docs/benchmarks.md"><img alt="Cargo restore" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fcargo-fastci.json&label=wrap"></a> |
+| **Java / Gradle** (24 classes) | <a href="docs/benchmarks.md"><img alt="Gradle DAG restore" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fgradle-fastci.json&label=DAG"></a> |
+| **Linux x64 Fil-C** (12-job DAG) | <a href="docs/benchmarks.md"><img alt="Fil-C 12-job DAG" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Ffilc-dag.json&label=warm"></a> |
+| **Windows x64 MASM64** (12-job DAG) | <a href="docs/benchmarks.md"><img alt="Windows MASM64 DAG" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fwindows-dag.json&label=warm"></a> |
+| **Peak Memory** (warm DAG) | <a href="docs/benchmarks.md"><img alt="Peak RSS" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Frss.json&label=RSS"></a> |
 
 ### Real-World Comparative Builds
 
@@ -129,11 +129,11 @@ Every push to `main` runs reproducible cross-platform benchmarks across **all 6 
 ## Architecture
 
 ```mermaid
-flowchart LR
-  CI["GitHub Actions / GitLab CI / LocalCI"] --> Entry["fastci run (DAG) · fastci wrap (Compiler Cache)"]
-  Entry --> Scan["Statcache v2 (FCS2) + SIMD Dep Scanner"]
-  Scan --> Key["BLAKE3-256 Action Key"]
-  Key --> Local["Local CAS (.slz + Hardlink / Atomic Move)"]
+flowchart TD
+  CI["GitHub Actions · GitLab CI · LocalCI"]
+  CI --> Entry["fastci run (DAG)  /  fastci wrap (Compiler Cache)"]
+  Entry --> Scan["Statcache v2 (FCS2) + SIMD Dep Scanner → BLAKE3-256 Action Key"]
+  Scan --> Local["Local CAS (.slz + Hardlink / Atomic Move)"]
   Local <--> Remote["Remote CAS (HTTP/1.1 Keep-Alive · HTTPS · file://)"]
   Local -->|Hit| Out["Zero-Copy Restore + Stdout/Stderr Replay"]
   Local -->|Miss| Exec["Critical-Path DAG Scheduler + Direct-Spawn"]
