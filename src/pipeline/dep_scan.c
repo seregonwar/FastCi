@@ -820,7 +820,7 @@ static void scan_rust_buffer(const uint8_t *buf, size_t len,
 
                     char rel1[256];
                     char rel2[256];
-                    char rel3[384];
+                    char rel3[512];
                     (void)snprintf(rel1, sizeof(rel1), "%s.rs", mod_name);
                     (void)snprintf(rel2, sizeof(rel2), "%s/mod.rs", mod_name);
                     (void)snprintf(rel3, sizeof(rel3), "%s/%s.rs", cur_stem, mod_name);
@@ -1097,7 +1097,7 @@ static void scan_zig_buffer(const uint8_t *buf, size_t len,
 
 /* Resolve Python module path (a/b/c -> a/b/c.py or a/b/c/__init__.py) */
 static bool try_resolve_py_mod(const char *base_dir, const char *mod_slash, path_queue_t *queue) {
-    char rel[512];
+    char rel[1056];
     int  n = snprintf(rel, sizeof(rel), "%s.py", mod_slash);
     if (n > 0 && (size_t)n < sizeof(rel) && try_enqueue_file(base_dir, rel, queue)) {
         return true;
@@ -1137,7 +1137,7 @@ static void resolve_python_module(const char *cur_dir, size_t leading_dots,
             found = try_resolve_py_mod(base, slash_mod, queue);
         }
         if (!found && imported_sym != NULL && imported_sym[0] != '\0') {
-            char combined[512];
+            char combined[1024];
             if (mlen > 0) {
                 (void)snprintf(combined, sizeof(combined), "%s/%s", slash_mod, imported_sym);
             } else {

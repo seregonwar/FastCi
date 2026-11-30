@@ -684,10 +684,15 @@ static int cmd_deps(int argc, char **argv) {
             (void)json_arr_push(arr, ja, json_make_stringz(ja, res.resolved_files.paths[i]));
         }
         (void)json_obj_setz(root, ja, "files", arr);
-        char *txt = json_stringify(root, true);
-        if (txt != NULL) {
-            printf("%s\n", txt);
-            free(txt);
+        JsonWriteOpts wopts;
+        memset(&wopts, 0, sizeof(wopts));
+        wopts.pretty      = true;
+        wopts.indent      = 2U;
+        wopts.trailing_nl = true;
+        char  *txt     = NULL;
+        size_t txt_len = 0;
+        if (json_write_arena(root, ja, &txt, &txt_len, &wopts) == JSON_OK && txt != NULL) {
+            (void)fwrite(txt, 1U, txt_len, stdout);
         }
         json_arena_destroy(ja);
     } else {
@@ -836,17 +841,25 @@ static int cmd_init(int argc, char **argv) {
 
     (void)json_obj_setz(root, ja, "jobs", jobs);
 
-    char *json_text = json_stringify(root, true);
-    json_arena_destroy(ja);
-    if (json_text == NULL) {
+    JsonWriteOpts wopts;
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.pretty      = true;
+    wopts.indent      = 2U;
+    wopts.trailing_nl = true;
+
+    char  *json_text = NULL;
+    size_t json_len  = 0;
+    if (json_write_arena(root, ja, &json_text, &json_len, &wopts) != JSON_OK ||
+        json_text == NULL) {
+        json_arena_destroy(ja);
         fprintf(stderr, "fastci init: failed to serialize manifest\n");
         return 1;
     }
 
     fci_err_t err;
     fci_err_clear(&err);
-    fci_status_t st_w = fci_write_file_atomic(out_path, json_text, strlen(json_text), 0644U, &err);
-    free(json_text);
+    fci_status_t st_w = fci_write_file_atomic(out_path, json_text, json_len, 0644U, &err);
+    json_arena_destroy(ja);
     if (st_w != FCI_OK) {
         fprintf(stderr, "fastci init: %s\n", err.msg);
         return 1;
