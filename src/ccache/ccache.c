@@ -1453,10 +1453,28 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
                    strncmp(a, "-ftime-trace=", 13U) == 0 ||
                    strcmp(a, "-fstack-usage") == 0 ||
                    strcmp(a, "-fcallgraph-info") == 0 ||
+                   strncmp(a, "-fcallgraph-info=", 17U) == 0 ||
                    strcmp(a, "-fprofile-arcs") == 0 ||
+                   strcmp(a, "-ftest-coverage") == 0 ||
+                   strcmp(a, "--coverage") == 0 ||
+                   strcmp(a, "-fprofile-generate") == 0 ||
+                   strncmp(a, "-fprofile-generate=", 19U) == 0 ||
+                   strcmp(a, "-fprofile-instr-generate") == 0 ||
+                   strncmp(a, "-fprofile-instr-generate=", 25U) == 0 ||
+                   strcmp(a, "-fcoverage-mapping") == 0 ||
                    strcmp(a, "-fsave-optimization-record") == 0 ||
+                   strncmp(a, "-fsave-optimization-record=", 27U) == 0 ||
                    strcmp(a, "-foptimization-record-file") == 0 ||
-                   strncmp(a, "-fdump-", 7U) == 0) {
+                   strncmp(a, "-foptimization-record-file=", 27U) == 0 ||
+                   strncmp(a, "-fdump-", 7U) == 0 ||
+                   (is_msvc &&
+                    (strncmp(a, "/Fd", 3U) == 0 || strncmp(a, "-Fd", 3U) == 0 ||
+                     strncmp(a, "/Fa", 3U) == 0 || strncmp(a, "-Fa", 3U) == 0 ||
+                     strncmp(a, "/FA", 3U) == 0 || strncmp(a, "-FA", 3U) == 0 ||
+                     strncmp(a, "/FR", 3U) == 0 || strncmp(a, "-FR", 3U) == 0 ||
+                     strncmp(a, "/Fr", 3U) == 0 || strncmp(a, "-Fr", 3U) == 0 ||
+                     cc_ascii_istarts(a, "/sourceDependencies") ||
+                     cc_ascii_istarts(a, "-sourceDependencies")))) {
             /* These flags create side outputs that are not part of the cached
              * object/depfile/MJ set. Compile directly until they are modeled. */
             bail = true;

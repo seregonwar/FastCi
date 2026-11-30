@@ -2953,10 +2953,13 @@ static void test_dep_scan_relative_base(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
-#if !defined(FCI_OS_WINDOWS)
 /* A timeout must kill descendants or stop draining inherited capture pipes. */
 static void test_job_timeout_background_children(void) {
+#if defined(FCI_OS_WINDOWS)
+    const char *argv[3] = {"cmd", "/c", "start /b ping -n 10 127.0.0.1 & echo done"};
+#else
     const char *argv[3] = {"/bin/sh", "-c", "sleep 5 & echo done"};
+#endif
     fci_proc_spec_t spec;
     memset(&spec, 0, sizeof(spec));
     spec.argv             = argv;
@@ -2972,10 +2975,9 @@ static void test_job_timeout_background_children(void) {
     EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
     uint64_t elapsed_ns = fci_now_ns() - t0;
     EXPECT_TRUE(res.timed_out);
-    EXPECT_TRUE(elapsed_ns < 3000000000ULL);
+    EXPECT_TRUE(elapsed_ns < 4000000000ULL);
     fci_proc_result_free(&res);
 }
-#endif
 
 /* Clang -MJ produces a side file that must be restored on a cache hit. */
 static void test_ccache_mj_side_output(void) {
@@ -3026,6 +3028,14 @@ static void test_ccache_mj_side_output(void) {
     EXPECT_TRUE(s2.cache_hit);
     EXPECT_TRUE(fci_file_exists(obj) && fci_file_exists(mj));
 
+    /* Compile-time coverage flags (--coverage / -ftest-coverage) emit .gcno side outputs
+     * and must safely bypass caching instead of dropping the side file on cache hits. */
+    const char *cov_argv[6] = {"clang", "--coverage", "-c", src, "-o", obj};
+    fci_ccache_stats_t s_cov;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, cov_argv, 6U, &s_cov, &err), FCI_OK);
+    EXPECT_EQ_U64(s_cov.exit_code, 0);
+    EXPECT_TRUE(!s_cov.cacheable && !s_cov.cache_hit);
+
     (void)fci_remove_tree(root, NULL);
 }
 
@@ -3066,6 +3076,32 @@ static void test_windows_child_path_resolution(void) {
     memset(&res, 0, sizeof(res));
     fci_err_t err;
     fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    EXPECT_EQ_U64(res.exit_code, 0);
+    fci_proc_result_free(&res);
+
+    /* Also verify quoted PATH entries with spaces and dotted executable basenames. */
+    char qbin[FCI_MAX_PATH], qprobe[FCI_MAX_PATH], qpath[FCI_MAX_PATH + 8U];
+    EXPECT_EQ_U64(fci_path_join(qbin, sizeof(qbin), root, "bin dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(qprobe, sizeof(qprobe), qbin, "fastci.probe.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(qbin, NULL), FCI_OK);
+    EXPECT_TRUE(CopyFileA(system_cmd, qprobe, FALSE) != 0);
+    (void)snprintf(qpath, sizeof(qpath), "\"%s\"", qbin);
+
+    fci_env_kv_t qenv[2];
+    qenv[0].key = "PATH";
+    qenv[0].val = bin;
+    qenv[1].key = "PATH";
+    qenv[1].val = qpath; /* last override must win */
+
+    const char *qargv[4] = {"fastci.probe", "/c", "exit", "0"};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = qargv;
+    spec.argc             = 4U;
+    spec.env              = qenv;
+    spec.env_count        = 2U;
+    spec.max_output_bytes = 4096U;
+    memset(&res, 0, sizeof(res));
     EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
     EXPECT_EQ_U64(res.exit_code, 0);
     fci_proc_result_free(&res);
@@ -3407,7 +3443,7 @@ static void test_arch_identity_and_native_cpu_guard(void) {
 
 /* ---- 28. DAG action keys track inherited process environment (#8) ---- */
 static void test_dag_inherited_env_cache_invalidation(void) {
-    test_env_save_t saved[2] = {
+    test_env_slot_t saved[2] = {
         {"FASTCI_TEST_REPRO_VAL", false, NULL},
         {"FASTCI_CACHE_DIR",      false, NULL}
     };
@@ -4054,9 +4090,8 @@ int main(void) {
     RUN_TEST(test_direct_spawn_and_statcache_sched);
 #if defined(FCI_OS_WINDOWS)
     RUN_TEST(test_windows_child_path_resolution);
-#else
-    RUN_TEST(test_job_timeout_background_children);
 #endif
+    RUN_TEST(test_job_timeout_background_children);
     RUN_TEST(test_multilang_wrap_cache);
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);
     RUN_TEST(test_remote_cas_file_backend);

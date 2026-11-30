@@ -1637,7 +1637,39 @@ static bool append_win_quoted(char **dst, size_t *len, size_t *cap, const char *
 
 /* Resolve a bare command against the child environment's PATH before CreateProcess.
  * CreateProcessA(NULL, ...) searches the parent PATH, which can disagree with the
- * manifest env.PATH that the child actually receives. */
+ * manifest env.PATH that the child actually receives. Also handles quoted PATH
+ * segments (which SearchPathA does not strip), duplicate PATH overrides (last wins),
+ * dotted command names (e.g. my.tool -> my.tool.exe), and .com executables. */
+static bool win_is_regular_file(const char *path) {
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0U;
+}
+
+static bool win_try_candidate(const char *dir, size_t dir_len,
+                              const char *cmd, const char *ext,
+                              char *out, size_t out_cap) {
+    size_t clen = strlen(cmd);
+    size_t elen = (ext != NULL) ? strlen(ext) : 0U;
+    bool   need_sep = (dir_len > 0U && dir[dir_len - 1U] != '\\' && dir[dir_len - 1U] != '/');
+    size_t total    = dir_len + (need_sep ? 1U : 0U) + clen + elen;
+    if (total + 1U > out_cap) {
+        return false;
+    }
+    memcpy(out, dir, dir_len);
+    size_t pos = dir_len;
+    if (need_sep) {
+        out[pos++] = '\\';
+    }
+    memcpy(out + pos, cmd, clen);
+    pos += clen;
+    if (elen > 0U) {
+        memcpy(out + pos, ext, elen);
+        pos += elen;
+    }
+    out[pos] = '\0';
+    return win_is_regular_file(out);
+}
+
 static bool win_resolve_child_command(const fci_env_kv_t *env, size_t env_count,
                                       const char *cmd, char *out, size_t out_cap) {
     if (env == NULL || env_count == 0U || cmd == NULL || cmd[0] == '\0' ||
@@ -1648,7 +1680,6 @@ static bool win_resolve_child_command(const fci_env_kv_t *env, size_t env_count,
     for (size_t i = 0; i < env_count; ++i) {
         if (env[i].key != NULL && _stricmp(env[i].key, "PATH") == 0) {
             path_override = env[i].val;
-            break;
         }
     }
     if (path_override == NULL || path_override[0] == '\0') {
@@ -1658,8 +1689,38 @@ static bool win_resolve_child_command(const fci_env_kv_t *env, size_t env_count,
     if (strpbrk(cmd, "\\/:") != NULL) {
         return false;
     }
-    DWORD n = SearchPathA(path_override, cmd, ".exe", (DWORD)out_cap, out, NULL);
-    return n > 0U && (size_t)n < out_cap;
+
+    bool        has_dot = (strchr(cmd, '.') != NULL);
+    const char *p       = path_override;
+    while (*p != '\0') {
+        const char *semi = strchr(p, ';');
+        const char *seg  = p;
+        size_t      slen = (semi != NULL) ? (size_t)(semi - p) : strlen(p);
+
+        while (slen > 0U && (seg[0] == ' ' || seg[0] == '\t')) { seg++; slen--; }
+        while (slen > 0U && (seg[slen - 1U] == ' ' || seg[slen - 1U] == '\t')) { slen--; }
+        if (slen >= 2U && seg[0] == '"' && seg[slen - 1U] == '"') {
+            seg++;
+            slen -= 2U;
+        }
+
+        if (slen > 0U) {
+            if (has_dot && win_try_candidate(seg, slen, cmd, NULL, out, out_cap)) {
+                return true;
+            }
+            if (win_try_candidate(seg, slen, cmd, ".exe", out, out_cap)) {
+                return true;
+            }
+            if (win_try_candidate(seg, slen, cmd, ".com", out, out_cap)) {
+                return true;
+            }
+        }
+        if (semi == NULL) {
+            break;
+        }
+        p = semi + 1;
+    }
+    return false;
 }
 
 static char *build_win_env_block(const fci_env_kv_t *overrides, size_t count) {
@@ -1704,6 +1765,16 @@ static char *build_win_env_block(const fci_env_kv_t *overrides, size_t count) {
     FreeEnvironmentStringsA(cur);
 
     for (size_t i = 0; i < count; ++i) {
+        bool shadowed = false;
+        for (size_t j = i + 1U; j < count; ++j) {
+            if (_stricmp(overrides[i].key, overrides[j].key) == 0) {
+                shadowed = true;
+                break;
+            }
+        }
+        if (shadowed) {
+            continue;
+        }
         size_t elen = strlen(overrides[i].key) + 1U + strlen(overrides[i].val) + 1U;
         while (len + elen + 2U > cap) {
             cap *= 2U;
@@ -1783,7 +1854,25 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         inherit       = TRUE;
     }
 
+    HANDLE hjob = NULL;
+    if (spec->timeout_ms > 0U) {
+        hjob = CreateJobObjectA(NULL, NULL);
+        if (hjob != NULL) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
+            memset(&jeli, 0, sizeof(jeli));
+            jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(hjob, JobObjectExtendedLimitInformation,
+                                         &jeli, (DWORD)sizeof(jeli))) {
+                CloseHandle(hjob);
+                hjob = NULL;
+            }
+        }
+    }
+
     DWORD create_flags = spec->inherit_stdio ? 0U : CREATE_NO_WINDOW;
+    if (hjob != NULL) {
+        create_flags |= CREATE_SUSPENDED;
+    }
     BOOL ok = CreateProcessA(app_name, cmdline, NULL, NULL, inherit, create_flags, env_block,
                              (spec->cwd != NULL && spec->cwd[0] != '\0') ? spec->cwd : NULL,
                              &si, &pi);
@@ -1793,10 +1882,19 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     if (err_w != NULL && err_w != out_w) CloseHandle(err_w);
 
     if (!ok) {
+        if (hjob != NULL) CloseHandle(hjob);
         if (out_r != NULL) CloseHandle(out_r);
         if (err_r != NULL) CloseHandle(err_r);
         return fci_err_set(err, FCI_ERR_SPAWN, "CreateProcess failed for '%s' (err=%lu)",
                            spec->argv[0], (unsigned long)GetLastError());
+    }
+
+    if (hjob != NULL) {
+        if (!AssignProcessToJobObject(hjob, pi.hProcess)) {
+            CloseHandle(hjob);
+            hjob = NULL;
+        }
+        (void)ResumeThread(pi.hThread);
     }
 
     size_t limit = (spec->max_output_bytes > 0) ? spec->max_output_bytes : FCI_MAX_LOG_BYTES;
@@ -1816,11 +1914,18 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         th_err          = CreateThread(NULL, 0, win_pipe_reader_fn, &r_err, 0, NULL);
     }
 
-    DWORD wait_ms = (spec->timeout_ms > 0) ? (DWORD)spec->timeout_ms : INFINITE;
-    DWORD wr      = WaitForSingleObject(pi.hProcess, wait_ms);
+    uint64_t deadline_ns = (spec->timeout_ms > 0U) ? (t0 + spec->timeout_ms * 1000000ULL) : 0ULL;
+    DWORD    wait_ms     = INFINITE;
+    if (spec->timeout_ms > 0U) {
+        wait_ms = (spec->timeout_ms > (uint64_t)0x7FFFFFFFU) ? (DWORD)0x7FFFFFFFU : (DWORD)spec->timeout_ms;
+    }
+    DWORD    wr          = WaitForSingleObject(pi.hProcess, wait_ms);
     if (wr == WAIT_TIMEOUT) {
         res->timed_out = true;
-        TerminateProcess(pi.hProcess, 124);
+        if (hjob != NULL) {
+            (void)TerminateJobObject(hjob, 124);
+        }
+        (void)TerminateProcess(pi.hProcess, 124);
         WaitForSingleObject(pi.hProcess, 2000);
     }
 
@@ -1844,16 +1949,62 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
-    if (th_out != NULL) { WaitForSingleObject(th_out, INFINITE); CloseHandle(th_out); }
-    if (th_err != NULL) { WaitForSingleObject(th_err, INFINITE); CloseHandle(th_err); }
-    if (out_r != NULL) CloseHandle(out_r);
-    if (err_r != NULL) CloseHandle(err_r);
+    HANDLE readers[2];
+    DWORD  n_readers = 0U;
+    if (th_out != NULL) readers[n_readers++] = th_out;
+    if (th_err != NULL) readers[n_readers++] = th_err;
 
-    res->stdout_buf       = r_out.buf.data;
-    res->stdout_len       = r_out.buf.len;
-    res->stderr_buf       = r_err.buf.data;
-    res->stderr_len       = r_err.buf.len;
-    res->output_truncated = r_out.buf.truncated || r_err.buf.truncated;
+    bool out_joined = (th_out == NULL);
+    bool err_joined = (th_err == NULL);
+
+    if (n_readers > 0U) {
+        DWORD pwait = INFINITE;
+        if (deadline_ns > 0ULL) {
+            uint64_t now = fci_now_ns();
+            if (now >= deadline_ns) {
+                pwait = 0U;
+            } else {
+                uint64_t rem = (deadline_ns - now) / 1000000ULL;
+                pwait = (rem > (uint64_t)0x7FFFFFFFU) ? (DWORD)0x7FFFFFFFU : (DWORD)rem;
+            }
+        }
+        DWORD rwr = WaitForMultipleObjects(n_readers, readers, TRUE, pwait);
+        if (rwr == WAIT_TIMEOUT) {
+            /* A descendant kept holding stdout/stderr after the main child exited. */
+            res->timed_out = true;
+            if (hjob != NULL) {
+                (void)TerminateJobObject(hjob, 124);
+            }
+            rwr = WaitForMultipleObjects(n_readers, readers, TRUE, 1000U);
+            if (rwr == WAIT_TIMEOUT) {
+                if (th_out != NULL) (void)CancelSynchronousIo(th_out);
+                if (th_err != NULL) (void)CancelSynchronousIo(th_err);
+                (void)WaitForMultipleObjects(n_readers, readers, TRUE, 500U);
+            }
+        }
+        if (th_out != NULL) {
+            out_joined = (WaitForSingleObject(th_out, 0U) == WAIT_OBJECT_0);
+            CloseHandle(th_out);
+        }
+        if (th_err != NULL) {
+            err_joined = (WaitForSingleObject(th_err, 0U) == WAIT_OBJECT_0);
+            CloseHandle(th_err);
+        }
+    }
+
+    if (hjob != NULL) CloseHandle(hjob);
+    if (out_r != NULL && out_joined) CloseHandle(out_r);
+    if (err_r != NULL && err_joined) CloseHandle(err_r);
+
+    if (out_joined) {
+        res->stdout_buf = r_out.buf.data;
+        res->stdout_len = r_out.buf.len;
+    }
+    if (err_joined) {
+        res->stderr_buf = r_err.buf.data;
+        res->stderr_len = r_err.buf.len;
+    }
+    res->output_truncated = (out_joined && r_out.buf.truncated) || (err_joined && r_err.buf.truncated);
     res->duration_ns      = fci_now_ns() - t0;
     return FCI_OK;
 }
@@ -2102,10 +2253,12 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
                 res->timed_out = true;
                 if (!killed_term) {
                     (void)kill(-pid, SIGTERM);
+                    (void)kill(pid, SIGTERM);
                     killed_term = true;
                     kill_at_ns  = now + 200000000ULL; /* 200ms grace */
                 } else if (now >= kill_at_ns) {
                     (void)kill(-pid, SIGKILL);
+                    (void)kill(pid, SIGKILL);
                     if (now >= kill_at_ns + 200000000ULL) hard_stop = true;
                 }
             }
@@ -2195,9 +2348,23 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     if (err_pipe[0] >= 0) close(err_pipe[0]);
 
     if (!reaped) {
-        pid_t w = waitpid(pid, &status, 0);
-        if (w == pid) {
-            reaped = true;
+        if (hard_stop) {
+            pid_t w = wait4(pid, &status, WNOHANG, &ru);
+            if (w == pid) {
+                reaped = true;
+            }
+        } else {
+            for (;;) {
+                pid_t w = wait4(pid, &status, 0, &ru);
+                if (w == pid) {
+                    reaped = true;
+                    break;
+                }
+                if (w < 0 && errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
         }
     }
 
