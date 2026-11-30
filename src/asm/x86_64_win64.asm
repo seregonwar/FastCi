@@ -48,583 +48,533 @@ fci_asm_blake3_rounds PROC FRAME
     movdqu  xmm1, xmmword ptr [rcx + 16]
     movdqu  xmm2, xmmword ptr [rcx + 32]
     movdqu  xmm3, xmmword ptr [rcx + 48]
-    movdqu  xmm8, xmmword ptr [rdx]
-    movdqu  xmm9, xmmword ptr [rdx + 16]
-    movdqu  xmm10, xmmword ptr [rdx + 32]
-    movdqu  xmm11, xmmword ptr [rdx + 48]
+    movdqu  xmm4, xmmword ptr [rdx]
+    movdqu  xmm5, xmmword ptr [rdx + 16]
+    movdqu  xmm6, xmmword ptr [rdx + 32]
+    movdqu  xmm7, xmmword ptr [rdx + 48]
+    pshufd     xmm4, xmm4, 0D8h
+    pshufd     xmm5, xmm5, 0D8h
+    movdqa     xmm8, xmm4
+    punpcklqdq xmm8, xmm5
+    movdqa     xmm9, xmm4
+    punpckhqdq xmm9, xmm5
+    pshufd     xmm6, xmm6, 0D8h
+    pshufd     xmm7, xmm7, 0D8h
+    movdqa     xmm10, xmm6
+    punpcklqdq xmm10, xmm7
+    movdqa     xmm11, xmm6
+    punpckhqdq xmm11, xmm7
     ; ---- Round 0 ----
-    movdqa  xmm4, xmm8
-    shufps  xmm4, xmm9, 088h
-    movdqa  xmm5, xmm8
-    shufps  xmm5, xmm9, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 039h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 093h
-    movdqa  xmm4, xmm10
-    shufps  xmm4, xmm11, 088h
-    movdqa  xmm5, xmm10
-    shufps  xmm5, xmm11, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 093h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 039h
-    movdqa    xmm4, xmm8
-    punpckhdq xmm4, xmm9
-    punpckldq xmm8, xmm9
-    movdqa    xmm5, xmm10
-    punpckldq xmm5, xmm11
-    punpckhdq xmm10, xmm11
-    movdqa    xmm9, xmm4
-    shufps    xmm9, xmm10, 04Eh
-    movdqa    xmm11, xmm4
-    shufps    xmm11, xmm8, 04Bh
-    movdqa    xmm6, xmm8
-    shufps    xmm6, xmm5, 07Dh
-    movdqa    xmm7, xmm8
-    shufps    xmm7, xmm10, 0EEh
-    shufps    xmm5, xmm10, 0D2h
-    movdqa    xmm8, xmm4
-    shufps    xmm8, xmm9, 084h
-    movdqa    xmm9, xmm11
-    shufps    xmm9, xmm6, 088h
-    movdqa    xmm10, xmm7
-    shufps    xmm10, xmm6, 078h
-    pshufd    xmm11, xmm5, 078h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm8
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm9
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 039h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 093h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm10
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm11
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 093h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 039h
+    movdqa     xmm4, xmm8
+    punpckldq  xmm4, xmm9
+    punpckhdq  xmm8, xmm9
+    movdqa     xmm5, xmm10
+    punpckldq  xmm5, xmm11
+    punpckhdq  xmm10, xmm11
+    pshufd     xmm6, xmm8, 036h
+    movdqa     xmm8, xmm4
+    punpckhqdq xmm8, xmm6
+    pshufd     xmm7, xmm10, 0B1h
+    punpckldq  xmm4, xmm7
+    pshufd     xmm5, xmm5, 04Eh
+    punpckldq  xmm6, xmm5
+    punpckhdq  xmm5, xmm10
+    movdqa     xmm9, xmm6
+    punpcklqdq xmm9, xmm4
+    movdqa     xmm10, xmm4
+    punpckhqdq xmm10, xmm5
+    pshufd     xmm11, xmm6, 0B1h
+    pshufd     xmm7, xmm5, 01Eh
+    punpckhqdq xmm11, xmm7
     ; ---- Round 1 ----
-    movdqa  xmm4, xmm8
-    shufps  xmm4, xmm9, 088h
-    movdqa  xmm5, xmm8
-    shufps  xmm5, xmm9, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 039h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 093h
-    movdqa  xmm4, xmm10
-    shufps  xmm4, xmm11, 088h
-    movdqa  xmm5, xmm10
-    shufps  xmm5, xmm11, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 093h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 039h
-    movdqa    xmm4, xmm8
-    punpckhdq xmm4, xmm9
-    punpckldq xmm8, xmm9
-    movdqa    xmm5, xmm10
-    punpckldq xmm5, xmm11
-    punpckhdq xmm10, xmm11
-    movdqa    xmm9, xmm4
-    shufps    xmm9, xmm10, 04Eh
-    movdqa    xmm11, xmm4
-    shufps    xmm11, xmm8, 04Bh
-    movdqa    xmm6, xmm8
-    shufps    xmm6, xmm5, 07Dh
-    movdqa    xmm7, xmm8
-    shufps    xmm7, xmm10, 0EEh
-    shufps    xmm5, xmm10, 0D2h
-    movdqa    xmm8, xmm4
-    shufps    xmm8, xmm9, 084h
-    movdqa    xmm9, xmm11
-    shufps    xmm9, xmm6, 088h
-    movdqa    xmm10, xmm7
-    shufps    xmm10, xmm6, 078h
-    pshufd    xmm11, xmm5, 078h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm8
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm9
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 039h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 093h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm10
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm11
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 093h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 039h
+    movdqa     xmm4, xmm8
+    punpckldq  xmm4, xmm9
+    punpckhdq  xmm8, xmm9
+    movdqa     xmm5, xmm10
+    punpckldq  xmm5, xmm11
+    punpckhdq  xmm10, xmm11
+    pshufd     xmm6, xmm8, 036h
+    movdqa     xmm8, xmm4
+    punpckhqdq xmm8, xmm6
+    pshufd     xmm7, xmm10, 0B1h
+    punpckldq  xmm4, xmm7
+    pshufd     xmm5, xmm5, 04Eh
+    punpckldq  xmm6, xmm5
+    punpckhdq  xmm5, xmm10
+    movdqa     xmm9, xmm6
+    punpcklqdq xmm9, xmm4
+    movdqa     xmm10, xmm4
+    punpckhqdq xmm10, xmm5
+    pshufd     xmm11, xmm6, 0B1h
+    pshufd     xmm7, xmm5, 01Eh
+    punpckhqdq xmm11, xmm7
     ; ---- Round 2 ----
-    movdqa  xmm4, xmm8
-    shufps  xmm4, xmm9, 088h
-    movdqa  xmm5, xmm8
-    shufps  xmm5, xmm9, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 039h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 093h
-    movdqa  xmm4, xmm10
-    shufps  xmm4, xmm11, 088h
-    movdqa  xmm5, xmm10
-    shufps  xmm5, xmm11, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 093h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 039h
-    movdqa    xmm4, xmm8
-    punpckhdq xmm4, xmm9
-    punpckldq xmm8, xmm9
-    movdqa    xmm5, xmm10
-    punpckldq xmm5, xmm11
-    punpckhdq xmm10, xmm11
-    movdqa    xmm9, xmm4
-    shufps    xmm9, xmm10, 04Eh
-    movdqa    xmm11, xmm4
-    shufps    xmm11, xmm8, 04Bh
-    movdqa    xmm6, xmm8
-    shufps    xmm6, xmm5, 07Dh
-    movdqa    xmm7, xmm8
-    shufps    xmm7, xmm10, 0EEh
-    shufps    xmm5, xmm10, 0D2h
-    movdqa    xmm8, xmm4
-    shufps    xmm8, xmm9, 084h
-    movdqa    xmm9, xmm11
-    shufps    xmm9, xmm6, 088h
-    movdqa    xmm10, xmm7
-    shufps    xmm10, xmm6, 078h
-    pshufd    xmm11, xmm5, 078h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm8
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm9
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 039h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 093h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm10
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm11
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 093h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 039h
+    movdqa     xmm4, xmm8
+    punpckldq  xmm4, xmm9
+    punpckhdq  xmm8, xmm9
+    movdqa     xmm5, xmm10
+    punpckldq  xmm5, xmm11
+    punpckhdq  xmm10, xmm11
+    pshufd     xmm6, xmm8, 036h
+    movdqa     xmm8, xmm4
+    punpckhqdq xmm8, xmm6
+    pshufd     xmm7, xmm10, 0B1h
+    punpckldq  xmm4, xmm7
+    pshufd     xmm5, xmm5, 04Eh
+    punpckldq  xmm6, xmm5
+    punpckhdq  xmm5, xmm10
+    movdqa     xmm9, xmm6
+    punpcklqdq xmm9, xmm4
+    movdqa     xmm10, xmm4
+    punpckhqdq xmm10, xmm5
+    pshufd     xmm11, xmm6, 0B1h
+    pshufd     xmm7, xmm5, 01Eh
+    punpckhqdq xmm11, xmm7
     ; ---- Round 3 ----
-    movdqa  xmm4, xmm8
-    shufps  xmm4, xmm9, 088h
-    movdqa  xmm5, xmm8
-    shufps  xmm5, xmm9, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 039h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 093h
-    movdqa  xmm4, xmm10
-    shufps  xmm4, xmm11, 088h
-    movdqa  xmm5, xmm10
-    shufps  xmm5, xmm11, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 093h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 039h
-    movdqa    xmm4, xmm8
-    punpckhdq xmm4, xmm9
-    punpckldq xmm8, xmm9
-    movdqa    xmm5, xmm10
-    punpckldq xmm5, xmm11
-    punpckhdq xmm10, xmm11
-    movdqa    xmm9, xmm4
-    shufps    xmm9, xmm10, 04Eh
-    movdqa    xmm11, xmm4
-    shufps    xmm11, xmm8, 04Bh
-    movdqa    xmm6, xmm8
-    shufps    xmm6, xmm5, 07Dh
-    movdqa    xmm7, xmm8
-    shufps    xmm7, xmm10, 0EEh
-    shufps    xmm5, xmm10, 0D2h
-    movdqa    xmm8, xmm4
-    shufps    xmm8, xmm9, 084h
-    movdqa    xmm9, xmm11
-    shufps    xmm9, xmm6, 088h
-    movdqa    xmm10, xmm7
-    shufps    xmm10, xmm6, 078h
-    pshufd    xmm11, xmm5, 078h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm8
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm9
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 039h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 093h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm10
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm11
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 093h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 039h
+    movdqa     xmm4, xmm8
+    punpckldq  xmm4, xmm9
+    punpckhdq  xmm8, xmm9
+    movdqa     xmm5, xmm10
+    punpckldq  xmm5, xmm11
+    punpckhdq  xmm10, xmm11
+    pshufd     xmm6, xmm8, 036h
+    movdqa     xmm8, xmm4
+    punpckhqdq xmm8, xmm6
+    pshufd     xmm7, xmm10, 0B1h
+    punpckldq  xmm4, xmm7
+    pshufd     xmm5, xmm5, 04Eh
+    punpckldq  xmm6, xmm5
+    punpckhdq  xmm5, xmm10
+    movdqa     xmm9, xmm6
+    punpcklqdq xmm9, xmm4
+    movdqa     xmm10, xmm4
+    punpckhqdq xmm10, xmm5
+    pshufd     xmm11, xmm6, 0B1h
+    pshufd     xmm7, xmm5, 01Eh
+    punpckhqdq xmm11, xmm7
     ; ---- Round 4 ----
-    movdqa  xmm4, xmm8
-    shufps  xmm4, xmm9, 088h
-    movdqa  xmm5, xmm8
-    shufps  xmm5, xmm9, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 039h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 093h
-    movdqa  xmm4, xmm10
-    shufps  xmm4, xmm11, 088h
-    movdqa  xmm5, xmm10
-    shufps  xmm5, xmm11, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 093h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 039h
-    movdqa    xmm4, xmm8
-    punpckhdq xmm4, xmm9
-    punpckldq xmm8, xmm9
-    movdqa    xmm5, xmm10
-    punpckldq xmm5, xmm11
-    punpckhdq xmm10, xmm11
-    movdqa    xmm9, xmm4
-    shufps    xmm9, xmm10, 04Eh
-    movdqa    xmm11, xmm4
-    shufps    xmm11, xmm8, 04Bh
-    movdqa    xmm6, xmm8
-    shufps    xmm6, xmm5, 07Dh
-    movdqa    xmm7, xmm8
-    shufps    xmm7, xmm10, 0EEh
-    shufps    xmm5, xmm10, 0D2h
-    movdqa    xmm8, xmm4
-    shufps    xmm8, xmm9, 084h
-    movdqa    xmm9, xmm11
-    shufps    xmm9, xmm6, 088h
-    movdqa    xmm10, xmm7
-    shufps    xmm10, xmm6, 078h
-    pshufd    xmm11, xmm5, 078h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm8
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm9
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 039h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 093h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm10
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm11
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 093h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 039h
+    movdqa     xmm4, xmm8
+    punpckldq  xmm4, xmm9
+    punpckhdq  xmm8, xmm9
+    movdqa     xmm5, xmm10
+    punpckldq  xmm5, xmm11
+    punpckhdq  xmm10, xmm11
+    pshufd     xmm6, xmm8, 036h
+    movdqa     xmm8, xmm4
+    punpckhqdq xmm8, xmm6
+    pshufd     xmm7, xmm10, 0B1h
+    punpckldq  xmm4, xmm7
+    pshufd     xmm5, xmm5, 04Eh
+    punpckldq  xmm6, xmm5
+    punpckhdq  xmm5, xmm10
+    movdqa     xmm9, xmm6
+    punpcklqdq xmm9, xmm4
+    movdqa     xmm10, xmm4
+    punpckhqdq xmm10, xmm5
+    pshufd     xmm11, xmm6, 0B1h
+    pshufd     xmm7, xmm5, 01Eh
+    punpckhqdq xmm11, xmm7
     ; ---- Round 5 ----
-    movdqa  xmm4, xmm8
-    shufps  xmm4, xmm9, 088h
-    movdqa  xmm5, xmm8
-    shufps  xmm5, xmm9, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 039h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 093h
-    movdqa  xmm4, xmm10
-    shufps  xmm4, xmm11, 088h
-    movdqa  xmm5, xmm10
-    shufps  xmm5, xmm11, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 093h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 039h
-    movdqa    xmm4, xmm8
-    punpckhdq xmm4, xmm9
-    punpckldq xmm8, xmm9
-    movdqa    xmm5, xmm10
-    punpckldq xmm5, xmm11
-    punpckhdq xmm10, xmm11
-    movdqa    xmm9, xmm4
-    shufps    xmm9, xmm10, 04Eh
-    movdqa    xmm11, xmm4
-    shufps    xmm11, xmm8, 04Bh
-    movdqa    xmm6, xmm8
-    shufps    xmm6, xmm5, 07Dh
-    movdqa    xmm7, xmm8
-    shufps    xmm7, xmm10, 0EEh
-    shufps    xmm5, xmm10, 0D2h
-    movdqa    xmm8, xmm4
-    shufps    xmm8, xmm9, 084h
-    movdqa    xmm9, xmm11
-    shufps    xmm9, xmm6, 088h
-    movdqa    xmm10, xmm7
-    shufps    xmm10, xmm6, 078h
-    pshufd    xmm11, xmm5, 078h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm8
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm9
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 039h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 093h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm10
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm11
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 093h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 039h
+    movdqa     xmm4, xmm8
+    punpckldq  xmm4, xmm9
+    punpckhdq  xmm8, xmm9
+    movdqa     xmm5, xmm10
+    punpckldq  xmm5, xmm11
+    punpckhdq  xmm10, xmm11
+    pshufd     xmm6, xmm8, 036h
+    movdqa     xmm8, xmm4
+    punpckhqdq xmm8, xmm6
+    pshufd     xmm7, xmm10, 0B1h
+    punpckldq  xmm4, xmm7
+    pshufd     xmm5, xmm5, 04Eh
+    punpckldq  xmm6, xmm5
+    punpckhdq  xmm5, xmm10
+    movdqa     xmm9, xmm6
+    punpcklqdq xmm9, xmm4
+    movdqa     xmm10, xmm4
+    punpckhqdq xmm10, xmm5
+    pshufd     xmm11, xmm6, 0B1h
+    pshufd     xmm7, xmm5, 01Eh
+    punpckhqdq xmm11, xmm7
     ; ---- Round 6 ----
-    movdqa  xmm4, xmm8
-    shufps  xmm4, xmm9, 088h
-    movdqa  xmm5, xmm8
-    shufps  xmm5, xmm9, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 039h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 093h
-    movdqa  xmm4, xmm10
-    shufps  xmm4, xmm11, 088h
-    movdqa  xmm5, xmm10
-    shufps  xmm5, xmm11, 0DDh
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm4
-    pxor    xmm3, xmm0
-    pshuflw xmm3, xmm3, 0B1h
-    pshufhw xmm3, xmm3, 0B1h
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 12
-    pslld   xmm6, 20
-    por     xmm1, xmm6
-    paddd   xmm0, xmm1
-    paddd   xmm0, xmm5
-    pxor    xmm3, xmm0
-    movdqa  xmm6, xmm3
-    psrld   xmm3, 8
-    pslld   xmm6, 24
-    por     xmm3, xmm6
-    paddd   xmm2, xmm3
-    pxor    xmm1, xmm2
-    movdqa  xmm6, xmm1
-    psrld   xmm1, 7
-    pslld   xmm6, 25
-    por     xmm1, xmm6
-    pshufd  xmm1, xmm1, 093h
-    pshufd  xmm2, xmm2, 04Eh
-    pshufd  xmm3, xmm3, 039h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm8
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm9
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 039h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 093h
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm10
+    pxor       xmm3, xmm0
+    pshuflw    xmm3, xmm3, 0B1h
+    pshufhw    xmm3, xmm3, 0B1h
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 12
+    pslld      xmm6, 20
+    por        xmm1, xmm6
+    paddd      xmm0, xmm1
+    paddd      xmm0, xmm11
+    pxor       xmm3, xmm0
+    movdqa     xmm6, xmm3
+    psrld      xmm3, 8
+    pslld      xmm6, 24
+    por        xmm3, xmm6
+    paddd      xmm2, xmm3
+    pxor       xmm1, xmm2
+    movdqa     xmm6, xmm1
+    psrld      xmm1, 7
+    pslld      xmm6, 25
+    por        xmm1, xmm6
+    pshufd     xmm1, xmm1, 093h
+    pshufd     xmm2, xmm2, 04Eh
+    pshufd     xmm3, xmm3, 039h
     movdqu  xmmword ptr [rcx], xmm0
     movdqu  xmmword ptr [rcx + 16], xmm1
     movdqu  xmmword ptr [rcx + 32], xmm2

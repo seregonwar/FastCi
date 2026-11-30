@@ -143,7 +143,7 @@ def build_summary_md(result, baseline):
     lines.append("")
     lines.append(
         "| Target | Runtime / ASM | CRC32C HW (vs C) | `find_byte` ASM (vs C) | "
-        "BLAKE3-7R ASM | `slibz` unpack | Statcache Cold -> Hot | "
+        "BLAKE3-4x ASM (vs 1x) | `slibz` unpack | Statcache Cold -> Hot | "
         "12-Job DAG Cold -> Warm | Billed Weight | Peak RSS |"
     )
     lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
@@ -164,6 +164,12 @@ def build_summary_md(result, baseline):
         fb_a = float(m.get("find_byte_asm_mbps", 0))
         fb_c = float(m.get("find_byte_c_mbps", 1))
         b3 = float(m.get("blake3_asm_mbps", 0))
+        b3_4x = float(m.get("blake3_4x_asm_mbps", 0))
+        b3_col = (
+            f"**{b3_4x:,.0f}** ({fmt_times(b3_4x / max(b3, 0.1))}) MB/s"
+            if b3_4x > 0
+            else f"{b3:,.0f} MB/s"
+        )
         slz_u = float(m.get("slz_unpack_mbps", 0))
         sc_cold = float(m.get("statcache_cold_us", 0))
         sc_hot = float(m.get("statcache_hot_us", 0))
@@ -179,7 +185,7 @@ def build_summary_md(result, baseline):
             f"| **{label}** | {runtime} "
             f"| **{crc_hw:,.0f}** ({fmt_times(crc_hw / max(crc_c, 0.1))}) "
             f"| **{fb_a:,.0f}** ({fmt_times(fb_a / max(fb_c, 0.1))}) "
-            f"| {b3:,.0f} MB/s | {slz_u:,.0f} MB/s "
+            f"| {b3_col} | {slz_u:,.0f} MB/s "
             f"| {sc_cold:.1f} -> **{sc_hot:.1f} us** ({fmt_times(sc_x)}) "
             f"| {cold_ms:.1f} -> **{warm_ms:.1f} ms** (**{fmt_times(sp)}**) "
             f"| {mult:.0f}x | {rss_mb:.1f} MiB |"

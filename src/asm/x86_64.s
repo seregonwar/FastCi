@@ -23,594 +23,538 @@
 .type fci_asm_blake3_rounds, @function
 .p2align 4
 fci_asm_blake3_rounds: #! void(ptr, ptr)
-    movdqu  0(%rdi), %xmm0
+    movdqu  (%rdi), %xmm0
     movdqu  16(%rdi), %xmm1
     movdqu  32(%rdi), %xmm2
     movdqu  48(%rdi), %xmm3
-    movdqu  0(%rsi), %xmm8
-    movdqu  16(%rsi), %xmm9
-    movdqu  32(%rsi), %xmm10
-    movdqu  48(%rsi), %xmm11
-    # ---- Round 0 ----
-    movdqa  %xmm8, %xmm4
-    shufps  $0x88, %xmm9, %xmm4
-    movdqa  %xmm8, %xmm5
-    shufps  $0xDD, %xmm9, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x39, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x93, %xmm3, %xmm3
-    movdqa  %xmm10, %xmm4
-    shufps  $0x88, %xmm11, %xmm4
-    movdqa  %xmm10, %xmm5
-    shufps  $0xDD, %xmm11, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x93, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x39, %xmm3, %xmm3
-    # In-register BLAKE3 message permutation sigma(M0..M3)
-    movdqa    %xmm8, %xmm4
-    punpckhdq %xmm9, %xmm4
-    punpckldq %xmm9, %xmm8
-    movdqa    %xmm10, %xmm5
-    punpckldq %xmm11, %xmm5
-    punpckhdq %xmm11, %xmm10
-    movdqa    %xmm4, %xmm9
-    shufps    $0x4E, %xmm10, %xmm9
-    movdqa    %xmm4, %xmm11
-    shufps    $0x4B, %xmm8, %xmm11
-    movdqa    %xmm8, %xmm6
-    shufps    $0x7D, %xmm5, %xmm6
-    movdqa    %xmm8, %xmm7
-    shufps    $0xEE, %xmm10, %xmm7
-    shufps    $0xD2, %xmm10, %xmm5
-    movdqa    %xmm4, %xmm8
-    shufps    $0x84, %xmm9, %xmm8
-    movdqa    %xmm11, %xmm9
-    shufps    $0x88, %xmm6, %xmm9
-    movdqa    %xmm7, %xmm10
-    shufps    $0x78, %xmm6, %xmm10
-    pshufd    $0x78, %xmm5, %xmm11
-    # ---- Round 1 ----
-    movdqa  %xmm8, %xmm4
-    shufps  $0x88, %xmm9, %xmm4
-    movdqa  %xmm8, %xmm5
-    shufps  $0xDD, %xmm9, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x39, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x93, %xmm3, %xmm3
-    movdqa  %xmm10, %xmm4
-    shufps  $0x88, %xmm11, %xmm4
-    movdqa  %xmm10, %xmm5
-    shufps  $0xDD, %xmm11, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x93, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x39, %xmm3, %xmm3
-    # In-register BLAKE3 message permutation sigma(M0..M3)
-    movdqa    %xmm8, %xmm4
-    punpckhdq %xmm9, %xmm4
-    punpckldq %xmm9, %xmm8
-    movdqa    %xmm10, %xmm5
-    punpckldq %xmm11, %xmm5
-    punpckhdq %xmm11, %xmm10
-    movdqa    %xmm4, %xmm9
-    shufps    $0x4E, %xmm10, %xmm9
-    movdqa    %xmm4, %xmm11
-    shufps    $0x4B, %xmm8, %xmm11
-    movdqa    %xmm8, %xmm6
-    shufps    $0x7D, %xmm5, %xmm6
-    movdqa    %xmm8, %xmm7
-    shufps    $0xEE, %xmm10, %xmm7
-    shufps    $0xD2, %xmm10, %xmm5
-    movdqa    %xmm4, %xmm8
-    shufps    $0x84, %xmm9, %xmm8
-    movdqa    %xmm11, %xmm9
-    shufps    $0x88, %xmm6, %xmm9
-    movdqa    %xmm7, %xmm10
-    shufps    $0x78, %xmm6, %xmm10
-    pshufd    $0x78, %xmm5, %xmm11
-    # ---- Round 2 ----
-    movdqa  %xmm8, %xmm4
-    shufps  $0x88, %xmm9, %xmm4
-    movdqa  %xmm8, %xmm5
-    shufps  $0xDD, %xmm9, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x39, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x93, %xmm3, %xmm3
-    movdqa  %xmm10, %xmm4
-    shufps  $0x88, %xmm11, %xmm4
-    movdqa  %xmm10, %xmm5
-    shufps  $0xDD, %xmm11, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x93, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x39, %xmm3, %xmm3
-    # In-register BLAKE3 message permutation sigma(M0..M3)
-    movdqa    %xmm8, %xmm4
-    punpckhdq %xmm9, %xmm4
-    punpckldq %xmm9, %xmm8
-    movdqa    %xmm10, %xmm5
-    punpckldq %xmm11, %xmm5
-    punpckhdq %xmm11, %xmm10
-    movdqa    %xmm4, %xmm9
-    shufps    $0x4E, %xmm10, %xmm9
-    movdqa    %xmm4, %xmm11
-    shufps    $0x4B, %xmm8, %xmm11
-    movdqa    %xmm8, %xmm6
-    shufps    $0x7D, %xmm5, %xmm6
-    movdqa    %xmm8, %xmm7
-    shufps    $0xEE, %xmm10, %xmm7
-    shufps    $0xD2, %xmm10, %xmm5
-    movdqa    %xmm4, %xmm8
-    shufps    $0x84, %xmm9, %xmm8
-    movdqa    %xmm11, %xmm9
-    shufps    $0x88, %xmm6, %xmm9
-    movdqa    %xmm7, %xmm10
-    shufps    $0x78, %xmm6, %xmm10
-    pshufd    $0x78, %xmm5, %xmm11
-    # ---- Round 3 ----
-    movdqa  %xmm8, %xmm4
-    shufps  $0x88, %xmm9, %xmm4
-    movdqa  %xmm8, %xmm5
-    shufps  $0xDD, %xmm9, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x39, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x93, %xmm3, %xmm3
-    movdqa  %xmm10, %xmm4
-    shufps  $0x88, %xmm11, %xmm4
-    movdqa  %xmm10, %xmm5
-    shufps  $0xDD, %xmm11, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x93, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x39, %xmm3, %xmm3
-    # In-register BLAKE3 message permutation sigma(M0..M3)
-    movdqa    %xmm8, %xmm4
-    punpckhdq %xmm9, %xmm4
-    punpckldq %xmm9, %xmm8
-    movdqa    %xmm10, %xmm5
-    punpckldq %xmm11, %xmm5
-    punpckhdq %xmm11, %xmm10
-    movdqa    %xmm4, %xmm9
-    shufps    $0x4E, %xmm10, %xmm9
-    movdqa    %xmm4, %xmm11
-    shufps    $0x4B, %xmm8, %xmm11
-    movdqa    %xmm8, %xmm6
-    shufps    $0x7D, %xmm5, %xmm6
-    movdqa    %xmm8, %xmm7
-    shufps    $0xEE, %xmm10, %xmm7
-    shufps    $0xD2, %xmm10, %xmm5
-    movdqa    %xmm4, %xmm8
-    shufps    $0x84, %xmm9, %xmm8
-    movdqa    %xmm11, %xmm9
-    shufps    $0x88, %xmm6, %xmm9
-    movdqa    %xmm7, %xmm10
-    shufps    $0x78, %xmm6, %xmm10
-    pshufd    $0x78, %xmm5, %xmm11
-    # ---- Round 4 ----
-    movdqa  %xmm8, %xmm4
-    shufps  $0x88, %xmm9, %xmm4
-    movdqa  %xmm8, %xmm5
-    shufps  $0xDD, %xmm9, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x39, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x93, %xmm3, %xmm3
-    movdqa  %xmm10, %xmm4
-    shufps  $0x88, %xmm11, %xmm4
-    movdqa  %xmm10, %xmm5
-    shufps  $0xDD, %xmm11, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x93, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x39, %xmm3, %xmm3
-    # In-register BLAKE3 message permutation sigma(M0..M3)
-    movdqa    %xmm8, %xmm4
-    punpckhdq %xmm9, %xmm4
-    punpckldq %xmm9, %xmm8
-    movdqa    %xmm10, %xmm5
-    punpckldq %xmm11, %xmm5
-    punpckhdq %xmm11, %xmm10
-    movdqa    %xmm4, %xmm9
-    shufps    $0x4E, %xmm10, %xmm9
-    movdqa    %xmm4, %xmm11
-    shufps    $0x4B, %xmm8, %xmm11
-    movdqa    %xmm8, %xmm6
-    shufps    $0x7D, %xmm5, %xmm6
-    movdqa    %xmm8, %xmm7
-    shufps    $0xEE, %xmm10, %xmm7
-    shufps    $0xD2, %xmm10, %xmm5
-    movdqa    %xmm4, %xmm8
-    shufps    $0x84, %xmm9, %xmm8
-    movdqa    %xmm11, %xmm9
-    shufps    $0x88, %xmm6, %xmm9
-    movdqa    %xmm7, %xmm10
-    shufps    $0x78, %xmm6, %xmm10
-    pshufd    $0x78, %xmm5, %xmm11
-    # ---- Round 5 ----
-    movdqa  %xmm8, %xmm4
-    shufps  $0x88, %xmm9, %xmm4
-    movdqa  %xmm8, %xmm5
-    shufps  $0xDD, %xmm9, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x39, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x93, %xmm3, %xmm3
-    movdqa  %xmm10, %xmm4
-    shufps  $0x88, %xmm11, %xmm4
-    movdqa  %xmm10, %xmm5
-    shufps  $0xDD, %xmm11, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x93, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x39, %xmm3, %xmm3
-    # In-register BLAKE3 message permutation sigma(M0..M3)
-    movdqa    %xmm8, %xmm4
-    punpckhdq %xmm9, %xmm4
-    punpckldq %xmm9, %xmm8
-    movdqa    %xmm10, %xmm5
-    punpckldq %xmm11, %xmm5
-    punpckhdq %xmm11, %xmm10
-    movdqa    %xmm4, %xmm9
-    shufps    $0x4E, %xmm10, %xmm9
-    movdqa    %xmm4, %xmm11
-    shufps    $0x4B, %xmm8, %xmm11
-    movdqa    %xmm8, %xmm6
-    shufps    $0x7D, %xmm5, %xmm6
-    movdqa    %xmm8, %xmm7
-    shufps    $0xEE, %xmm10, %xmm7
-    shufps    $0xD2, %xmm10, %xmm5
-    movdqa    %xmm4, %xmm8
-    shufps    $0x84, %xmm9, %xmm8
-    movdqa    %xmm11, %xmm9
-    shufps    $0x88, %xmm6, %xmm9
-    movdqa    %xmm7, %xmm10
-    shufps    $0x78, %xmm6, %xmm10
-    pshufd    $0x78, %xmm5, %xmm11
-    # ---- Round 6 ----
-    movdqa  %xmm8, %xmm4
-    shufps  $0x88, %xmm9, %xmm4
-    movdqa  %xmm8, %xmm5
-    shufps  $0xDD, %xmm9, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x39, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x93, %xmm3, %xmm3
-    movdqa  %xmm10, %xmm4
-    shufps  $0x88, %xmm11, %xmm4
-    movdqa  %xmm10, %xmm5
-    shufps  $0xDD, %xmm11, %xmm5
-    paddd   %xmm1, %xmm0
-    paddd   %xmm4, %xmm0
-    pxor    %xmm0, %xmm3
-    pshuflw $0xB1, %xmm3, %xmm3
-    pshufhw $0xB1, %xmm3, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $12, %xmm1
-    pslld   $20, %xmm6
-    por     %xmm6, %xmm1
-    paddd   %xmm1, %xmm0
-    paddd   %xmm5, %xmm0
-    pxor    %xmm0, %xmm3
-    movdqa  %xmm3, %xmm6
-    psrld   $8, %xmm3
-    pslld   $24, %xmm6
-    por     %xmm6, %xmm3
-    paddd   %xmm3, %xmm2
-    pxor    %xmm2, %xmm1
-    movdqa  %xmm1, %xmm6
-    psrld   $7, %xmm1
-    pslld   $25, %xmm6
-    por     %xmm6, %xmm1
-    pshufd  $0x93, %xmm1, %xmm1
-    pshufd  $0x4E, %xmm2, %xmm2
-    pshufd  $0x39, %xmm3, %xmm3
-    movdqu  %xmm0, 0(%rdi)
+    movdqu  (%rsi), %xmm4
+    movdqu  16(%rsi), %xmm5
+    movdqu  32(%rsi), %xmm6
+    movdqu  48(%rsi), %xmm7
+    pshufd     $0xD8, %xmm4, %xmm4
+    pshufd     $0xD8, %xmm5, %xmm5
+    movdqa     %xmm4, %xmm8
+    punpcklqdq %xmm5, %xmm8
+    movdqa     %xmm4, %xmm9
+    punpckhqdq %xmm5, %xmm9
+    pshufd     $0xD8, %xmm6, %xmm6
+    pshufd     $0xD8, %xmm7, %xmm7
+    movdqa     %xmm6, %xmm10
+    punpcklqdq %xmm7, %xmm10
+    movdqa     %xmm6, %xmm11
+    punpckhqdq %xmm7, %xmm11
+    /* ---- Round 0 ---- */
+    paddd      %xmm1, %xmm0
+    paddd      %xmm8, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm9, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x39, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x93, %xmm3, %xmm3
+    paddd      %xmm1, %xmm0
+    paddd      %xmm10, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm11, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x93, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x39, %xmm3, %xmm3
+    movdqa     %xmm8, %xmm4
+    punpckldq  %xmm9, %xmm4
+    punpckhdq  %xmm9, %xmm8
+    movdqa     %xmm10, %xmm5
+    punpckldq  %xmm11, %xmm5
+    punpckhdq  %xmm11, %xmm10
+    pshufd     $0x36, %xmm8, %xmm6
+    movdqa     %xmm4, %xmm8
+    punpckhqdq %xmm6, %xmm8
+    pshufd     $0xB1, %xmm10, %xmm7
+    punpckldq  %xmm7, %xmm4
+    pshufd     $0x4E, %xmm5, %xmm5
+    punpckldq  %xmm5, %xmm6
+    punpckhdq  %xmm10, %xmm5
+    movdqa     %xmm6, %xmm9
+    punpcklqdq %xmm4, %xmm9
+    movdqa     %xmm4, %xmm10
+    punpckhqdq %xmm5, %xmm10
+    pshufd     $0xB1, %xmm6, %xmm11
+    pshufd     $0x1E, %xmm5, %xmm7
+    punpckhqdq %xmm7, %xmm11
+    /* ---- Round 1 ---- */
+    paddd      %xmm1, %xmm0
+    paddd      %xmm8, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm9, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x39, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x93, %xmm3, %xmm3
+    paddd      %xmm1, %xmm0
+    paddd      %xmm10, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm11, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x93, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x39, %xmm3, %xmm3
+    movdqa     %xmm8, %xmm4
+    punpckldq  %xmm9, %xmm4
+    punpckhdq  %xmm9, %xmm8
+    movdqa     %xmm10, %xmm5
+    punpckldq  %xmm11, %xmm5
+    punpckhdq  %xmm11, %xmm10
+    pshufd     $0x36, %xmm8, %xmm6
+    movdqa     %xmm4, %xmm8
+    punpckhqdq %xmm6, %xmm8
+    pshufd     $0xB1, %xmm10, %xmm7
+    punpckldq  %xmm7, %xmm4
+    pshufd     $0x4E, %xmm5, %xmm5
+    punpckldq  %xmm5, %xmm6
+    punpckhdq  %xmm10, %xmm5
+    movdqa     %xmm6, %xmm9
+    punpcklqdq %xmm4, %xmm9
+    movdqa     %xmm4, %xmm10
+    punpckhqdq %xmm5, %xmm10
+    pshufd     $0xB1, %xmm6, %xmm11
+    pshufd     $0x1E, %xmm5, %xmm7
+    punpckhqdq %xmm7, %xmm11
+    /* ---- Round 2 ---- */
+    paddd      %xmm1, %xmm0
+    paddd      %xmm8, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm9, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x39, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x93, %xmm3, %xmm3
+    paddd      %xmm1, %xmm0
+    paddd      %xmm10, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm11, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x93, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x39, %xmm3, %xmm3
+    movdqa     %xmm8, %xmm4
+    punpckldq  %xmm9, %xmm4
+    punpckhdq  %xmm9, %xmm8
+    movdqa     %xmm10, %xmm5
+    punpckldq  %xmm11, %xmm5
+    punpckhdq  %xmm11, %xmm10
+    pshufd     $0x36, %xmm8, %xmm6
+    movdqa     %xmm4, %xmm8
+    punpckhqdq %xmm6, %xmm8
+    pshufd     $0xB1, %xmm10, %xmm7
+    punpckldq  %xmm7, %xmm4
+    pshufd     $0x4E, %xmm5, %xmm5
+    punpckldq  %xmm5, %xmm6
+    punpckhdq  %xmm10, %xmm5
+    movdqa     %xmm6, %xmm9
+    punpcklqdq %xmm4, %xmm9
+    movdqa     %xmm4, %xmm10
+    punpckhqdq %xmm5, %xmm10
+    pshufd     $0xB1, %xmm6, %xmm11
+    pshufd     $0x1E, %xmm5, %xmm7
+    punpckhqdq %xmm7, %xmm11
+    /* ---- Round 3 ---- */
+    paddd      %xmm1, %xmm0
+    paddd      %xmm8, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm9, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x39, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x93, %xmm3, %xmm3
+    paddd      %xmm1, %xmm0
+    paddd      %xmm10, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm11, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x93, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x39, %xmm3, %xmm3
+    movdqa     %xmm8, %xmm4
+    punpckldq  %xmm9, %xmm4
+    punpckhdq  %xmm9, %xmm8
+    movdqa     %xmm10, %xmm5
+    punpckldq  %xmm11, %xmm5
+    punpckhdq  %xmm11, %xmm10
+    pshufd     $0x36, %xmm8, %xmm6
+    movdqa     %xmm4, %xmm8
+    punpckhqdq %xmm6, %xmm8
+    pshufd     $0xB1, %xmm10, %xmm7
+    punpckldq  %xmm7, %xmm4
+    pshufd     $0x4E, %xmm5, %xmm5
+    punpckldq  %xmm5, %xmm6
+    punpckhdq  %xmm10, %xmm5
+    movdqa     %xmm6, %xmm9
+    punpcklqdq %xmm4, %xmm9
+    movdqa     %xmm4, %xmm10
+    punpckhqdq %xmm5, %xmm10
+    pshufd     $0xB1, %xmm6, %xmm11
+    pshufd     $0x1E, %xmm5, %xmm7
+    punpckhqdq %xmm7, %xmm11
+    /* ---- Round 4 ---- */
+    paddd      %xmm1, %xmm0
+    paddd      %xmm8, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm9, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x39, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x93, %xmm3, %xmm3
+    paddd      %xmm1, %xmm0
+    paddd      %xmm10, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm11, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x93, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x39, %xmm3, %xmm3
+    movdqa     %xmm8, %xmm4
+    punpckldq  %xmm9, %xmm4
+    punpckhdq  %xmm9, %xmm8
+    movdqa     %xmm10, %xmm5
+    punpckldq  %xmm11, %xmm5
+    punpckhdq  %xmm11, %xmm10
+    pshufd     $0x36, %xmm8, %xmm6
+    movdqa     %xmm4, %xmm8
+    punpckhqdq %xmm6, %xmm8
+    pshufd     $0xB1, %xmm10, %xmm7
+    punpckldq  %xmm7, %xmm4
+    pshufd     $0x4E, %xmm5, %xmm5
+    punpckldq  %xmm5, %xmm6
+    punpckhdq  %xmm10, %xmm5
+    movdqa     %xmm6, %xmm9
+    punpcklqdq %xmm4, %xmm9
+    movdqa     %xmm4, %xmm10
+    punpckhqdq %xmm5, %xmm10
+    pshufd     $0xB1, %xmm6, %xmm11
+    pshufd     $0x1E, %xmm5, %xmm7
+    punpckhqdq %xmm7, %xmm11
+    /* ---- Round 5 ---- */
+    paddd      %xmm1, %xmm0
+    paddd      %xmm8, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm9, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x39, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x93, %xmm3, %xmm3
+    paddd      %xmm1, %xmm0
+    paddd      %xmm10, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm11, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x93, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x39, %xmm3, %xmm3
+    movdqa     %xmm8, %xmm4
+    punpckldq  %xmm9, %xmm4
+    punpckhdq  %xmm9, %xmm8
+    movdqa     %xmm10, %xmm5
+    punpckldq  %xmm11, %xmm5
+    punpckhdq  %xmm11, %xmm10
+    pshufd     $0x36, %xmm8, %xmm6
+    movdqa     %xmm4, %xmm8
+    punpckhqdq %xmm6, %xmm8
+    pshufd     $0xB1, %xmm10, %xmm7
+    punpckldq  %xmm7, %xmm4
+    pshufd     $0x4E, %xmm5, %xmm5
+    punpckldq  %xmm5, %xmm6
+    punpckhdq  %xmm10, %xmm5
+    movdqa     %xmm6, %xmm9
+    punpcklqdq %xmm4, %xmm9
+    movdqa     %xmm4, %xmm10
+    punpckhqdq %xmm5, %xmm10
+    pshufd     $0xB1, %xmm6, %xmm11
+    pshufd     $0x1E, %xmm5, %xmm7
+    punpckhqdq %xmm7, %xmm11
+    /* ---- Round 6 ---- */
+    paddd      %xmm1, %xmm0
+    paddd      %xmm8, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm9, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x39, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x93, %xmm3, %xmm3
+    paddd      %xmm1, %xmm0
+    paddd      %xmm10, %xmm0
+    pxor       %xmm0, %xmm3
+    pshuflw    $0xB1, %xmm3, %xmm3
+    pshufhw    $0xB1, %xmm3, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $12, %xmm1
+    pslld      $20, %xmm6
+    por        %xmm6, %xmm1
+    paddd      %xmm1, %xmm0
+    paddd      %xmm11, %xmm0
+    pxor       %xmm0, %xmm3
+    movdqa     %xmm3, %xmm6
+    psrld      $8, %xmm3
+    pslld      $24, %xmm6
+    por        %xmm6, %xmm3
+    paddd      %xmm3, %xmm2
+    pxor       %xmm2, %xmm1
+    movdqa     %xmm1, %xmm6
+    psrld      $7, %xmm1
+    pslld      $25, %xmm6
+    por        %xmm6, %xmm1
+    pshufd     $0x93, %xmm1, %xmm1
+    pshufd     $0x4E, %xmm2, %xmm2
+    pshufd     $0x39, %xmm3, %xmm3
+    movdqu  %xmm0, (%rdi)
     movdqu  %xmm1, 16(%rdi)
     movdqu  %xmm2, 32(%rdi)
     movdqu  %xmm3, 48(%rdi)

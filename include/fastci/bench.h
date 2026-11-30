@@ -11,6 +11,8 @@
 typedef struct {
     double   blake3_asm_mbps;
     double   blake3_c_mbps;
+    double   blake3_4x_asm_mbps;
+    double   blake3_4x_c_mbps;
     double   crc32c_hw_mbps;
     double   crc32c_c_mbps;
     double   find_byte_asm_mbps;

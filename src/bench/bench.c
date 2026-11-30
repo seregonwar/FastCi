@@ -83,8 +83,37 @@ fci_status_t fci_bench_run(uint32_t iterations, bool json_output,
     uint64_t dt_asm = fci_now_ns() - t0;
     res.blake3_asm_mbps = mbps((uint64_t)b3_blocks * 64ULL, dt_asm);
 
+    /* 1b. BLAKE3 4-way SIMD streaming hash (full fci_blake3 over 1 MiB vs C 4-way) */
+    uint32_t hash4_params[12];
+    memcpy(hash4_params, cv, sizeof(cv));
+    hash4_params[8]  = 0U;
+    hash4_params[9]  = 0U;
+    hash4_params[10] = 0U;
+    hash4_params[11] = 0U;
+    uint32_t hash4_out[32];
+    uint32_t b3_4x_acc = 0U;
+    t0 = fci_now_ns();
+    for (uint32_t it = 0; it < iterations; ++it) {
+        for (size_t off = 0; off + 4096U <= buf_sz; off += 4096U) {
+            hash4_params[8] = (uint32_t)(off >> 10U);
+            fci_c_blake3_hash4(hash4_out, buf + off, hash4_params);
+            b3_4x_acc ^= hash4_out[0];
+        }
+    }
+    dt_c = fci_now_ns() - t0;
+    res.blake3_4x_c_mbps = mbps((uint64_t)iterations * buf_sz, dt_c);
+
+    fci_digest_t b3_dig;
+    t0 = fci_now_ns();
+    for (uint32_t it = 0; it < iterations; ++it) {
+        fci_blake3(buf, buf_sz, &b3_dig);
+        b3_4x_acc ^= (uint32_t)b3_dig.bytes[0];
+    }
+    dt_asm = fci_now_ns() - t0;
+    res.blake3_4x_asm_mbps = mbps((uint64_t)iterations * buf_sz, dt_asm);
+
     /* 2. CRC32C (HW ASM vs C reference) */
-    volatile uint32_t sink32 = 0;
+    volatile uint32_t sink32 = b3_4x_acc;
     t0 = fci_now_ns();
     uint32_t crc = 0;
     for (uint32_t it = 0; it < iterations; ++it) {
@@ -336,6 +365,8 @@ fci_status_t fci_bench_run(uint32_t iterations, bool json_output,
                "  \"asm_kernels\": %s,\n"
                "  \"blake3_asm_mbps\": %.2f,\n"
                "  \"blake3_c_mbps\": %.2f,\n"
+               "  \"blake3_4x_asm_mbps\": %.2f,\n"
+               "  \"blake3_4x_c_mbps\": %.2f,\n"
                "  \"crc32c_hw_mbps\": %.2f,\n"
                "  \"crc32c_c_mbps\": %.2f,\n"
                "  \"find_byte_asm_mbps\": %.2f,\n"
@@ -356,6 +387,7 @@ fci_status_t fci_bench_run(uint32_t iterations, bool json_output,
                FCI_IS_FILC ? "true" : "false",
                FCI_HAS_ASM_KERNELS ? "true" : "false",
                res.blake3_asm_mbps, res.blake3_c_mbps,
+               res.blake3_4x_asm_mbps, res.blake3_4x_c_mbps,
                res.crc32c_hw_mbps, res.crc32c_c_mbps,
                res.find_byte_asm_mbps, res.find_byte_c_mbps,
                res.mix64_asm_mbps, res.mix64_c_mbps,
@@ -374,6 +406,8 @@ fci_status_t fci_bench_run(uint32_t iterations, bool json_output,
                fci_os_cpu_count());
         printf("  BLAKE3-7R   : ASM %8.1f MB/s | C %8.1f MB/s\n",
                res.blake3_asm_mbps, res.blake3_c_mbps);
+        printf("  BLAKE3-4x   : ASM %8.1f MB/s | C %8.1f MB/s\n",
+               res.blake3_4x_asm_mbps, res.blake3_4x_c_mbps);
         printf("  CRC32C      : HW  %8.1f MB/s | C %8.1f MB/s\n",
                res.crc32c_hw_mbps, res.crc32c_c_mbps);
         printf("  find_byte   : ASM %8.1f MB/s | C %8.1f MB/s\n",
