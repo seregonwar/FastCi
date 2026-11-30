@@ -30,6 +30,8 @@ typedef SOCKET fci_sock_t;
 #  include <arpa/inet.h>
 #  include <netdb.h>
 #  include <netinet/in.h>
+#  include <netinet/tcp.h>
+#  include <sys/select.h>
 #  include <sys/socket.h>
 #  include <sys/time.h>
 #  include <sys/types.h>
@@ -44,7 +46,9 @@ enum {
     RC_MAX_BODY_BYTES = 256U * 1024U * 1024U,
     RC_HDR_BUF_MAX    = 16384U,
     RC_IO_CHUNK       = 65536U,
-    RC_DEFAULT_TO_MS  = 10000U
+    RC_DEFAULT_TO_MS  = 10000U,
+    RC_SRV_QUEUE_CAP  = 128U,
+    RC_SRV_MAX_WORKERS = 64U
 };
 
 struct fci_remote_cas {
@@ -59,6 +63,8 @@ struct fci_remote_cas {
     bool                read_only;
     fci_remote_cas_stats_t stats;
     fci_mutex_t        *mu;
+    fci_mutex_t        *net_mu;
+    fci_sock_t          ka_sock;
 };
 
 /* ============================================================================
@@ -113,7 +119,11 @@ static bool sock_send_all(fci_sock_t s, const uint8_t *buf, size_t len) {
         if (n <= 0) return false;
         sent += (size_t)n;
 #else
-        ssize_t n = send(s, buf + sent, rem, 0);
+        int flags = 0;
+#  if defined(MSG_NOSIGNAL)
+        flags = MSG_NOSIGNAL;
+#  endif
+        ssize_t n = send(s, buf + sent, rem, flags);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -139,6 +149,16 @@ static int64_t sock_recv_some(fci_sock_t s, uint8_t *buf, size_t cap) {
 #endif
 }
 
+static void sock_set_nodelay(fci_sock_t s) {
+    int one = 1;
+    (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one,
+                     FCI_SOCKLEN_CAST(sizeof(one)));
+#if !defined(FCI_OS_WINDOWS) && defined(SO_NOSIGPIPE)
+    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one,
+                     FCI_SOCKLEN_CAST(sizeof(one)));
+#endif
+}
+
 static fci_sock_t sock_connect_host(const char *host, const char *port, uint32_t timeout_ms) {
     net_init_once();
     struct addrinfo hints;
@@ -156,6 +176,7 @@ static fci_sock_t sock_connect_host(const char *host, const char *port, uint32_t
         fci_sock_t cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (cand == FCI_INVALID_SOCK) continue;
         sock_set_timeouts(cand, timeout_ms);
+        sock_set_nodelay(cand);
         if (connect(cand, ai->ai_addr, FCI_SOCKLEN_CAST(ai->ai_addrlen)) == 0) {
             s = cand;
             break;
@@ -354,14 +375,19 @@ fci_remote_cas_t *fci_remote_cas_open(const fci_remote_cas_opts_t *opts, fci_err
         (void)fci_err_set(err, FCI_ERR_NOMEM, "OOM creating remote CAS handle");
         return NULL;
     }
-    rc->mu = fci_mutex_create();
-    if (rc->mu == NULL) {
+    rc->mu      = fci_mutex_create();
+    rc->net_mu  = fci_mutex_create();
+    rc->ka_sock = FCI_INVALID_SOCK;
+    if (rc->mu == NULL || rc->net_mu == NULL) {
+        fci_mutex_destroy(rc->mu);
+        fci_mutex_destroy(rc->net_mu);
         free(rc);
         (void)fci_err_set(err, FCI_ERR_NOMEM, "OOM creating remote CAS mutex");
         return NULL;
     }
     if (parse_remote_url(rc, opts->url, err) != FCI_OK) {
         fci_mutex_destroy(rc->mu);
+        fci_mutex_destroy(rc->net_mu);
         free(rc);
         return NULL;
     }
@@ -387,6 +413,11 @@ fci_remote_cas_t *fci_remote_cas_open(const fci_remote_cas_opts_t *opts, fci_err
 
 void fci_remote_cas_close(fci_remote_cas_t *rc) {
     if (rc == NULL) return;
+    if (rc->ka_sock != FCI_INVALID_SOCK) {
+        sock_close(rc->ka_sock);
+        rc->ka_sock = FCI_INVALID_SOCK;
+    }
+    fci_mutex_destroy(rc->net_mu);
     fci_mutex_destroy(rc->mu);
     free(rc);
 }
@@ -409,7 +440,7 @@ void fci_remote_cas_stats(fci_remote_cas_t *rc, fci_remote_cas_stats_t *out) {
 }
 
 /* ============================================================================
- * Native HTTP/1.1 Client Transport (GET / PUT to file)
+ * Native HTTP/1.1 Client Transport (Keep-Alive Pool, GET / PUT / Ping)
  * ============================================================================ */
 
 typedef struct {
@@ -417,12 +448,57 @@ typedef struct {
     int64_t  content_length; /* -1 if omitted */
     char     blake3_hex[65]; /* from X-FastCi-Blake3 if present */
     uint64_t bytes_received;
+    bool     keep_alive;
     bool     ok;
 } http_resp_info_t;
+
+static fci_sock_t sock_checkout_http(fci_remote_cas_t *rc, bool *reused_out) {
+    if (reused_out != NULL) *reused_out = false;
+    fci_sock_t s = FCI_INVALID_SOCK;
+    fci_mutex_lock(rc->net_mu);
+    if (rc->ka_sock != FCI_INVALID_SOCK) {
+        s           = rc->ka_sock;
+        rc->ka_sock = FCI_INVALID_SOCK;
+        if (reused_out != NULL) *reused_out = true;
+    }
+    fci_mutex_unlock(rc->net_mu);
+    if (s != FCI_INVALID_SOCK) {
+        return s;
+    }
+    return sock_connect_host(rc->host, rc->port_str, rc->timeout_ms);
+}
+
+static void sock_return_http(fci_remote_cas_t *rc, fci_sock_t s) {
+    if (s == FCI_INVALID_SOCK) return;
+    fci_mutex_lock(rc->net_mu);
+    if (rc->ka_sock == FCI_INVALID_SOCK) {
+        rc->ka_sock = s;
+        s           = FCI_INVALID_SOCK;
+    }
+    fci_mutex_unlock(rc->net_mu);
+    if (s != FCI_INVALID_SOCK) {
+        sock_close(s);
+    }
+}
+
+static bool ascii_contains_ci(const char *hay, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return true;
+    for (const char *p = hay; *p != '\0'; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0' &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
 
 static bool http_parse_headers(const char *hdr, size_t hdr_len, http_resp_info_t *info) {
     memset(info, 0, sizeof(*info));
     info->content_length = -1;
+    info->keep_alive     = (hdr_len >= 8U && memcmp(hdr, "HTTP/1.1", 8U) == 0);
 
     /* Status line: HTTP/1.x <code> ... */
     const char *sp = (const char *)memchr(hdr, ' ', hdr_len);
@@ -447,6 +523,13 @@ static bool http_parse_headers(const char *hdr, size_t hdr_len, http_resp_info_t
             const char *v = line + 15U;
             while (*v == ' ' || *v == '\t') v++;
             info->content_length = (int64_t)strtoll(v, NULL, 10);
+        } else if (ascii_starts_with_ci(line, "connection:")) {
+            const char *v = line + 11U;
+            if (ascii_contains_ci(v, "close")) {
+                info->keep_alive = false;
+            } else if (ascii_contains_ci(v, "keep-alive")) {
+                info->keep_alive = true;
+            }
         } else if (ascii_starts_with_ci(line, "x-fastci-blake3:")) {
             const char *v = line + 16U;
             while (*v == ' ' || *v == '\t') v++;
@@ -460,13 +543,23 @@ static bool http_parse_headers(const char *hdr, size_t hdr_len, http_resp_info_t
     return true;
 }
 
+static bool sock_drain_exact(fci_sock_t s, size_t already_have, int64_t content_len) {
+    if (content_len < 0 || content_len > 65536) return false;
+    if ((uint64_t)already_have > (uint64_t)content_len) return false;
+    uint64_t rem = (uint64_t)content_len - (uint64_t)already_have;
+    uint8_t  sink[1024];
+    while (rem > 0) {
+        size_t  want = (rem < sizeof(sink)) ? (size_t)rem : sizeof(sink);
+        int64_t n    = sock_recv_some(s, sink, want);
+        if (n <= 0) return false;
+        rem -= (uint64_t)n;
+    }
+    return true;
+}
+
 static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
                              const char *dest_tmp, http_resp_info_t *info_out) {
     memset(info_out, 0, sizeof(*info_out));
-    fci_sock_t s = sock_connect_host(rc->host, rc->port_str, rc->timeout_ms);
-    if (s == FCI_INVALID_SOCK) {
-        return false;
-    }
 
     char req[3072];
     int  rlen = 0;
@@ -476,7 +569,7 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
                         "Host: %s:%s\r\n"
                         "User-Agent: FastCi/%s\r\n"
                         "Authorization: Bearer %s\r\n"
-                        "Connection: close\r\n\r\n",
+                        "Connection: keep-alive\r\n\r\n",
                         rc->prefix, rel_uri, rc->host, rc->port_str,
                         FCI_VERSION_STR, rc->bearer_token);
     } else {
@@ -484,111 +577,139 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
                         "GET %s/%s HTTP/1.1\r\n"
                         "Host: %s:%s\r\n"
                         "User-Agent: FastCi/%s\r\n"
-                        "Connection: close\r\n\r\n",
+                        "Connection: keep-alive\r\n\r\n",
                         rc->prefix, rel_uri, rc->host, rc->port_str, FCI_VERSION_STR);
     }
-    if (rlen <= 0 || (size_t)rlen >= sizeof(req) ||
-        !sock_send_all(s, (const uint8_t *)req, (size_t)rlen)) {
-        sock_close(s);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
         return false;
     }
 
-    /* Read until \r\n\r\n */
-    uint8_t hbuf[RC_HDR_BUF_MAX];
-    size_t  hlen    = 0;
-    size_t  hdr_end = 0;
-    while (hlen < sizeof(hbuf)) {
-        int64_t n = sock_recv_some(s, hbuf + hlen, sizeof(hbuf) - hlen);
-        if (n <= 0) break;
-        hlen += (size_t)n;
-        for (size_t i = 0; i + 4U <= hlen; ++i) {
-            if (hbuf[i] == '\r' && hbuf[i + 1U] == '\n' &&
-                hbuf[i + 2U] == '\r' && hbuf[i + 3U] == '\n') {
-                hdr_end = i + 4U;
-                break;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool       reused = false;
+        fci_sock_t s      = (attempt == 0)
+                            ? sock_checkout_http(rc, &reused)
+                            : sock_connect_host(rc->host, rc->port_str, rc->timeout_ms);
+        if (s == FCI_INVALID_SOCK) {
+            return false;
+        }
+
+        if (!sock_send_all(s, (const uint8_t *)req, (size_t)rlen)) {
+            sock_close(s);
+            if (reused) continue;
+            return false;
+        }
+
+        /* Read until \r\n\r\n */
+        uint8_t hbuf[RC_HDR_BUF_MAX];
+        size_t  hlen    = 0;
+        size_t  hdr_end = 0;
+        while (hlen < sizeof(hbuf)) {
+            int64_t n = sock_recv_some(s, hbuf + hlen, sizeof(hbuf) - hlen);
+            if (n <= 0) break;
+            hlen += (size_t)n;
+            for (size_t i = 0; i + 4U <= hlen; ++i) {
+                if (hbuf[i] == '\r' && hbuf[i + 1U] == '\n' &&
+                    hbuf[i + 2U] == '\r' && hbuf[i + 3U] == '\n') {
+                    hdr_end = i + 4U;
+                    break;
+                }
             }
+            if (hdr_end > 0) break;
         }
-        if (hdr_end > 0) break;
-    }
-    if (hdr_end == 0 || !http_parse_headers((const char *)hbuf, hdr_end - 4U, info_out)) {
-        sock_close(s);
-        return false;
-    }
-
-    if (info_out->status_code != 200) {
-        sock_close(s);
-        info_out->ok = (info_out->status_code == 404);
-        return true; /* cleanly received HTTP status */
-    }
-
-    if (info_out->content_length > (int64_t)RC_MAX_BODY_BYTES) {
-        sock_close(s);
-        return false;
-    }
-
-    FILE *fp = fopen(dest_tmp, "wb");
-    if (fp == NULL) {
-        sock_close(s);
-        return false;
-    }
-
-    uint64_t total = 0;
-    size_t   rem_in_hbuf = hlen - hdr_end;
-    if (rem_in_hbuf > 0) {
-        if (info_out->content_length >= 0 &&
-            (uint64_t)rem_in_hbuf > (uint64_t)info_out->content_length) {
-            rem_in_hbuf = (size_t)info_out->content_length;
+        if (hdr_end == 0 || !http_parse_headers((const char *)hbuf, hdr_end - 4U, info_out)) {
+            sock_close(s);
+            if (reused && hlen == 0) continue;
+            return false;
         }
-        if (fwrite(hbuf + hdr_end, 1U, rem_in_hbuf, fp) != rem_in_hbuf) {
+
+        if (info_out->status_code != 200) {
+            bool can_reuse = info_out->keep_alive &&
+                             sock_drain_exact(s, hlen - hdr_end, info_out->content_length);
+            if (can_reuse) {
+                sock_return_http(rc, s);
+            } else {
+                sock_close(s);
+            }
+            info_out->ok = (info_out->status_code == 404);
+            return true; /* cleanly received HTTP status */
+        }
+
+        if (info_out->content_length > (int64_t)RC_MAX_BODY_BYTES) {
+            sock_close(s);
+            return false;
+        }
+
+        FILE *fp = fopen(dest_tmp, "wb");
+        if (fp == NULL) {
+            sock_close(s);
+            return false;
+        }
+
+        uint64_t total       = 0;
+        size_t   rem_in_hbuf = hlen - hdr_end;
+        bool     exact_len   = (info_out->content_length >= 0);
+        if (rem_in_hbuf > 0) {
+            if (exact_len && (uint64_t)rem_in_hbuf > (uint64_t)info_out->content_length) {
+                rem_in_hbuf = (size_t)info_out->content_length;
+            }
+            if (fwrite(hbuf + hdr_end, 1U, rem_in_hbuf, fp) != rem_in_hbuf) {
+                (void)fclose(fp);
+                sock_close(s);
+                return false;
+            }
+            total += (uint64_t)rem_in_hbuf;
+        }
+
+        uint8_t *chunk = (uint8_t *)malloc(RC_IO_CHUNK);
+        if (chunk == NULL) {
             (void)fclose(fp);
             sock_close(s);
             return false;
         }
-        total += (uint64_t)rem_in_hbuf;
-    }
 
-    uint8_t *chunk = (uint8_t *)malloc(RC_IO_CHUNK);
-    if (chunk == NULL) {
-        (void)fclose(fp);
-        sock_close(s);
-        return false;
-    }
+        bool io_ok = true;
+        while (!exact_len || total < (uint64_t)info_out->content_length) {
+            size_t want = RC_IO_CHUNK;
+            if (exact_len) {
+                uint64_t left = (uint64_t)info_out->content_length - total;
+                if (left < (uint64_t)want) want = (size_t)left;
+            }
+            int64_t n = sock_recv_some(s, chunk, want);
+            if (n < 0) {
+                io_ok = false;
+                break;
+            }
+            if (n == 0) break;
+            if (total + (uint64_t)n > (uint64_t)RC_MAX_BODY_BYTES) {
+                io_ok = false;
+                break;
+            }
+            if (fwrite(chunk, 1U, (size_t)n, fp) != (size_t)n) {
+                io_ok = false;
+                break;
+            }
+            total += (uint64_t)n;
+        }
+        free(chunk);
+        if (fclose(fp) != 0) io_ok = false;
 
-    bool io_ok = true;
-    while (info_out->content_length < 0 || total < (uint64_t)info_out->content_length) {
-        size_t want = RC_IO_CHUNK;
-        if (info_out->content_length >= 0) {
-            uint64_t left = (uint64_t)info_out->content_length - total;
-            if (left < (uint64_t)want) want = (size_t)left;
+        bool complete = io_ok && (!exact_len || total == (uint64_t)info_out->content_length);
+        if (complete && exact_len && info_out->keep_alive) {
+            sock_return_http(rc, s);
+        } else {
+            sock_close(s);
         }
-        int64_t n = sock_recv_some(s, chunk, want);
-        if (n < 0) {
-            io_ok = false;
-            break;
-        }
-        if (n == 0) break;
-        if (total + (uint64_t)n > (uint64_t)RC_MAX_BODY_BYTES) {
-            io_ok = false;
-            break;
-        }
-        if (fwrite(chunk, 1U, (size_t)n, fp) != (size_t)n) {
-            io_ok = false;
-            break;
-        }
-        total += (uint64_t)n;
-    }
-    free(chunk);
-    if (fclose(fp) != 0) io_ok = false;
-    sock_close(s);
 
-    if (!io_ok || (info_out->content_length >= 0 && total != (uint64_t)info_out->content_length)) {
-        (void)fci_remove_file(dest_tmp);
-        return false;
-    }
+        if (!complete) {
+            (void)fci_remove_file(dest_tmp);
+            return false;
+        }
 
-    info_out->bytes_received = total;
-    info_out->ok             = true;
-    return true;
+        info_out->bytes_received = total;
+        info_out->ok             = true;
+        return true;
+    }
+    return false;
 }
 
 static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
@@ -597,17 +718,6 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
     fci_stat_t fst;
     if (fci_stat(src_path, &fst) != FCI_OK || !fst.exists || fst.is_dir ||
         fst.size > (uint64_t)RC_MAX_BODY_BYTES) {
-        return false;
-    }
-
-    FILE *fp = fopen(src_path, "rb");
-    if (fp == NULL) {
-        return false;
-    }
-
-    fci_sock_t s = sock_connect_host(rc->host, rc->port_str, rc->timeout_ms);
-    if (s == FCI_INVALID_SOCK) {
-        (void)fclose(fp);
         return false;
     }
 
@@ -620,7 +730,7 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
                          "Content-Length: %llu\r\n"
                          "%s%s%s"
                          "%s%s%s"
-                         "Connection: close\r\n\r\n",
+                         "Connection: keep-alive\r\n\r\n",
                          rc->prefix, rel_uri, rc->host, rc->port_str, FCI_VERSION_STR,
                          content_type, (unsigned long long)fst.size,
                          (blake3_hex != NULL && blake3_hex[0] != '\0') ? "X-FastCi-Blake3: " : "",
@@ -629,55 +739,99 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
                          (rc->bearer_token[0] != '\0') ? "Authorization: Bearer " : "",
                          (rc->bearer_token[0] != '\0') ? rc->bearer_token : "",
                          (rc->bearer_token[0] != '\0') ? "\r\n" : "");
-    if (rlen <= 0 || (size_t)rlen >= sizeof(req) ||
-        !sock_send_all(s, (const uint8_t *)req, (size_t)rlen)) {
-        (void)fclose(fp);
-        sock_close(s);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
         return false;
     }
 
-    uint8_t *chunk = (uint8_t *)malloc(RC_IO_CHUNK);
-    if (chunk == NULL) {
-        (void)fclose(fp);
-        sock_close(s);
-        return false;
-    }
-
-    bool     send_ok = true;
-    uint64_t sent    = 0;
-    while (sent < fst.size) {
-        size_t n = fread(chunk, 1U, RC_IO_CHUNK, fp);
-        if (n == 0) {
-            send_ok = false;
-            break;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        FILE *fp = fopen(src_path, "rb");
+        if (fp == NULL) {
+            return false;
         }
-        if (!sock_send_all(s, chunk, n)) {
-            send_ok = false;
-            break;
+
+        bool       reused = false;
+        fci_sock_t s      = (attempt == 0)
+                            ? sock_checkout_http(rc, &reused)
+                            : sock_connect_host(rc->host, rc->port_str, rc->timeout_ms);
+        if (s == FCI_INVALID_SOCK) {
+            (void)fclose(fp);
+            return false;
         }
-        sent += (uint64_t)n;
-    }
-    free(chunk);
-    (void)fclose(fp);
-    if (!send_ok) {
-        sock_close(s);
-        return false;
-    }
 
-    /* Read status line */
-    uint8_t rbuf[2048];
-    int64_t rn = sock_recv_some(s, rbuf, sizeof(rbuf) - 1U);
-    sock_close(s);
-    if (rn <= 0) return false;
-    rbuf[rn] = '\0';
+        if (!sock_send_all(s, (const uint8_t *)req, (size_t)rlen)) {
+            (void)fclose(fp);
+            sock_close(s);
+            if (reused) continue;
+            return false;
+        }
 
-    http_resp_info_t info;
-    if (!http_parse_headers((const char *)rbuf, (size_t)rn, &info)) {
+        uint8_t *chunk = (uint8_t *)malloc(RC_IO_CHUNK);
+        if (chunk == NULL) {
+            (void)fclose(fp);
+            sock_close(s);
+            return false;
+        }
+
+        bool     send_ok = true;
+        uint64_t sent    = 0;
+        while (sent < fst.size) {
+            size_t n = fread(chunk, 1U, RC_IO_CHUNK, fp);
+            if (n == 0) {
+                send_ok = false;
+                break;
+            }
+            if (!sock_send_all(s, chunk, n)) {
+                send_ok = false;
+                break;
+            }
+            sent += (uint64_t)n;
+        }
+        free(chunk);
+        (void)fclose(fp);
+        if (!send_ok) {
+            sock_close(s);
+            if (reused) continue;
+            return false;
+        }
+
+        /* Read response headers */
+        uint8_t rbuf[4096];
+        size_t  rpos    = 0;
+        size_t  hdr_end = 0;
+        while (rpos < sizeof(rbuf)) {
+            int64_t rn = sock_recv_some(s, rbuf + rpos, sizeof(rbuf) - rpos);
+            if (rn <= 0) break;
+            rpos += (size_t)rn;
+            for (size_t i = 0; i + 4U <= rpos; ++i) {
+                if (rbuf[i] == '\r' && rbuf[i + 1U] == '\n' &&
+                    rbuf[i + 2U] == '\r' && rbuf[i + 3U] == '\n') {
+                    hdr_end = i + 4U;
+                    break;
+                }
+            }
+            if (hdr_end > 0) break;
+        }
+        if (hdr_end == 0) {
+            sock_close(s);
+            if (reused && rpos == 0) continue;
+            return false;
+        }
+
+        http_resp_info_t info;
+        if (!http_parse_headers((const char *)rbuf, hdr_end - 4U, &info)) {
+            sock_close(s);
+            return false;
+        }
+        if (info.keep_alive && sock_drain_exact(s, rpos - hdr_end, info.content_length)) {
+            sock_return_http(rc, s);
+        } else {
+            sock_close(s);
+        }
+        if (info.status_code >= 200 && info.status_code < 300) {
+            if (bytes_sent_out != NULL) *bytes_sent_out = sent;
+            return true;
+        }
         return false;
-    }
-    if (info.status_code >= 200 && info.status_code < 300) {
-        if (bytes_sent_out != NULL) *bytes_sent_out = sent;
-        return true;
     }
     return false;
 }
@@ -1206,41 +1360,106 @@ void fci_remote_cas_push_blob(fci_remote_cas_t *rc,
 }
 
 /* ============================================================================
- * Built-in Lightweight HTTP/1.1 Remote CAS Server (`fastci remote-serve`)
+ * Public Reachability Check & Pure Route Validator
  * ============================================================================ */
 
-static void srv_send_simple(fci_sock_t c, int code, const char *reason, const char *body) {
-    size_t blen = (body != NULL) ? strlen(body) : 0U;
-    char   resp[512];
-    int    n = snprintf(resp, sizeof(resp),
-                        "HTTP/1.1 %d %s\r\n"
-                        "Server: FastCi/%s\r\n"
-                        "Content-Type: application/json\r\n"
-                        "Content-Length: %zu\r\n"
-                        "Connection: close\r\n\r\n%s",
-                        code, reason, FCI_VERSION_STR, blen, body ? body : "");
-    if (n > 0 && (size_t)n < sizeof(resp)) {
-        (void)sock_send_all(c, (const uint8_t *)resp, (size_t)n);
+fci_status_t fci_remote_cas_ping(fci_remote_cas_t *rc, uint64_t *rtt_ns_out,
+                                 char *detail, size_t detail_cap) {
+    if (rtt_ns_out != NULL) *rtt_ns_out = 0;
+    if (detail != NULL && detail_cap > 0) detail[0] = '\0';
+    if (rc == NULL) return FCI_ERR_INVAL;
+
+    uint64_t t0 = fci_now_ns();
+    if (rc->scheme == FCI_REMOTE_FILE) {
+        fci_stat_t st;
+        if (fci_stat(rc->file_root, &st) == FCI_OK && st.exists && st.is_dir) {
+            if (rtt_ns_out != NULL) *rtt_ns_out = fci_now_ns() - t0;
+            if (detail != NULL && detail_cap > 0) {
+                (void)snprintf(detail, detail_cap, "file:// directory ready (%s)", rc->file_root);
+            }
+            return FCI_OK;
+        }
+        if (detail != NULL && detail_cap > 0) {
+            (void)snprintf(detail, detail_cap, "file:// directory missing (%s)", rc->file_root);
+        }
+        return FCI_ERR_NOTFOUND;
     }
+
+    if (rc->scheme == FCI_REMOTE_HTTP) {
+        fci_sock_t s = sock_connect_host(rc->host, rc->port_str, rc->timeout_ms);
+        if (s == FCI_INVALID_SOCK) {
+            if (detail != NULL && detail_cap > 0) {
+                (void)snprintf(detail, detail_cap, "connect failed (%s:%s)", rc->host, rc->port_str);
+            }
+            return FCI_ERR_IO;
+        }
+        char req[1024];
+        int  rlen = snprintf(req, sizeof(req),
+                             "GET %s/healthz HTTP/1.1\r\n"
+                             "Host: %s:%s\r\n"
+                             "User-Agent: FastCi/%s\r\n"
+                             "Connection: close\r\n\r\n",
+                             rc->prefix, rc->host, rc->port_str, FCI_VERSION_STR);
+        if (rlen <= 0 || (size_t)rlen >= sizeof(req) ||
+            !sock_send_all(s, (const uint8_t *)req, (size_t)rlen)) {
+            sock_close(s);
+            return FCI_ERR_IO;
+        }
+        uint8_t rbuf[2048];
+        int64_t rn = sock_recv_some(s, rbuf, sizeof(rbuf) - 1U);
+        sock_close(s);
+        if (rn <= 0) return FCI_ERR_IO;
+        rbuf[rn] = '\0';
+        http_resp_info_t info;
+        if (!http_parse_headers((const char *)rbuf, (size_t)rn, &info)) {
+            return FCI_ERR_IO;
+        }
+        if (rtt_ns_out != NULL) *rtt_ns_out = fci_now_ns() - t0;
+        if (detail != NULL && detail_cap > 0) {
+            (void)snprintf(detail, detail_cap, "HTTP %d (%s:%s)",
+                           info.status_code, rc->host, rc->port_str);
+        }
+        return (info.status_code >= 200 && info.status_code < 400) ? FCI_OK : FCI_ERR_IO;
+    }
+
+    if (rc->scheme == FCI_REMOTE_HTTPS) {
+        char full_url[FCI_MAX_PATH + 64U];
+        int  un = snprintf(full_url, sizeof(full_url), "%s/healthz", rc->raw_url);
+        if (un <= 0 || (size_t)un >= sizeof(full_url)) return FCI_ERR_LIMIT;
+        const char *argv[8] = {"curl", "--silent", "--fail", "--max-time", "5", full_url, NULL};
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv             = argv;
+        spec.argc             = 6U;
+        spec.timeout_ms       = 6000U;
+        spec.max_output_bytes = 4096U;
+        fci_proc_result_t pres;
+        fci_status_t st = fci_proc_run(&spec, &pres, NULL);
+        bool ok = (st == FCI_OK && !pres.timed_out && pres.exit_code == 0);
+        fci_proc_result_free(&pres);
+        if (rtt_ns_out != NULL) *rtt_ns_out = fci_now_ns() - t0;
+        if (detail != NULL && detail_cap > 0) {
+            (void)snprintf(detail, detail_cap, ok ? "HTTPS /healthz OK" : "HTTPS /healthz unreachable");
+        }
+        return ok ? FCI_OK : FCI_ERR_IO;
+    }
+    return FCI_ERR_INVAL;
 }
 
-static bool srv_route_path(const char *uri, const char *storage_dir,
-                           char *fs_path, size_t fs_cap) {
+bool fci_remote_cas_validate_route(const char *uri,
+                                   char *kind_out, size_t kind_cap,
+                                   char *hex_out, size_t hex_cap) {
+    if (uri == NULL) return false;
     const char *kind = NULL;
-    const char *ext  = NULL;
     const char *hex  = NULL;
-
     if (strncmp(uri, "/ac/", 4U) == 0) {
         kind = "ac";
-        ext  = ".json";
         hex  = uri + 4U;
     } else if (strncmp(uri, "/cas/", 5U) == 0) {
         kind = "cas";
-        ext  = ".slz";
         hex  = uri + 5U;
     } else if (strncmp(uri, "/blobs/", 7U) == 0) {
         kind = "blobs";
-        ext  = ".blob";
         hex  = uri + 7U;
     } else {
         return false;
@@ -1248,22 +1467,235 @@ static bool srv_route_path(const char *uri, const char *storage_dir,
     if (!is_valid_hex64(hex)) {
         return false;
     }
+    if (kind_out != NULL && kind_cap > 0) {
+        (void)snprintf(kind_out, kind_cap, "%s", kind);
+    }
+    if (hex_out != NULL && hex_cap > 0) {
+        (void)snprintf(hex_out, hex_cap, "%s", hex);
+    }
+    return true;
+}
 
+/* ============================================================================
+ * Built-in Multi-Threaded HTTP/1.1 Remote CAS Server (`fastci remote-serve`)
+ * ============================================================================ */
+
+typedef struct {
+    const fci_remote_serve_opts_t *opts;
+    fci_mutex_t                   *mu;
+    fci_cond_t                    *cv;
+    fci_mutex_t                   *prune_mu;
+    fci_sock_t                     queue[RC_SRV_QUEUE_CAP];
+    size_t                         q_head;
+    size_t                         q_tail;
+    size_t                         q_count;
+    bool                           stopping;
+    uint32_t                       workers;
+    uint64_t                       req_total;
+    uint64_t                       hits;
+    uint64_t                       misses;
+    uint64_t                       puts;
+    uint64_t                       errors;
+    uint64_t                       bytes_rx;
+    uint64_t                       bytes_tx;
+    uint64_t                       storage_bytes;
+} srv_ctx_t;
+
+typedef struct {
+    char    path[FCI_MAX_PATH];
+    int64_t mtime_ns;
+    uint64_t size;
+} srv_file_ent_t;
+
+static int cmp_srv_file_ent(const void *a, const void *b) {
+    const srv_file_ent_t *x = (const srv_file_ent_t *)a;
+    const srv_file_ent_t *y = (const srv_file_ent_t *)b;
+    if (x->mtime_ns < y->mtime_ns) return -1;
+    if (x->mtime_ns > y->mtime_ns) return 1;
+    return 0;
+}
+
+static uint64_t srv_scan_storage_bytes(const char *storage_dir) {
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files(storage_dir, true, &files, NULL) != FCI_OK) {
+        return 0;
+    }
+    uint64_t total = 0;
+    for (size_t i = 0; i < files.count; ++i) {
+        char fp[FCI_MAX_PATH];
+        if (fci_path_join(fp, sizeof(fp), storage_dir, files.paths[i]) == FCI_OK) {
+            fci_stat_t fst;
+            if (fci_stat(fp, &fst) == FCI_OK && fst.exists && !fst.is_dir) {
+                total += fst.size;
+            }
+        }
+    }
+    fci_str_list_free(&files);
+    return total;
+}
+
+static void srv_maybe_prune(srv_ctx_t *ctx) {
+    if (ctx->opts->max_mb == 0U) return;
+    uint64_t limit_bytes = ctx->opts->max_mb * 1024ULL * 1024ULL;
+    fci_mutex_lock(ctx->mu);
+    uint64_t cur = ctx->storage_bytes;
+    fci_mutex_unlock(ctx->mu);
+    if (cur <= limit_bytes) return;
+
+    fci_mutex_lock(ctx->prune_mu);
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files(ctx->opts->storage_dir, true, &files, NULL) == FCI_OK && files.count > 0) {
+        srv_file_ent_t *ents = (srv_file_ent_t *)calloc(files.count, sizeof(srv_file_ent_t));
+        size_t          ecnt = 0;
+        uint64_t        sum  = 0;
+        if (ents != NULL) {
+            for (size_t i = 0; i < files.count; ++i) {
+                char fp[FCI_MAX_PATH];
+                if (fci_path_join(fp, sizeof(fp), ctx->opts->storage_dir, files.paths[i]) == FCI_OK) {
+                    fci_stat_t fst;
+                    if (fci_stat(fp, &fst) == FCI_OK && fst.exists && !fst.is_dir) {
+                        (void)snprintf(ents[ecnt].path, sizeof(ents[ecnt].path), "%s", fp);
+                        ents[ecnt].mtime_ns = fst.mtime_ns;
+                        ents[ecnt].size     = fst.size;
+                        sum += fst.size;
+                        ecnt++;
+                    }
+                }
+            }
+            if (sum > limit_bytes && ecnt > 1U) {
+                qsort(ents, ecnt, sizeof(srv_file_ent_t), cmp_srv_file_ent);
+                uint64_t target = (limit_bytes * 85ULL) / 100ULL;
+                for (size_t i = 0; i < ecnt && sum > target; ++i) {
+                    if (fci_remove_file(ents[i].path) == FCI_OK) {
+                        sum = (sum >= ents[i].size) ? (sum - ents[i].size) : 0ULL;
+                    }
+                }
+            }
+            fci_mutex_lock(ctx->mu);
+            ctx->storage_bytes = sum;
+            fci_mutex_unlock(ctx->mu);
+            free(ents);
+        }
+        fci_str_list_free(&files);
+    }
+    fci_mutex_unlock(ctx->prune_mu);
+}
+
+static bool srv_claim_request(srv_ctx_t *ctx, bool *is_last_out) {
+    bool allowed = true;
+    bool is_last = false;
+    fci_mutex_lock(ctx->mu);
+    if (ctx->opts->max_requests > 0U) {
+        if (ctx->req_total >= (uint64_t)ctx->opts->max_requests) {
+            allowed       = false;
+            ctx->stopping = true;
+            fci_cond_broadcast(ctx->cv);
+        } else {
+            ctx->req_total++;
+            if (ctx->req_total >= (uint64_t)ctx->opts->max_requests) {
+                is_last       = true;
+                ctx->stopping = true;
+                fci_cond_broadcast(ctx->cv);
+            }
+        }
+    } else {
+        ctx->req_total++;
+    }
+    fci_mutex_unlock(ctx->mu);
+    if (is_last_out != NULL) *is_last_out = is_last;
+    return allowed;
+}
+
+static void srv_send_simple(fci_sock_t c, int code, const char *reason,
+                            const char *body, bool keep_alive) {
+    size_t blen = (body != NULL) ? strlen(body) : 0U;
+    char   resp[1024];
+    int    n = snprintf(resp, sizeof(resp),
+                        "HTTP/1.1 %d %s\r\n"
+                        "Server: FastCi/%s\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Connection: %s\r\n\r\n%s",
+                        code, reason, FCI_VERSION_STR, blen,
+                        keep_alive ? "keep-alive" : "close",
+                        body ? body : "");
+    if (n > 0 && (size_t)n < sizeof(resp)) {
+        (void)sock_send_all(c, (const uint8_t *)resp, (size_t)n);
+    }
+}
+
+static bool srv_route_path(const char *uri, const char *storage_dir,
+                           char *fs_path, size_t fs_cap) {
+    char kind[16];
+    char hex[65];
+    if (!fci_remote_cas_validate_route(uri, kind, sizeof(kind), hex, sizeof(hex))) {
+        return false;
+    }
+    const char *ext = (strcmp(kind, "ac") == 0) ? ".json"
+                    : (strcmp(kind, "cas") == 0) ? ".slz"
+                                                 : ".blob";
     char pfx[3] = {hex[0], hex[1], '\0'};
     int  n = snprintf(fs_path, fs_cap, "%s/%s/%s/%s%s", storage_dir, kind, pfx, hex, ext);
     return (n > 0 && (size_t)n < fs_cap);
 }
 
-static void srv_handle_client(fci_sock_t c, const fci_remote_serve_opts_t *opts) {
-    sock_set_timeouts(c, 15000U);
+static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
+    const fci_remote_serve_opts_t *opts = ctx->opts;
+    sock_set_nodelay(c);
 
     uint8_t hbuf[RC_HDR_BUF_MAX];
-    size_t  hlen    = 0;
-    size_t  hdr_end = 0;
-    while (hlen < sizeof(hbuf)) {
-        int64_t n = sock_recv_some(c, hbuf + hlen, sizeof(hbuf) - hlen);
-        if (n <= 0) break;
-        hlen += (size_t)n;
+    size_t  hlen     = 0;
+    uint32_t req_idx = 0;
+
+    for (;;) {
+        uint32_t wait_budget_ms = (req_idx == 0U) ? 15000U
+                                                  : ((opts->max_requests > 0U) ? 1500U : 10000U);
+        sock_set_timeouts(c, wait_budget_ms);
+
+        /* Poll before blocking on an idle keep-alive socket so shutdown is immediate */
+        if (hlen == 0) {
+            uint64_t waited_ms = 0;
+            for (;;) {
+                fci_mutex_lock(ctx->mu);
+                bool stop = ctx->stopping;
+                fci_mutex_unlock(ctx->mu);
+                if (stop) return;
+
+#if !defined(FCI_OS_WINDOWS)
+                if (c >= FD_SETSIZE) break;
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(c, &rfds);
+                struct timeval tv;
+                tv.tv_sec  = 0;
+                tv.tv_usec = 50000; /* 50 ms */
+                int sr = select(c + 1, &rfds, NULL, NULL, &tv);
+#else
+                fd_set rfds;
+                FD_ZERO(&rfds);
+                FD_SET(c, &rfds);
+                struct timeval tv;
+                tv.tv_sec  = 0;
+                tv.tv_usec = 50000;
+                int sr = select(0, &rfds, NULL, NULL, &tv);
+#endif
+                if (sr > 0) break;
+                if (sr < 0) {
+#if !defined(FCI_OS_WINDOWS)
+                    if (errno == EINTR) continue;
+#endif
+                    return;
+                }
+                waited_ms += 50U;
+                if (waited_ms >= (uint64_t)wait_budget_ms) {
+                    return;
+                }
+            }
+        }
+
+        size_t hdr_end = 0;
         for (size_t i = 0; i + 4U <= hlen; ++i) {
             if (hbuf[i] == '\r' && hbuf[i + 1U] == '\n' &&
                 hbuf[i + 2U] == '\r' && hbuf[i + 3U] == '\n') {
@@ -1271,243 +1703,394 @@ static void srv_handle_client(fci_sock_t c, const fci_remote_serve_opts_t *opts)
                 break;
             }
         }
-        if (hdr_end > 0) break;
-    }
-    if (hdr_end == 0) {
-        srv_send_simple(c, 400, "Bad Request", "{\"error\":\"malformed headers\"}");
-        return;
-    }
-
-    /* Parse request line: METHOD URI HTTP/1.x */
-    char   method[16];
-    char   uri[256];
-    size_t first_nl = 0;
-    while (first_nl < hdr_end && hbuf[first_nl] != '\r' && hbuf[first_nl] != '\n') {
-        first_nl++;
-    }
-    char req_line[320];
-    size_t rl_copy = (first_nl < sizeof(req_line) - 1U) ? first_nl : (sizeof(req_line) - 1U);
-    memcpy(req_line, hbuf, rl_copy);
-    req_line[rl_copy] = '\0';
-
-    if (sscanf(req_line, "%15s %255s", method, uri) != 2) {
-        srv_send_simple(c, 400, "Bad Request", "{\"error\":\"bad request line\"}");
-        return;
-    }
-
-    if (strcmp(method, "GET") == 0 && strcmp(uri, "/healthz") == 0) {
-        srv_send_simple(c, 200, "OK", "{\"status\":\"ok\",\"service\":\"fastci-remote-cas\"}");
-        return;
-    }
-
-    /* Parse headers */
-    int64_t content_len = 0;
-    char    auth_tok[512];
-    char    req_b3[65];
-    auth_tok[0] = '\0';
-    req_b3[0]   = '\0';
-
-    size_t pos = first_nl;
-    while (pos < hdr_end) {
-        while (pos < hdr_end && (hbuf[pos] == '\r' || hbuf[pos] == '\n')) pos++;
-        if (pos >= hdr_end) break;
-        size_t start = pos;
-        while (pos < hdr_end && hbuf[pos] != '\r' && hbuf[pos] != '\n') pos++;
-        size_t llen = pos - start;
-        if (llen == 0) continue;
-
-        char line[640];
-        size_t lcopy = (llen < sizeof(line) - 1U) ? llen : (sizeof(line) - 1U);
-        memcpy(line, hbuf + start, lcopy);
-        line[lcopy] = '\0';
-
-        if (ascii_starts_with_ci(line, "content-length:")) {
-            const char *v = line + 15U;
-            while (*v == ' ' || *v == '\t') v++;
-            content_len = (int64_t)strtoll(v, NULL, 10);
-        } else if (ascii_starts_with_ci(line, "authorization:")) {
-            const char *v = line + 14U;
-            while (*v == ' ' || *v == '\t') v++;
-            if (ascii_starts_with_ci(v, "bearer ")) {
-                v += 7U;
-                while (*v == ' ' || *v == '\t') v++;
-                size_t tl = strlen(v);
-                if (tl < sizeof(auth_tok)) {
-                    memcpy(auth_tok, v, tl + 1U);
+        while (hdr_end == 0 && hlen < sizeof(hbuf)) {
+            int64_t n = sock_recv_some(c, hbuf + hlen, sizeof(hbuf) - hlen);
+            if (n <= 0) break;
+            hlen += (size_t)n;
+            for (size_t i = 0; i + 4U <= hlen; ++i) {
+                if (hbuf[i] == '\r' && hbuf[i + 1U] == '\n' &&
+                    hbuf[i + 2U] == '\r' && hbuf[i + 3U] == '\n') {
+                    hdr_end = i + 4U;
+                    break;
                 }
             }
-        } else if (ascii_starts_with_ci(line, "x-fastci-blake3:")) {
-            const char *v = line + 16U;
-            while (*v == ' ' || *v == '\t') v++;
-            if (strlen(v) >= 64U) {
-                memcpy(req_b3, v, 64U);
-                req_b3[64] = '\0';
+        }
+        if (hdr_end == 0) {
+            if (hlen > 0) {
+                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"malformed headers\"}", false);
+            }
+            return;
+        }
+
+        bool is_last = false;
+        if (!srv_claim_request(ctx, &is_last)) {
+            srv_send_simple(c, 503, "Service Unavailable", "{\"error\":\"shutting down\"}", false);
+            return;
+        }
+        req_idx++;
+
+        /* Parse request line: METHOD URI HTTP/1.x */
+        char   method[16];
+        char   uri[256];
+        char   proto[16];
+        proto[0] = '\0';
+        size_t first_nl = 0;
+        while (first_nl < hdr_end && hbuf[first_nl] != '\r' && hbuf[first_nl] != '\n') {
+            first_nl++;
+        }
+        char   req_line[320];
+        size_t rl_copy = (first_nl < sizeof(req_line) - 1U) ? first_nl : (sizeof(req_line) - 1U);
+        memcpy(req_line, hbuf, rl_copy);
+        req_line[rl_copy] = '\0';
+
+        if (sscanf(req_line, "%15s %255s %15s", method, uri, proto) < 2) {
+            srv_send_simple(c, 400, "Bad Request", "{\"error\":\"bad request line\"}", false);
+            return;
+        }
+
+        bool    keep_alive  = (strcmp(proto, "HTTP/1.1") == 0) && !is_last;
+        int64_t content_len = 0;
+        char    auth_tok[512];
+        char    req_b3[65];
+        auth_tok[0] = '\0';
+        req_b3[0]   = '\0';
+
+        size_t pos = first_nl;
+        while (pos < hdr_end) {
+            while (pos < hdr_end && (hbuf[pos] == '\r' || hbuf[pos] == '\n')) pos++;
+            if (pos >= hdr_end) break;
+            size_t start = pos;
+            while (pos < hdr_end && hbuf[pos] != '\r' && hbuf[pos] != '\n') pos++;
+            size_t llen = pos - start;
+            if (llen == 0) continue;
+
+            char   line[640];
+            size_t lcopy = (llen < sizeof(line) - 1U) ? llen : (sizeof(line) - 1U);
+            memcpy(line, hbuf + start, lcopy);
+            line[lcopy] = '\0';
+
+            if (ascii_starts_with_ci(line, "content-length:")) {
+                const char *v = line + 15U;
+                while (*v == ' ' || *v == '\t') v++;
+                content_len = (int64_t)strtoll(v, NULL, 10);
+            } else if (ascii_starts_with_ci(line, "connection:")) {
+                const char *v = line + 11U;
+                if (ascii_contains_ci(v, "close")) {
+                    keep_alive = false;
+                } else if (ascii_contains_ci(v, "keep-alive") && !is_last) {
+                    keep_alive = true;
+                }
+            } else if (ascii_starts_with_ci(line, "authorization:")) {
+                const char *v = line + 14U;
+                while (*v == ' ' || *v == '\t') v++;
+                if (ascii_starts_with_ci(v, "bearer ")) {
+                    v += 7U;
+                    while (*v == ' ' || *v == '\t') v++;
+                    size_t tl = strlen(v);
+                    if (tl < sizeof(auth_tok)) {
+                        memcpy(auth_tok, v, tl + 1U);
+                    }
+                }
+            } else if (ascii_starts_with_ci(line, "x-fastci-blake3:")) {
+                const char *v = line + 16U;
+                while (*v == ' ' || *v == '\t') v++;
+                if (strlen(v) >= 64U) {
+                    memcpy(req_b3, v, 64U);
+                    req_b3[64] = '\0';
+                }
             }
         }
-    }
 
-    /* Enforce optional Bearer token in constant time */
-    if (opts->bearer_token != NULL && opts->bearer_token[0] != '\0') {
-        if (!ct_str_eq(auth_tok, opts->bearer_token)) {
-            srv_send_simple(c, 401, "Unauthorized", "{\"error\":\"invalid bearer token\"}");
-            return;
-        }
-    }
-
-    char fs_path[FCI_MAX_PATH];
-    if (!srv_route_path(uri, opts->storage_dir, fs_path, sizeof(fs_path))) {
-        srv_send_simple(c, 404, "Not Found", "{\"error\":\"invalid CAS route\"}");
-        return;
-    }
-
-    if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) {
-        fci_stat_t fst;
-        if (fci_stat(fs_path, &fst) != FCI_OK || !fst.exists || fst.is_dir) {
-            srv_send_simple(c, 404, "Not Found", "{\"error\":\"not found\"}");
-            return;
-        }
-        fci_digest_t fdig;
-        char         fhex[65];
-        fhex[0] = '\0';
-        if (fci_blake3_file(fs_path, &fdig, NULL, NULL) == FCI_OK) {
-            fci_digest_to_hex(&fdig, fhex);
+        if (strcmp(method, "GET") == 0 && strcmp(uri, "/healthz") == 0) {
+            char hb[160];
+            (void)snprintf(hb, sizeof(hb),
+                           "{\"status\":\"ok\",\"service\":\"fastci-remote-cas\",\"version\":\"%s\"}",
+                           FCI_VERSION_STR);
+            srv_send_simple(c, 200, "OK", hb, keep_alive);
+            size_t rem = hlen - hdr_end;
+            if (!keep_alive) return;
+            if (rem > 0) memmove(hbuf, hbuf + hdr_end, rem);
+            hlen = rem;
+            continue;
         }
 
-        char hdr[512];
-        int  hn = snprintf(hdr, sizeof(hdr),
-                           "HTTP/1.1 200 OK\r\n"
-                           "Server: FastCi/%s\r\n"
-                           "Content-Type: application/octet-stream\r\n"
-                           "Content-Length: %llu\r\n"
-                           "%s%s%s"
-                           "Connection: close\r\n\r\n",
-                           FCI_VERSION_STR, (unsigned long long)fst.size,
-                           (fhex[0] != '\0') ? "X-FastCi-Blake3: " : "",
-                           fhex,
-                           (fhex[0] != '\0') ? "\r\n" : "");
-        if (hn <= 0 || (size_t)hn >= sizeof(hdr) ||
-            !sock_send_all(c, (const uint8_t *)hdr, (size_t)hn)) {
-            return;
-        }
-        if (strcmp(method, "HEAD") == 0) {
-            return;
-        }
-
-        FILE *fp = fopen(fs_path, "rb");
-        if (fp == NULL) return;
-        uint8_t *chunk = (uint8_t *)malloc(RC_IO_CHUNK);
-        if (chunk != NULL) {
-            for (;;) {
-                size_t n = fread(chunk, 1U, RC_IO_CHUNK, fp);
-                if (n == 0) break;
-                if (!sock_send_all(c, chunk, n)) break;
+        /* Enforce optional Bearer token in constant time */
+        if (opts->bearer_token != NULL && opts->bearer_token[0] != '\0') {
+            if (!ct_str_eq(auth_tok, opts->bearer_token)) {
+                fci_mutex_lock(ctx->mu);
+                ctx->errors++;
+                fci_mutex_unlock(ctx->mu);
+                srv_send_simple(c, 401, "Unauthorized", "{\"error\":\"invalid bearer token\"}", false);
+                return;
             }
-            free(chunk);
-        }
-        (void)fclose(fp);
-        return;
-    }
-
-    if (strcmp(method, "PUT") == 0) {
-        if (opts->read_only) {
-            srv_send_simple(c, 403, "Forbidden", "{\"error\":\"server is read-only\"}");
-            return;
-        }
-        if (content_len < 0 || content_len > (int64_t)RC_MAX_BODY_BYTES) {
-            srv_send_simple(c, 413, "Payload Too Large", "{\"error\":\"body exceeds limit\"}");
-            return;
-        }
-        if (ensure_parent_dir(fs_path) != FCI_OK) {
-            srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"mkdir failed\"}");
-            return;
         }
 
-        char tmp_path[FCI_MAX_PATH + 128U];
-        int  tn = snprintf(tmp_path, sizeof(tmp_path), "%s.srv_%llu.part",
-                           fs_path, (unsigned long long)fci_now_ns());
-        if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
-            srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"path too long\"}");
-            return;
+        if (strcmp(method, "GET") == 0 && strcmp(uri, "/metrics") == 0) {
+            uint64_t m_req, m_hits, m_miss, m_puts, m_err, m_rx, m_tx, m_sb;
+            uint32_t m_w;
+            fci_mutex_lock(ctx->mu);
+            m_req  = ctx->req_total;
+            m_hits = ctx->hits;
+            m_miss = ctx->misses;
+            m_puts = ctx->puts;
+            m_err  = ctx->errors;
+            m_rx   = ctx->bytes_rx;
+            m_tx   = ctx->bytes_tx;
+            m_sb   = ctx->storage_bytes;
+            m_w    = ctx->workers;
+            fci_mutex_unlock(ctx->mu);
+            char mb[512];
+            (void)snprintf(mb, sizeof(mb),
+                           "{\"requests\":%llu,\"hits\":%llu,\"misses\":%llu,\"puts\":%llu,"
+                           "\"errors\":%llu,\"bytes_rx\":%llu,\"bytes_tx\":%llu,"
+                           "\"storage_bytes\":%llu,\"workers\":%u}",
+                           (unsigned long long)m_req, (unsigned long long)m_hits,
+                           (unsigned long long)m_miss, (unsigned long long)m_puts,
+                           (unsigned long long)m_err, (unsigned long long)m_rx,
+                           (unsigned long long)m_tx, (unsigned long long)m_sb, (unsigned)m_w);
+            srv_send_simple(c, 200, "OK", mb, keep_alive);
+            size_t rem = hlen - hdr_end;
+            if (!keep_alive) return;
+            if (rem > 0) memmove(hbuf, hbuf + hdr_end, rem);
+            hlen = rem;
+            continue;
         }
 
-        FILE *fp = fopen(tmp_path, "wb");
-        if (fp == NULL) {
-            srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"open failed\"}");
-            return;
+        char fs_path[FCI_MAX_PATH];
+        if (!srv_route_path(uri, opts->storage_dir, fs_path, sizeof(fs_path))) {
+            fci_mutex_lock(ctx->mu);
+            ctx->errors++;
+            fci_mutex_unlock(ctx->mu);
+            srv_send_simple(c, 404, "Not Found", "{\"error\":\"invalid CAS route\"}", keep_alive);
+            size_t rem = hlen - hdr_end;
+            if (!keep_alive) return;
+            if (rem > 0) memmove(hbuf, hbuf + hdr_end, rem);
+            hlen = rem;
+            continue;
         }
 
-        uint64_t got      = 0;
-        size_t   buffered = hlen - hdr_end;
-        if (buffered > (size_t)content_len) buffered = (size_t)content_len;
-        if (buffered > 0) {
-            if (fwrite(hbuf + hdr_end, 1U, buffered, fp) != buffered) {
+        if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) {
+            fci_stat_t fst;
+            if (fci_stat(fs_path, &fst) != FCI_OK || !fst.exists || fst.is_dir) {
+                fci_mutex_lock(ctx->mu);
+                ctx->misses++;
+                fci_mutex_unlock(ctx->mu);
+                srv_send_simple(c, 404, "Not Found", "{\"error\":\"not found\"}", keep_alive);
+                size_t rem = hlen - hdr_end;
+                if (!keep_alive) return;
+                if (rem > 0) memmove(hbuf, hbuf + hdr_end, rem);
+                hlen = rem;
+                continue;
+            }
+            fci_digest_t fdig;
+            char         fhex[65];
+            fhex[0] = '\0';
+            if (fci_blake3_file(fs_path, &fdig, NULL, NULL) == FCI_OK) {
+                fci_digest_to_hex(&fdig, fhex);
+            }
+
+            char hdr[512];
+            int  hn = snprintf(hdr, sizeof(hdr),
+                               "HTTP/1.1 200 OK\r\n"
+                               "Server: FastCi/%s\r\n"
+                               "Content-Type: application/octet-stream\r\n"
+                               "Content-Length: %llu\r\n"
+                               "%s%s%s"
+                               "Connection: %s\r\n\r\n",
+                               FCI_VERSION_STR, (unsigned long long)fst.size,
+                               (fhex[0] != '\0') ? "X-FastCi-Blake3: " : "",
+                               fhex,
+                               (fhex[0] != '\0') ? "\r\n" : "",
+                               keep_alive ? "keep-alive" : "close");
+            if (hn <= 0 || (size_t)hn >= sizeof(hdr) ||
+                !sock_send_all(c, (const uint8_t *)hdr, (size_t)hn)) {
+                return;
+            }
+
+            uint64_t tx_bytes = 0;
+            bool     tx_ok    = true;
+            if (strcmp(method, "HEAD") != 0) {
+                FILE *fp = fopen(fs_path, "rb");
+                if (fp == NULL) return;
+                uint8_t *chunk = (uint8_t *)malloc(RC_IO_CHUNK);
+                if (chunk == NULL) {
+                    (void)fclose(fp);
+                    return;
+                }
+                for (;;) {
+                    size_t n = fread(chunk, 1U, RC_IO_CHUNK, fp);
+                    if (n == 0) break;
+                    if (!sock_send_all(c, chunk, n)) {
+                        tx_ok = false;
+                        break;
+                    }
+                    tx_bytes += (uint64_t)n;
+                }
+                free(chunk);
+                (void)fclose(fp);
+            }
+            if (!tx_ok) return;
+
+            fci_mutex_lock(ctx->mu);
+            ctx->hits++;
+            ctx->bytes_tx += tx_bytes;
+            fci_mutex_unlock(ctx->mu);
+
+            size_t rem = hlen - hdr_end;
+            if (!keep_alive) return;
+            if (rem > 0) memmove(hbuf, hbuf + hdr_end, rem);
+            hlen = rem;
+            continue;
+        }
+
+        if (strcmp(method, "PUT") == 0) {
+            if (opts->read_only) {
+                srv_send_simple(c, 403, "Forbidden", "{\"error\":\"server is read-only\"}", false);
+                return;
+            }
+            if (content_len < 0 || content_len > (int64_t)RC_MAX_BODY_BYTES) {
+                srv_send_simple(c, 413, "Payload Too Large", "{\"error\":\"body exceeds limit\"}", false);
+                return;
+            }
+            if (ensure_parent_dir(fs_path) != FCI_OK) {
+                srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"mkdir failed\"}", false);
+                return;
+            }
+
+            static uint64_t s_srv_seq = 0;
+            fci_mutex_lock(ctx->mu);
+            uint64_t seq = ++s_srv_seq;
+            fci_mutex_unlock(ctx->mu);
+
+            char tmp_path[FCI_MAX_PATH + 128U];
+            int  tn = snprintf(tmp_path, sizeof(tmp_path), "%s.srv_%llu_%llu.part",
+                               fs_path, (unsigned long long)fci_now_ns(),
+                               (unsigned long long)seq);
+            if (tn < 0 || (size_t)tn >= sizeof(tmp_path)) {
+                srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"path too long\"}", false);
+                return;
+            }
+
+            FILE *fp = fopen(tmp_path, "wb");
+            if (fp == NULL) {
+                srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"open failed\"}", false);
+                return;
+            }
+
+            uint64_t got          = 0;
+            size_t   avail        = hlen - hdr_end;
+            size_t   buffered     = avail;
+            if ((uint64_t)buffered > (uint64_t)content_len) {
+                buffered = (size_t)content_len;
+            }
+            size_t   extra_after  = avail - buffered;
+            if (buffered > 0) {
+                if (fwrite(hbuf + hdr_end, 1U, buffered, fp) != buffered) {
+                    (void)fclose(fp);
+                    (void)fci_remove_file(tmp_path);
+                    srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"write failed\"}", false);
+                    return;
+                }
+                got += (uint64_t)buffered;
+            }
+
+            uint8_t *chunk = (uint8_t *)malloc(RC_IO_CHUNK);
+            if (chunk == NULL) {
                 (void)fclose(fp);
                 (void)fci_remove_file(tmp_path);
-                srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"write failed\"}");
+                srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"oom\"}", false);
                 return;
             }
-            got += (uint64_t)buffered;
-        }
 
-        uint8_t *chunk = (uint8_t *)malloc(RC_IO_CHUNK);
-        if (chunk == NULL) {
-            (void)fclose(fp);
-            (void)fci_remove_file(tmp_path);
-            srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"oom\"}");
-            return;
-        }
-
-        bool ok = true;
-        while (got < (uint64_t)content_len) {
-            uint64_t rem  = (uint64_t)content_len - got;
-            size_t   want = (rem < (uint64_t)RC_IO_CHUNK) ? (size_t)rem : (size_t)RC_IO_CHUNK;
-            int64_t  n    = sock_recv_some(c, chunk, want);
-            if (n <= 0) {
-                ok = false;
-                break;
+            bool ok = true;
+            while (got < (uint64_t)content_len) {
+                uint64_t rem  = (uint64_t)content_len - got;
+                size_t   want = (rem < (uint64_t)RC_IO_CHUNK) ? (size_t)rem : (size_t)RC_IO_CHUNK;
+                int64_t  n    = sock_recv_some(c, chunk, want);
+                if (n <= 0) {
+                    ok = false;
+                    break;
+                }
+                if (fwrite(chunk, 1U, (size_t)n, fp) != (size_t)n) {
+                    ok = false;
+                    break;
+                }
+                got += (uint64_t)n;
             }
-            if (fwrite(chunk, 1U, (size_t)n, fp) != (size_t)n) {
-                ok = false;
-                break;
-            }
-            got += (uint64_t)n;
-        }
-        free(chunk);
-        if (fclose(fp) != 0) ok = false;
+            free(chunk);
+            if (fclose(fp) != 0) ok = false;
 
-        if (!ok || got != (uint64_t)content_len) {
-            (void)fci_remove_file(tmp_path);
-            srv_send_simple(c, 400, "Bad Request", "{\"error\":\"truncated upload\"}");
-            return;
-        }
-
-        /* Verify optional X-FastCi-Blake3 digest before committing */
-        if (req_b3[0] != '\0') {
-            fci_digest_t udig;
-            char         uhex[65];
-            if (!is_valid_hex64(req_b3) || fci_blake3_file(tmp_path, &udig, NULL, NULL) != FCI_OK) {
+            if (!ok || got != (uint64_t)content_len) {
                 (void)fci_remove_file(tmp_path);
-                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"invalid blake3 header\"}");
+                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"truncated upload\"}", false);
                 return;
             }
-            fci_digest_to_hex(&udig, uhex);
-            if (strcmp(uhex, req_b3) != 0) {
+
+            /* Verify optional X-FastCi-Blake3 digest before committing */
+            if (req_b3[0] != '\0') {
+                fci_digest_t udig;
+                char         uhex[65];
+                if (!is_valid_hex64(req_b3) ||
+                    fci_blake3_file(tmp_path, &udig, NULL, NULL) != FCI_OK) {
+                    (void)fci_remove_file(tmp_path);
+                    srv_send_simple(c, 400, "Bad Request", "{\"error\":\"invalid blake3 header\"}", false);
+                    return;
+                }
+                fci_digest_to_hex(&udig, uhex);
+                if (strcmp(uhex, req_b3) != 0) {
+                    (void)fci_remove_file(tmp_path);
+                    srv_send_simple(c, 400, "Bad Request", "{\"error\":\"blake3 mismatch\"}", false);
+                    return;
+                }
+            }
+
+            if (fci_move_file(tmp_path, fs_path, NULL) != FCI_OK) {
                 (void)fci_remove_file(tmp_path);
-                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"blake3 mismatch\"}");
+                srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"commit failed\"}", false);
                 return;
             }
+
+            fci_mutex_lock(ctx->mu);
+            ctx->puts++;
+            ctx->bytes_rx      += got;
+            ctx->storage_bytes += got;
+            fci_mutex_unlock(ctx->mu);
+
+            srv_maybe_prune(ctx);
+            srv_send_simple(c, 201, "Created", "{\"status\":\"stored\"}", keep_alive);
+            if (!keep_alive) return;
+            if (extra_after > 0) {
+                memmove(hbuf, hbuf + hdr_end + buffered, extra_after);
+            }
+            hlen = extra_after;
+            continue;
         }
 
-        if (fci_move_file(tmp_path, fs_path, NULL) != FCI_OK) {
-            (void)fci_remove_file(tmp_path);
-            srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"commit failed\"}");
-            return;
-        }
-        srv_send_simple(c, 201, "Created", "{\"status\":\"stored\"}");
+        srv_send_simple(c, 405, "Method Not Allowed", "{\"error\":\"method not allowed\"}", false);
         return;
     }
+}
 
-    srv_send_simple(c, 405, "Method Not Allowed", "{\"error\":\"method not allowed\"}");
+static void srv_worker_main(void *arg) {
+    srv_ctx_t *ctx = (srv_ctx_t *)arg;
+    for (;;) {
+        fci_mutex_lock(ctx->mu);
+        while (ctx->q_count == 0 && !ctx->stopping) {
+            fci_cond_wait(ctx->cv, ctx->mu);
+        }
+        if (ctx->q_count == 0 && ctx->stopping) {
+            fci_mutex_unlock(ctx->mu);
+            break;
+        }
+        fci_sock_t c = ctx->queue[ctx->q_head];
+        ctx->q_head  = (ctx->q_head + 1U) % RC_SRV_QUEUE_CAP;
+        ctx->q_count--;
+        fci_cond_signal(ctx->cv);
+        fci_mutex_unlock(ctx->mu);
+
+        srv_handle_connection(c, ctx);
+        sock_close(c);
+    }
 }
 
 fci_status_t fci_remote_cas_serve(const fci_remote_serve_opts_t *opts, fci_err_t *err) {
@@ -1555,10 +2138,45 @@ fci_status_t fci_remote_cas_serve(const fci_remote_serve_opts_t *opts, fci_err_t
     }
     freeaddrinfo(res);
 
-    if (listen(lsock, 64) != 0) {
+    if (listen(lsock, 128) != 0) {
         sock_close(lsock);
         return fci_err_set(err, FCI_ERR_IO, "remote-serve listen() failed");
     }
+
+    uint32_t workers = opts->workers;
+    if (workers == 0U) {
+        uint32_t cpus = fci_os_cpu_count();
+        workers = (cpus * 2U > 16U) ? 16U : (cpus * 2U);
+        if (workers < 4U) workers = 4U;
+    }
+    if (workers > RC_SRV_MAX_WORKERS) workers = RC_SRV_MAX_WORKERS;
+
+    srv_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.opts          = opts;
+    ctx.workers       = workers;
+    ctx.mu            = fci_mutex_create();
+    ctx.cv            = fci_cond_create();
+    ctx.prune_mu      = fci_mutex_create();
+    ctx.storage_bytes = (opts->max_mb > 0U) ? srv_scan_storage_bytes(opts->storage_dir) : 0ULL;
+
+    fci_thread_t *threads[RC_SRV_MAX_WORKERS];
+    memset(threads, 0, sizeof(threads));
+    if (ctx.mu == NULL || ctx.cv == NULL || ctx.prune_mu == NULL) {
+        fci_mutex_destroy(ctx.mu);
+        fci_cond_destroy(ctx.cv);
+        fci_mutex_destroy(ctx.prune_mu);
+        sock_close(lsock);
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM initializing remote-serve worker pool");
+    }
+
+    uint32_t spawned = 0;
+    for (uint32_t i = 0; i < workers; ++i) {
+        threads[i] = fci_thread_create(srv_worker_main, &ctx);
+        if (threads[i] == NULL) break;
+        spawned++;
+    }
+    ctx.workers = spawned;
 
     uint16_t bound_port = opts->port;
     struct sockaddr_in bound_addr;
@@ -1573,15 +2191,48 @@ fci_status_t fci_remote_cas_serve(const fci_remote_serve_opts_t *opts, fci_err_t
         *opts->ready_flag = 1;
     }
     if (!opts->quiet) {
-        printf("FastCi Remote CAS listening on http://%s:%u (dir=%s%s%s)\n",
-               host, (unsigned)bound_port, opts->storage_dir,
+        printf("FastCi Remote CAS listening on http://%s:%u (dir=%s, workers=%u%s%s",
+               host, (unsigned)bound_port, opts->storage_dir, (unsigned)spawned,
                opts->read_only ? ", read-only" : "",
                (opts->bearer_token != NULL && opts->bearer_token[0] != '\0') ? ", bearer-auth" : "");
+        if (opts->max_mb > 0U) {
+            printf(", max=%llu MiB", (unsigned long long)opts->max_mb);
+        }
+        printf(")\n");
         (void)fflush(stdout);
     }
 
-    uint32_t handled = 0;
-    while (opts->max_requests == 0U || handled < opts->max_requests) {
+    for (;;) {
+        fci_mutex_lock(ctx.mu);
+        bool stop = ctx.stopping;
+        fci_mutex_unlock(ctx.mu);
+        if (stop) break;
+
+        fd_set rfds;
+        FD_ZERO(&rfds);
+#if !defined(FCI_OS_WINDOWS)
+        if (lsock < FD_SETSIZE) {
+            FD_SET(lsock, &rfds);
+            struct timeval tv;
+            tv.tv_sec  = 0;
+            tv.tv_usec = 25000; /* 25 ms poll for clean max_requests shutdown */
+            int sr = select(lsock + 1, &rfds, NULL, NULL, &tv);
+            if (sr == 0) continue;
+            if (sr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+        }
+#else
+        FD_SET(lsock, &rfds);
+        struct timeval tv;
+        tv.tv_sec  = 0;
+        tv.tv_usec = 25000;
+        int sr = select(0, &rfds, NULL, NULL, &tv);
+        if (sr == 0) continue;
+        if (sr < 0) break;
+#endif
+
         fci_sock_t client = accept(lsock, NULL, NULL);
         if (client == FCI_INVALID_SOCK) {
 #if !defined(FCI_OS_WINDOWS)
@@ -1589,11 +2240,48 @@ fci_status_t fci_remote_cas_serve(const fci_remote_serve_opts_t *opts, fci_err_t
 #endif
             break;
         }
-        srv_handle_client(client, opts);
-        sock_close(client);
-        handled++;
+
+        if (spawned == 0U) {
+            srv_handle_connection(client, &ctx);
+            sock_close(client);
+            continue;
+        }
+
+        fci_mutex_lock(ctx.mu);
+        while (ctx.q_count >= RC_SRV_QUEUE_CAP && !ctx.stopping) {
+            fci_cond_wait(ctx.cv, ctx.mu);
+        }
+        if (ctx.stopping) {
+            fci_mutex_unlock(ctx.mu);
+            sock_close(client);
+            break;
+        }
+        ctx.queue[ctx.q_tail] = client;
+        ctx.q_tail            = (ctx.q_tail + 1U) % RC_SRV_QUEUE_CAP;
+        ctx.q_count++;
+        fci_cond_signal(ctx.cv);
+        fci_mutex_unlock(ctx.mu);
     }
 
+    fci_mutex_lock(ctx.mu);
+    ctx.stopping = true;
+    fci_cond_broadcast(ctx.cv);
+    fci_mutex_unlock(ctx.mu);
+
+    for (uint32_t i = 0; i < spawned; ++i) {
+        fci_thread_join(threads[i]);
+    }
+
+    /* Close any queued unserviced sockets if stopped early */
+    while (ctx.q_count > 0) {
+        sock_close(ctx.queue[ctx.q_head]);
+        ctx.q_head = (ctx.q_head + 1U) % RC_SRV_QUEUE_CAP;
+        ctx.q_count--;
+    }
+
+    fci_mutex_destroy(ctx.mu);
+    fci_cond_destroy(ctx.cv);
+    fci_mutex_destroy(ctx.prune_mu);
     sock_close(lsock);
     return FCI_OK;
 }

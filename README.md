@@ -1,16 +1,24 @@
-# FastCi
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+    <img alt="FastCi — Cross-Platform Acceleration Engine for Modern CI/CD" src="assets/banner-light.svg" width="100%">
+  </picture>
+</p>
 
-[![ci](https://github.com/seregonwar/FastCi/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/seregonwar/FastCi/actions/workflows/ci.yml)
-[![bench](https://github.com/seregonwar/FastCi/actions/workflows/bench.yml/badge.svg?branch=main)](https://github.com/seregonwar/FastCi/actions/workflows/bench.yml)
-[![CMake+Ninja restore](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fcmake-fastci.json)](docs/benchmarks.md)
-[![Cargo restore](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fcargo-fastci.json)](docs/benchmarks.md)
-[![Gradle DAG restore](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fgradle-fastci.json)](docs/benchmarks.md)
-[![Fil-C 12-job DAG](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Ffilc-dag.json)](docs/benchmarks.md)
-[![Windows MASM64 DAG](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fwindows-dag.json)](docs/benchmarks.md)
-[![Peak RSS](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Frss.json)](docs/benchmarks.md)
-[![License: GPLv3 / Commercial](https://img.shields.io/badge/license-GPLv3%20%7C%20Commercial-blue)](LICENSE)
-[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Seregon-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/seregon)
-[![PayPal](https://img.shields.io/badge/PayPal-Donate-00457C?logo=paypal&logoColor=white)](https://paypal.me/seregonwar)
+<p align="center">
+  <a href="https://github.com/seregonwar/FastCi/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/seregonwar/FastCi/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/seregonwar/FastCi/actions/workflows/bench.yml"><img alt="Benchmarks" src="https://github.com/seregonwar/FastCi/actions/workflows/bench.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/seregonwar/FastCi/releases"><img alt="Release" src="https://img.shields.io/github/v/release/seregonwar/FastCi?include_prereleases&color=f59e0b"></a>
+  <a href="docs/benchmarks.md"><img alt="CMake+Ninja restore" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fcmake-fastci.json"></a>
+  <a href="docs/benchmarks.md"><img alt="Cargo restore" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fcargo-fastci.json"></a>
+  <a href="docs/benchmarks.md"><img alt="Gradle DAG restore" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fgradle-fastci.json"></a>
+  <a href="docs/benchmarks.md"><img alt="Fil-C 12-job DAG" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Ffilc-dag.json"></a>
+  <a href="docs/benchmarks.md"><img alt="Windows MASM64 DAG" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Fwindows-dag.json"></a>
+  <a href="docs/benchmarks.md"><img alt="Peak RSS" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fseregonwar%2FFastCi%2Fbench-data%2Fbadges%2Frss.json"></a>
+  <a href="LICENSE"><img alt="License: GPLv3 / Commercial" src="https://img.shields.io/badge/license-GPLv3%20%7C%20Commercial-blue"></a>
+  <a href="https://ko-fi.com/seregon"><img alt="Ko-fi" src="https://img.shields.io/badge/Ko--fi-Support%20Seregon-FF5E5B?logo=ko-fi&logoColor=white"></a>
+  <a href="https://paypal.me/seregonwar"><img alt="PayPal" src="https://img.shields.io/badge/PayPal-Donate-00457C?logo=paypal&logoColor=white"></a>
+</p>
 
 **A cross-platform acceleration engine for modern CI/CD pipelines.**
 
@@ -31,23 +39,50 @@ FastCi is a standalone, strict C11 + Assembly execution engine designed to slash
 
 <sub>Redrawn automatically on every push to `main` across all 6 GitHub-hosted targets (`bench-data` branch — zero bot commits on `main`): [methodology, real-world comparisons & full tables](docs/benchmarks.md).</sub>
 
+## Install & Use in GitHub Actions (1-Step)
+
+Drop FastCi straight into any GitHub Actions workflow (`ubuntu-latest`, `macos-latest`, `windows-latest`) with automatic `SHA256SUMS.txt` verification and `actions/cache@v4` wiring:
+
+```yaml
+- uses: seregonwar/FastCi@v0.1.0
+  with:
+    enable-cmake-launcher: 'true'   # sets CMAKE_C/CXX_COMPILER_LAUNCHER=fastci
+    enable-rustc-wrapper: 'true'    # sets RUSTC_WRAPPER=fastci
+    verify-inputs: sample           # fast | sample | strict
+    # Optional shared Remote CAS (auto read-only on pull_request events):
+    # remote-cache: ${{ vars.FASTCI_REMOTE_CACHE }}
+    # remote-token: ${{ secrets.FASTCI_REMOTE_TOKEN }}
+```
+
+### One-Line CLI Installers
+
+```bash
+# Linux (x86_64 / aarch64) & macOS (arm64) — add --variant filc on Linux for memory-safe Fil-C
+curl -fsSL https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows (x86_64 MSVC + MASM64)
+irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1 | iex
+```
+
+See [docs/github-actions.md](docs/github-actions.md) and [docs/remote-cache.md](docs/remote-cache.md) for complete recipes, security isolation, and TLS deployment guides.
+
 ## Highlights
 
 - **Strict C11 + Cross-Platform Assembly** (`-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion` / MSVC `/W4 /WX`):
   - **Fil-C SaRCAsm** (`src/asm/x86_64.s`, `src/asm/aarch64.s`) — full memory safety (`FUGC_VERIFY=1`) with zero `-yolo-assembler` compromises.
   - **Native Win64 MASM64** (`src/asm/x86_64_win64.asm`, SEH `PROC FRAME`) & **Mach-O ARM64** (`src/asm/aarch64_darwin.s`).
   - Hardware kernels: 7-round **BLAKE3** SIMD (`SSE2`/`NEON`), 4x unrolled **CRC32C** (`32 B/iter`), 2x unrolled SIMD/SWAR **`find_byte`**, and 128-bit **`mix64`**.
-- **Shared Remote CAS for Ephemeral CI Runners**:
-  - Share build artifacts & compiler-cache blobs across ephemeral GitHub Actions / GitLab CI / LocalCI runners via `file://` (NFS/SMB/shared volumes), native C11 **`http://`** sockets (POSIX + Winsock2), or **`https://`** (TLS + `0600` Bearer token config).
-  - Ships with a built-in zero-dependency HTTP/1.1 CAS server (`fastci remote-serve --port 8080 --dir /var/cache/fastci --token ...`).
+- **Multi-Threaded HTTP/1.1 Keep-Alive Remote CAS for Ephemeral CI Runners**:
+  - Share build artifacts & compiler-cache blobs across ephemeral GitHub Actions / GitLab CI / LocalCI runners via `file://` (NFS/SMB/shared volumes), connection-pooled native C11 **`http://`** sockets (POSIX + Winsock2 + `TCP_NODELAY`), or **`https://`** (TLS + `0600` Bearer token config).
+  - Ships with a multi-threaded HTTP/1.1 Keep-Alive CAS server (`fastci remote-serve --port 8980 --dir /var/cache/fastci --workers 16 --max-mb 20480 --token ...`) with `/healthz` and authenticated JSON `/metrics`.
   - **Mandatory local BLAKE3-256 verification** on every downloaded archive before committing locally, plus `--remote-read-only` (`FASTCI_REMOTE_READ_ONLY=1`) so untrusted pull requests can pull hits without poisoning the shared cache.
-- **Hardened Cache Correctness (Statcache v2 `FCS2` + `critical_inputs`)**:
+- **Hardened Cache Correctness (Statcache v2 `FCS2`, Globs & `critical_inputs`)**:
   - Tracks `(size, mtime_ns, ctime_ns, inode_id)` plus a hardware **CRC32C 12 KiB head/mid/tail content sample** to catch files mutated in-place while preserving both size and `mtime`.
-  - Configurable verification modes (`--verify-inputs fast|sample|strict` or `FASTCI_VERIFY_INPUTS`):
-    - `fast`: single-stat metadata match (`size + mtime_ns + ctime_ns + inode_id`).
-    - `sample`: metadata match + hardware CRC32C head/mid/tail content verification.
-    - `strict`: full BLAKE3-256 re-hash (zero metadata trust).
-  - Per-job `"critical_inputs"` in `fastci.json` always enforce full BLAKE3-256 verification regardless of the global mode.
+  - Pure C11 glob matching (`*`, `?`, `**`) and `!exclusion` rules in `inputs` and `critical_inputs`, plus per-job `toolchain_cmd` fingerprinting and cached real compiler version detection (`rustc -vV`, `zig version`, `cl` banner, `--version`) resilient to `rustup`/`xcrun` shims.
+  - Bounded `@file.rsp` response-file expansion in `fastci wrap` for large CMake/Ninja/MSVC/Rust builds while preserving original unexpanded `argv` for Windows 32 KiB command-line safety.
+  - Configurable verification modes (`--verify-inputs fast|sample|strict` or `FASTCI_VERIFY_INPUTS`) and per-job `"critical_inputs"` that always enforce full BLAKE3-256 verification.
 - **Built to Slash Windows CI Latency & Runner Costs (2x billed minutes) — Safely**:
   - **Zero-copy NTFS CAS**: `CreateHardLinkA` staging + `MoveFileExA` restore + `CopyFileA` kernel copy + `FILE_FLAG_SEQUENTIAL_SCAN`.
   - **Direct-spawn shell bypass**: skips `cmd.exe /d /c` & `/bin/sh -c` for metachar-free commands (with `CREATE_NO_WINDOW` and automatic fallback for `.cmd`/`.bat` shims).
@@ -57,6 +92,9 @@ FastCi is a standalone, strict C11 + Assembly execution engine designed to slash
   - Drop-in compiler launcher: `CMAKE_C_COMPILER_LAUNCHER=fastci` (GCC, Clang, MSVC `cl.exe` with `/showIncludes` replay) and `RUSTC_WRAPPER=fastci` (Cargo multi-artifact `.rlib`/`.rmeta`/`.d` + `--json=artifacts` stderr replay), plus `fastci wrap` for Zig, Swift, and `esbuild`.
   - SIMD-accelerated `fastci deps` & manifest `"scan_deps"` across **C/C++/ObjC/CUDA, Assembly (GAS/NASM/MASM), Rust, Go, Zig, Python, JS/TS/JSX/TSX, Java/Kotlin, C#/.NET, and Swift**.
   - `fastci init` auto-detects polyglot repositories across 9 ecosystems (`CMake`, `Cargo`, `Go`, `Zig`, `Python`, `Node/TS`, `Maven/Gradle`, `.NET`, `Swift`) and generates a valid `fastci.json`.
+- **Production Diagnostics, Fuzzing & Security Hardening**:
+  - `fastci doctor [--json]` checks host hardware/SIMD capabilities, local CAS health, detected toolchains, and Remote CAS reachability + RTT.
+  - 4 continuous libFuzzer targets (`fuzz/fuzz_manifest.c`, `fuzz/fuzz_statcache.c`, `fuzz/fuzz_dep_scan.c`, `fuzz/fuzz_http_route.c`) and a documented [SECURITY.md](SECURITY.md) threat model.
 - **Zero-dependency C libraries**:
   - **[sJson](https://github.com/seregonwar/sJson)**: Arena-backed JSON parser & serializer for manifests, CAS metadata, and reports.
   - **[slibz](https://github.com/seregonwar/slibz)**: High-throughput multi-threaded `.slz` artifact archiver (LZ4 + dedup) backing the BLAKE3-verified CAS.
@@ -125,8 +163,11 @@ fastci run fastci.json --verify-inputs sample \
 fastci validate fastci.json
 fastci plan fastci.json
 
-# Start built-in HTTP/1.1 Remote CAS server for ephemeral CI runners
-fastci remote-serve --host 0.0.0.0 --port 8080 --dir /var/cache/fastci --token "$FASTCI_REMOTE_TOKEN"
+# Start built-in multi-threaded HTTP/1.1 Keep-Alive Remote CAS server
+fastci remote-serve --host 0.0.0.0 --port 8980 --dir /var/cache/fastci --workers 16 --max-mb 20480 --token "$FASTCI_REMOTE_TOKEN"
+
+# Verify host SIMD kernels, local CAS, toolchains & Remote CAS latency
+fastci doctor --json
 
 # Direct compiler launcher integration (CMake+Ninja, Cargo, Zig, Swift, esbuild)
 cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER_LAUNCHER=fastci

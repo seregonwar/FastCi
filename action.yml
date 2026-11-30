@@ -1,0 +1,340 @@
+name: 'FastCi Setup'
+description: 'Install FastCi and configure local/remote CAS caching and compiler launchers for GitHub Actions.'
+author: 'Seregon'
+
+branding:
+  icon: 'zap'
+  color: 'orange'
+
+inputs:
+  version:
+    description: 'FastCi release tag to install (e.g. v0.1.0, latest, or source to build from this action checkout).'
+    required: false
+    default: 'v0.1.0'
+  variant:
+    description: 'Binary variant: auto (native everywhere), native, or filc (memory-safe Fil-C bundle on Linux x86_64/aarch64).'
+    required: false
+    default: 'auto'
+  cache-dir:
+    description: 'Local FastCi CAS and Statcache v2 directory (defaults to runner.temp/fastci-cache).'
+    required: false
+    default: ''
+  cache-enable:
+    description: 'Automatically restore and save cache-dir with actions/cache@v4.'
+    required: false
+    default: 'true'
+  cache-key-prefix:
+    description: 'Key prefix for actions/cache.'
+    required: false
+    default: 'fastci'
+  verify-inputs:
+    description: 'Statcache v2 verification mode (fast, sample, or strict).'
+    required: false
+    default: 'sample'
+  remote-cache:
+    description: 'Optional Remote CAS URL (http://, https://, or file://).'
+    required: false
+    default: ''
+  remote-token:
+    description: 'Optional Bearer token for Remote CAS (pass via GitHub Secrets).'
+    required: false
+    default: ''
+  remote-read-only:
+    description: 'Force read-only Remote CAS (true/false). When empty, defaults to true on pull_request events.'
+    required: false
+    default: ''
+  enable-cmake-launcher:
+    description: 'Export CMAKE_C_COMPILER_LAUNCHER=fastci and CMAKE_CXX_COMPILER_LAUNCHER=fastci.'
+    required: false
+    default: 'false'
+  enable-rustc-wrapper:
+    description: 'Export RUSTC_WRAPPER=fastci for Cargo builds.'
+    required: false
+    default: 'false'
+  run-doctor:
+    description: 'Run fastci doctor after installation.'
+    required: false
+    default: 'false'
+
+outputs:
+  fastci-path:
+    description: 'Absolute path to the installed fastci executable.'
+    value: ${{ runner.os == 'Windows' && steps.install-win.outputs.fastci-path || steps.install-unix.outputs.fastci-path }}
+  cache-dir:
+    description: 'Resolved FASTCI_CACHE_DIR path.'
+    value: ${{ runner.os == 'Windows' && steps.resolve-win.outputs.cache-dir || steps.resolve-unix.outputs.cache-dir }}
+  cache-hit:
+    description: 'Whether an exact actions/cache hit occurred.'
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Resolve FastCi paths (Unix)
+      id: resolve-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
+      run: |
+        set -euo pipefail
+        CDIR="${INPUT_CACHE_DIR:-$RUNNER_TEMP/fastci-cache}"
+        mkdir -p "$CDIR"
+        echo "cache-dir=$CDIR" >> "$GITHUB_OUTPUT"
+
+    - name: Resolve FastCi paths (Windows)
+      id: resolve-win
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        INPUT_CACHE_DIR: ${{ inputs.cache-dir }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $cdir = if ($env:INPUT_CACHE_DIR) { $env:INPUT_CACHE_DIR } else { Join-Path $env:RUNNER_TEMP "fastci-cache" }
+        New-Item -ItemType Directory -Force -Path $cdir | Out-Null
+        "cache-dir=$cdir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+    - name: Restore FastCi local CAS cache
+      id: cache
+      if: inputs.cache-enable == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.os == 'Windows' && steps.resolve-win.outputs.cache-dir || steps.resolve-unix.outputs.cache-dir }}
+        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+        restore-keys: |
+          ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-
+
+    - name: Install FastCi & configure environment (Unix)
+      id: install-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_VARIANT: ${{ inputs.variant }}
+        INPUT_VERIFY_INPUTS: ${{ inputs.verify-inputs }}
+        INPUT_REMOTE_CACHE: ${{ inputs.remote-cache }}
+        INPUT_REMOTE_TOKEN: ${{ inputs.remote-token }}
+        INPUT_REMOTE_READ_ONLY: ${{ inputs.remote-read-only }}
+        INPUT_ENABLE_CMAKE: ${{ inputs.enable-cmake-launcher }}
+        INPUT_ENABLE_RUSTC: ${{ inputs.enable-rustc-wrapper }}
+        RESOLVED_CACHE_DIR: ${{ steps.resolve-unix.outputs.cache-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+        EVENT_NAME: ${{ github.event_name }}
+      run: |
+        set -euo pipefail
+        INSTALL_DIR="$RUNNER_TEMP/fastci-install"
+        rm -rf "$INSTALL_DIR"
+        mkdir -p "$INSTALL_DIR"
+
+        if [ "$INPUT_VERSION" = "source" ]; then
+          BUILD_DIR="$RUNNER_TEMP/fastci-src-build"
+          cmake -S "$ACTION_PATH" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DFASTCI_ASM=ON -DFASTCI_TESTS=OFF
+          if command -v nproc >/dev/null 2>&1; then
+            JOBS="$(nproc)"
+          else
+            JOBS="$(sysctl -n hw.ncpu)"
+          fi
+          cmake --build "$BUILD_DIR" -j "$JOBS"
+          cp "$BUILD_DIR/fastci" "$INSTALL_DIR/fastci"
+          chmod +x "$INSTALL_DIR/fastci"
+        else
+          OS_RAW="$(uname -s)"
+          ARCH_RAW="$(uname -m)"
+          case "$OS_RAW" in
+            Linux)  OS="linux" ;;
+            Darwin) OS="macos" ;;
+            *)      echo "::error::Unsupported Unix OS: $OS_RAW"; exit 1 ;;
+          esac
+          case "$ARCH_RAW" in
+            x86_64|amd64)  ARCH="x86_64" ;;
+            aarch64|arm64) ARCH="$( [ "$OS" = "macos" ] && echo "arm64" || echo "aarch64" )" ;;
+            *)             echo "::error::Unsupported architecture: $ARCH_RAW"; exit 1 ;;
+          esac
+
+          VARIANT="$INPUT_VARIANT"
+          if [ "$VARIANT" = "auto" ]; then
+            VARIANT="native"
+          fi
+          if [ "$VARIANT" = "filc" ] && [ "$OS" != "linux" ]; then
+            echo "::warning::Fil-C variant is Linux-only; falling back to native on $OS."
+            VARIANT="native"
+          fi
+
+          VER="$INPUT_VERSION"
+          if [ "$VER" = "latest" ]; then
+            EFFECTIVE="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/seregonwar/FastCi/releases/latest)"
+            VER="${EFFECTIVE##*/}"
+          fi
+
+          ASSET="fastci-${VER}-${OS}-${ARCH}-${VARIANT}.tar.gz"
+          BASE_URL="https://github.com/seregonwar/FastCi/releases/download/${VER}"
+          TMP_DL="$RUNNER_TEMP/fastci-dl"
+          rm -rf "$TMP_DL"
+          mkdir -p "$TMP_DL"
+
+          curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DL}/${ASSET}"
+          curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DL}/SHA256SUMS.txt"
+
+          EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) { print $1; exit }' "${TMP_DL}/SHA256SUMS.txt")"
+          if [ -z "$EXPECTED" ]; then
+            echo "::error::Asset ${ASSET} not found in SHA256SUMS.txt"
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL="$(sha256sum "${TMP_DL}/${ASSET}" | awk '{print $1}')"
+          else
+            ACTUAL="$(shasum -a 256 "${TMP_DL}/${ASSET}" | awk '{print $1}')"
+          fi
+          if [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::SHA-256 mismatch for ${ASSET}: expected=${EXPECTED} actual=${ACTUAL}"
+            exit 1
+          fi
+          echo "Verified SHA-256 for ${ASSET}: ${ACTUAL}"
+
+          tar -xzf "${TMP_DL}/${ASSET}" -C "$INSTALL_DIR"
+          chmod +x "$INSTALL_DIR/fastci"
+          rm -rf "$TMP_DL"
+        fi
+
+        echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+        echo "fastci-path=$INSTALL_DIR/fastci" >> "$GITHUB_OUTPUT"
+
+        {
+          echo "FASTCI_CACHE_DIR=$RESOLVED_CACHE_DIR"
+          echo "FASTCI_VERIFY_INPUTS=$INPUT_VERIFY_INPUTS"
+        } >> "$GITHUB_ENV"
+
+        if [ -n "$INPUT_REMOTE_CACHE" ]; then
+          echo "FASTCI_REMOTE_CACHE=$INPUT_REMOTE_CACHE" >> "$GITHUB_ENV"
+        fi
+        if [ -n "$INPUT_REMOTE_TOKEN" ]; then
+          echo "::add-mask::$INPUT_REMOTE_TOKEN"
+          echo "FASTCI_REMOTE_TOKEN=$INPUT_REMOTE_TOKEN" >> "$GITHUB_ENV"
+        fi
+        RO="$INPUT_REMOTE_READ_ONLY"
+        if [ -z "$RO" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; then
+            RO="true"
+          fi
+        fi
+        if [ "$RO" = "true" ] || [ "$RO" = "1" ]; then
+          echo "FASTCI_REMOTE_READ_ONLY=1" >> "$GITHUB_ENV"
+        fi
+        if [ "$INPUT_ENABLE_CMAKE" = "true" ]; then
+          {
+            echo "CMAKE_C_COMPILER_LAUNCHER=$INSTALL_DIR/fastci"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=$INSTALL_DIR/fastci"
+          } >> "$GITHUB_ENV"
+        fi
+        if [ "$INPUT_ENABLE_RUSTC" = "true" ]; then
+          echo "RUSTC_WRAPPER=$INSTALL_DIR/fastci" >> "$GITHUB_ENV"
+        fi
+
+        "$INSTALL_DIR/fastci" version
+
+    - name: Install FastCi & configure environment (Windows)
+      id: install-win
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_VERIFY_INPUTS: ${{ inputs.verify-inputs }}
+        INPUT_REMOTE_CACHE: ${{ inputs.remote-cache }}
+        INPUT_REMOTE_TOKEN: ${{ inputs.remote-token }}
+        INPUT_REMOTE_READ_ONLY: ${{ inputs.remote-read-only }}
+        INPUT_ENABLE_CMAKE: ${{ inputs.enable-cmake-launcher }}
+        INPUT_ENABLE_RUSTC: ${{ inputs.enable-rustc-wrapper }}
+        RESOLVED_CACHE_DIR: ${{ steps.resolve-win.outputs.cache-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+        EVENT_NAME: ${{ github.event_name }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        $installDir = Join-Path $env:RUNNER_TEMP "fastci-install"
+        if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+        New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+
+        if ($env:INPUT_VERSION -eq "source") {
+          $buildDir = Join-Path $env:RUNNER_TEMP "fastci-src-build"
+          cmake -S $env:ACTION_PATH -B $buildDir -DFASTCI_ASM=ON -DFASTCI_TESTS=OFF
+          cmake --build $buildDir --config Release --parallel
+          Copy-Item (Join-Path $buildDir "Release\fastci.exe") (Join-Path $installDir "fastci.exe")
+        } else {
+          $ver = $env:INPUT_VERSION
+          if ($ver -eq "latest") {
+            $resp = Invoke-WebRequest -Uri "https://github.com/seregonwar/FastCi/releases/latest" -MaximumRedirection 0 -ErrorAction SilentlyContinue
+            if ($resp.Headers.Location) {
+              $ver = ($resp.Headers.Location -split '/')[-1]
+            } else {
+              $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/seregonwar/FastCi/releases/latest"
+              $ver = $rel.tag_name
+            }
+          }
+          $asset = "fastci-$ver-windows-x86_64-native.zip"
+          $baseUrl = "https://github.com/seregonwar/FastCi/releases/download/$ver"
+          $tmpDl = Join-Path $env:RUNNER_TEMP "fastci-dl"
+          if (Test-Path $tmpDl) { Remove-Item -Recurse -Force $tmpDl }
+          New-Item -ItemType Directory -Force -Path $tmpDl | Out-Null
+
+          $zipPath = Join-Path $tmpDl $asset
+          $sumPath = Join-Path $tmpDl "SHA256SUMS.txt"
+          Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile $zipPath
+          Invoke-WebRequest -Uri "$baseUrl/SHA256SUMS.txt" -OutFile $sumPath
+
+          $expected = $null
+          foreach ($line in Get-Content $sumPath) {
+            if ($line -match '^([0-9a-fA-F]{64})\s+\*?(.+)$' -and $Matches[2].Trim() -eq $asset) {
+              $expected = $Matches[1].ToLowerInvariant()
+              break
+            }
+          }
+          if (-not $expected) {
+            Write-Error "Asset $asset not found in SHA256SUMS.txt"
+            exit 1
+          }
+          $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) {
+            Write-Error "SHA-256 mismatch for ${asset}: expected=$expected actual=$actual"
+            exit 1
+          }
+          Write-Host "Verified SHA-256 for ${asset}: $actual"
+
+          Expand-Archive -Path $zipPath -DestinationPath $installDir -Force
+          Remove-Item -Recurse -Force $tmpDl
+        }
+
+        $binPath = Join-Path $installDir "fastci.exe"
+        $installDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        "fastci-path=$binPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+        "FASTCI_CACHE_DIR=$env:RESOLVED_CACHE_DIR" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "FASTCI_VERIFY_INPUTS=$env:INPUT_VERIFY_INPUTS" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+        if ($env:INPUT_REMOTE_CACHE) {
+          "FASTCI_REMOTE_CACHE=$env:INPUT_REMOTE_CACHE" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        }
+        if ($env:INPUT_REMOTE_TOKEN) {
+          Write-Host "::add-mask::$env:INPUT_REMOTE_TOKEN"
+          "FASTCI_REMOTE_TOKEN=$env:INPUT_REMOTE_TOKEN" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        }
+        $ro = $env:INPUT_REMOTE_READ_ONLY
+        if (-not $ro -and ($env:EVENT_NAME -eq "pull_request" -or $env:EVENT_NAME -eq "pull_request_target")) {
+          $ro = "true"
+        }
+        if ($ro -eq "true" -or $ro -eq "1") {
+          "FASTCI_REMOTE_READ_ONLY=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        }
+        if ($env:INPUT_ENABLE_CMAKE -eq "true") {
+          "CMAKE_C_COMPILER_LAUNCHER=$binPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CMAKE_CXX_COMPILER_LAUNCHER=$binPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        }
+        if ($env:INPUT_ENABLE_RUSTC -eq "true") {
+          "RUSTC_WRAPPER=$binPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        }
+
+        & $binPath version
+
+    - name: Run FastCi Doctor
+      if: inputs.run-doctor == 'true'
+      shell: bash
+      run: fastci doctor

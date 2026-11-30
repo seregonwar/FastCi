@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-label="FastCi - Cross-Platform Acceleration Engine for Modern CI/CD Pipelines">
+  <defs>
+    <linearGradient id="bd-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="bd-border" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#334155" stop-opacity="0.60"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0.65"/>
+    </linearGradient>
+    <linearGradient id="bd-bolt" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="50%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="bd-accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <radialGradient id="bd-glow-l" cx="14%" cy="50%" r="32%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0B1120" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="bd-glow-r" cx="88%" cy="46%" r="36%">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#0B1120" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <rect x="2" y="2" width="1196" height="276" rx="20" fill="url(#bd-bg)" stroke="url(#bd-border)" stroke-width="2"/>
+  <rect x="2" y="2" width="1196" height="276" rx="20" fill="url(#bd-glow-l)"/>
+  <rect x="2" y="2" width="1196" height="276" rx="20" fill="url(#bd-glow-r)"/>
+
+  <!-- Subtle right-side DAG telemetry lines -->
+  <g stroke="#1E293B" stroke-width="1.5" fill="none" opacity="0.8">
+    <path d="M900 58 L980 58 L1022 100 L1145 100"/>
+    <path d="M935 140 L1155 140"/>
+    <path d="M900 222 L980 222 L1022 180 L1145 180"/>
+    <circle cx="900" cy="58" r="5" fill="#38BDF8" stroke="none" opacity="0.7"/>
+    <circle cx="935" cy="140" r="5" fill="#38BDF8" stroke="none" opacity="0.7"/>
+    <circle cx="900" cy="222" r="5" fill="#38BDF8" stroke="none" opacity="0.7"/>
+    <circle cx="1145" cy="100" r="5" fill="#FB923C" stroke="none" opacity="0.8"/>
+    <circle cx="1155" cy="140" r="6" fill="#FDE047" stroke="none" opacity="0.9"/>
+    <circle cx="1145" cy="180" r="5" fill="#FB923C" stroke="none" opacity="0.8"/>
+  </g>
+
+  <!-- Emblem mark (scaled cleanly at left) -->
+  <g transform="translate(52, 46)">
+    <rect x="0" y="0" width="188" height="188" rx="42" fill="#0A1020" stroke="url(#bd-accent)" stroke-width="3"/>
+    <polygon points="94,20 156,56 156,132 94,168 32,132 32,56" fill="none" stroke="#38BDF8" stroke-width="2" stroke-opacity="0.32"/>
+    <g fill="none" stroke="#38BDF8" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M40 56 L68 56 L83 78"/>
+      <path d="M34 94 L78 94"/>
+      <path d="M40 132 L68 132 L83 110"/>
+      <path d="M116 94 L152 94" stroke="#FB923C"/>
+    </g>
+    <circle cx="40" cy="56" r="7.5" fill="#0B1324" stroke="#38BDF8" stroke-width="3"/>
+    <circle cx="34" cy="94" r="7.5" fill="#0B1324" stroke="#38BDF8" stroke-width="3"/>
+    <circle cx="40" cy="132" r="7.5" fill="#0B1324" stroke="#38BDF8" stroke-width="3"/>
+    <circle cx="152" cy="94" r="8" fill="#0B1324" stroke="#FB923C" stroke-width="3"/>
+    <path d="M108 32 L70 98 L98 98 L82 156 L130 85 L101 85 Z"
+          fill="url(#bd-bolt)" stroke="#FEF08A" stroke-width="1.8" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Wordmark + Tagline -->
+  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+    <text x="276" y="114" font-size="66" font-weight="800" letter-spacing="-1.5" fill="#F8FAFC">Fast<tspan fill="url(#bd-bolt)">Ci</tspan></text>
+    <rect x="278" y="128" width="128" height="4" rx="2" fill="url(#bd-accent)"/>
+    <text x="278" y="164" font-size="21" font-weight="500" fill="#CBD5E1">
+      Cross-Platform Acceleration Engine for Modern CI/CD Pipelines
+    </text>
+    <text x="278" y="191" font-size="14.5" font-weight="400" fill="#94A3B8">
+      Accelerates GitHub Actions, GitLab CI, and LocalCI without replacing them.
+    </text>
+  </g>
+
+  <!-- Feature pills -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="600">
+    <rect x="278" y="212" width="114" height="28" rx="14" fill="#172554" stroke="#38BDF8" stroke-opacity="0.5"/>
+    <text x="335" y="230" text-anchor="middle" fill="#7DD3FC">C11 + ASM</text>
+
+    <rect x="404" y="212" width="170" height="28" rx="14" fill="#1E1B4B" stroke="#818CF8" stroke-opacity="0.5"/>
+    <text x="489" y="230" text-anchor="middle" fill="#C7D2FE">Fil-C Memory-Safe</text>
+
+    <rect x="586" y="212" width="134" height="28" rx="14" fill="#271A0C" stroke="#FB923C" stroke-opacity="0.55"/>
+    <text x="653" y="230" text-anchor="middle" fill="#FDBA74">BLAKE3 CAS</text>
+
+    <rect x="732" y="212" width="142" height="28" rx="14" fill="#0B2922" stroke="#34D399" stroke-opacity="0.5"/>
+    <text x="803" y="230" text-anchor="middle" fill="#6EE7B7">Remote Cache</text>
+  </g>
+</svg>

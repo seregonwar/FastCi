@@ -87,6 +87,7 @@ jobs:
       - name: Run ASM vs C & slibz benchmark (Fil-C)
         run: |
           set -euo pipefail
+          ./build-filc/fastci doctor --json > /dev/null
           ./build-filc/fastci bench --size-mb 8
 
       - name: Dogfood FastCi pipeline (cold run + warm CAS verification)
@@ -156,8 +157,26 @@ jobs:
         run: |
           set -euo pipefail
           ./build-native/fastci version
+          ./build-native/fastci doctor --json > /dev/null
           ctest --test-dir build-native --output-on-failure
           ./build-native/fastci bench --size-mb 8
+
+      - name: Run Clang libFuzzer smoke suite (4 targets x 2s)
+        if: matrix.cc == 'clang' && matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-fuzz \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_ASM_COMPILER=clang \
+            -DFASTCI_ASM=ON \
+            -DFASTCI_FUZZ=ON \
+            -DFASTCI_TESTS=OFF
+          cmake --build build-fuzz -j "$(nproc)"
+          for tgt in fuzz_manifest fuzz_statcache fuzz_dep_scan fuzz_http_route; do
+            echo "=== libFuzzer smoke: ${tgt} ==="
+            "./build-fuzz/${tgt}" -max_total_time=2 -print_final_stats=1
+          done
 
       - name: Dogfood pipeline (cold + warm CAS)
         env:
@@ -249,9 +268,48 @@ jobs:
             Write-Error "Expected Win64 MASM64 ASM kernels to be enabled!"
             exit 1
           }
+          & $env:FASTCI_BIN doctor --json | Out-Null
           ctest --test-dir build-win -C Release --output-on-failure
           & $env:FASTCI_BIN bench --size-mb 8
           & $env:FASTCI_BIN run fastci.json --report report-cold.json
           Remove-Item -Recurse -Force .fastci-dogfood
           & $env:FASTCI_BIN run fastci.json --report report-warm.json
           if (-not (Select-String -Path report-warm.json -Pattern '"jobs_cached"\s*:\s*5' -Quiet)) { exit 1 }
+
+  action-smoke:
+    name: Action Smoke Test (${{ matrix.os }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux-x64
+            runner: ubuntu-24.04
+          - os: macos-arm64
+            runner: macos-latest
+          - os: windows-x64
+            runner: windows-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Run composite action (version=source)
+        uses: ./
+        with:
+          version: source
+          cache-enable: 'false'
+          enable-cmake-launcher: 'true'
+          enable-rustc-wrapper: 'true'
+          run-doctor: 'true'
+
+      - name: Verify action outputs & env vars
+        shell: bash
+        run: |
+          set -euo pipefail
+          fastci version
+          fastci doctor --json > /dev/null
+          test -n "$FASTCI_CACHE_DIR"
+          test -n "$CMAKE_C_COMPILER_LAUNCHER"
+          test -n "$RUSTC_WRAPPER"

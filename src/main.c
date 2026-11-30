@@ -45,7 +45,9 @@ static void print_usage(void) {
         "                      (also works directly as CMAKE_C_COMPILER_LAUNCHER / RUSTC_WRAPPER)\n"
         "  fastci cc           (alias for 'fastci wrap')\n"
         "  fastci remote-serve --dir DIR [--host 127.0.0.1] [--port 8980]\n"
-        "                      [--token SECRET] [--read-only] [--max-requests N]\n"
+        "                      [--workers N] [--max-mb N] [--token SECRET]\n"
+        "                      [--read-only] [--max-requests N]\n"
+        "  fastci doctor       [--cache-dir DIR] [--remote-cache URL] [--remote-token TOK] [--json]\n"
         "  fastci deps         [--lang auto|c|asm|rust|go|zig|python|js|java|csharp|swift]\n"
         "                      [-I DIR]... [-w DIR] [--json] <files...>\n"
         "  fastci hash         <path...>\n"
@@ -592,6 +594,11 @@ static int cmd_remote_serve(int argc, char **argv) {
             opts.bearer_token = argv[++i];
         } else if (strcmp(argv[i], "--read-only") == 0) {
             opts.read_only = true;
+        } else if ((strcmp(argv[i], "--workers") == 0 || strcmp(argv[i], "-j") == 0) &&
+                   i + 1 < argc) {
+            opts.workers = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--max-mb") == 0 && i + 1 < argc) {
+            opts.max_mb = (uint64_t)strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--max-requests") == 0 && i + 1 < argc) {
             opts.max_requests = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
@@ -612,6 +619,226 @@ static int cmd_remote_serve(int argc, char **argv) {
         return 1;
     }
     return 0;
+}
+
+static bool doctor_tool_on_path(const char *tool, char *found_out, size_t found_cap) {
+    if (found_out != NULL && found_cap > 0) found_out[0] = '\0';
+    const char *path_env = fci_getenv("PATH");
+    if (path_env == NULL || path_env[0] == '\0') return false;
+#if defined(FCI_OS_WINDOWS)
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    const char *p = path_env;
+    while (*p != '\0') {
+        const char *next = strchr(p, sep);
+        size_t      dlen = (next != NULL) ? (size_t)(next - p) : strlen(p);
+        if (dlen > 0 && dlen < FCI_MAX_PATH - 64U) {
+            char dir[FCI_MAX_PATH];
+            memcpy(dir, p, dlen);
+            dir[dlen] = '\0';
+            char cand[FCI_MAX_PATH];
+            if (fci_path_join(cand, sizeof(cand), dir, tool) == FCI_OK) {
+                fci_stat_t st;
+                if (fci_stat(cand, &st) == FCI_OK && st.exists && !st.is_dir) {
+                    if (found_out != NULL && found_cap > 0) {
+                        (void)snprintf(found_out, found_cap, "%s", cand);
+                    }
+                    return true;
+                }
+            }
+#if defined(FCI_OS_WINDOWS)
+            char exe_name[128];
+            (void)snprintf(exe_name, sizeof(exe_name), "%s.exe", tool);
+            if (fci_path_join(cand, sizeof(cand), dir, exe_name) == FCI_OK) {
+                fci_stat_t st;
+                if (fci_stat(cand, &st) == FCI_OK && st.exists && !st.is_dir) {
+                    if (found_out != NULL && found_cap > 0) {
+                        (void)snprintf(found_out, found_cap, "%s", cand);
+                    }
+                    return true;
+                }
+            }
+#endif
+        }
+        if (next == NULL) break;
+        p = next + 1;
+    }
+    return false;
+}
+
+static int cmd_doctor(int argc, char **argv) {
+    const char *cache_dir    = fci_getenv("FASTCI_CACHE_DIR");
+    const char *remote_url   = fci_getenv("FASTCI_REMOTE_CACHE");
+    const char *remote_token = fci_getenv("FASTCI_REMOTE_TOKEN");
+    bool        json_out     = false;
+
+    if (cache_dir == NULL || cache_dir[0] == '\0') {
+        cache_dir = ".fastci/cache";
+    }
+
+    for (int i = 2; i < argc; ++i) {
+        if ((strcmp(argv[i], "--cache-dir") == 0 || strcmp(argv[i], "--cache") == 0) &&
+            i + 1 < argc) {
+            cache_dir = argv[++i];
+        } else if (strcmp(argv[i], "--remote-cache") == 0 && i + 1 < argc) {
+            remote_url = argv[++i];
+        } else if (strcmp(argv[i], "--remote-token") == 0 && i + 1 < argc) {
+            remote_token = argv[++i];
+        } else if (strcmp(argv[i], "--json") == 0) {
+            json_out = true;
+        } else {
+            fprintf(stderr, "fastci doctor: unknown option '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+
+    const fci_cpu_caps_t *caps = fci_cpu_caps();
+
+    /* Check local cache dir writability & CAS stats */
+    bool            cache_ok = false;
+    fci_cas_stats_t cas_st;
+    memset(&cas_st, 0, sizeof(cas_st));
+    {
+        fci_cas_t cas;
+        fci_err_t cerr;
+        fci_err_clear(&cerr);
+        if (fci_cas_open(&cas, cache_dir, 1U, &cerr) == FCI_OK) {
+            cache_ok = (fci_cas_stats(&cas, &cas_st, &cerr) == FCI_OK);
+        }
+    }
+
+    /* Check optional remote CAS reachability */
+    bool     remote_configured = (remote_url != NULL && remote_url[0] != '\0');
+    bool     remote_ok         = false;
+    uint64_t remote_rtt_ns     = 0;
+    char     remote_detail[256];
+    remote_detail[0] = '\0';
+    if (remote_configured) {
+        fci_remote_cas_opts_t ropts;
+        memset(&ropts, 0, sizeof(ropts));
+        ropts.url          = remote_url;
+        ropts.bearer_token = remote_token;
+        ropts.timeout_ms   = 5000U;
+        ropts.read_only    = true;
+        fci_err_t rerr;
+        fci_err_clear(&rerr);
+        fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &rerr);
+        if (rc != NULL) {
+            remote_ok = (fci_remote_cas_ping(rc, &remote_rtt_ns,
+                                             remote_detail, sizeof(remote_detail)) == FCI_OK);
+            fci_remote_cas_close(rc);
+        } else {
+            (void)snprintf(remote_detail, sizeof(remote_detail), "%s", rerr.msg);
+        }
+    }
+
+    static const char *const k_tools[] = {
+        "cc", "clang", "gcc", "cl", "cmake", "ninja",
+        "rustc", "cargo", "zig", "go", "python3", "python",
+        "node", "esbuild", "java", "gradle", "dotnet", "swiftc", "curl"
+    };
+    enum { K_TOOL_N = (int)(sizeof(k_tools) / sizeof(k_tools[0])) };
+    bool tool_present[K_TOOL_N];
+    for (int t = 0; t < K_TOOL_N; ++t) {
+        tool_present[t] = doctor_tool_on_path(k_tools[t], NULL, 0U);
+    }
+
+    if (json_out) {
+        JsonArena *ja = json_arena_create(NULL, 32U * 1024U);
+        if (ja == NULL) return 1;
+        JsonValue *root = json_make_object(ja);
+        (void)json_obj_setz(root, ja, "version", json_make_stringz(ja, FCI_VERSION_STR));
+        (void)json_obj_setz(root, ja, "host", json_make_stringz(ja, fci_os_host_name()));
+        (void)json_obj_setz(root, ja, "cpus", json_make_int(ja, (int64_t)fci_os_cpu_count()));
+        (void)json_obj_setz(root, ja, "ram_mb", json_make_int(ja, (int64_t)fci_os_total_ram_mb()));
+        (void)json_obj_setz(root, ja, "runtime",
+                            json_make_stringz(ja, FCI_IS_FILC ? "fil-c" : "native-c11"));
+        (void)json_obj_setz(root, ja, "asm_kernels", json_make_bool(ja, FCI_HAS_ASM_KERNELS != 0));
+        (void)json_obj_setz(root, ja, "avx2", json_make_bool(ja, caps->has_avx2));
+        (void)json_obj_setz(root, ja, "sse42", json_make_bool(ja, caps->has_sse42));
+        (void)json_obj_setz(root, ja, "neon", json_make_bool(ja, caps->has_neon));
+        (void)json_obj_setz(root, ja, "arm_crc32", json_make_bool(ja, caps->has_arm_crc32));
+        (void)json_obj_setz(root, ja, "sjson_version", json_make_stringz(ja, SJSON_VERSION));
+        (void)json_obj_setz(root, ja, "slibz_version", json_make_stringz(ja, slz_version_string()));
+        (void)json_obj_setz(root, ja, "zstd", json_make_bool(ja, slz_has_zstd() != 0));
+
+        JsonValue *cobj = json_make_object(ja);
+        (void)json_obj_setz(cobj, ja, "dir", json_make_stringz(ja, cache_dir));
+        (void)json_obj_setz(cobj, ja, "writable", json_make_bool(ja, cache_ok));
+        (void)json_obj_setz(cobj, ja, "entries", json_make_int(ja, (int64_t)cas_st.entry_count));
+        (void)json_obj_setz(cobj, ja, "bytes",
+                            json_make_int(ja, (int64_t)(cas_st.total_archive_bytes +
+                                                        cas_st.total_meta_bytes)));
+        (void)json_obj_setz(root, ja, "cache", cobj);
+
+        JsonValue *robj = json_make_object(ja);
+        (void)json_obj_setz(robj, ja, "configured", json_make_bool(ja, remote_configured));
+        (void)json_obj_setz(robj, ja, "reachable", json_make_bool(ja, remote_ok));
+        (void)json_obj_setz(robj, ja, "rtt_ms",
+                            json_make_float(ja, (double)remote_rtt_ns / 1e6));
+        (void)json_obj_setz(robj, ja, "detail", json_make_stringz(ja, remote_detail));
+        (void)json_obj_setz(root, ja, "remote_cache", robj);
+
+        JsonValue *tarr = json_make_array(ja);
+        for (int t = 0; t < K_TOOL_N; ++t) {
+            if (tool_present[t]) {
+                (void)json_arr_push(tarr, ja, json_make_stringz(ja, k_tools[t]));
+            }
+        }
+        (void)json_obj_setz(root, ja, "toolchains", tarr);
+
+        JsonWriteOpts wopts;
+        memset(&wopts, 0, sizeof(wopts));
+        wopts.pretty      = true;
+        wopts.indent      = 2U;
+        wopts.trailing_nl = true;
+        char  *txt     = NULL;
+        size_t txt_len = 0;
+        if (json_write_arena(root, ja, &txt, &txt_len, &wopts) == JSON_OK && txt != NULL) {
+            (void)fwrite(txt, 1U, txt_len, stdout);
+        }
+        json_arena_destroy(ja);
+        return (cache_ok && (!remote_configured || remote_ok)) ? 0 : 1;
+    }
+
+    printf("FastCi Doctor (%s)\n", FCI_VERSION_STR);
+    printf("  [OK] Host        : %s (%u logical CPUs, %llu MiB RAM)\n",
+           fci_os_host_name(), fci_os_cpu_count(), (unsigned long long)fci_os_total_ram_mb());
+    printf("  [OK] Runtime     : %s\n",
+           FCI_IS_FILC ? "Fil-C (Garbage-Collected Memory-Safe C + SaRCAsm)" : "Native C11");
+    printf("  [OK] ASM Kernels : %s (SSE2=%d SSE4.2=%d AVX2=%d NEON=%d ARM-CRC32=%d)\n",
+           FCI_HAS_ASM_KERNELS ? "enabled" : "portable-c-fallback",
+           caps->has_sse2 ? 1 : 0, caps->has_sse42 ? 1 : 0, caps->has_avx2 ? 1 : 0,
+           caps->has_neon ? 1 : 0, caps->has_arm_crc32 ? 1 : 0);
+    printf("  [OK] Libraries   : sJson %s | slibz %s (zstd=%s)\n",
+           SJSON_VERSION, slz_version_string(), slz_has_zstd() ? "yes" : "no");
+    printf("  [%s] Local CAS   : %s (%llu entries, %.2f MiB)\n",
+           cache_ok ? "OK" : "FAIL", cache_dir,
+           (unsigned long long)cas_st.entry_count,
+           (double)(cas_st.total_archive_bytes + cas_st.total_meta_bytes) / (1024.0 * 1024.0));
+    if (remote_configured) {
+        printf("  [%s] Remote CAS  : %s (%.2f ms, %s)\n",
+               remote_ok ? "OK" : "WARN", remote_url,
+               (double)remote_rtt_ns / 1e6, remote_detail);
+    } else {
+        printf("  [--] Remote CAS  : not configured (set FASTCI_REMOTE_CACHE or --remote-cache)\n");
+    }
+    printf("  [OK] Toolchains  :");
+    bool any_tool = false;
+    for (int t = 0; t < K_TOOL_N; ++t) {
+        if (tool_present[t]) {
+            printf(" %s", k_tools[t]);
+            any_tool = true;
+        }
+    }
+    if (!any_tool) printf(" (none detected on PATH)");
+    printf("\n");
+#if defined(FCI_OS_WINDOWS)
+    printf("  [INFO] Windows   : Set FASTCI_CACHE_DIR to a short local path; Defender exclusions are opt-in only.\n");
+#endif
+    return (cache_ok && (!remote_configured || remote_ok)) ? 0 : 1;
 }
 
 static int cmd_bench(int argc, char **argv) {
@@ -987,6 +1214,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "cache") == 0)    return cmd_cache(argc, argv);
     if (strcmp(cmd, "emit-gha") == 0)     return cmd_emit_gha(argc, argv);
     if (strcmp(cmd, "remote-serve") == 0) return cmd_remote_serve(argc, argv);
+    if (strcmp(cmd, "doctor") == 0)       return cmd_doctor(argc, argv);
     if (strcmp(cmd, "bench") == 0)        return cmd_bench(argc, argv);
 
     /* Direct compiler-launcher support:

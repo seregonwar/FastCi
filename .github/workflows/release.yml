@@ -1,0 +1,340 @@
+name: FastCi Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build (defaults to github.ref_name)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  FILC_VERSION: "0.687"
+
+jobs:
+  build-assets:
+    name: Build Release (${{ matrix.id }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x86_64-native
+            os: linux
+            arch: x86_64
+            variant: native
+            runner: ubuntu-24.04
+          - id: linux-aarch64-native
+            os: linux
+            arch: aarch64
+            variant: native
+            runner: ubuntu-24.04-arm
+          - id: linux-x86_64-filc
+            os: linux
+            arch: x86_64
+            variant: filc
+            runner: ubuntu-24.04
+          - id: linux-aarch64-filc
+            os: linux
+            arch: aarch64
+            variant: filc
+            runner: ubuntu-24.04-arm
+          - id: macos-arm64-native
+            os: macos
+            arch: arm64
+            variant: native
+            runner: macos-latest
+          - id: windows-x86_64-native
+            os: windows
+            arch: x86_64
+            variant: native
+            runner: windows-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve release version tag
+        id: ver
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Fil-C ${{ env.FILC_VERSION }} (${{ matrix.arch }})
+        id: cache-filc
+        if: matrix.variant == 'filc'
+        uses: actions/cache@v4
+        with:
+          path: ~/filc-toolchain
+          key: filc-${{ env.FILC_VERSION }}-linux-${{ matrix.arch }}-v1
+
+      - name: Install Fil-C ${{ env.FILC_VERSION }} (${{ matrix.arch }})
+        if: matrix.variant == 'filc' && steps.cache-filc.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/filc-toolchain
+          TARBALL="filc-${FILC_VERSION}-linux-${{ matrix.arch }}.tar.xz"
+          URL="https://github.com/pizlonator/fil-c/releases/download/v${FILC_VERSION}/${TARBALL}"
+          curl -fSL "$URL" -o "/tmp/${TARBALL}"
+          tar -xJf "/tmp/${TARBALL}" -C ~/filc-toolchain
+          rm -f "/tmp/${TARBALL}"
+          cd ~/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}
+          ./setup.sh
+
+      - name: Build, test & package (Linux Native / macOS ARM64)
+        if: matrix.os != 'windows' && matrix.variant == 'native'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFASTCI_ASM=ON -DFASTCI_TESTS=ON
+          if command -v nproc >/dev/null 2>&1; then JOBS="$(nproc)"; else JOBS="$(sysctl -n hw.ncpu)"; fi
+          cmake --build build -j "$JOBS"
+          ctest --test-dir build --output-on-failure
+
+          VER="${{ steps.ver.outputs.tag }}"
+          ASSET="fastci-${VER}-${{ matrix.id }}.tar.gz"
+          mkdir -p dist stage
+          cp build/fastci LICENSE LICENSE-COMMERCIAL.md README.md stage/
+          chmod +x stage/fastci
+          stage/fastci version
+          stage/fastci doctor --json > /dev/null
+          tar -C stage -czf "dist/${ASSET}" fastci LICENSE LICENSE-COMMERCIAL.md README.md
+
+      - name: Build, test & package self-contained Fil-C bundle (Linux)
+        if: matrix.variant == 'filc'
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILC_ROOT="$HOME/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}"
+          FILC_CC="${FILC_ROOT}/build/bin/clang"
+          cmake -S . -B build-filc \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$FILC_CC" \
+            -DCMAKE_ASM_COMPILER="$FILC_CC" \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,\$ORIGIN/lib" \
+            -DFASTCI_ASM=ON \
+            -DFASTCI_TESTS=ON
+          cmake --build build-filc -j "$(nproc)"
+          FUGC_VERIFY=1 ctest --test-dir build-filc --output-on-failure
+
+          VER="${{ steps.ver.outputs.tag }}"
+          ASSET="fastci-${VER}-${{ matrix.id }}.tar.gz"
+          mkdir -p dist stage/lib
+          cp LICENSE LICENSE-COMMERCIAL.md README.md stage/
+
+          # Bundle every Fil-C runtime shared library referenced by ldd
+          ldd build-filc/fastci | tee /dev/stderr
+          ldd build-filc/fastci | awk '/=> \// { print $1, $3 }' | while read -r soname fullpath; do
+            case "$fullpath" in
+              "$HOME/filc-toolchain"*)
+                cp -L "$fullpath" "stage/lib/${soname}"
+                ;;
+            esac
+          done
+
+          # Check ELF PT_INTERP; if it points into ~/filc-toolchain, bundle it + tiny launcher
+          INTERP="$(readelf -l build-filc/fastci | awk '/Requesting program interpreter/{gsub(/[\[\]]/,"",$NF); print $NF}')"
+          echo "Detected PT_INTERP: ${INTERP}"
+          case "$INTERP" in
+            "$HOME/filc-toolchain"*)
+              cp -L "$INTERP" "stage/lib/ld-filc.so"
+              chmod +x "stage/lib/ld-filc.so"
+              cp build-filc/fastci stage/lib/fastci.bin
+              chmod +x stage/lib/fastci.bin
+              cat > stage/fastci <<'EOF'
+          #!/bin/sh
+          set -eu
+          SELF="$0"
+          while [ -L "$SELF" ]; do
+            LINK="$(readlink "$SELF")"
+            case "$LINK" in /*) SELF="$LINK" ;; *) SELF="$(dirname "$SELF")/$LINK" ;; esac
+          done
+          DIR="$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd)"
+          exec "$DIR/lib/ld-filc.so" --library-path "$DIR/lib" "$DIR/lib/fastci.bin" "$@"
+          EOF
+              chmod +x stage/fastci
+              ;;
+            *)
+              cp build-filc/fastci stage/fastci
+              chmod +x stage/fastci
+              ;;
+          esac
+
+          # Standalone portability verification: hide ~/filc-toolchain and execute extracted bundle
+          tar -C stage -czf "dist/${ASSET}" fastci lib LICENSE LICENSE-COMMERCIAL.md README.md
+          mv "$HOME/filc-toolchain" "$HOME/filc-toolchain.hidden"
+          mkdir -p /tmp/filc-verify
+          tar -xzf "dist/${ASSET}" -C /tmp/filc-verify
+          /tmp/filc-verify/fastci version | tee /dev/stderr | grep -q "Fil-C"
+          /tmp/filc-verify/fastci version | grep -q "ASM Kernels : enabled"
+          /tmp/filc-verify/fastci doctor --json > /dev/null
+          /tmp/filc-verify/fastci bench --iters 2
+          rm -rf /tmp/filc-verify
+          mv "$HOME/filc-toolchain.hidden" "$HOME/filc-toolchain"
+
+      - name: Build, test & package (Windows x86_64 MSVC + MASM64)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build-win -DFASTCI_ASM=ON -DFASTCI_TESTS=ON
+          cmake --build build-win --config Release --parallel
+          ctest --test-dir build-win -C Release --output-on-failure
+
+          $ver = "${{ steps.ver.outputs.tag }}"
+          $asset = "fastci-$ver-${{ matrix.id }}.zip"
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item build-win\Release\fastci.exe, LICENSE, LICENSE-COMMERCIAL.md, README.md stage\
+          & .\stage\fastci.exe version
+          & .\stage\fastci.exe doctor --json | Out-Null
+          Compress-Archive -Path stage\* -DestinationPath "dist\$asset" -Force
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.id }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release & SHA256SUMS
+    needs: build-assets
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum fastci-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+
+          cat > /tmp/release-notes.md <<EOF
+          ## FastCi ${TAG}
+
+          **A cross-platform acceleration engine for modern CI/CD pipelines.**
+
+          ### Quick Setup in GitHub Actions
+
+          \`\`\`yaml
+          - uses: seregonwar/FastCi@${TAG}
+            with:
+              enable-cmake-launcher: 'true'
+              enable-rustc-wrapper: 'true'
+              verify-inputs: sample
+          \`\`\`
+
+          ### One-Line CLI Installers
+
+          \`\`\`bash
+          # Linux (x86_64 / aarch64) & macOS (arm64) — add --variant filc on Linux for memory-safe Fil-C
+          curl -fsSL https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.sh | sh
+          \`\`\`
+
+          \`\`\`powershell
+          # Windows (x86_64 MSVC + MASM64)
+          irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1 | iex
+          \`\`\`
+
+          ### Release Assets
+          - \`fastci-${TAG}-linux-x86_64-native.tar.gz\` — Linux x86_64 (GCC + Assembly kernels)
+          - \`fastci-${TAG}-linux-aarch64-native.tar.gz\` — Linux ARM64 (GCC + Assembly kernels)
+          - \`fastci-${TAG}-linux-x86_64-filc.tar.gz\` — Linux x86_64 self-contained **Fil-C** memory-safe bundle (+ SaRCAsm)
+          - \`fastci-${TAG}-linux-aarch64-filc.tar.gz\` — Linux ARM64 self-contained **Fil-C** memory-safe bundle (+ SaRCAsm)
+          - \`fastci-${TAG}-macos-arm64-native.tar.gz\` — macOS Apple Silicon (Clang + Mach-O ARM64 Assembly)
+          - \`fastci-${TAG}-windows-x86_64-native.zip\` — Windows x64 (MSVC + MASM64 SEH Assembly)
+          - \`SHA256SUMS.txt\` — SHA-256 checksums verified automatically by \`action.yml\` and installers
+
+          See [CHANGELOG.md](https://github.com/seregonwar/FastCi/blob/${TAG}/CHANGELOG.md) for the full list of changes.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "FastCi ${TAG}" --notes-file /tmp/release-notes.md
+          else
+            gh release create "$TAG" dist/* --title "FastCi ${TAG}" --notes-file /tmp/release-notes.md
+          fi
+
+  verify-action:
+    name: Smoke-Test Published Action (${{ matrix.os }} / ${{ matrix.variant }})
+    needs: publish-release
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux-x64
+            runner: ubuntu-24.04
+            variant: native
+          - os: linux-x64
+            runner: ubuntu-24.04
+            variant: filc
+          - os: macos-arm64
+            runner: macos-latest
+            variant: native
+          - os: windows-x64
+            runner: windows-latest
+            variant: native
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: ver
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${GITHUB_REF_NAME}"; fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Run FastCi GitHub Action against published release
+        uses: ./
+        with:
+          version: ${{ steps.ver.outputs.tag }}
+          variant: ${{ matrix.variant }}
+          enable-cmake-launcher: 'true'
+          enable-rustc-wrapper: 'true'
+          run-doctor: 'true'
+
+      - name: Verify exported environment & CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          fastci version
+          fastci doctor --json > /dev/null
+          test -n "$FASTCI_CACHE_DIR"
+          test -n "$CMAKE_C_COMPILER_LAUNCHER"
+          test -n "$RUSTC_WRAPPER"
+          if [ "${{ matrix.variant }}" = "filc" ]; then
+            fastci version | grep -q "Fil-C"
+          fi

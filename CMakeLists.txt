@@ -14,6 +14,7 @@ endif()
 
 option(FASTCI_ASM      "Enable architecture-specific Assembly kernels (SaRCAsm-compatible)" ON)
 option(FASTCI_SANITIZE "Enable AddressSanitizer + UndefinedBehaviorSanitizer (native builds)" OFF)
+option(FASTCI_FUZZ     "Build Clang libFuzzer harnesses under fuzz/" OFF)
 option(FASTCI_TESTS    "Build FastCi unit and integration test suite" ON)
 option(FASTCI_SLZ_ZSTD "Enable Zstd codec inside slibz (OFF keeps zero external deps)" OFF)
 
@@ -74,6 +75,9 @@ target_compile_definitions(fastci_sjson PUBLIC JSON_ARENA_ALIGN=16U)
 if(FASTCI_SANITIZE AND NOT MSVC AND NOT FASTCI_IS_FILC)
   target_compile_options(fastci_sjson PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
   target_link_options(fastci_sjson PUBLIC -fsanitize=address,undefined)
+endif()
+if(FASTCI_FUZZ AND NOT MSVC AND NOT FASTCI_IS_FILC)
+  target_compile_options(fastci_sjson PRIVATE -fsanitize=fuzzer-no-link)
 endif()
 
 # ---- FastCi Assembly kernels (SaRCAsm ELF/Mach-O + Windows x64 MASM64) ----
@@ -172,6 +176,11 @@ else()
     )
     target_link_options(fastci_core PUBLIC -fsanitize=address,undefined)
   endif()
+  if(FASTCI_FUZZ AND NOT FASTCI_IS_FILC)
+    target_compile_options(fastci_core PRIVATE
+      $<$<COMPILE_LANGUAGE:C>:-fsanitize=fuzzer-no-link>
+    )
+  endif()
 endif()
 
 # ---- FastCi CLI Executable ----
@@ -194,6 +203,19 @@ if(FASTCI_TESTS)
     target_compile_options(fastci_tests PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
   endif()
   add_test(NAME fastci_unit_and_e2e COMMAND fastci_tests)
+endif()
+
+# ---- libFuzzer Harnesses (Clang + ASan/UBSan) ----
+if(FASTCI_FUZZ AND NOT MSVC AND NOT FASTCI_IS_FILC)
+  foreach(_fuzz_name manifest statcache dep_scan http_route)
+    add_executable(fuzz_${_fuzz_name} fuzz/fuzz_${_fuzz_name}.c)
+    target_link_libraries(fuzz_${_fuzz_name} PRIVATE fastci_core)
+    target_compile_options(fuzz_${_fuzz_name} PRIVATE
+      -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion
+      -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g
+    )
+    target_link_options(fuzz_${_fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined)
+  endforeach()
 endif()
 
 # ---- Install rules ----

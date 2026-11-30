@@ -197,6 +197,65 @@ bool fci_path_is_safe_rel(const char *rel) {
     return true;
 }
 
+static bool glob_match_impl(const char *p, const char *s, size_t *budget) {
+    if (*budget == 0U) return false;
+    (*budget)--;
+
+    while (*p != '\0') {
+        if (p[0] == '*' && p[1] == '*') {
+            while (p[0] == '*' && p[1] == '*') {
+                p++;
+            }
+            p++; /* advance past final '*' of the '**' run */
+            if (*p == '/' || *p == '\\') {
+                p++;
+                /* '**/' matches zero or more directory segments */
+                const char *cur = s;
+                for (;;) {
+                    if (glob_match_impl(p, cur, budget)) return true;
+                    const char *sep = cur;
+                    while (*sep != '\0' && *sep != '/' && *sep != '\\') sep++;
+                    if (*sep == '\0') break;
+                    cur = sep + 1;
+                }
+                return false;
+            }
+            /* Trailing '**' or '**suffix' matches any sequence including '/' */
+            if (*p == '\0') return true;
+            for (const char *cur = s;; ++cur) {
+                if (glob_match_impl(p, cur, budget)) return true;
+                if (*cur == '\0') break;
+            }
+            return false;
+        }
+        if (*p == '*') {
+            while (*p == '*') p++;
+            for (const char *cur = s;; ++cur) {
+                if (glob_match_impl(p, cur, budget)) return true;
+                if (*cur == '\0' || *cur == '/' || *cur == '\\') break;
+            }
+            return false;
+        }
+        if (*s == '\0') return false;
+        char pc = (*p == '\\') ? '/' : *p;
+        char sc = (*s == '\\') ? '/' : *s;
+        if (pc == '?') {
+            if (sc == '/') return false;
+        } else if (pc != sc) {
+            return false;
+        }
+        p++;
+        s++;
+    }
+    return (*s == '\0');
+}
+
+bool fci_glob_match(const char *pattern, const char *path) {
+    if (pattern == NULL || path == NULL) return false;
+    size_t budget = 32768U;
+    return glob_match_impl(pattern, path, &budget);
+}
+
 fci_status_t fci_path_join(char *out, size_t out_cap, const char *base, const char *rel) {
     if (out == NULL || out_cap == 0 || base == NULL || rel == NULL) {
         return FCI_ERR_INVAL;

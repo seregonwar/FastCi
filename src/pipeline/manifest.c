@@ -334,9 +334,17 @@ static fci_status_t parse_str_array(fci_arena_t *a, const JsonValue *arr_v,
         if (exp == NULL) {
             return err ? err->code : FCI_ERR_PARSE;
         }
-        if (require_safe_rel && !fci_path_is_safe_rel(exp)) {
-            return fci_err_set(err, FCI_ERR_UNSAFE,
-                               "unsafe path in '%s': '%s'", field_name, exp);
+        if (require_safe_rel) {
+            const char *chk = exp;
+            if ((strcmp(field_name, "inputs") == 0 ||
+                 strcmp(field_name, "critical_inputs") == 0) &&
+                exp[0] == '!') {
+                chk = exp + 1;
+            }
+            if (!fci_path_is_safe_rel(chk)) {
+                return fci_err_set(err, FCI_ERR_UNSAFE,
+                                   "unsafe path in '%s': '%s'", field_name, exp);
+            }
         }
         items[i] = exp;
     }
@@ -488,6 +496,19 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
     if (out->cmd_count == 0 && (out->shell_cmd == NULL || out->shell_cmd[0] == '\0')) {
         return fci_err_set(err, FCI_ERR_PARSE,
                            "job '%s' must define either 'cmd' array or 'shell' string", out->id);
+    }
+
+    /* Optional toolchain fingerprint command (e.g. ["rustc", "-vV"]) */
+    JsonValue *tc_v = NULL;
+    if (json_obj_get(jobj, "toolchain_cmd", &tc_v) == JSON_OK) {
+        fci_status_t st = parse_str_array(a, tc_v, "toolchain_cmd", FCI_MAX_ARGV, false,
+                                          p->workspace_root, mat, mat_n,
+                                          out->env, out->env_count,
+                                          p->global_env, p->global_env_count,
+                                          &out->toolchain_cmd, &out->toolchain_cmd_count, err);
+        if (st != FCI_OK) {
+            return st;
+        }
     }
 
     /* needs, inputs, outputs, scan_c_deps, include_dirs */

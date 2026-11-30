@@ -19,6 +19,8 @@ typedef struct {
     const char **cmd;           /* direct argv vector (preferred, zero shell overhead) */
     size_t       cmd_count;
     const char  *shell_cmd;     /* optional shell command string (explicitly opted-in) */
+    const char **toolchain_cmd; /* optional command whose output fingerprints the toolchain */
+    size_t       toolchain_cmd_count;
 
     const char **needs;         /* upstream job IDs */
     size_t       needs_count;

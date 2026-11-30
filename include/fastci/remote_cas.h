@@ -73,13 +73,25 @@ void fci_remote_cas_push_blob(fci_remote_cas_t *rc,
 /* Thread-safe telemetry snapshot. */
 void fci_remote_cas_stats(fci_remote_cas_t *rc, fci_remote_cas_stats_t *out);
 
-/* Built-in lightweight HTTP/1.1 Remote CAS server (`fastci remote-serve`). */
+/* Lightweight reachability check (`GET /healthz` for HTTP/HTTPS, dir stat for file://).
+ * Returns FCI_OK when reachable; populates optional RTT and detail string. */
+fci_status_t fci_remote_cas_ping(fci_remote_cas_t *rc, uint64_t *rtt_ns_out,
+                                 char *detail, size_t detail_cap);
+
+/* Pure route parser/validator for Remote CAS URIs (`/ac/<hex64>`, `/cas/<hex64>`, `/blobs/<hex64>`). */
+bool fci_remote_cas_validate_route(const char *uri,
+                                   char *kind_out, size_t kind_cap,
+                                   char *hex_out, size_t hex_cap);
+
+/* Built-in lightweight multi-threaded HTTP/1.1 Remote CAS server (`fastci remote-serve`). */
 typedef struct {
     const char *storage_dir;  /* local root storing ac/, cas/, blobs/ */
     const char *bind_host;    /* default "127.0.0.1" */
     uint16_t    port;         /* 0 = ephemeral OS-assigned port */
     const char *bearer_token; /* optional required Bearer token */
     bool        read_only;    /* reject PUT requests with 403 */
+    uint32_t    workers;      /* worker pool threads (0 = auto, capped 1..64) */
+    uint64_t    max_mb;       /* optional soft storage quota in MiB (0 = unlimited) */
     uint32_t    max_requests; /* 0 = serve indefinitely */
     uint16_t   *bound_port_out; /* optional: receives actual bound port before accept loop */
     volatile int *ready_flag;   /* optional: set to 1 once listening */

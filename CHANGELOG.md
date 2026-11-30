@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to **FastCi** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-03-19
+
+### Added
+- **Installable GitHub Action (`action.yml`)**: Single-step `uses: seregonwar/FastCi@v0.1.0` composite action supporting Linux (`x86_64`/`aarch64`, native & Fil-C variants), macOS (`arm64`), and Windows (`x86_64`), with `SHA256SUMS.txt` verification, `actions/cache@v4` integration, and optional automatic `CMAKE_C_COMPILER_LAUNCHER` / `CMAKE_CXX_COMPILER_LAUNCHER` / `RUSTC_WRAPPER` / `FASTCI_REMOTE_CACHE` exports.
+- **One-line Installers**: Cross-platform `scripts/install.sh` (Linux/macOS) and `scripts/install.ps1` (Windows PowerShell) with SHA-256 checksum verification.
+- **Automated Multi-Target Release Pipeline (`.github/workflows/release.yml`)**: Builds and publishes signed-checksum archives for all 6 targets, including self-contained Fil-C runtime bundles (`libc.so`, `libpizlo.so`, `libyoloc.so` with `$ORIGIN/lib` RPATH verified standalone).
+- **Brand Identity (`assets/`)**: Vector geometric logo (`logo.svg`), dark/light adaptive README banners (`banner-dark.svg`, `banner-light.svg`), and social preview (`social-preview.svg`).
+- **Core DAG Scheduler & Content-Addressable Store (CAS)**:
+  - Arena-backed `sJson` manifest parser (`fastci.json`) with matrix expansion, variable interpolation (`${matrix.*}`, `${env.*}`, `${workspace}`, `${os}`, `${arch}`, `${cpus}`), cycle detection, and critical-path priority scheduling with CPU/RAM admission control.
+  - Pure C11 glob matching (`*`, `?`, `**`) and `!exclusion` patterns in `inputs` and `critical_inputs`, plus per-job `toolchain_cmd` fingerprinting.
+  - High-throughput `slibz` `.slz` archive CAS with BLAKE3-256 integrity verification, zero-copy hardlink/atomic staging, Chrome Trace (`--trace`), JSON (`--report`), and Markdown (`--summary`) telemetry with runner cost multipliers (`1x` Linux / `2x` Windows / `10x` macOS).
+- **Statcache v2 (`FCS2`)**: Persistent `(size, mtime_ns, ctime_ns, inode_id)` + hardware CRC32C 12 KiB head/mid/tail content sampling, configurable `--verify-inputs fast|sample|strict`, and per-job `"critical_inputs"`.
+- **Multi-Threaded HTTP/1.1 Keep-Alive Remote CAS**:
+  - `file://`, native C11 `http://` (connection-pooled Keep-Alive + `TCP_NODELAY` + automatic stale-socket retry), and `https://` (`curl` TLS + `0600` Bearer auth) backends.
+  - Multi-threaded `fastci remote-serve` worker pool (`--workers N`, `--max-mb N` oldest-mtime eviction, `--token`, `--read-only`), `/healthz` probe, and authenticated JSON `/metrics` endpoint.
+- **Direct Compiler Integration (`fastci wrap` / `fastci cc` / `CMAKE_C_COMPILER_LAUNCHER` / `RUSTC_WRAPPER`)**:
+  - C/C++ (GCC, Clang, MSVC `cl.exe` with `/showIncludes` replay), Rust (`rustc` multi-artifact `.rlib`/`.rmeta`/`.d` + `--json=artifacts` stderr replay), Zig, Swift, and `esbuild`.
+  - Bounded recursive `@file.rsp` response-file expansion (keeping original `argv` for child execution to respect Windows 32 KiB command-line limits).
+  - Persistent real compiler version fingerprinting (`<cache_dir>/toolchains/<hex>.ver`) resilient to proxy shims (`rustup`, `xcrun`).
+- **Multi-Language SIMD Dependency Scanner (`fastci deps`) & `fastci init`**:
+  - Supports 10 language families: C/C++/ObjC/CUDA, Assembly (GAS/NASM/MASM), Rust, Go, Zig, Python, JS/TS/JSX/TSX, Java/Kotlin, C#/.NET, and Swift.
+- **Hardware Assembly Kernels**:
+  - Fil-C SaRCAsm (`src/asm/x86_64.s`, `src/asm/aarch64.s`), macOS Mach-O ARM64 (`src/asm/aarch64_darwin.s`), and Windows x64 MASM64 (`src/asm/x86_64_win64.asm`, SEH `PROC FRAME`).
+- **Diagnostics & Fuzzing**:
+  - `fastci doctor [--json]` environment, cache, toolchain, and Remote CAS diagnostics.
+  - 4 libFuzzer harnesses (`fuzz_manifest`, `fuzz_statcache`, `fuzz_dep_scan`, `fuzz_http_route`) wired into CI.
+- **Continuous Comparative Real-World Benchmarks**:
+  - Automated benchmarks comparing CMake+Ninja vs `ccache`/FastCi, Cargo vs `sccache`/FastCi, and Gradle vs FastCi across Linux (Fil-C & native), macOS ARM64, and Windows MSVC+MASM64.

@@ -879,7 +879,7 @@ static void test_multilang_wrap_cache(void) {
 
     const char *rustc_sh =
         "#!/bin/sh\n"
-        "if [ \"$1\" = \"--version\" ]; then echo 'rustc 1.85.0-mock'; exit 0; fi\n"
+        "if [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-vV\" ]; then echo 'rustc 1.85.0-mock'; exit 0; fi\n"
         "odir=''\ncrate=''\n"
         "while [ $# -gt 0 ]; do\n"
         "  case \"$1\" in\n"
@@ -1401,6 +1401,326 @@ static void test_remote_cas_http_server_and_integrity(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- 16. Compiler wrapper @file.rsp expansion + cached toolchain version fingerprint ---- */
+static void test_ccache_rsp_and_toolchain_fingerprint(void) {
+#if !defined(FCI_OS_WINDOWS)
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH], rsp_outer[FCI_MAX_PATH], rsp_inner[FCI_MAX_PATH];
+    char tc_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rsp_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir,      sizeof(cdir),      root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src,       sizeof(src),       root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj,       sizeof(obj),       root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rsp_outer, sizeof(rsp_outer), root, "outer.rsp"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rsp_inner, sizeof(rsp_inner), root, "inner.rsp"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(tc_dir,    sizeof(tc_dir),    cdir, "toolchains"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *c_body = "#ifndef VAL\n#define VAL 1\n#endif\nint fci_rsp_fn(void) { return VAL; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, c_body, strlen(c_body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(rsp_inner, "-DVAL=7\n", 8U, 0644U, &err), FCI_OK);
+
+    char outer_body[FCI_MAX_PATH * 3U];
+    int  on = snprintf(outer_body, sizeof(outer_body), "-c -O1 @%s \"%s\" -o \"%s\"\n",
+                       rsp_inner, src, obj);
+    EXPECT_TRUE(on > 0 && (size_t)on < sizeof(outer_body));
+    EXPECT_EQ_U64(fci_write_file_atomic(rsp_outer, outer_body, (size_t)on, 0644U, &err), FCI_OK);
+
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') {
+        cc = "cc";
+    }
+    char at_outer[FCI_MAX_PATH + 4U];
+    (void)snprintf(at_outer, sizeof(at_outer), "@%s", rsp_outer);
+    const char *argv_rsp[2] = {cc, at_outer};
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+
+    /* Run 1: cold compile via nested @outer.rsp -> @inner.rsp */
+    fci_ccache_stats_t s1, s2, s3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_rsp, 2U, &s1, &err), FCI_OK);
+    EXPECT_EQ_U64(s1.exit_code, 0);
+    EXPECT_TRUE(s1.cacheable && !s1.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj));
+    EXPECT_TRUE(fci_is_dir(tc_dir));
+
+    /* Run 2: remove .o -> warm cache HIT from @file.rsp */
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_rsp, 2U, &s2, &err), FCI_OK);
+    EXPECT_EQ_U64(s2.exit_code, 0);
+    EXPECT_TRUE(s2.cache_hit && fci_file_exists(obj));
+
+    /* Run 3: mutate flag inside nested @inner.rsp -> MUST invalidate and MISS */
+    EXPECT_EQ_U64(fci_write_file_atomic(rsp_inner, "-DVAL=99\n", 9U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_rsp, 2U, &s3, &err), FCI_OK);
+    EXPECT_EQ_U64(s3.exit_code, 0);
+    EXPECT_TRUE(!s3.cache_hit);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 17. Multi-threaded HTTP/1.1 Keep-Alive Remote CAS + ping healthcheck ---- */
+typedef struct {
+    const char        *url;
+    const char        *token;
+    const fci_cas_t   *cas_src;
+    const fci_cas_t   *cas_dst;
+    fci_digest_t       key;
+    bool               ok;
+} mt_client_arg_t;
+
+static void mt_remote_client_fn(void *arg) {
+    mt_client_arg_t *a = (mt_client_arg_t *)arg;
+    fci_remote_cas_opts_t ro;
+    memset(&ro, 0, sizeof(ro));
+    ro.url          = a->url;
+    ro.bearer_token = a->token;
+    ro.timeout_ms   = 5000U;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&ro, NULL);
+    if (rc == NULL) {
+        a->ok = false;
+        return;
+    }
+    /* Push (2 HTTP PUTs) + Fetch twice over the same Keep-Alive socket (4 HTTP GETs) */
+    fci_remote_cas_push_action(rc, a->cas_src, &a->key);
+    bool hit1 = false, hit2 = false;
+    fci_status_t s1 = fci_remote_cas_fetch_action(rc, a->cas_dst, &a->key, &hit1);
+    fci_status_t s2 = fci_remote_cas_fetch_action(rc, a->cas_dst, &a->key, &hit2);
+    fci_remote_cas_close(rc);
+    a->ok = (s1 == FCI_OK && s2 == FCI_OK && hit1 && hit2);
+}
+
+static void test_remote_cas_mt_keepalive_and_ping(void) {
+    char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH];
+    char cas_s1[FCI_MAX_PATH], cas_s2[FCI_MAX_PATH], cas_d1[FCI_MAX_PATH], cas_d2[FCI_MAX_PATH];
+    char ws1[FCI_MAX_PATH], ws2[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rmt_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_s1,  sizeof(cas_s1),  root, "cs1"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_s2,  sizeof(cas_s2),  root, "cs2"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_d1,  sizeof(cas_d1),  root, "cd1"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_d2,  sizeof(cas_d2),  root, "cd2"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws1,     sizeof(ws1),     root, "ws1"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws2,     sizeof(ws2),     root, "ws2"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f1,      sizeof(f1),      ws1,  "a.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f2,      sizeof(f2),      ws2,  "b.bin"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_write_file_atomic(f1, "MT-PAYLOAD-ALPHA", 16U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(f2, "MT-PAYLOAD-BETA!", 16U, 0644U, &err), FCI_OK);
+
+    fci_cas_t cs1, cs2, cd1, cd2;
+    EXPECT_EQ_U64(fci_cas_open(&cs1, cas_s1, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cs2, cas_s2, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cd1, cas_d1, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cd2, cas_d2, 1U, &err), FCI_OK);
+
+    fci_digest_t k1, k2;
+    fci_blake3("mt-key-alpha", 12U, &k1);
+    fci_blake3("mt-key-beta",  11U, &k2);
+    const char *o1[1] = {"a.bin"};
+    const char *o2[1] = {"b.bin"};
+    EXPECT_EQ_U64(fci_cas_put(&cs1, &k1, "j1", ws1, o1, 1U, 0, 100ULL, "", 0U, "", 0U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cs2, &k2, "j2", ws2, o2, 1U, 0, 100ULL, "", 0U, "", 0U, NULL, &err), FCI_OK);
+
+    uint16_t       bound_port = 0;
+    volatile int   ready      = 0;
+    test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.bearer_token   = "p4-mt-secret";
+    srv_arg.opts.workers        = 4U;
+    srv_arg.opts.max_mb         = 16U;
+    /* 1 /healthz ping + 2 clients * (2 PUTs + 4 GETs) = 13 requests */
+    srv_arg.opts.max_requests   = 13U;
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+#else
+    pthread_t sth;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&sth, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+
+    for (uint32_t w = 0; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    char url[128];
+    (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)bound_port);
+
+    fci_remote_cas_opts_t ping_opts;
+    memset(&ping_opts, 0, sizeof(ping_opts));
+    ping_opts.url        = url;
+    ping_opts.timeout_ms = 3000U;
+    ping_opts.read_only  = true;
+    fci_remote_cas_t *rc_ping = fci_remote_cas_open(&ping_opts, &err);
+    EXPECT_TRUE(rc_ping != NULL);
+    uint64_t rtt_ns = 0;
+    char     detail[128];
+    detail[0] = '\0';
+    EXPECT_EQ_U64(fci_remote_cas_ping(rc_ping, &rtt_ns, detail, sizeof(detail)), FCI_OK);
+    fci_remote_cas_close(rc_ping);
+
+    mt_client_arg_t c1 = {url, "p4-mt-secret", &cs1, &cd1, k1, false};
+    mt_client_arg_t c2 = {url, "p4-mt-secret", &cs2, &cd2, k2, false};
+    fci_thread_t *t1 = fci_thread_create(mt_remote_client_fn, &c1);
+    fci_thread_t *t2 = fci_thread_create(mt_remote_client_fn, &c2);
+    EXPECT_TRUE(t1 != NULL && t2 != NULL);
+    fci_thread_join(t1);
+    fci_thread_join(t2);
+    EXPECT_TRUE(c1.ok);
+    EXPECT_TRUE(c2.ok);
+
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)sth, 5000U);
+    CloseHandle((HANDLE)sth);
+#else
+    (void)pthread_join(sth, NULL);
+#endif
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 18. Globs, !exclusions, and toolchain_cmd invalidation ---- */
+static void test_globs_exclusions_and_toolchain_cmd(void) {
+    /* Pure glob matcher unit assertions */
+    EXPECT_TRUE(fci_glob_match("*.c", "main.c"));
+    EXPECT_TRUE(!fci_glob_match("*.c", "src/main.c"));
+    EXPECT_TRUE(fci_glob_match("src/**/*.c", "src/a/b/main.c"));
+    EXPECT_TRUE(fci_glob_match("src/**/*.c", "src/main.c"));
+    EXPECT_TRUE(fci_glob_match("src/**/*.h", "src\\sub\\types.h"));
+    EXPECT_TRUE(fci_glob_match("a?c", "abc"));
+    EXPECT_TRUE(!fci_glob_match("a?c", "a/c"));
+    EXPECT_TRUE(fci_glob_match("**/*.o", "build/x/foo.o"));
+    EXPECT_TRUE(!fci_glob_match("**/*.o", "build/x/foo.c"));
+    /* Pathological backtracking pattern must terminate within budget */
+    EXPECT_TRUE(!fci_glob_match("a*a*a*a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+
+    char root[FCI_MAX_PATH], real_f[FCI_MAX_PATH], ign_f[FCI_MAX_PATH], tc_f[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_glob_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(real_f, sizeof(real_f), root, "src/sub/real.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ign_f,  sizeof(ign_f),  root, "src/ignored/noise.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(tc_f,   sizeof(tc_f),   root, "tc.ver"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_write_file_atomic(real_f, "real-v1\n", 8U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(ign_f,  "noise-v1\n", 9U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(tc_f,   "toolchain-1.0\n", 14U, 0644U, &err), FCI_OK);
+
+#if defined(FCI_OS_WINDOWS)
+    static const char k_glob_json[] =
+        "{"
+        "  \"name\": \"glob-tc-test\","
+        "  \"cache_dir\": \".cache\","
+        "  \"jobs\": [{"
+        "    \"id\": \"gjob\","
+        "    \"shell\": \"mkdir out 2>nul & copy /y src\\\\sub\\\\real.txt out\\\\out.txt >nul\","
+        "    \"toolchain_cmd\": [\"cmd\", \"/c\", \"type\", \"tc.ver\"],"
+        "    \"inputs\": [\"src/**/*.txt\", \"!src/ignored/**\"],"
+        "    \"outputs\": [\"out/out.txt\"]"
+        "  }]"
+        "}";
+#else
+    static const char k_glob_json[] =
+        "{"
+        "  \"name\": \"glob-tc-test\","
+        "  \"cache_dir\": \".cache\","
+        "  \"jobs\": [{"
+        "    \"id\": \"gjob\","
+        "    \"shell\": \"mkdir -p out && cp src/sub/real.txt out/out.txt\","
+        "    \"toolchain_cmd\": [\"cat\", \"tc.ver\"],"
+        "    \"inputs\": [\"src/**/*.txt\", \"!src/ignored/**\"],"
+        "    \"outputs\": [\"out/out.txt\"]"
+        "  }]"
+        "}";
+#endif
+
+    fci_pipeline_t p;
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_glob_json, sizeof(k_glob_json) - 1U, root, &p, &err), FCI_OK);
+    fci_sched_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.max_workers = 1U;
+    sopts.use_cache   = true;
+    sopts.fail_fast   = true;
+
+    /* Run 1: cold miss */
+    fci_run_summary_t s1, s2, s3, s4;
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s1, &err), FCI_OK);
+    EXPECT_TRUE(s1.success && s1.jobs_passed == 1U && s1.jobs_cached == 0U);
+    fci_run_summary_free(&s1);
+
+    /* Mutate excluded file -> Run 2 MUST STILL HIT CACHE */
+    EXPECT_EQ_U64(fci_write_file_atomic(ign_f, "noise-v2-changed-completely\n", 28U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s2, &err), FCI_OK);
+    EXPECT_TRUE(s2.success && s2.jobs_cached == 1U && s2.jobs_passed == 0U);
+    fci_run_summary_free(&s2);
+
+    /* Mutate matched file -> Run 3 MUST MISS */
+    EXPECT_EQ_U64(fci_write_file_atomic(real_f, "real-v2-changed\n", 16U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s3, &err), FCI_OK);
+    EXPECT_TRUE(s3.success && s3.jobs_passed == 1U && s3.jobs_cached == 0U);
+    fci_run_summary_free(&s3);
+
+    /* Mutate toolchain_cmd output -> Run 4 MUST MISS */
+    EXPECT_EQ_U64(fci_write_file_atomic(tc_f, "toolchain-2.0\n", 14U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s4, &err), FCI_OK);
+    EXPECT_TRUE(s4.success && s4.jobs_passed == 1U && s4.jobs_cached == 0U);
+    fci_run_summary_free(&s4);
+
+    fci_pipeline_destroy(&p);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 19. Security route validation & manifest exclusion traversal guard ---- */
+static void test_security_route_and_exclusion_guards(void) {
+    char kind[16];
+    char hex[65];
+
+    const char *good_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    char        good_uri[128];
+    (void)snprintf(good_uri, sizeof(good_uri), "/cas/%s", good_hex);
+    EXPECT_TRUE(fci_remote_cas_validate_route(good_uri, kind, sizeof(kind), hex, sizeof(hex)));
+    EXPECT_STREQ(kind, "cas");
+    EXPECT_STREQ(hex, good_hex);
+
+    (void)snprintf(good_uri, sizeof(good_uri), "/ac/%s", good_hex);
+    EXPECT_TRUE(fci_remote_cas_validate_route(good_uri, kind, sizeof(kind), hex, sizeof(hex)));
+    EXPECT_STREQ(kind, "ac");
+
+    (void)snprintf(good_uri, sizeof(good_uri), "/blobs/%s", good_hex);
+    EXPECT_TRUE(fci_remote_cas_validate_route(good_uri, kind, sizeof(kind), hex, sizeof(hex)));
+    EXPECT_STREQ(kind, "blobs");
+
+    /* Malicious & malformed routes MUST be rejected */
+    EXPECT_TRUE(!fci_remote_cas_validate_route("/cas/../../etc/passwd", kind, sizeof(kind), hex, sizeof(hex)));
+    EXPECT_TRUE(!fci_remote_cas_validate_route("/secret/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", kind, sizeof(kind), hex, sizeof(hex)));
+    EXPECT_TRUE(!fci_remote_cas_validate_route("/cas/0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef", kind, sizeof(kind), hex, sizeof(hex)));
+    EXPECT_TRUE(!fci_remote_cas_validate_route("/cas/012345", kind, sizeof(kind), hex, sizeof(hex)));
+    EXPECT_TRUE(!fci_remote_cas_validate_route("", kind, sizeof(kind), hex, sizeof(hex)));
+    EXPECT_TRUE(!fci_remote_cas_validate_route(NULL, kind, sizeof(kind), hex, sizeof(hex)));
+
+    /* Path traversal inside negated exclusion pattern MUST fail manifest validation */
+    static const char k_bad_excl[] =
+        "{\"name\":\"bad\",\"jobs\":[{\"id\":\"j\",\"shell\":\"echo x\",\"inputs\":[\"!../escape.txt\"]}]}";
+    fci_pipeline_t p;
+    fci_err_t      err;
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_manifest_parse_mem(k_bad_excl, sizeof(k_bad_excl) - 1U, ".", &p, &err) != FCI_OK);
+}
+
 int main(void) {
     printf("Running FastCi %s test suite (%s | %s | ASM=%s)\n",
            FCI_VERSION_STR, fci_os_host_name(),
@@ -1422,6 +1742,10 @@ int main(void) {
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);
     RUN_TEST(test_remote_cas_file_backend);
     RUN_TEST(test_remote_cas_http_server_and_integrity);
+    RUN_TEST(test_ccache_rsp_and_toolchain_fingerprint);
+    RUN_TEST(test_remote_cas_mt_keepalive_and_ping);
+    RUN_TEST(test_globs_exclusions_and_toolchain_cmd);
+    RUN_TEST(test_security_route_and_exclusion_guards);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

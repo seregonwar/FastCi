@@ -20,6 +20,7 @@ const char *fci_os_host_name(void);
 
 /* Path validation & manipulation */
 bool         fci_path_is_safe_rel(const char *rel);
+bool         fci_glob_match(const char *pattern, const char *path);
 fci_status_t fci_path_join(char *out, size_t out_cap, const char *base, const char *rel);
 fci_status_t fci_getcwd(char *out, size_t out_cap, fci_err_t *err);
 const char  *fci_getenv(const char *name);

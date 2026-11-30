@@ -81,9 +81,46 @@ static fci_status_t merge_job_env(const fci_pipeline_t *p, const fci_job_t *job,
     return FCI_OK;
 }
 
+static bool has_glob_chars(const char *s) {
+    if (s == NULL) return false;
+    for (const char *p = s; *p != '\0'; ++p) {
+        if (*p == '*' || *p == '?') return true;
+    }
+    return false;
+}
+
+static bool path_matches_negation(const char *neg_pat, const char *ws_rel) {
+    if (fci_glob_match(neg_pat, ws_rel)) {
+        return true;
+    }
+    /* Also allow directory prefix negation like "!src/generated" -> matches "src/generated/a.c" */
+    size_t nlen = strlen(neg_pat);
+    if (nlen > 0 && strncmp(ws_rel, neg_pat, nlen) == 0 &&
+        (ws_rel[nlen] == '/' || ws_rel[nlen] == '\\')) {
+        return true;
+    }
+    return false;
+}
+
+static bool is_excluded_by(const char *const *patterns, size_t count, const char *ws_rel) {
+    for (size_t i = 0; i < count; ++i) {
+        if (patterns[i] != NULL && patterns[i][0] == '!' && patterns[i][1] != '\0') {
+            if (path_matches_negation(patterns[i] + 1, ws_rel)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool is_critical_input(const fci_job_t *job, const char *rel_path) {
+    if (is_excluded_by(job->critical_inputs, job->critical_inputs_count, rel_path)) {
+        return false;
+    }
     for (size_t i = 0; i < job->critical_inputs_count; ++i) {
-        if (strcmp(job->critical_inputs[i], rel_path) == 0) {
+        const char *pat = job->critical_inputs[i];
+        if (pat == NULL || pat[0] == '!') continue;
+        if (strcmp(pat, rel_path) == 0 || (has_glob_chars(pat) && fci_glob_match(pat, rel_path))) {
             return true;
         }
     }
@@ -99,10 +136,91 @@ static fci_status_t hash_input_file(fci_statcache_t *sc, const char *fpath,
     return fci_blake3_file(fpath, out_digest, NULL, err);
 }
 
+static void glob_static_dir_prefix(const char *pat, char *out, size_t cap) {
+    const char *last_safe_slash = NULL;
+    for (const char *p = pat; *p != '\0'; ++p) {
+        if (*p == '*' || *p == '?') break;
+        if (*p == '/' || *p == '\\') {
+            last_safe_slash = p;
+        }
+    }
+    if (last_safe_slash == NULL) {
+        (void)snprintf(out, cap, ".");
+        return;
+    }
+    size_t len = (size_t)(last_safe_slash - pat);
+    if (len == 0) {
+        (void)snprintf(out, cap, ".");
+        return;
+    }
+    if (len >= cap) len = cap - 1U;
+    memcpy(out, pat, len);
+    out[len] = '\0';
+}
+
 static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
-                                    const char *workspace_root, const char *job_id,
+                                    const char *workspace_root, const fci_job_t *job,
+                                    const char *const *all_patterns, size_t all_count,
                                     const char *rel_path, fci_statcache_verify_t verify,
-                                    fci_err_t *err) {
+                                    bool force_strict, fci_err_t *err) {
+    if (rel_path == NULL || rel_path[0] == '!') {
+        return FCI_OK;
+    }
+
+    if (has_glob_chars(rel_path)) {
+        char prefix[FCI_MAX_PATH];
+        glob_static_dir_prefix(rel_path, prefix, sizeof(prefix));
+        char walk_root[FCI_MAX_PATH];
+        if (strcmp(prefix, ".") == 0) {
+            (void)snprintf(walk_root, sizeof(walk_root), "%s", workspace_root);
+        } else {
+            fci_status_t jst = fci_path_join(walk_root, sizeof(walk_root), workspace_root, prefix);
+            if (jst != FCI_OK) return jst;
+        }
+        hash_str_field(h, rel_path);
+        fci_stat_t wst;
+        if (fci_stat(walk_root, &wst) != FCI_OK || !wst.exists || !wst.is_dir) {
+            return FCI_OK; /* empty glob match set */
+        }
+        fci_str_list_t files;
+        memset(&files, 0, sizeof(files));
+        fci_status_t st = fci_walk_files(walk_root, true, &files, err);
+        if (st != FCI_OK) {
+            return st;
+        }
+        for (size_t k = 0; k < files.count; ++k) {
+            char ws_rel[FCI_MAX_PATH];
+            if (strcmp(prefix, ".") == 0) {
+                (void)snprintf(ws_rel, sizeof(ws_rel), "%s", files.paths[k]);
+            } else {
+                int n = snprintf(ws_rel, sizeof(ws_rel), "%s/%s", prefix, files.paths[k]);
+                if (n < 0 || (size_t)n >= sizeof(ws_rel)) continue;
+            }
+            if (!fci_glob_match(rel_path, ws_rel)) continue;
+            if (is_excluded_by(all_patterns, all_count, ws_rel)) continue;
+
+            char fpath[FCI_MAX_PATH];
+            st = fci_path_join(fpath, sizeof(fpath), walk_root, files.paths[k]);
+            if (st != FCI_OK) {
+                fci_str_list_free(&files);
+                return st;
+            }
+            fci_statcache_verify_t vmode = (force_strict || is_critical_input(job, ws_rel))
+                                           ? FCI_STATCACHE_STRICT
+                                           : verify;
+            fci_digest_t fdig;
+            st = hash_input_file(sc, fpath, vmode, &fdig, err);
+            if (st != FCI_OK) {
+                fci_str_list_free(&files);
+                return st;
+            }
+            hash_str_field(h, ws_rel);
+            fci_blake3_update(h, fdig.bytes, 32U);
+        }
+        fci_str_list_free(&files);
+        return FCI_OK;
+    }
+
     char full[FCI_MAX_PATH];
     fci_status_t st = fci_path_join(full, sizeof(full), workspace_root, rel_path);
     if (st != FCI_OK) return st;
@@ -110,7 +228,7 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
     fci_stat_t fst;
     if (fci_stat(full, &fst) != FCI_OK || !fst.exists) {
         return fci_err_set(err, FCI_ERR_NOTFOUND,
-                           "job '%s' input not found: %s", job_id, rel_path);
+                           "job '%s' input not found: %s", job->id, rel_path);
     }
     hash_str_field(h, rel_path);
     if (fst.is_dir) {
@@ -121,14 +239,26 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
             return st;
         }
         for (size_t k = 0; k < files.count; ++k) {
+            char ws_rel[FCI_MAX_PATH];
+            if (strcmp(rel_path, ".") == 0) {
+                (void)snprintf(ws_rel, sizeof(ws_rel), "%s", files.paths[k]);
+            } else {
+                int n = snprintf(ws_rel, sizeof(ws_rel), "%s/%s", rel_path, files.paths[k]);
+                if (n < 0 || (size_t)n >= sizeof(ws_rel)) continue;
+            }
+            if (is_excluded_by(all_patterns, all_count, ws_rel)) continue;
+
             char fpath[FCI_MAX_PATH];
             st = fci_path_join(fpath, sizeof(fpath), full, files.paths[k]);
             if (st != FCI_OK) {
                 fci_str_list_free(&files);
                 return st;
             }
+            fci_statcache_verify_t vmode = (force_strict || is_critical_input(job, ws_rel))
+                                           ? FCI_STATCACHE_STRICT
+                                           : verify;
             fci_digest_t fdig;
-            st = hash_input_file(sc, fpath, verify, &fdig, err);
+            st = hash_input_file(sc, fpath, vmode, &fdig, err);
             if (st != FCI_OK) {
                 fci_str_list_free(&files);
                 return st;
@@ -138,8 +268,14 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
         }
         fci_str_list_free(&files);
     } else {
+        if (is_excluded_by(all_patterns, all_count, rel_path)) {
+            return FCI_OK;
+        }
+        fci_statcache_verify_t vmode = (force_strict || is_critical_input(job, rel_path))
+                                       ? FCI_STATCACHE_STRICT
+                                       : verify;
         fci_digest_t fdig;
-        st = hash_input_file(sc, full, verify, &fdig, err);
+        st = hash_input_file(sc, full, vmode, &fdig, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -200,14 +336,12 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
         hash_str_field(&h, job->outputs[i]);
     }
 
-    /* Explicit input files / directories */
+    /* Explicit input files / directories / globs (with optional '!' exclusions) */
     hash_str_field(&h, "inputs");
     for (size_t i = 0; i < job->inputs_count; ++i) {
-        fci_statcache_verify_t vmode = is_critical_input(job, job->inputs[i])
-                                       ? FCI_STATCACHE_STRICT
-                                       : verify_mode;
-        fci_status_t st = hash_path_entry(&h, sc, p->workspace_root, job->id,
-                                          job->inputs[i], vmode, err);
+        fci_status_t st = hash_path_entry(&h, sc, p->workspace_root, job,
+                                          job->inputs, job->inputs_count,
+                                          job->inputs[i], verify_mode, false, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -217,13 +351,51 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
     if (job->critical_inputs_count > 0) {
         hash_str_field(&h, "critical_inputs");
         for (size_t i = 0; i < job->critical_inputs_count; ++i) {
-            fci_status_t st = hash_path_entry(&h, sc, p->workspace_root, job->id,
+            fci_status_t st = hash_path_entry(&h, sc, p->workspace_root, job,
+                                              job->critical_inputs, job->critical_inputs_count,
                                               job->critical_inputs[i],
-                                              FCI_STATCACHE_STRICT, err);
+                                              FCI_STATCACHE_STRICT, true, err);
             if (st != FCI_OK) {
                 return st;
             }
         }
+    }
+
+    /* Optional toolchain fingerprint command (e.g. ["rustc", "-vV"]) */
+    if (job->toolchain_cmd_count > 0) {
+        hash_str_field(&h, "toolchain_cmd");
+        for (size_t i = 0; i < job->toolchain_cmd_count; ++i) {
+            hash_str_field(&h, job->toolchain_cmd[i]);
+        }
+        const char *tc_argv[FCI_MAX_ARGV + 1U];
+        size_t      tc_n = job->toolchain_cmd_count;
+        if (tc_n > FCI_MAX_ARGV) tc_n = FCI_MAX_ARGV;
+        for (size_t i = 0; i < tc_n; ++i) tc_argv[i] = job->toolchain_cmd[i];
+        tc_argv[tc_n] = NULL;
+
+        fci_proc_spec_t tspec;
+        memset(&tspec, 0, sizeof(tspec));
+        tspec.argv             = tc_argv;
+        tspec.argc             = tc_n;
+        tspec.cwd              = p->workspace_root;
+        tspec.env              = merged_env;
+        tspec.env_count        = merged_env_n;
+        tspec.timeout_ms       = 5000U;
+        tspec.max_output_bytes = 16384U;
+        tspec.merge_stderr     = true;
+
+        fci_proc_result_t tres;
+        fci_status_t tst = fci_proc_run(&tspec, &tres, err);
+        if (tst != FCI_OK) {
+            return tst;
+        }
+        uint8_t ec_le[4];
+        fci_store_le32(ec_le, (uint32_t)tres.exit_code);
+        fci_blake3_update(&h, ec_le, 4U);
+        if (tres.stdout_buf != NULL && tres.stdout_len > 0) {
+            fci_blake3_update(&h, tres.stdout_buf, tres.stdout_len);
+        }
+        fci_proc_result_free(&tres);
     }
 
     /* Automatic transitive multi-language dependency graph digest */
