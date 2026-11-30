@@ -209,7 +209,7 @@ static bool glob_match_impl(const char *p, const char *s, size_t *budget) {
             p++; /* advance past final '*' of the '**' run */
             if (*p == '/' || *p == '\\') {
                 p++;
-                /* '**/' matches zero or more directory segments */
+                /* double-star followed by slash matches zero or more directory segments */
                 const char *cur = s;
                 for (;;) {
                     if (glob_match_impl(p, cur, budget)) return true;
