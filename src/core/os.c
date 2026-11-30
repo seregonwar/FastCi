@@ -40,6 +40,7 @@
 #  include <sys/stat.h>
 #  include <sys/time.h>
 #  include <sys/types.h>
+#  include <sys/utsname.h>
 #  include <sys/wait.h>
 #  include <time.h>
 #  include <unistd.h>
@@ -162,6 +163,45 @@ const char *fci_os_host_name(void) {
     return "linux";
 #else
     return "posix";
+#endif
+}
+
+const char *fci_os_arch_name(void) {
+#if defined(FCI_OS_WINDOWS)
+    SYSTEM_INFO si;
+    memset(&si, 0, sizeof(si));
+    GetNativeSystemInfo(&si);
+    switch (si.wProcessorArchitecture) {
+        case PROCESSOR_ARCHITECTURE_AMD64: return "x86_64";
+#  ifdef PROCESSOR_ARCHITECTURE_ARM64
+        case PROCESSOR_ARCHITECTURE_ARM64: return "aarch64";
+#  endif
+        case PROCESSOR_ARCHITECTURE_INTEL: return "x86";
+        default:                           return FCI_ARCH_NAME;
+    }
+#else
+    struct utsname u;
+    if (uname(&u) == 0 && u.machine[0] != '\0') {
+        if (strcmp(u.machine, "x86_64") == 0 || strcmp(u.machine, "amd64") == 0) {
+            return "x86_64";
+        }
+        if (strcmp(u.machine, "aarch64") == 0 || strcmp(u.machine, "arm64") == 0) {
+            return "aarch64";
+        }
+        if (strcmp(u.machine, "riscv64") == 0) {
+            return "riscv64";
+        }
+        if (strcmp(u.machine, "ppc64le") == 0) {
+            return "ppc64le";
+        }
+        if (strcmp(u.machine, "s390x") == 0) {
+            return "s390x";
+        }
+        if (strcmp(u.machine, "i686") == 0 || strcmp(u.machine, "i386") == 0) {
+            return "x86";
+        }
+    }
+    return FCI_ARCH_NAME;
 #endif
 }
 
@@ -319,6 +359,38 @@ fci_status_t fci_stat(const char *path, fci_stat_t *out) {
     out->exists     = true;
     out->is_dir     = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     out->is_symlink = (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    const uint64_t epoch_diff = 116444736000000000ULL;
+    if (out->is_symlink) {
+        /* Resolve reparse point (symlink / junction) to obtain target's true size & mtime */
+        HANDLE th = CreateFileA(path, 0,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (th != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION bhfi;
+            if (GetFileInformationByHandle(th, &bhfi)) {
+                CloseHandle(th);
+                out->is_dir = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                ULARGE_INTEGER tsz, tmt, tct;
+                tsz.LowPart   = bhfi.nFileSizeLow;
+                tsz.HighPart  = bhfi.nFileSizeHigh;
+                out->size     = (uint64_t)tsz.QuadPart;
+                tmt.LowPart   = bhfi.ftLastWriteTime.dwLowDateTime;
+                tmt.HighPart  = bhfi.ftLastWriteTime.dwHighDateTime;
+                tct.LowPart   = bhfi.ftCreationTime.dwLowDateTime;
+                tct.HighPart  = bhfi.ftCreationTime.dwHighDateTime;
+                out->mtime_ns = (tmt.QuadPart > epoch_diff)
+                                ? (int64_t)((tmt.QuadPart - epoch_diff) * 100ULL) : 0;
+                out->ctime_ns = (tct.QuadPart > epoch_diff)
+                                ? (int64_t)((tct.QuadPart - epoch_diff) * 100ULL) : 0;
+                out->inode_id = (((uint64_t)bhfi.dwVolumeSerialNumber) << 32) ^
+                                ((((uint64_t)bhfi.nFileIndexHigh) << 32) |
+                                 (uint64_t)bhfi.nFileIndexLow);
+                out->mode     = out->is_dir ? 0755U : 0644U;
+                return FCI_OK;
+            }
+            CloseHandle(th);
+        }
+    }
     ULARGE_INTEGER sz;
     sz.LowPart  = fad.nFileSizeLow;
     sz.HighPart = fad.nFileSizeHigh;
@@ -328,7 +400,6 @@ fci_status_t fci_stat(const char *path, fci_stat_t *out) {
     mt.HighPart = fad.ftLastWriteTime.dwHighDateTime;
     ct.LowPart  = fad.ftCreationTime.dwLowDateTime;
     ct.HighPart = fad.ftCreationTime.dwHighDateTime;
-    const uint64_t epoch_diff = 116444736000000000ULL;
     out->mtime_ns = (mt.QuadPart > epoch_diff) ? (int64_t)((mt.QuadPart - epoch_diff) * 100ULL) : 0;
     out->ctime_ns = (ct.QuadPart > epoch_diff) ? (int64_t)((ct.QuadPart - epoch_diff) * 100ULL) : 0;
     out->inode_id = (uint64_t)fad.dwFileAttributes;
@@ -884,19 +955,31 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
     if (path == NULL || path[0] == '\0') {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid remove_tree path");
     }
-    fci_stat_t st;
-    (void)fci_stat(path, &st);
-    if (!st.exists) {
+
+#if defined(FCI_OS_WINDOWS)
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
         return FCI_OK;
     }
-    if (!st.is_dir || st.is_symlink) {
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            if (!RemoveDirectoryA(path)) {
+                return fci_err_set(err, FCI_ERR_IO, "remove junction failed: %s", path);
+            }
+        } else {
+            if (!DeleteFileA(path)) {
+                return fci_err_set(err, FCI_ERR_IO, "remove symlink failed: %s", path);
+            }
+        }
+        return FCI_OK;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
         if (remove(path) != 0) {
             return fci_err_set(err, FCI_ERR_IO, "remove failed: %s", path);
         }
         return FCI_OK;
     }
 
-#if defined(FCI_OS_WINDOWS)
     char pattern[FCI_MAX_PATH];
     int  n = snprintf(pattern, sizeof(pattern), "%s\\*", path);
     if (n < 0 || (size_t)n >= sizeof(pattern)) {
@@ -924,6 +1007,17 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
         return fci_err_set(err, FCI_ERR_IO, "rmdir failed: %s", path);
     }
 #else
+    struct stat lst;
+    if (lstat(path, &lst) != 0) {
+        return FCI_OK;
+    }
+    if (!S_ISDIR(lst.st_mode)) {
+        if (unlink(path) != 0) {
+            return fci_err_set(err, FCI_ERR_IO, "unlink failed: %s (%s)", path, strerror(errno));
+        }
+        return FCI_OK;
+    }
+
     DIR *d = opendir(path);
     if (d != NULL) {
         struct dirent *de;
@@ -1005,8 +1099,66 @@ void fci_str_list_sort(fci_str_list_t *list) {
     }
 }
 
+typedef struct {
+    uint64_t dev;
+    uint64_t ino_hi;
+    uint64_t ino_lo;
+    bool     valid;
+} walk_dir_id_t;
+
+static bool walk_dir_id_eq(const walk_dir_id_t *a, const walk_dir_id_t *b) {
+    return a->valid && b->valid &&
+           a->dev == b->dev && a->ino_hi == b->ino_hi && a->ino_lo == b->ino_lo;
+}
+
+static bool walk_has_ancestor(const walk_dir_id_t *ancestors, uint32_t count,
+                              const walk_dir_id_t *cand) {
+    if (!cand->valid) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (walk_dir_id_eq(&ancestors[i], cand)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool walk_get_dir_id(const char *path, walk_dir_id_t *out) {
+    memset(out, 0, sizeof(*out));
+#if defined(FCI_OS_WINDOWS)
+    HANDLE h = CreateFileA(path, 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION bhfi;
+    bool ok = GetFileInformationByHandle(h, &bhfi) != 0;
+    CloseHandle(h);
+    if (!ok) {
+        return false;
+    }
+    out->dev    = (uint64_t)bhfi.dwVolumeSerialNumber;
+    out->ino_hi = (uint64_t)bhfi.nFileIndexHigh;
+    out->ino_lo = (uint64_t)bhfi.nFileIndexLow;
+    out->valid  = true;
+    return true;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return false;
+    }
+    out->dev    = (uint64_t)st.st_dev;
+    out->ino_hi = 0ULL;
+    out->ino_lo = (uint64_t)st.st_ino;
+    out->valid  = true;
+    return true;
+#endif
+}
+
 static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
-                             uint32_t depth, fci_str_list_t *out, fci_err_t *err) {
+                             bool follow_links, uint32_t depth,
+                             walk_dir_id_t *ancestors,
+                             fci_str_list_t *out, fci_err_t *err) {
     if (depth > 64U) {
         return fci_err_set(err, FCI_ERR_LIMIT, "directory nesting depth exceeded");
     }
@@ -1036,7 +1188,8 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
         if (skip_vcs && (strcmp(name, ".git") == 0 || strcmp(name, ".fastci") == 0)) {
             continue;
         }
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        bool is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        if (is_reparse && !follow_links) {
             continue;
         }
         char next_rel[FCI_MAX_PATH];
@@ -1044,8 +1197,56 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
             FindClose(h);
             return fci_err_set(err, FCI_ERR_LIMIT, "walk rel path too long");
         }
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            fci_status_t rc = walk_rec(root, next_rel, skip_vcs, depth + 1U, out, err);
+        bool          entry_is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        walk_dir_id_t child_id;
+        memset(&child_id, 0, sizeof(child_id));
+
+        if (follow_links && (is_reparse || entry_is_dir)) {
+            char next_full[FCI_MAX_PATH];
+            if (fci_path_join(next_full, sizeof(next_full), full, name) != FCI_OK) {
+                FindClose(h);
+                return fci_err_set(err, FCI_ERR_LIMIT, "walk path too long");
+            }
+            HANDLE th = CreateFileA(next_full, 0,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            if (th == INVALID_HANDLE_VALUE) {
+                DWORD gle = GetLastError();
+#  ifdef ERROR_CANT_RESOLVE_FILENAME
+                if (gle == ERROR_CANT_RESOLVE_FILENAME) {
+                    FindClose(h);
+                    return fci_err_set(err, FCI_ERR_LIMIT,
+                                       "symlink/junction cycle detected: %s", next_full);
+                }
+#  endif
+                (void)gle;
+                if (is_reparse) {
+                    continue; /* dangling symlink/junction */
+                }
+            } else {
+                BY_HANDLE_FILE_INFORMATION bhfi;
+                if (GetFileInformationByHandle(th, &bhfi)) {
+                    entry_is_dir    = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    child_id.dev    = (uint64_t)bhfi.dwVolumeSerialNumber;
+                    child_id.ino_hi = (uint64_t)bhfi.nFileIndexHigh;
+                    child_id.ino_lo = (uint64_t)bhfi.nFileIndexLow;
+                    child_id.valid  = true;
+                }
+                CloseHandle(th);
+            }
+        }
+
+        if (entry_is_dir) {
+            if (follow_links) {
+                if (walk_has_ancestor(ancestors, depth + 1U, &child_id)) {
+                    FindClose(h);
+                    return fci_err_set(err, FCI_ERR_LIMIT,
+                                       "directory junction/symlink cycle detected: %s", next_rel);
+                }
+                ancestors[depth + 1U] = child_id;
+            }
+            fci_status_t rc = walk_rec(root, next_rel, skip_vcs, follow_links,
+                                       depth + 1U, ancestors, out, err);
             if (rc != FCI_OK) {
                 FindClose(h);
                 return rc;
@@ -1080,22 +1281,60 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
             closedir(d);
             return fci_err_set(err, FCI_ERR_LIMIT, "walk path too long");
         }
-        fci_stat_t st;
-        (void)fci_stat(next_full, &st);
-        if (!st.exists || st.is_symlink) {
-            continue;
-        }
-        if (st.is_dir) {
-            fci_status_t rc = walk_rec(root, next_rel, skip_vcs, depth + 1U, out, err);
-            if (rc != FCI_OK) {
-                closedir(d);
-                return rc;
+        if (follow_links) {
+            struct stat tst;
+            if (stat(next_full, &tst) != 0) {
+                if (errno == ELOOP) {
+                    closedir(d);
+                    return fci_err_set(err, FCI_ERR_LIMIT,
+                                       "symlink cycle detected: %s", next_full);
+                }
+                continue; /* dangling symlink or vanished entry */
+            }
+            if (S_ISDIR(tst.st_mode)) {
+                walk_dir_id_t child_id;
+                child_id.dev    = (uint64_t)tst.st_dev;
+                child_id.ino_hi = 0ULL;
+                child_id.ino_lo = (uint64_t)tst.st_ino;
+                child_id.valid  = true;
+                if (walk_has_ancestor(ancestors, depth + 1U, &child_id)) {
+                    closedir(d);
+                    return fci_err_set(err, FCI_ERR_LIMIT,
+                                       "symlink directory cycle detected: %s", next_full);
+                }
+                ancestors[depth + 1U] = child_id;
+                fci_status_t rc = walk_rec(root, next_rel, skip_vcs, true,
+                                           depth + 1U, ancestors, out, err);
+                if (rc != FCI_OK) {
+                    closedir(d);
+                    return rc;
+                }
+            } else if (S_ISREG(tst.st_mode)) {
+                fci_status_t rc = fci_str_list_push(out, next_rel);
+                if (rc != FCI_OK) {
+                    closedir(d);
+                    return fci_err_set(err, rc, "out of memory walking directory");
+                }
             }
         } else {
-            fci_status_t rc = fci_str_list_push(out, next_rel);
-            if (rc != FCI_OK) {
-                closedir(d);
-                return fci_err_set(err, rc, "out of memory walking directory");
+            fci_stat_t st;
+            (void)fci_stat(next_full, &st);
+            if (!st.exists || st.is_symlink) {
+                continue;
+            }
+            if (st.is_dir) {
+                fci_status_t rc = walk_rec(root, next_rel, skip_vcs, false,
+                                           depth + 1U, ancestors, out, err);
+                if (rc != FCI_OK) {
+                    closedir(d);
+                    return rc;
+                }
+            } else {
+                fci_status_t rc = fci_str_list_push(out, next_rel);
+                if (rc != FCI_OK) {
+                    closedir(d);
+                    return fci_err_set(err, rc, "out of memory walking directory");
+                }
             }
         }
     }
@@ -1104,7 +1343,8 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
     return FCI_OK;
 }
 
-fci_status_t fci_walk_files(const char *root, bool skip_vcs, fci_str_list_t *out, fci_err_t *err) {
+fci_status_t fci_walk_files_ex(const char *root, bool skip_vcs, bool follow_links,
+                               fci_str_list_t *out, fci_err_t *err) {
     if (root == NULL || out == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid walk_files arguments");
     }
@@ -1117,11 +1357,20 @@ fci_status_t fci_walk_files(const char *root, bool skip_vcs, fci_str_list_t *out
         fci_status_t rc = fci_str_list_push(out, "");
         return (rc == FCI_OK) ? FCI_OK : fci_err_set(err, rc, "out of memory");
     }
-    fci_status_t rc = walk_rec(root, "", skip_vcs, 0, out, err);
+    walk_dir_id_t ancestors[66];
+    memset(ancestors, 0, sizeof(ancestors));
+    if (follow_links) {
+        (void)walk_get_dir_id(root, &ancestors[0]);
+    }
+    fci_status_t rc = walk_rec(root, "", skip_vcs, follow_links, 0, ancestors, out, err);
     if (rc == FCI_OK) {
         fci_str_list_sort(out);
     }
     return rc;
+}
+
+fci_status_t fci_walk_files(const char *root, bool skip_vcs, fci_str_list_t *out, fci_err_t *err) {
+    return fci_walk_files_ex(root, skip_vcs, false, out, err);
 }
 
 /* ============================================================================
@@ -1981,3 +2230,154 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     return FCI_OK;
 }
 #endif
+
+/* ============================================================================
+ * Deterministic Effective Process Environment Snapshot
+ * ============================================================================ */
+
+static int cmp_env_snap_kv(const void *a, const void *b) {
+    const fci_env_kv_t *ea = (const fci_env_kv_t *)a;
+    const fci_env_kv_t *eb = (const fci_env_kv_t *)b;
+#if defined(FCI_OS_WINDOWS)
+    int ci = _stricmp(ea->key, eb->key);
+    if (ci != 0) {
+        return ci;
+    }
+#endif
+    int c = strcmp(ea->key, eb->key);
+    if (c != 0) {
+        return c;
+    }
+    return strcmp(ea->val, eb->val);
+}
+
+static bool env_snap_push(fci_env_snapshot_t *snap, size_t *cap,
+                          const char *key, size_t klen,
+                          const char *val, size_t vlen) {
+    if (snap->count == *cap) {
+        size_t        ncap = (*cap == 0U) ? 64U : (*cap * 2U);
+        fci_env_kv_t *ne   = (fci_env_kv_t *)realloc(snap->entries, ncap * sizeof(fci_env_kv_t));
+        if (ne == NULL) {
+            return false;
+        }
+        snap->entries = ne;
+        char **ns = (char **)realloc(snap->storage, ncap * sizeof(char *));
+        if (ns == NULL) {
+            return false;
+        }
+        snap->storage = ns;
+        *cap          = ncap;
+    }
+    char *buf = (char *)malloc(klen + 1U + vlen + 1U);
+    if (buf == NULL) {
+        return false;
+    }
+    memcpy(buf, key, klen);
+    buf[klen] = '\0';
+    memcpy(buf + klen + 1U, val, vlen);
+    buf[klen + 1U + vlen] = '\0';
+
+    snap->storage[snap->storage_count++] = buf;
+    snap->entries[snap->count].key       = buf;
+    snap->entries[snap->count].val       = buf + klen + 1U;
+    snap->count++;
+    return true;
+}
+
+void fci_env_snapshot_free(fci_env_snapshot_t *snap) {
+    if (snap == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < snap->storage_count; ++i) {
+        free(snap->storage[i]);
+    }
+    free(snap->storage);
+    free(snap->entries);
+    memset(snap, 0, sizeof(*snap));
+}
+
+fci_status_t fci_env_snapshot_build(const fci_env_kv_t *overrides, size_t override_count,
+                                    fci_env_snapshot_t *out, fci_err_t *err) {
+    if (out == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid env snapshot output");
+    }
+    memset(out, 0, sizeof(*out));
+    size_t cap = 0;
+
+#if defined(FCI_OS_WINDOWS)
+    char *cur = GetEnvironmentStringsA();
+    if (cur != NULL) {
+        for (const char *p = cur; *p != '\0'; p += strlen(p) + 1U) {
+            const char *eq = strchr(p, '=');
+            if (eq == NULL || eq == p) {
+                continue; /* skip malformed or drive-cwd pseudo-entries (=C:) */
+            }
+            size_t klen = (size_t)(eq - p);
+            bool   overridden = false;
+            for (size_t i = 0; i < override_count; ++i) {
+                if (overrides[i].key != NULL &&
+                    strlen(overrides[i].key) == klen &&
+                    _strnicmp(p, overrides[i].key, klen) == 0) {
+                    overridden = true;
+                    break;
+                }
+            }
+            if (!overridden) {
+                const char *val = eq + 1;
+                if (!env_snap_push(out, &cap, p, klen, val, strlen(val))) {
+                    FreeEnvironmentStringsA(cur);
+                    fci_env_snapshot_free(out);
+                    return fci_err_set(err, FCI_ERR_NOMEM, "OOM snapshotting environment");
+                }
+            }
+        }
+        FreeEnvironmentStringsA(cur);
+    }
+#else
+    if (environ != NULL) {
+        for (size_t i = 0; environ[i] != NULL; ++i) {
+            const char *entry = environ[i];
+            const char *eq    = strchr(entry, '=');
+            if (eq == NULL || eq == entry) {
+                continue;
+            }
+            size_t klen = (size_t)(eq - entry);
+            bool   overridden = false;
+            for (size_t j = 0; j < override_count; ++j) {
+                if (overrides[j].key != NULL &&
+                    strlen(overrides[j].key) == klen &&
+                    memcmp(entry, overrides[j].key, klen) == 0) {
+                    overridden = true;
+                    break;
+                }
+            }
+            if (!overridden) {
+                const char *val = eq + 1;
+                if (!env_snap_push(out, &cap, entry, klen, val, strlen(val))) {
+                    fci_env_snapshot_free(out);
+                    return fci_err_set(err, FCI_ERR_NOMEM, "OOM snapshotting environment");
+                }
+            }
+        }
+    }
+#endif
+
+    for (size_t i = 0; i < override_count; ++i) {
+        if (overrides[i].key == NULL || overrides[i].key[0] == '\0') {
+            continue;
+        }
+        const char *val = (overrides[i].val != NULL) ? overrides[i].val : "";
+        if (!env_snap_push(out, &cap,
+                           overrides[i].key, strlen(overrides[i].key),
+                           val, strlen(val))) {
+            fci_env_snapshot_free(out);
+            return fci_err_set(err, FCI_ERR_NOMEM, "OOM snapshotting environment overrides");
+        }
+    }
+
+    if (out->count > 1U) {
+        qsort(out->entries, out->count, sizeof(fci_env_kv_t), cmp_env_snap_kv);
+    }
+    return FCI_OK;
+}
+

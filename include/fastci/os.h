@@ -17,6 +17,7 @@ uint32_t fci_os_cpu_count(void);
 uint64_t fci_os_total_ram_mb(void);
 uint64_t fci_os_self_peak_rss_kb(void);
 const char *fci_os_host_name(void);
+const char *fci_os_arch_name(void);
 
 /* Path validation & manipulation */
 bool         fci_path_is_safe_rel(const char *rel);
@@ -69,11 +70,28 @@ void         fci_str_list_sort(fci_str_list_t *list);
 /* Collects regular files under root (skipping symlinks and .git/.fastci directories). */
 fci_status_t fci_walk_files(const char *root, bool skip_vcs, fci_str_list_t *out, fci_err_t *err);
 
+/* Extended directory walker. When follow_links is true, follows symlinks and
+ * Windows junctions with ancestor cycle detection (returns FCI_ERR_LIMIT on cycles). */
+fci_status_t fci_walk_files_ex(const char *root, bool skip_vcs, bool follow_links,
+                               fci_str_list_t *out, fci_err_t *err);
+
 /* Subprocess execution */
 typedef struct {
     const char *key;
     const char *val;
 } fci_env_kv_t;
+
+typedef struct {
+    fci_env_kv_t *entries;       /* deterministically sorted effective env entries */
+    size_t        count;
+    char        **storage;       /* owned NUL-terminated strings */
+    size_t        storage_count;
+} fci_env_snapshot_t;
+
+/* Snapshot the effective child environment (inherited parent env merged with overrides). */
+fci_status_t fci_env_snapshot_build(const fci_env_kv_t *overrides, size_t override_count,
+                                    fci_env_snapshot_t *out, fci_err_t *err);
+void         fci_env_snapshot_free(fci_env_snapshot_t *snap);
 
 typedef struct {
     const char *const *argv;

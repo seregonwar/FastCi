@@ -266,11 +266,14 @@ static void hash_compiler_identity(fci_blake3_t *h, const char *cmd,
             fci_store_le64(meta + 8U, (uint64_t)cst.mtime_ns);
             fci_blake3_update(h, meta, 16U);
 
-            /* Real compiler version fingerprint (protects proxy wrappers like rustup/xcrun)
-             * cached per (resolved_path, size, mtime, toolchain-env) in <cdir>/toolchains/. */
+            /* Real compiler version + default target fingerprint (protects proxy wrappers
+             * like rustup/xcrun and cross-arch GCC/Clang) cached in <cdir>/toolchains/. */
             fci_blake3_t kh;
             fci_blake3_init(&kh);
-            hash_str(&kh, "fastci-tc-v1");
+            hash_str(&kh, "fastci-tc-v2");
+            hash_str(&kh, fci_os_host_name());
+            hash_str(&kh, FCI_ARCH_NAME);
+            hash_str(&kh, fci_os_arch_name());
             hash_str(&kh, resolved);
             hash_str(&kh, tname != NULL ? tname : "");
             fci_blake3_update(&kh, meta, 16U);
@@ -312,6 +315,7 @@ static void hash_compiler_identity(fci_blake3_t *h, const char *cmd,
 
             const char *probe_argv[3];
             size_t      probe_argc = 0;
+            bool        probe_dumpmachine = false;
             probe_argv[probe_argc++] = resolved;
             if (tname != NULL && strcmp(tname, "rustc") == 0) {
                 probe_argv[probe_argc++] = "-vV";
@@ -321,6 +325,11 @@ static void hash_compiler_identity(fci_blake3_t *h, const char *cmd,
                 /* MSVC cl.exe prints its compiler banner to stderr with no arguments */
             } else {
                 probe_argv[probe_argc++] = "--version";
+                if (tname == NULL || (strcmp(tname, "swiftc") != 0 &&
+                                      strcmp(tname, "esbuild") != 0 &&
+                                      strcmp(tname, "clang-cl") != 0)) {
+                    probe_dumpmachine = true;
+                }
             }
             probe_argv[probe_argc] = NULL;
 
@@ -343,6 +352,24 @@ static void hash_compiler_identity(fci_blake3_t *h, const char *cmd,
                 }
                 if (pres.stderr_buf != NULL && pres.stderr_len > 0) {
                     fci_blake3_update(&vh, pres.stderr_buf, pres.stderr_len);
+                }
+                if (probe_dumpmachine) {
+                    const char       *dm_argv[3] = {resolved, "-dumpmachine", NULL};
+                    fci_proc_spec_t   dspec;
+                    fci_proc_result_t dres_dm;
+                    memset(&dspec, 0, sizeof(dspec));
+                    memset(&dres_dm, 0, sizeof(dres_dm));
+                    dspec.argv             = dm_argv;
+                    dspec.argc             = 2U;
+                    dspec.timeout_ms       = 5000U;
+                    dspec.max_output_bytes = 1024U;
+                    if (fci_proc_run(&dspec, &dres_dm, NULL) == FCI_OK &&
+                        !dres_dm.timed_out && dres_dm.exit_code == 0 &&
+                        dres_dm.stdout_buf != NULL && dres_dm.stdout_len > 0) {
+                        hash_str(&vh, "dumpmachine");
+                        fci_blake3_update(&vh, dres_dm.stdout_buf, dres_dm.stdout_len);
+                    }
+                    fci_proc_result_free(&dres_dm);
                 }
                 fci_digest_t vdig;
                 fci_blake3_final(&vh, &vdig);
@@ -899,7 +926,9 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
             norm_flags[flag_count++] = a;
         } else if (strcmp(a, "-C") == 0 && i + 1U < argc) {
             const char *cval = argv[++i];
-            if (strncmp(cval, "extra-filename=", 15U) == 0) {
+            if (strcmp(cval, "target-cpu=native") == 0) {
+                bail = true;
+            } else if (strncmp(cval, "extra-filename=", 15U) == 0) {
                 extra_filename = cval + 15;
             } else if (strncmp(cval, "debuginfo=", 10U) == 0 &&
                        strcmp(cval + 10, "0") != 0 && strcmp(cval + 10, "none") != 0) {
@@ -907,6 +936,8 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
             }
             norm_flags[flag_count++] = a;
             norm_flags[flag_count++] = cval;
+        } else if (strcmp(a, "-Ctarget-cpu=native") == 0) {
+            bail = true;
         } else if (strncmp(a, "-Cextra-filename=", 17U) == 0) {
             extra_filename = a + 17;
             norm_flags[flag_count++] = a;
@@ -1069,9 +1100,10 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
 
     fci_blake3_t h;
     fci_blake3_init(&h);
-    hash_str(&h, "fastci-rustc-v2");
+    hash_str(&h, "fastci-rustc-v3");
     hash_str(&h, fci_os_host_name());
     hash_str(&h, FCI_ARCH_NAME);
+    hash_str(&h, fci_os_arch_name());
     hash_compiler_identity(&h, argv[0], cdir, "rustc");
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
@@ -1157,7 +1189,9 @@ static bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
         } else if (strncmp(a, "--outfile=", 10U) == 0 && a[10] != '\0') {
             out_file = a + 10;
         } else if (strncmp(a, "--outdir=", 9U) == 0 || strcmp(a, "--watch") == 0 ||
-                   strcmp(a, "--serve") == 0) {
+                   strcmp(a, "--serve") == 0 ||
+                   strcmp(a, "-march=native") == 0 || strcmp(a, "-mcpu=native") == 0 ||
+                   strcmp(a, "-mtune=native") == 0) {
             bail = true;
         } else if (a[0] == '-') {
             norm_flags[flag_count++] = a;
@@ -1214,10 +1248,11 @@ static bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
 
     fci_blake3_t h;
     fci_blake3_init(&h);
-    hash_str(&h, "fastci-wrap-v2");
+    hash_str(&h, "fastci-wrap-v3");
     hash_str(&h, tool_kind);
     hash_str(&h, fci_os_host_name());
     hash_str(&h, FCI_ARCH_NAME);
+    hash_str(&h, fci_os_arch_name());
     hash_compiler_identity(&h, argv[0], cdir, tool_kind);
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
@@ -1365,16 +1400,20 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     size_t       idirafter_count = 0;
     const char **ext_i_dirs      = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
     size_t       ext_i_count     = 0;
+    const char **forced_incs     = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    size_t       forced_count    = 0;
     const char **norm_flags      = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
     size_t       flag_count      = 0;
 
     if (iquote_dirs == NULL || i_dirs == NULL || isystem_dirs == NULL ||
-        idirafter_dirs == NULL || ext_i_dirs == NULL || norm_flags == NULL) {
+        idirafter_dirs == NULL || ext_i_dirs == NULL || forced_incs == NULL ||
+        norm_flags == NULL) {
         free(iquote_dirs);
         free(i_dirs);
         free(isystem_dirs);
         free(idirafter_dirs);
         free(ext_i_dirs);
+        free(forced_incs);
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM parsing compiler arguments");
@@ -1395,11 +1434,16 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
         } else if (strcmp(a, "-E") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "-MM") == 0 ||
                    strcmp(a, "-S") == 0 || strcmp(a, "-x") == 0 || strcmp(a, "-") == 0 ||
                    strcmp(a, "-I-") == 0 ||
+                   strcmp(a, "-march=native") == 0 || strcmp(a, "-mcpu=native") == 0 ||
+                   strcmp(a, "-mtune=native") == 0 ||
+                   strcmp(a, "-include-pch") == 0 || strcmp(a, "-include-pth") == 0 ||
                    strcmp(a, "-ftest-coverage") == 0 || strcmp(a, "--coverage") == 0 ||
                    strcmp(a, "-fprofile-generate") == 0 || strcmp(a, "-fprofile-use") == 0 ||
                    strcmp(a, "/P") == 0 || strcmp(a, "/E") == 0 ||
                    strcmp(a, "/Zi") == 0 || strcmp(a, "/ZI") == 0 ||
-                   strcmp(a, "-Zi") == 0 || strcmp(a, "-ZI") == 0) {
+                   strcmp(a, "-Zi") == 0 || strcmp(a, "-ZI") == 0 ||
+                   (is_msvc && (strncmp(a, "/Yu", 3U) == 0 || strncmp(a, "-Yu", 3U) == 0 ||
+                                strncmp(a, "/Yc", 3U) == 0 || strncmp(a, "-Yc", 3U) == 0))) {
             bail = true;
         } else if (strcmp(a, "-gsplit-dwarf") == 0 ||
                    strncmp(a, "-gsplit-dwarf=", 14U) == 0 ||
@@ -1416,6 +1460,27 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
             /* These flags create side outputs that are not part of the cached
              * object/depfile/MJ set. Compile directly until they are modeled. */
             bail = true;
+        } else if (strcmp(a, "-include") == 0 || strcmp(a, "--include") == 0 ||
+                   strcmp(a, "-imacros") == 0 || strcmp(a, "--imacros") == 0) {
+            if (i + 1U >= parse_argc) { bail = true; break; }
+            const char *finc             = parse_argv[++i];
+            forced_incs[forced_count++]  = finc;
+            norm_flags[flag_count++]     = a;
+            norm_flags[flag_count++]     = finc;
+        } else if ((strncmp(a, "--include=", 10U) == 0 || strncmp(a, "--imacros=", 10U) == 0) &&
+                   a[10] != '\0') {
+            forced_incs[forced_count++]  = a + 10;
+            norm_flags[flag_count++]     = a;
+        } else if (is_msvc && (strcmp(a, "/FI") == 0 || strcmp(a, "-FI") == 0)) {
+            if (i + 1U >= parse_argc) { bail = true; break; }
+            const char *finc             = parse_argv[++i];
+            forced_incs[forced_count++]  = finc;
+            norm_flags[flag_count++]     = a;
+            norm_flags[flag_count++]     = finc;
+        } else if (is_msvc && (strncmp(a, "/FI", 3U) == 0 || strncmp(a, "-FI", 3U) == 0) &&
+                   a[3] != '\0') {
+            forced_incs[forced_count++]  = a + 3;
+            norm_flags[flag_count++]     = a;
         } else if (!is_msvc && strcmp(a, "-nostdinc") == 0) {
             no_std_inc               = true;
             norm_flags[flag_count++] = a;
@@ -1532,6 +1597,7 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
         free(isystem_dirs);
         free(idirafter_dirs);
         free(ext_i_dirs);
+        free(forced_incs);
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
         fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
@@ -1539,8 +1605,6 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
         if (stats_out != NULL) *stats_out = st_local;
         return st;
     }
-
-    st_local.cacheable = true;
 
     const char *cdir = resolve_cache_dir(opts);
     fci_cas_t   cas;
@@ -1552,6 +1616,7 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
         free(isystem_dirs);
         free(idirafter_dirs);
         free(ext_i_dirs);
+        free(forced_incs);
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
         fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
@@ -1615,6 +1680,7 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
         free(isystem_dirs);
         free(idirafter_dirs);
         free(ext_i_dirs);
+        free(forced_incs);
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
         fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
@@ -1644,13 +1710,16 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     }
     fci_dep_scan_c_opts_t copts;
     memset(&copts, 0, sizeof(copts));
-    copts.quote_dirs       = iquote_dirs;
-    copts.quote_dir_count  = iquote_count;
-    copts.use_env_includes = false; /* already merged into scan_dirs in compiler precedence order */
-    copts.use_msvc_env     = false;
-    copts.no_std_inc       = no_std_inc;
-    copts.no_std_inc_pp    = no_std_inc_pp;
-    copts.force_cpp        = cpp_driver;
+    copts.quote_dirs                = iquote_dirs;
+    copts.quote_dir_count           = iquote_count;
+    copts.forced_includes           = forced_incs;
+    copts.forced_include_count      = forced_count;
+    copts.use_env_includes          = false; /* already merged into scan_dirs in compiler precedence order */
+    copts.use_msvc_env              = false;
+    copts.msvc_forced_include_order = is_msvc;
+    copts.no_std_inc                = no_std_inc;
+    copts.no_std_inc_pp             = no_std_inc_pp;
+    copts.force_cpp                 = cpp_driver;
 
     const char           *entries[1] = {src_file};
     fci_dep_scan_result_t dres;
@@ -1665,7 +1734,7 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     st_local.scan_ns        = fci_now_ns() - t_scan;
     st_local.headers_hashed = dres.files_scanned;
 
-    if (dst != FCI_OK) {
+    if (dst != FCI_OK || dres.has_computed_include) {
         fci_dep_scan_result_free(&dres);
         cc_dir_vec_free(&scan_dirs);
         free(iquote_dirs);
@@ -1673,19 +1742,24 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
         free(isystem_dirs);
         free(idirafter_dirs);
         free(ext_i_dirs);
+        free(forced_incs);
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
+        st_local.cacheable = false;
         fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
         st_local.total_ns = fci_now_ns() - t_total;
         if (stats_out != NULL) *stats_out = st_local;
         return st;
     }
 
+    st_local.cacheable = true;
+
     fci_blake3_t h;
     fci_blake3_init(&h);
-    hash_str(&h, "fastci-cc-v5");
+    hash_str(&h, "fastci-cc-v6");
     hash_str(&h, fci_os_host_name());
     hash_str(&h, FCI_ARCH_NAME);
+    hash_str(&h, fci_os_arch_name());
     hash_compiler_identity(&h, parse_argv[0], cdir, tname);
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
@@ -1734,6 +1808,7 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     free(isystem_dirs);
     free(idirafter_dirs);
     free(ext_i_dirs);
+    free(forced_incs);
     free(norm_flags);
 
     const char *cc_outs[3];

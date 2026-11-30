@@ -30,6 +30,7 @@ typedef struct {
     size_t         files_scanned;
     uint64_t       bytes_scanned;
     size_t         unresolved_system_includes;
+    bool           has_computed_include; /* true if #include/#import/#include_next used non-literal operand */
     fci_str_list_t resolved_files;   /* optional sorted list of resolved files (caller frees) */
 } fci_dep_scan_result_t;
 
@@ -42,8 +43,11 @@ const char *fci_lang_name(fci_lang_t lang);
 typedef struct {
     const char *const *quote_dirs;        /* -iquote directories (quoted #include "..." only) */
     size_t             quote_dir_count;
+    const char *const *forced_includes;   /* -include / -imacros / /FI headers */
+    size_t             forced_include_count;
     bool               use_env_includes;  /* Append CPATH / C*_INCLUDE_PATH automatically */
     bool               use_msvc_env;      /* Append INCLUDE / EXTERNAL_INCLUDE (MSVC) */
+    bool               msvc_forced_include_order; /* Search entry dir before search dirs (/FI) */
     bool               no_std_inc;        /* Respect -nostdinc / /X */
     bool               no_std_inc_pp;     /* Respect -nostdinc++ */
     bool               force_cpp;         /* Treat entry as C++ (e.g. g++ / clang++ / zig c++) */

@@ -3074,6 +3074,965 @@ static void test_windows_child_path_resolution(void) {
 }
 #endif
 
+/* ---- 25. Line-continued #include directives in dep_scan & ccache (#5) ---- */
+static void test_line_continued_include_depscan_and_ccache(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH];
+    char sub_dir[FCI_MAX_PATH], hdr[FCI_MAX_PATH], ign_hdr[FCI_MAX_PATH];
+    char src_lf[FCI_MAX_PATH], src_crlf[FCI_MAX_PATH], src_bigmac[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_linecont_%llu", (unsigned long long)fci_now_ns());
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_path_join(cdir,       sizeof(cdir),       root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(sub_dir,    sizeof(sub_dir),    root, "sub"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr,        sizeof(hdr),        sub_dir, "val.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ign_hdr,    sizeof(ign_hdr),    sub_dir, "ignored.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src_lf,     sizeof(src_lf),     root, "main_lf.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src_crlf,   sizeof(src_crlf),   root, "main_crlf.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src_bigmac, sizeof(src_bigmac), root, "main_bigmac.c"), FCI_OK);
+
+    const char *hv1 = "#define CONT_VAL 11\n";
+    const char *hv2 = "#define CONT_VAL 22\n";
+    const char *ig  = "#define IGNORED 1\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr,     hv1, strlen(hv1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(ign_hdr, ig,  strlen(ig),  0644U, &err), FCI_OK);
+
+    /* LF line continuation + spliced // comment that must NOT include ignored.h */
+    const char *lf_code =
+        "// comment \\\n"
+        "#include \"sub/ignored.h\"\n"
+        "#include \\\n"
+        "\"sub/val.h\"\n"
+        "int main(void) { return CONT_VAL; }\n";
+    /* CRLF multi-break line continuation across #, keyword, and path */
+    const char *crlf_code =
+        "#\\\r\n"
+        "inc\\\r\n"
+        "lude /* inline */ \\\r\n"
+        "\"sub/\\\r\n"
+        "val.h\"\r\n"
+        "int main(void) { return CONT_VAL; }\r\n";
+
+    EXPECT_EQ_U64(fci_write_file_atomic(src_lf,   lf_code,   strlen(lf_code),   0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src_crlf, crlf_code, strlen(crlf_code), 0644U, &err), FCI_OK);
+
+    /* Large (> 10 KiB) backslash-continued #define must NOT trigger FCI_ERR_LIMIT */
+    size_t big_cap = 16384U;
+    char  *big_buf = (char *)malloc(big_cap);
+    EXPECT_TRUE(big_buf != NULL);
+    if (big_buf != NULL) {
+        size_t pos = 0;
+        pos += (size_t)snprintf(big_buf + pos, big_cap - pos, "#define BIG_MACRO \\\n");
+        for (unsigned i = 0; i < 200U && pos + 80U < big_cap; ++i) {
+            pos += (size_t)snprintf(big_buf + pos, big_cap - pos,
+                                    "  /* row %03u */ 0x12345678U + 0x9ABCDEF0U + \\\n", i);
+        }
+        pos += (size_t)snprintf(big_buf + pos, big_cap - pos,
+                                "  0U\n#include \\\n\"sub/val.h\"\nint f(void){return CONT_VAL;}\n");
+        EXPECT_EQ_U64(fci_write_file_atomic(src_bigmac, big_buf, pos, 0644U, &err), FCI_OK);
+        free(big_buf);
+    }
+
+    const char *e_lf[1]   = {"main_lf.c"};
+    const char *e_crlf[1] = {"main_crlf.c"};
+    const char *e_big[1]  = {"main_bigmac.c"};
+    fci_dep_scan_result_t r_lf1, r_lf2, r_cr1, r_cr2, r_big;
+    memset(&r_lf1, 0, sizeof(r_lf1));
+    memset(&r_lf2, 0, sizeof(r_lf2));
+    memset(&r_cr1, 0, sizeof(r_cr1));
+    memset(&r_cr2, 0, sizeof(r_cr2));
+    memset(&r_big, 0, sizeof(r_big));
+
+    EXPECT_EQ_U64(fci_dep_scan_c(root, e_lf,   1U, NULL, 0U, false, &r_lf1, &err), FCI_OK);
+    EXPECT_EQ_U64(r_lf1.files_scanned, 2U); /* main_lf.c + sub/val.h (NOT ignored.h) */
+    EXPECT_EQ_U64(fci_dep_scan_c(root, e_crlf, 1U, NULL, 0U, false, &r_cr1, &err), FCI_OK);
+    EXPECT_EQ_U64(r_cr1.files_scanned, 2U);
+    EXPECT_EQ_U64(fci_dep_scan_c(root, e_big,  1U, NULL, 0U, false, &r_big, &err), FCI_OK);
+    EXPECT_EQ_U64(r_big.files_scanned, 2U);
+
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, hv2, strlen(hv2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan_c(root, e_lf,   1U, NULL, 0U, false, &r_lf2, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan_c(root, e_crlf, 1U, NULL, 0U, false, &r_cr2, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&r_lf1.combined_digest, &r_lf2.combined_digest));
+    EXPECT_TRUE(!fci_digest_eq(&r_cr1.combined_digest, &r_cr2.combined_digest));
+
+    fci_dep_scan_result_free(&r_lf1);
+    fci_dep_scan_result_free(&r_lf2);
+    fci_dep_scan_result_free(&r_cr1);
+    fci_dep_scan_result_free(&r_cr2);
+    fci_dep_scan_result_free(&r_big);
+
+    /* End-to-end ccache test: compile, warm hit, mutate continued header -> miss & new value */
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, hv1, strlen(hv1), 0644U, &err), FCI_OK);
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe_argv[2] = {cc, "--version"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe_argv; pspec.argc = 2U;
+    fci_proc_result_t pres;
+    bool has_cc = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+    if (has_cc) {
+        char obj[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "cont.o"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "cont_bin"), FCI_OK);
+        const char *cc_argv[5]   = {cc, "-c", src_crlf, "-o", obj};
+        const char *link_argv[4] = {cc, obj, "-o", exe};
+        const char *run_argv[1]  = {exe};
+        fci_ccache_stats_t s1, s2, s3;
+
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 5U, &s1, &err), FCI_OK);
+        EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
+        {
+            fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
+            fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)lr.exit_code, 0U); fci_proc_result_free(&lr);
+            fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs)); rs.argv = run_argv; rs.argc = 1U;
+            fci_proc_result_t rr; EXPECT_EQ_U64(fci_proc_run(&rs, &rr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)rr.exit_code, 11U); fci_proc_result_free(&rr);
+        }
+        (void)fci_remove_file(obj);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 5U, &s2, &err), FCI_OK);
+        EXPECT_TRUE(s2.cache_hit && s2.exit_code == 0);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(hdr, hv2, strlen(hv2), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 5U, &s3, &err), FCI_OK);
+        EXPECT_TRUE(!s3.cache_hit && s3.exit_code == 0);
+        {
+            fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
+            fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)lr.exit_code, 0U); fci_proc_result_free(&lr);
+            fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs)); rs.argv = run_argv; rs.argc = 1U;
+            fci_proc_result_t rr; EXPECT_EQ_U64(fci_proc_run(&rs, &rr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)rr.exit_code, 22U); fci_proc_result_free(&rr);
+        }
+    }
+#else
+    const char *probe_argv[1] = {"cl"};
+    fci_proc_spec_t pspec; memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe_argv; pspec.argc = 1U;
+    fci_proc_result_t pres;
+    bool has_cl = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK &&
+                   (pres.stdout_len > 0U || pres.stderr_len > 0U));
+    fci_proc_result_free(&pres);
+    if (has_cl) {
+        char obj[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+        char fo_arg[FCI_MAX_PATH + 8U], fe_arg[FCI_MAX_PATH + 8U];
+        EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "cont.obj"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "cont.exe"), FCI_OK);
+        (void)snprintf(fo_arg, sizeof(fo_arg), "/Fo:%s", obj);
+        (void)snprintf(fe_arg, sizeof(fe_arg), "/Fe:%s", exe);
+        const char *cl_argv[5]   = {"cl", "/nologo", "/c", src_crlf, fo_arg};
+        const char *link_argv[4] = {"cl", "/nologo", obj, fe_arg};
+        const char *run_argv[1]  = {exe};
+        fci_ccache_stats_t s1, s2, s3;
+
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 5U, &s1, &err), FCI_OK);
+        EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
+        {
+            fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
+            fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)lr.exit_code, 0U); fci_proc_result_free(&lr);
+            fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs)); rs.argv = run_argv; rs.argc = 1U;
+            fci_proc_result_t rr; EXPECT_EQ_U64(fci_proc_run(&rs, &rr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)rr.exit_code, 11U); fci_proc_result_free(&rr);
+        }
+        (void)fci_remove_file(obj);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 5U, &s2, &err), FCI_OK);
+        EXPECT_TRUE(s2.cache_hit && s2.exit_code == 0);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(hdr, hv2, strlen(hv2), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 5U, &s3, &err), FCI_OK);
+        EXPECT_TRUE(!s3.cache_hit && s3.exit_code == 0);
+        {
+            fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
+            fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)lr.exit_code, 0U); fci_proc_result_free(&lr);
+            fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs)); rs.argv = run_argv; rs.argc = 1U;
+            fci_proc_result_t rr; EXPECT_EQ_U64(fci_proc_run(&rs, &rr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)rr.exit_code, 22U); fci_proc_result_free(&rr);
+        }
+    }
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 26. Path normalization with > 256 components (#6) ---- */
+static void test_deep_path_normalization_over_256_components(void) {
+    char root[FCI_MAX_PATH], sub_dir[FCI_MAX_PATH], hdr[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_norm256_%llu", (unsigned long long)fci_now_ns());
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_path_join(sub_dir, sizeof(sub_dir), root, "sub"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr,     sizeof(hdr),     sub_dir, "deep.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src,     sizeof(src),     root, "main.c"), FCI_OK);
+
+    const char *h1 = "#define N256_VAL 71\n";
+    const char *h2 = "#define N256_VAL 72\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, h1, strlen(h1), 0644U, &err), FCI_OK);
+
+    /* Push 270 live components ("a/" x 270) then pop all 270 ("../" x 270) -> "sub/deep.h".
+     * With a fixed 256-entry normalizer stack, 14 "a" entries were dropped and 14 extra "../"
+     * escaped root, causing deep.h to be silently missed. */
+    char inc_path[2048];
+    size_t p = 0;
+    for (unsigned i = 0; i < 270U; ++i) {
+        inc_path[p++] = 'a';
+        inc_path[p++] = '/';
+    }
+    for (unsigned i = 0; i < 270U; ++i) {
+        inc_path[p++] = '.';
+        inc_path[p++] = '.';
+        inc_path[p++] = '/';
+    }
+    memcpy(inc_path + p, "sub/deep.h", 11U);
+    p += 10U;
+
+    char src_buf[2304];
+    int  sn = snprintf(src_buf, sizeof(src_buf),
+                       "#include \"%s\"\nint f(void) { return N256_VAL; }\n", inc_path);
+    EXPECT_TRUE(sn > 0 && (size_t)sn < sizeof(src_buf));
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_buf, (size_t)sn, 0644U, &err), FCI_OK);
+
+    const char *ent[1] = {"main.c"};
+    fci_dep_scan_result_t r1, r2;
+    memset(&r1, 0, sizeof(r1));
+    memset(&r2, 0, sizeof(r2));
+    EXPECT_EQ_U64(fci_dep_scan_c(root, ent, 1U, NULL, 0U, false, &r1, &err), FCI_OK);
+    EXPECT_EQ_U64(r1.files_scanned, 2U);
+
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, h2, strlen(h2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan_c(root, ent, 1U, NULL, 0U, false, &r2, &err), FCI_OK);
+    EXPECT_EQ_U64(r2.files_scanned, 2U);
+    EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+    fci_dep_scan_result_free(&r1);
+    fci_dep_scan_result_free(&r2);
+
+#if !defined(FCI_OS_WINDOWS)
+    /* Real 270-level nested directory tree on POSIX (546 bytes total path) */
+    char rel_270[1024];
+    size_t dpos = 0;
+    for (unsigned i = 0; i < 270U; ++i) {
+        rel_270[dpos++] = 'd';
+        rel_270[dpos++] = '/';
+    }
+    memcpy(rel_270 + dpos, "leaf.h", 7U);
+    dpos += 6U;
+
+    char leaf_path[FCI_MAX_PATH], src270[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(leaf_path, sizeof(leaf_path), root, rel_270), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src270,    sizeof(src270),    root, "main270.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(leaf_path, h1, strlen(h1), 0644U, &err), FCI_OK);
+
+    sn = snprintf(src_buf, sizeof(src_buf),
+                  "#include \"%s\"\nint f270(void) { return N256_VAL; }\n", rel_270);
+    EXPECT_TRUE(sn > 0 && (size_t)sn < sizeof(src_buf));
+    EXPECT_EQ_U64(fci_write_file_atomic(src270, src_buf, (size_t)sn, 0644U, &err), FCI_OK);
+
+    const char *ent270[1] = {"main270.c"};
+    fci_dep_scan_result_t rd1, rd2;
+    memset(&rd1, 0, sizeof(rd1));
+    memset(&rd2, 0, sizeof(rd2));
+    EXPECT_EQ_U64(fci_dep_scan_c(root, ent270, 1U, NULL, 0U, false, &rd1, &err), FCI_OK);
+    EXPECT_EQ_U64(rd1.files_scanned, 2U);
+
+    EXPECT_EQ_U64(fci_write_file_atomic(leaf_path, h2, strlen(h2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan_c(root, ent270, 1U, NULL, 0U, false, &rd2, &err), FCI_OK);
+    EXPECT_EQ_U64(rd2.files_scanned, 2U);
+    EXPECT_TRUE(!fci_digest_eq(&rd1.combined_digest, &rd2.combined_digest));
+    fci_dep_scan_result_free(&rd1);
+    fci_dep_scan_result_free(&rd2);
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 27. CPU architecture identity & -march=native bypass (#7) ---- */
+static void test_arch_identity_and_native_cpu_guard(void) {
+    const char *rt_arch = fci_os_arch_name();
+    const char *ct_arch = FCI_ARCH_NAME;
+    EXPECT_TRUE(rt_arch != NULL && rt_arch[0] != '\0');
+    EXPECT_TRUE(strcmp(rt_arch, "unknown") != 0);
+    EXPECT_TRUE(ct_arch != NULL && ct_arch[0] != '\0');
+
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe_argv[2] = {cc, "--version"};
+    fci_proc_spec_t pspec; memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe_argv; pspec.argc = 2U;
+    fci_proc_result_t pres;
+    bool has_cc = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+    if (has_cc) {
+        char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+        (void)snprintf(root, sizeof(root), ".fastci_t_arch_%llu", (unsigned long long)fci_now_ns());
+        fci_err_t err; fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(src,  sizeof(src),  root, "a.c"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(obj,  sizeof(obj),  root, "a.o"), FCI_OK);
+        const char *code = "int arch_fn(void) { return 7; }\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(src, code, strlen(code), 0644U, &err), FCI_OK);
+
+        fci_ccache_opts_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.cache_dir = cdir;
+
+        /* Normal compilation is cacheable */
+        const char *cc_ok[5] = {cc, "-c", src, "-o", obj};
+        fci_ccache_stats_t s1, s2, s_nat;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_ok, 5U, &s1, &err), FCI_OK);
+        EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
+        (void)fci_remove_file(obj);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_ok, 5U, &s2, &err), FCI_OK);
+        EXPECT_TRUE(s2.cacheable && s2.cache_hit && s2.exit_code == 0);
+
+        /* Host-microarchitecture -march=native MUST bypass cache (non-portable output) */
+        const char *cc_nat[6] = {cc, "-march=native", "-c", src, "-o", obj};
+        (void)fci_ccache_exec(&copts, cc_nat, 6U, &s_nat, &err);
+        EXPECT_TRUE(!s_nat.cacheable && !s_nat.cache_hit);
+
+        (void)fci_remove_tree(root, NULL);
+    }
+#endif
+}
+
+/* ---- 28. DAG action keys track inherited process environment (#8) ---- */
+static void test_dag_inherited_env_cache_invalidation(void) {
+    test_env_save_t saved[2] = {
+        {"FASTCI_TEST_REPRO_VAL", false, NULL},
+        {"FASTCI_CACHE_DIR",      false, NULL}
+    };
+    test_env_save_all(saved, 2U);
+
+    char root[FCI_MAX_PATH], in_f[FCI_MAX_PATH], out_f[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_envdag_%llu", (unsigned long long)fci_now_ns());
+
+    bool ok = true;
+    fci_err_t err;
+    fci_err_clear(&err);
+    if (fci_path_join(in_f,  sizeof(in_f),  root, "in.txt") != FCI_OK ||
+        fci_path_join(out_f, sizeof(out_f), root, "out.txt") != FCI_OK ||
+        fci_write_file_atomic(in_f, "seed\n", 5U, 0644U, &err) != FCI_OK) {
+        ok = false;
+    }
+
+#if defined(FCI_OS_WINDOWS)
+    static const char k_inherit_json[] =
+        "{"
+        "  \"name\": \"env-inherit-test\","
+        "  \"cache_dir\": \".cache\","
+        "  \"jobs\": [{"
+        "    \"id\": \"emit\","
+        "    \"shell\": \"echo %FASTCI_TEST_REPRO_VAL%>out.txt\","
+        "    \"inputs\": [\"in.txt\"],"
+        "    \"outputs\": [\"out.txt\"]"
+        "  }]"
+        "}";
+    static const char k_pinned_json[] =
+        "{"
+        "  \"name\": \"env-pinned-test\","
+        "  \"cache_dir\": \".cache_pin\","
+        "  \"jobs\": [{"
+        "    \"id\": \"emit\","
+        "    \"env\": {\"FASTCI_TEST_REPRO_VAL\": \"pinned\"},"
+        "    \"shell\": \"echo %FASTCI_TEST_REPRO_VAL%>out.txt\","
+        "    \"inputs\": [\"in.txt\"],"
+        "    \"outputs\": [\"out.txt\"]"
+        "  }]"
+        "}";
+#else
+    static const char k_inherit_json[] =
+        "{"
+        "  \"name\": \"env-inherit-test\","
+        "  \"cache_dir\": \".cache\","
+        "  \"jobs\": [{"
+        "    \"id\": \"emit\","
+        "    \"shell\": \"printf '%s' \\\"$FASTCI_TEST_REPRO_VAL\\\" > out.txt\","
+        "    \"inputs\": [\"in.txt\"],"
+        "    \"outputs\": [\"out.txt\"]"
+        "  }]"
+        "}";
+    static const char k_pinned_json[] =
+        "{"
+        "  \"name\": \"env-pinned-test\","
+        "  \"cache_dir\": \".cache_pin\","
+        "  \"jobs\": [{"
+        "    \"id\": \"emit\","
+        "    \"env\": {\"FASTCI_TEST_REPRO_VAL\": \"pinned\"},"
+        "    \"shell\": \"printf '%s' \\\"$FASTCI_TEST_REPRO_VAL\\\" > out.txt\","
+        "    \"inputs\": [\"in.txt\"],"
+        "    \"outputs\": [\"out.txt\"]"
+        "  }]"
+        "}";
+#endif
+
+    fci_pipeline_t p_inh, p_pin;
+    memset(&p_inh, 0, sizeof(p_inh));
+    memset(&p_pin, 0, sizeof(p_pin));
+    bool has_inh = false, has_pin = false;
+
+    if (ok) {
+        if (fci_manifest_parse_mem(k_inherit_json, sizeof(k_inherit_json) - 1U, root, &p_inh, &err) == FCI_OK) {
+            has_inh = true;
+        } else {
+            ok = false;
+        }
+        if (fci_manifest_parse_mem(k_pinned_json, sizeof(k_pinned_json) - 1U, root, &p_pin, &err) == FCI_OK) {
+            has_pin = true;
+        } else {
+            ok = false;
+        }
+    }
+
+    fci_sched_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.max_workers = 1U;
+    sopts.use_cache   = true;
+    sopts.fail_fast   = true;
+
+    /* 1. Inherited FASTCI_TEST_REPRO_VAL=one -> cold miss, writes "one" */
+    if (ok) {
+        test_env_set_var("FASTCI_TEST_REPRO_VAL", "one");
+        fci_run_summary_t s1;
+        if (fci_sched_run(&p_inh, &sopts, &s1, &err) != FCI_OK ||
+            !s1.success || s1.jobs_passed != 1U || s1.jobs_cached != 0U) {
+            ok = false;
+        }
+        fci_run_summary_free(&s1);
+        uint8_t *buf = NULL; size_t blen = 0;
+        if (ok && (fci_read_file(out_f, 1024U, &buf, &blen, &err) != FCI_OK ||
+                   strstr((const char *)buf, "one") == NULL)) {
+            ok = false;
+        }
+        free(buf);
+    }
+
+    /* 2. Same inherited env + different FASTCI_CACHE_DIR plumbing var -> MUST cache HIT */
+    if (ok) {
+        (void)fci_remove_file(out_f);
+        test_env_set_var("FASTCI_CACHE_DIR", "/tmp/irrelevant_plumbing_path");
+        fci_run_summary_t s2;
+        if (fci_sched_run(&p_inh, &sopts, &s2, &err) != FCI_OK ||
+            !s2.success || s2.jobs_cached != 1U || s2.jobs_passed != 0U) {
+            ok = false;
+        }
+        fci_run_summary_free(&s2);
+        uint8_t *buf = NULL; size_t blen = 0;
+        if (ok && (fci_read_file(out_f, 1024U, &buf, &blen, &err) != FCI_OK ||
+                   strstr((const char *)buf, "one") == NULL)) {
+            ok = false;
+        }
+        free(buf);
+    }
+
+    /* 3. Change inherited FASTCI_TEST_REPRO_VAL=two -> MUST cache MISS and write "two"! */
+    if (ok) {
+        test_env_set_var("FASTCI_TEST_REPRO_VAL", "two");
+        fci_run_summary_t s3;
+        if (fci_sched_run(&p_inh, &sopts, &s3, &err) != FCI_OK ||
+            !s3.success || s3.jobs_passed != 1U || s3.jobs_cached != 0U) {
+            ok = false;
+        }
+        fci_run_summary_free(&s3);
+        uint8_t *buf = NULL; size_t blen = 0;
+        if (ok && (fci_read_file(out_f, 1024U, &buf, &blen, &err) != FCI_OK ||
+                   strstr((const char *)buf, "two") == NULL)) {
+            ok = false;
+        }
+        free(buf);
+    }
+
+    /* 4. Manifest explicit env override shadows parent env -> changing parent MUST STILL HIT */
+    if (ok) {
+        test_env_set_var("FASTCI_TEST_REPRO_VAL", "parent_alpha");
+        fci_run_summary_t sp1;
+        if (fci_sched_run(&p_pin, &sopts, &sp1, &err) != FCI_OK ||
+            !sp1.success || sp1.jobs_passed != 1U || sp1.jobs_cached != 0U) {
+            ok = false;
+        }
+        fci_run_summary_free(&sp1);
+
+        (void)fci_remove_file(out_f);
+        test_env_set_var("FASTCI_TEST_REPRO_VAL", "parent_beta");
+        fci_run_summary_t sp2;
+        if (fci_sched_run(&p_pin, &sopts, &sp2, &err) != FCI_OK ||
+            !sp2.success || sp2.jobs_cached != 1U || sp2.jobs_passed != 0U) {
+            ok = false;
+        }
+        fci_run_summary_free(&sp2);
+        uint8_t *buf = NULL; size_t blen = 0;
+        if (ok && (fci_read_file(out_f, 1024U, &buf, &blen, &err) != FCI_OK ||
+                   strstr((const char *)buf, "pinned") == NULL)) {
+            ok = false;
+        }
+        free(buf);
+    }
+
+    if (has_inh) fci_pipeline_destroy(&p_inh);
+    if (has_pin) fci_pipeline_destroy(&p_pin);
+    test_env_restore_all(saved, 2U);
+    (void)fci_remove_tree(root, NULL);
+    EXPECT_TRUE(ok);
+}
+
+/* ---- 29. Input directory/glob hashing follows symlinks & Windows junctions (#9) ---- */
+static void test_symlink_and_junction_input_hashing(void) {
+    char root[FCI_MAX_PATH], src_dir[FCI_MAX_PATH], real_dir[FCI_MAX_PATH], real_item[FCI_MAX_PATH];
+    char cyc_dir[FCI_MAX_PATH], cyc_file[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_links_%llu", (unsigned long long)fci_now_ns());
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_path_join(src_dir,   sizeof(src_dir),   root, "src"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(real_dir,  sizeof(real_dir),  root, "real_dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(real_item, sizeof(real_item), real_dir, "item.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cyc_dir,   sizeof(cyc_dir),   root, "cyc"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cyc_file,  sizeof(cyc_file),  cyc_dir, "seed.txt"), FCI_OK);
+
+    EXPECT_EQ_U64(fci_mkdir_p(src_dir, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(real_item, "dir-v1\n", 7U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(cyc_file,  "seed\n",   5U, 0644U, &err), FCI_OK);
+
+#if !defined(FCI_OS_WINDOWS)
+    char real_file[FCI_MAX_PATH], link_file[FCI_MAX_PATH], link_dir[FCI_MAX_PATH], cyc_link[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(real_file, sizeof(real_file), root, "real_file.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(link_file, sizeof(link_file), src_dir, "alias.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(link_dir,  sizeof(link_dir),  src_dir, "linked_dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cyc_link,  sizeof(cyc_link),  cyc_dir, "loop"), FCI_OK);
+
+    EXPECT_EQ_U64(fci_write_file_atomic(real_file, "file-v1\n", 8U, 0644U, &err), FCI_OK);
+    EXPECT_TRUE(symlink("../real_file.txt", link_file) == 0);
+    EXPECT_TRUE(symlink("../real_dir",      link_dir)  == 0);
+    EXPECT_TRUE(symlink("..",               cyc_link)  == 0);
+
+    static const char k_dir_json[] =
+        "{"
+        "  \"name\": \"symlink-dir-test\","
+        "  \"cache_dir\": \".cache_dir\","
+        "  \"jobs\": [{"
+        "    \"id\": \"bundle\","
+        "    \"shell\": \"cat src/alias.txt src/linked_dir/item.txt > out_dir.txt\","
+        "    \"inputs\": [\"src\"],"
+        "    \"outputs\": [\"out_dir.txt\"]"
+        "  }]"
+        "}";
+    static const char k_glob_json[] =
+        "{"
+        "  \"name\": \"symlink-glob-test\","
+        "  \"cache_dir\": \".cache_glob\","
+        "  \"jobs\": [{"
+        "    \"id\": \"bundle\","
+        "    \"shell\": \"cat src/alias.txt src/linked_dir/item.txt > out_glob.txt\","
+        "    \"inputs\": [\"src/**/*.txt\"],"
+        "    \"outputs\": [\"out_glob.txt\"]"
+        "  }]"
+        "}";
+    static const char k_cyc_json[] =
+        "{"
+        "  \"name\": \"symlink-cyc-test\","
+        "  \"cache_dir\": \".cache_cyc\","
+        "  \"jobs\": [{"
+        "    \"id\": \"cycjob\","
+        "    \"shell\": \"cp cyc/seed.txt out_cyc.txt\","
+        "    \"inputs\": [\"cyc\"],"
+        "    \"outputs\": [\"out_cyc.txt\"]"
+        "  }]"
+        "}";
+#else
+    char cwd[FCI_MAX_PATH], abs_real_dir[FCI_MAX_PATH], abs_link_dir[FCI_MAX_PATH];
+    char abs_cyc_dir[FCI_MAX_PATH], abs_cyc_link[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(abs_real_dir, sizeof(abs_real_dir), cwd, real_dir), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(abs_link_dir, sizeof(abs_link_dir), cwd, src_dir), FCI_OK);
+    char abs_link_sub[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(abs_link_sub, sizeof(abs_link_sub), abs_link_dir, "linked_dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(abs_cyc_dir,  sizeof(abs_cyc_dir),  cwd, cyc_dir), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(abs_cyc_link, sizeof(abs_cyc_link), abs_cyc_dir, "loop"), FCI_OK);
+
+    /* Create NTFS directory junctions (no admin elevation required on Windows) */
+    {
+        for (char *p = abs_link_sub; *p != '\0'; ++p) if (*p == '/') *p = '\\';
+        for (char *p = abs_real_dir; *p != '\0'; ++p) if (*p == '/') *p = '\\';
+        for (char *p = abs_cyc_link; *p != '\0'; ++p) if (*p == '/') *p = '\\';
+        for (char *p = abs_cyc_dir;  *p != '\0'; ++p) if (*p == '/') *p = '\\';
+        const char *a1[6] = {"cmd", "/c", "mklink", "/J", abs_link_sub, abs_real_dir};
+        const char *a2[6] = {"cmd", "/c", "mklink", "/J", abs_cyc_link, abs_cyc_dir};
+        fci_proc_spec_t ps; fci_proc_result_t pr;
+        memset(&ps, 0, sizeof(ps)); ps.argv = a1; ps.argc = 6U;
+        EXPECT_EQ_U64(fci_proc_run(&ps, &pr, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)pr.exit_code, 0U);
+        fci_proc_result_free(&pr);
+        memset(&ps, 0, sizeof(ps)); ps.argv = a2; ps.argc = 6U;
+        EXPECT_EQ_U64(fci_proc_run(&ps, &pr, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)pr.exit_code, 0U);
+        fci_proc_result_free(&pr);
+    }
+
+    static const char k_dir_json[] =
+        "{"
+        "  \"name\": \"junction-dir-test\","
+        "  \"cache_dir\": \".cache_dir\","
+        "  \"jobs\": [{"
+        "    \"id\": \"bundle\","
+        "    \"shell\": \"copy /y src\\\\linked_dir\\\\item.txt out_dir.txt >nul\","
+        "    \"inputs\": [\"src\"],"
+        "    \"outputs\": [\"out_dir.txt\"]"
+        "  }]"
+        "}";
+    static const char k_glob_json[] =
+        "{"
+        "  \"name\": \"junction-glob-test\","
+        "  \"cache_dir\": \".cache_glob\","
+        "  \"jobs\": [{"
+        "    \"id\": \"bundle\","
+        "    \"shell\": \"copy /y src\\\\linked_dir\\\\item.txt out_glob.txt >nul\","
+        "    \"inputs\": [\"src/**/*.txt\"],"
+        "    \"outputs\": [\"out_glob.txt\"]"
+        "  }]"
+        "}";
+    static const char k_cyc_json[] =
+        "{"
+        "  \"name\": \"junction-cyc-test\","
+        "  \"cache_dir\": \".cache_cyc\","
+        "  \"jobs\": [{"
+        "    \"id\": \"cycjob\","
+        "    \"shell\": \"copy /y cyc\\\\seed.txt out_cyc.txt >nul\","
+        "    \"inputs\": [\"cyc\"],"
+        "    \"outputs\": [\"out_cyc.txt\"]"
+        "  }]"
+        "}";
+#endif
+
+    /* Verify fci_walk_files_ex follows links and detects cycles */
+    fci_str_list_t wlist;
+    memset(&wlist, 0, sizeof(wlist));
+    EXPECT_EQ_U64(fci_walk_files_ex(src_dir, true, true, &wlist, &err), FCI_OK);
+    EXPECT_TRUE(wlist.count >= 1U);
+    fci_str_list_free(&wlist);
+
+    fci_str_list_t cyc_list;
+    memset(&cyc_list, 0, sizeof(cyc_list));
+    EXPECT_EQ_U64(fci_walk_files_ex(cyc_dir, true, true, &cyc_list, &err), FCI_ERR_LIMIT);
+    fci_str_list_free(&cyc_list);
+
+    fci_sched_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.max_workers = 1U;
+    sopts.use_cache   = true;
+    sopts.fail_fast   = true;
+
+    /* Test directory input AND glob input cache invalidation through symlinks/junctions */
+    const char *manifests[2] = {k_dir_json, k_glob_json};
+    for (size_t m = 0; m < 2U; ++m) {
+        EXPECT_EQ_U64(fci_write_file_atomic(real_item, "dir-v1\n", 7U, 0644U, &err), FCI_OK);
+#if !defined(FCI_OS_WINDOWS)
+        EXPECT_EQ_U64(fci_write_file_atomic(real_file, "file-v1\n", 8U, 0644U, &err), FCI_OK);
+#endif
+        fci_pipeline_t p;
+        EXPECT_EQ_U64(fci_manifest_parse_mem(manifests[m], strlen(manifests[m]), root, &p, &err), FCI_OK);
+
+        fci_run_summary_t s1, s2, s3;
+        EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s1, &err), FCI_OK);
+        EXPECT_TRUE(s1.success && s1.jobs_passed == 1U && s1.jobs_cached == 0U);
+        fci_run_summary_free(&s1);
+
+        /* Warm hit */
+        EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s2, &err), FCI_OK);
+        EXPECT_TRUE(s2.success && s2.jobs_cached == 1U && s2.jobs_passed == 0U);
+        fci_run_summary_free(&s2);
+
+        /* Mutate target behind directory symlink / Windows junction -> MUST MISS! */
+        EXPECT_EQ_U64(fci_write_file_atomic(real_item, "dir-v2-modified\n", 16U, 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s3, &err), FCI_OK);
+        EXPECT_TRUE(s3.success && s3.jobs_passed == 1U && s3.jobs_cached == 0U);
+        fci_run_summary_free(&s3);
+
+#if !defined(FCI_OS_WINDOWS)
+        /* Mutate target behind file symlink -> MUST MISS! */
+        fci_run_summary_t s4;
+        EXPECT_EQ_U64(fci_write_file_atomic(real_file, "file-v2-modified\n", 17U, 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s4, &err), FCI_OK);
+        EXPECT_TRUE(s4.success && s4.jobs_passed == 1U && s4.jobs_cached == 0U);
+        fci_run_summary_free(&s4);
+#endif
+        fci_pipeline_destroy(&p);
+    }
+
+    /* Cyclic symlink/junction tree: must NOT hang or serve stale cache (executes uncached) */
+    {
+        fci_pipeline_t p_cyc;
+        EXPECT_EQ_U64(fci_manifest_parse_mem(k_cyc_json, sizeof(k_cyc_json) - 1U, root, &p_cyc, &err), FCI_OK);
+        fci_run_summary_t c1, c2;
+        EXPECT_EQ_U64(fci_sched_run(&p_cyc, &sopts, &c1, &err), FCI_OK);
+        EXPECT_TRUE(c1.success && c1.jobs_passed == 1U && c1.jobs_cached == 0U);
+        fci_run_summary_free(&c1);
+        EXPECT_EQ_U64(fci_sched_run(&p_cyc, &sopts, &c2, &err), FCI_OK);
+        EXPECT_TRUE(c2.success && c2.jobs_passed == 1U && c2.jobs_cached == 0U);
+        fci_run_summary_free(&c2);
+        fci_pipeline_destroy(&p_cyc);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 30. Forced includes (-include/-imacros//FI), #import, #include_next, macro #include (#10) ---- */
+static void test_forced_includes_import_include_next_and_macro_include(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH];
+    char defs_h[FCI_MAX_PATH], trans_h[FCI_MAX_PATH], imp_h[FCI_MAX_PATH];
+    char inc1[FCI_MAX_PATH], inc2[FCI_MAX_PATH], c1_h[FCI_MAX_PATH], c2_h[FCI_MAX_PATH];
+    char main_fi[FCI_MAX_PATH], main_imp[FCI_MAX_PATH], main_next[FCI_MAX_PATH], main_mac[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_forcedinc_%llu", (unsigned long long)fci_now_ns());
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_path_join(cdir,      sizeof(cdir),      root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(defs_h,    sizeof(defs_h),    root, "defs.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(trans_h,   sizeof(trans_h),   root, "trans.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(imp_h,     sizeof(imp_h),     root, "imp.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(inc1,      sizeof(inc1),      root, "inc1"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(inc2,      sizeof(inc2),      root, "inc2"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(c1_h,      sizeof(c1_h),      inc1, "chain.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(c2_h,      sizeof(c2_h),      inc2, "chain.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_fi,   sizeof(main_fi),   root, "main_fi.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_imp,  sizeof(main_imp),  root, "main_imp.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_next, sizeof(main_next), root, "main_next.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_mac,  sizeof(main_mac),  root, "main_mac.c"), FCI_OK);
+
+    const char *tr1  = "#define FI_VAL 10\n";
+    const char *tr2  = "#define FI_VAL 20\n";
+    const char *df1  = "#include \"trans.h\"\n";
+    const char *im1  = "#define IMP_VAL 31\n";
+    const char *im2  = "#define IMP_VAL 32\n";
+    const char *ch1  = "#include_next \"chain.h\"\n";
+    const char *ch2a = "#define NEXT_VAL 51\n";
+    const char *ch2b = "#define NEXT_VAL 52\n";
+    const char *s_fi = "int main(void) { return FI_VAL; }\n";
+    const char *s_im = "#import \"imp.h\"\nint main(void) { return IMP_VAL; }\n";
+    const char *s_nx = "#include \"chain.h\"\nint main(void) { return NEXT_VAL; }\n";
+    const char *s_mc = "#include HDR_MACRO\nint main(void) { return IMP_VAL; }\n";
+
+    EXPECT_EQ_U64(fci_write_file_atomic(trans_h,   tr1,  strlen(tr1),  0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(defs_h,    df1,  strlen(df1),  0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(imp_h,     im1,  strlen(im1),  0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(c1_h,      ch1,  strlen(ch1),  0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(c2_h,      ch2a, strlen(ch2a), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(main_fi,   s_fi, strlen(s_fi), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(main_imp,  s_im, strlen(s_im), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(main_next, s_nx, strlen(s_nx), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(main_mac,  s_mc, strlen(s_mc), 0644U, &err), FCI_OK);
+
+    /* Part A: dep_scan forced_includes (including transitive include inside forced header) */
+    {
+        const char *ent[1] = {"main_fi.c"};
+        const char *fis[1] = {"defs.h"};
+        fci_dep_scan_c_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.forced_includes      = fis;
+        opts.forced_include_count = 1U;
+        fci_dep_scan_result_t r1, r2, rmiss;
+        memset(&r1, 0, sizeof(r1));
+        memset(&r2, 0, sizeof(r2));
+        memset(&rmiss, 0, sizeof(rmiss));
+        EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_C, root, ent, 1U, NULL, 0U, &opts, NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 3U); /* main_fi.c + defs.h + trans.h */
+        EXPECT_TRUE(!r1.has_computed_include);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(trans_h, tr2, strlen(tr2), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_C, root, ent, 1U, NULL, 0U, &opts, NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+
+        /* Missing forced include MUST return FCI_ERR_NOTFOUND */
+        const char *bad_fis[1] = {"does_not_exist.h"};
+        opts.forced_includes = bad_fis;
+        EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_C, root, ent, 1U, NULL, 0U, &opts, NULL, false, &rmiss, &err),
+                      FCI_ERR_NOTFOUND);
+
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+        fci_dep_scan_result_free(&rmiss);
+        EXPECT_EQ_U64(fci_write_file_atomic(trans_h, tr1, strlen(tr1), 0644U, &err), FCI_OK);
+    }
+
+    /* Part B: dep_scan #import, #include_next, and computed macro #include */
+    {
+        const char *e_im[1] = {"main_imp.c"};
+        fci_dep_scan_result_t ri1, ri2;
+        memset(&ri1, 0, sizeof(ri1)); memset(&ri2, 0, sizeof(ri2));
+        EXPECT_EQ_U64(fci_dep_scan_c(root, e_im, 1U, NULL, 0U, false, &ri1, &err), FCI_OK);
+        EXPECT_EQ_U64(ri1.files_scanned, 2U);
+        EXPECT_EQ_U64(fci_write_file_atomic(imp_h, im2, strlen(im2), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_dep_scan_c(root, e_im, 1U, NULL, 0U, false, &ri2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&ri1.combined_digest, &ri2.combined_digest));
+        fci_dep_scan_result_free(&ri1);
+        fci_dep_scan_result_free(&ri2);
+        EXPECT_EQ_U64(fci_write_file_atomic(imp_h, im1, strlen(im1), 0644U, &err), FCI_OK);
+
+        const char *e_nx[1]  = {"main_next.c"};
+        const char *idirs[2] = {"inc1", "inc2"};
+        fci_dep_scan_result_t rn1, rn2;
+        memset(&rn1, 0, sizeof(rn1)); memset(&rn2, 0, sizeof(rn2));
+        EXPECT_EQ_U64(fci_dep_scan_c(root, e_nx, 1U, idirs, 2U, false, &rn1, &err), FCI_OK);
+        EXPECT_EQ_U64(rn1.files_scanned, 3U); /* main_next.c + inc1/chain.h + inc2/chain.h */
+        EXPECT_EQ_U64(fci_write_file_atomic(c2_h, ch2b, strlen(ch2b), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_dep_scan_c(root, e_nx, 1U, idirs, 2U, false, &rn2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&rn1.combined_digest, &rn2.combined_digest));
+        fci_dep_scan_result_free(&rn1);
+        fci_dep_scan_result_free(&rn2);
+
+        const char *e_mc[1] = {"main_mac.c"};
+        fci_dep_scan_result_t rm;
+        memset(&rm, 0, sizeof(rm));
+        EXPECT_EQ_U64(fci_dep_scan_c(root, e_mc, 1U, NULL, 0U, false, &rm, &err), FCI_OK);
+        EXPECT_TRUE(rm.has_computed_include);
+        fci_dep_scan_result_free(&rm);
+    }
+
+    /* Part C: End-to-end ccache tests for -include / /FI, #import, and computed #include bypass */
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe_argv[2] = {cc, "--version"};
+    fci_proc_spec_t pspec; memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe_argv; pspec.argc = 2U;
+    fci_proc_result_t pres;
+    bool has_cc = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+    if (has_cc) {
+        char obj[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "fi.o"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "fi_bin"), FCI_OK);
+        const char *link_argv[4] = {cc, obj, "-o", exe};
+        const char *run_argv[1]  = {exe};
+
+        /* 1. -include defs.h (with transitive trans.h mutation) */
+        const char *fi_argv[7] = {cc, "-c", main_fi, "-include", defs_h, "-o", obj};
+        fci_ccache_stats_t s1, s2, s3;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, fi_argv, 7U, &s1, &err), FCI_OK);
+        EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
+        {
+            fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
+            fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)lr.exit_code, 0U); fci_proc_result_free(&lr);
+            fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs)); rs.argv = run_argv; rs.argc = 1U;
+            fci_proc_result_t rr; EXPECT_EQ_U64(fci_proc_run(&rs, &rr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)rr.exit_code, 10U); fci_proc_result_free(&rr);
+        }
+        (void)fci_remove_file(obj);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, fi_argv, 7U, &s2, &err), FCI_OK);
+        EXPECT_TRUE(s2.cache_hit && s2.exit_code == 0);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(trans_h, tr2, strlen(tr2), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, fi_argv, 7U, &s3, &err), FCI_OK);
+        EXPECT_TRUE(!s3.cache_hit && s3.exit_code == 0);
+        {
+            fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
+            fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)lr.exit_code, 0U); fci_proc_result_free(&lr);
+            fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs)); rs.argv = run_argv; rs.argc = 1U;
+            fci_proc_result_t rr; EXPECT_EQ_U64(fci_proc_run(&rs, &rr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)rr.exit_code, 20U); fci_proc_result_free(&rr);
+        }
+
+        /* 2. #import "imp.h" end-to-end invalidation */
+        const char *im_argv[6] = {cc, "-Wno-deprecated", "-c", main_imp, "-o", obj};
+        fci_ccache_stats_t si1, si2, si3;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, im_argv, 6U, &si1, &err), FCI_OK);
+        EXPECT_TRUE(si1.cacheable && !si1.cache_hit && si1.exit_code == 0);
+        (void)fci_remove_file(obj);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, im_argv, 6U, &si2, &err), FCI_OK);
+        EXPECT_TRUE(si2.cache_hit && si2.exit_code == 0);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(imp_h, im2, strlen(im2), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, im_argv, 6U, &si3, &err), FCI_OK);
+        EXPECT_TRUE(!si3.cache_hit && si3.exit_code == 0);
+        {
+            fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
+            fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)lr.exit_code, 0U); fci_proc_result_free(&lr);
+            fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs)); rs.argv = run_argv; rs.argc = 1U;
+            fci_proc_result_t rr; EXPECT_EQ_U64(fci_proc_run(&rs, &rr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)rr.exit_code, 32U); fci_proc_result_free(&rr);
+        }
+
+        /* 3. Computed #include HDR_MACRO MUST bypass cache safely */
+        const char *mc_argv[6] = {cc, "-DHDR_MACRO=\"imp.h\"", "-c", main_mac, "-o", obj};
+        fci_ccache_stats_t sm1, sm2;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm1, &err), FCI_OK);
+        EXPECT_TRUE(!sm1.cacheable && !sm1.cache_hit && sm1.exit_code == 0);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm2, &err), FCI_OK);
+        EXPECT_TRUE(!sm2.cacheable && !sm2.cache_hit && sm2.exit_code == 0);
+    }
+#else
+    const char *probe_argv[1] = {"cl"};
+    fci_proc_spec_t pspec; memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe_argv; pspec.argc = 1U;
+    fci_proc_result_t pres;
+    bool has_cl = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK &&
+                   (pres.stdout_len > 0U || pres.stderr_len > 0U));
+    fci_proc_result_free(&pres);
+    if (has_cl) {
+        char obj[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+        char fo_arg[FCI_MAX_PATH + 8U], fe_arg[FCI_MAX_PATH + 8U], fi_arg[FCI_MAX_PATH + 8U];
+        EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "fi.obj"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "fi.exe"), FCI_OK);
+        (void)snprintf(fo_arg, sizeof(fo_arg), "/Fo:%s", obj);
+        (void)snprintf(fe_arg, sizeof(fe_arg), "/Fe:%s", exe);
+        (void)snprintf(fi_arg, sizeof(fi_arg), "/FI%s",  defs_h);
+        const char *cl_argv[6]   = {"cl", "/nologo", "/c", fi_arg, main_fi, fo_arg};
+        const char *link_argv[4] = {"cl", "/nologo", obj, fe_arg};
+        const char *run_argv[1]  = {exe};
+        fci_ccache_stats_t s1, s2, s3;
+
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 6U, &s1, &err), FCI_OK);
+        EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
+        {
+            fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
+            fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)lr.exit_code, 0U); fci_proc_result_free(&lr);
+            fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs)); rs.argv = run_argv; rs.argc = 1U;
+            fci_proc_result_t rr; EXPECT_EQ_U64(fci_proc_run(&rs, &rr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)rr.exit_code, 10U); fci_proc_result_free(&rr);
+        }
+        (void)fci_remove_file(obj);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 6U, &s2, &err), FCI_OK);
+        EXPECT_TRUE(s2.cache_hit && s2.exit_code == 0);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(trans_h, tr2, strlen(tr2), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 6U, &s3, &err), FCI_OK);
+        EXPECT_TRUE(!s3.cache_hit && s3.exit_code == 0);
+        {
+            fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
+            fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)lr.exit_code, 0U); fci_proc_result_free(&lr);
+            fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs)); rs.argv = run_argv; rs.argc = 1U;
+            fci_proc_result_t rr; EXPECT_EQ_U64(fci_proc_run(&rs, &rr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)rr.exit_code, 20U); fci_proc_result_free(&rr);
+        }
+
+        /* Computed #include HDR_MACRO MUST bypass cache safely on MSVC too */
+        const char *mc_argv[6] = {"cl", "/nologo", "/c", "/DHDR_MACRO=\"imp.h\"", main_mac, fo_arg};
+        fci_ccache_stats_t sm1;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm1, &err), FCI_OK);
+        EXPECT_TRUE(!sm1.cacheable && !sm1.cache_hit && sm1.exit_code == 0);
+    }
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(void) {
     printf("Running FastCi %s test suite (%s | %s | ASM=%s)\n",
            FCI_VERSION_STR, fci_os_host_name(),
@@ -3111,6 +4070,12 @@ int main(void) {
     RUN_TEST(test_remote_cas_http_framing_security);
     RUN_TEST(test_env_include_paths_depscan_and_ccache);
     RUN_TEST(test_long_include_paths_depscan_and_ccache);
+    RUN_TEST(test_line_continued_include_depscan_and_ccache);
+    RUN_TEST(test_deep_path_normalization_over_256_components);
+    RUN_TEST(test_arch_identity_and_native_cpu_guard);
+    RUN_TEST(test_dag_inherited_env_cache_invalidation);
+    RUN_TEST(test_symlink_and_junction_input_hashing);
+    RUN_TEST(test_forced_includes_import_include_next_and_macro_include);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

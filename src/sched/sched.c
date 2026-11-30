@@ -158,11 +158,60 @@ static void glob_static_dir_prefix(const char *pat, char *out, size_t cap) {
     out[len] = '\0';
 }
 
+static bool sched_env_key_eq(const char *a, const char *b) {
+#if defined(FCI_OS_WINDOWS)
+    while (*a != '\0' && *b != '\0') {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+#else
+    return strcmp(a, b) == 0;
+#endif
+}
+
+static bool env_list_contains(const fci_env_kv_t *list, size_t count, const char *key) {
+    for (size_t i = 0; i < count; ++i) {
+        if (list[i].key != NULL && sched_env_key_eq(list[i].key, key)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* FastCi cache-plumbing and shell-invocation bookkeeping variables that should not
+ * invalidate cross-runner action keys when inherited (unless explicitly set in manifest env). */
+static bool is_non_semantic_inherited_env(const char *key) {
+    static const char *const k_ignored[] = {
+        "FASTCI_CACHE_DIR",
+        "FASTCI_REMOTE_CACHE",
+        "FASTCI_REMOTE_TOKEN",
+        "FASTCI_REMOTE_READ_ONLY",
+        "FASTCI_NO_CACHE",
+        "FASTCI_STAT_CACHE",
+        "FASTCI_VERIFY_INPUTS",
+        "FASTCI_JOBS",
+        "FASTCI_CC_DISABLE",
+        "_",
+        "SHLVL",
+        "OLDPWD"
+    };
+    for (size_t i = 0; i < sizeof(k_ignored) / sizeof(k_ignored[0]); ++i) {
+        if (sched_env_key_eq(key, k_ignored[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
                                     const char *workspace_root, const fci_job_t *job,
                                     const char *const *all_patterns, size_t all_count,
                                     const char *rel_path, fci_statcache_verify_t verify,
-                                    bool force_strict, fci_err_t *err) {
+                                    bool force_strict, bool *out_uncacheable, fci_err_t *err) {
     if (rel_path == NULL || rel_path[0] == '!') {
         return FCI_OK;
     }
@@ -184,8 +233,14 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
         }
         fci_str_list_t files;
         memset(&files, 0, sizeof(files));
-        fci_status_t st = fci_walk_files(walk_root, true, &files, err);
+        fci_status_t st = fci_walk_files_ex(walk_root, true, true, &files, err);
+        if (st == FCI_ERR_LIMIT && out_uncacheable != NULL) {
+            fci_str_list_free(&files);
+            *out_uncacheable = true;
+            return FCI_OK;
+        }
         if (st != FCI_OK) {
+            fci_str_list_free(&files);
             return st;
         }
         for (size_t k = 0; k < files.count; ++k) {
@@ -234,8 +289,14 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
     if (fst.is_dir) {
         fci_str_list_t files;
         memset(&files, 0, sizeof(files));
-        st = fci_walk_files(full, true, &files, err);
+        st = fci_walk_files_ex(full, true, true, &files, err);
+        if (st == FCI_ERR_LIMIT && out_uncacheable != NULL) {
+            fci_str_list_free(&files);
+            *out_uncacheable = true;
+            return FCI_OK;
+        }
         if (st != FCI_OK) {
+            fci_str_list_free(&files);
             return st;
         }
         for (size_t k = 0; k < files.count; ++k) {
@@ -290,13 +351,20 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
                                        const fci_env_kv_t *merged_env, size_t merged_env_n,
                                        fci_statcache_t *sc,
                                        fci_statcache_verify_t verify_mode,
-                                       fci_digest_t *out_key, fci_err_t *err) {
+                                       fci_digest_t *out_key,
+                                       bool *out_uncacheable,
+                                       fci_err_t *err) {
+    if (out_uncacheable != NULL) {
+        *out_uncacheable = false;
+    }
+
     fci_blake3_t h;
     fci_blake3_init(&h);
 
     hash_str_field(&h, "fastci-action-v2");
     hash_str_field(&h, fci_os_host_name());
     hash_str_field(&h, FCI_ARCH_NAME);
+    hash_str_field(&h, fci_os_arch_name());
     hash_str_field(&h, job->id);
     hash_str_field(&h, job->cwd);
 
@@ -314,12 +382,22 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
         hash_str_field(&h, job->shell_cmd);
     }
 
-    /* Sorted merged environment */
-    hash_str_field(&h, "env");
-    for (size_t i = 0; i < merged_env_n; ++i) {
-        hash_str_field(&h, merged_env[i].key);
-        hash_str_field(&h, merged_env[i].val);
+    /* Full effective child environment (inherited process env + manifest overrides) */
+    fci_env_snapshot_t env_snap;
+    fci_status_t       est = fci_env_snapshot_build(merged_env, merged_env_n, &env_snap, err);
+    if (est != FCI_OK) {
+        return est;
     }
+    hash_str_field(&h, "env");
+    for (size_t i = 0; i < env_snap.count; ++i) {
+        const char *k = env_snap.entries[i].key;
+        if (is_non_semantic_inherited_env(k) && !env_list_contains(merged_env, merged_env_n, k)) {
+            continue;
+        }
+        hash_str_field(&h, k);
+        hash_str_field(&h, env_snap.entries[i].val);
+    }
+    fci_env_snapshot_free(&env_snap);
 
     /* Upstream dependency action keys (Merkle-DAG invalidation) */
     hash_str_field(&h, "deps");
@@ -342,9 +420,13 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
     for (size_t i = 0; i < job->inputs_count; ++i) {
         fci_status_t st = hash_path_entry(&h, sc, p->workspace_root, job,
                                           job->inputs, job->inputs_count,
-                                          job->inputs[i], verify_mode, false, err);
+                                          job->inputs[i], verify_mode, false,
+                                          out_uncacheable, err);
         if (st != FCI_OK) {
             return st;
+        }
+        if (out_uncacheable != NULL && *out_uncacheable) {
+            return FCI_OK;
         }
     }
 
@@ -355,9 +437,13 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
             fci_status_t st = hash_path_entry(&h, sc, p->workspace_root, job,
                                               job->critical_inputs, job->critical_inputs_count,
                                               job->critical_inputs[i],
-                                              FCI_STATCACHE_STRICT, true, err);
+                                              FCI_STATCACHE_STRICT, true,
+                                              out_uncacheable, err);
             if (st != FCI_OK) {
                 return st;
+            }
+            if (out_uncacheable != NULL && *out_uncacheable) {
+                return FCI_OK;
             }
         }
     }
@@ -425,6 +511,11 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
                                           &copts, sc, false, &dres, err);
         if (st != FCI_OK) {
             return st;
+        }
+        if (dres.has_computed_include && out_uncacheable != NULL) {
+            fci_dep_scan_result_free(&dres);
+            *out_uncacheable = true;
+            return FCI_OK;
         }
         fci_blake3_update(&h, dres.combined_digest.bytes, 32U);
         fci_dep_scan_result_free(&dres);
@@ -645,10 +736,12 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
                                             ? ctx->opts->verify_inputs
                                             : (job->has_verify_inputs ? job->verify_inputs
                                                                       : ctx->default_verify);
+        bool uncacheable = false;
         st = compute_action_key(p, job, ctx->runs, merged_env, merged_env_n,
-                                ctx->statcache, job_verify, &run->action_key, &err);
+                                ctx->statcache, job_verify, &run->action_key,
+                                &uncacheable, &err);
         if (st == FCI_OK) {
-            run->has_action_key = true;
+            run->has_action_key = !uncacheable;
         } else if (job->inputs_count > 0 || job->critical_inputs_count > 0 ||
                    job->scan_c_deps_count > 0) {
             run->state       = FCI_JOB_FAILED;
