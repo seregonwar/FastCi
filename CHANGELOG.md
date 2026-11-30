@@ -10,7 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Installable GitHub Action (`action.yml`)**: Single-step `uses: seregonwar/FastCi@v0.1.0` composite action supporting Linux (`x86_64`/`aarch64`, native & Fil-C variants), macOS (`arm64`), and Windows (`x86_64`), with `SHA256SUMS.txt` verification, `actions/cache@v4` integration, and optional automatic `CMAKE_C_COMPILER_LAUNCHER` / `CMAKE_CXX_COMPILER_LAUNCHER` / `RUSTC_WRAPPER` / `FASTCI_REMOTE_CACHE` exports.
 - **One-line Installers**: Cross-platform `scripts/install.sh` (Linux/macOS) and `scripts/install.ps1` (Windows PowerShell) with SHA-256 checksum verification.
 - **Automated Multi-Target Release Pipeline (`.github/workflows/release.yml`)**: Builds and publishes signed-checksum archives for all 6 targets, including self-contained Fil-C runtime bundles (`libc.so`, `libpizlo.so`, `libyoloc.so` with `$ORIGIN/lib` RPATH verified standalone).
-- **Brand Identity (`assets/`)**: Vector geometric logo (`logo.svg`), dark/light adaptive README banners (`banner-dark.svg`, `banner-light.svg`), and social preview (`social-preview.svg`).
+- **Brand Identity (`assets/`)**: Vector geometric logo (`logo.svg`) and social preview (`social-preview.svg`).
 - **Core DAG Scheduler & Content-Addressable Store (CAS)**:
   - Arena-backed `sJson` manifest parser (`fastci.json`) with matrix expansion, variable interpolation (`${matrix.*}`, `${env.*}`, `${workspace}`, `${os}`, `${arch}`, `${cpus}`), cycle detection, and critical-path priority scheduling with CPU/RAM admission control.
   - Pure C11 glob matching (`*`, `?`, `**`) and `!exclusion` patterns in `inputs` and `critical_inputs`, plus per-job `toolchain_cmd` fingerprinting.
