@@ -178,22 +178,24 @@ else()
   endif()
   if(FASTCI_FUZZ AND NOT FASTCI_IS_FILC)
     target_compile_options(fastci_core PRIVATE
-      $<$<COMPILE_LANGUAGE:C>:-fsanitize=fuzzer-no-link>
+      $<$<COMPILE_LANGUAGE:C>:-fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer -g>
     )
   endif()
 endif()
 
 # ---- FastCi CLI Executable ----
-add_executable(fastci src/main.c)
-target_link_libraries(fastci PRIVATE fastci_core)
-if(MSVC)
-  target_compile_options(fastci PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
-else()
-  target_compile_options(fastci PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+if(NOT FASTCI_FUZZ)
+  add_executable(fastci src/main.c)
+  target_link_libraries(fastci PRIVATE fastci_core)
+  if(MSVC)
+    target_compile_options(fastci PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+  else()
+    target_compile_options(fastci PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+  endif()
 endif()
 
 # ---- Unit & Integration Tests ----
-if(FASTCI_TESTS)
+if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
   enable_testing()
   add_executable(fastci_tests tests/test_fastci.c)
   target_link_libraries(fastci_tests PRIVATE fastci_core)
@@ -220,5 +222,7 @@ endif()
 
 # ---- Install rules ----
 include(GNUInstallDirs)
-install(TARGETS fastci RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(NOT FASTCI_FUZZ)
+  install(TARGETS fastci RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 install(DIRECTORY include/fastci DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
