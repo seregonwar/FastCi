@@ -4,6 +4,11 @@
 set -eu
 
 FASTCI=${FASTCI:-fastci}
+# Resolve relative executable paths before entering the temporary workspace.
+case "$FASTCI" in
+  /*) ;;
+  */*) FASTCI="$(pwd)/$FASTCI" ;;
+esac
 CC=${CC:-cc}
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/fastci-issue-1.XXXXXX")
 trap 'rm -rf "$ROOT"' EXIT HUP INT TERM
