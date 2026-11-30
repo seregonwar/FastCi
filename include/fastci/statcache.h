@@ -31,8 +31,8 @@ typedef struct {
     size_t   entries;
 } fci_statcache_stats_t;
 
-fci_statcache_verify_t fci_statcache_verify_from_name(const char *name);
-const char            *fci_statcache_verify_name(fci_statcache_verify_t mode);
+bool        fci_statcache_verify_from_name(const char *name, fci_statcache_verify_t *out);
+const char *fci_statcache_verify_name(fci_statcache_verify_t mode);
 
 /* Open (or create in-memory) a persistent stat+BLAKE3 cache backed by `file_path`.
  * Missing or corrupted cache files start clean without failing. Returns NULL only on OOM. */

@@ -63,17 +63,23 @@ struct fci_statcache {
     fci_mutex_t           *mu;
 };
 
-fci_statcache_verify_t fci_statcache_verify_from_name(const char *name) {
-    if (name == NULL || name[0] == '\0') {
-        return FCI_STATCACHE_FAST;
+bool fci_statcache_verify_from_name(const char *name, fci_statcache_verify_t *out) {
+    if (name == NULL || out == NULL || name[0] == '\0') {
+        return false;
+    }
+    if (strcmp(name, "fast") == 0 || strcmp(name, "stat") == 0) {
+        *out = FCI_STATCACHE_FAST;
+        return true;
     }
     if (strcmp(name, "sample") == 0 || strcmp(name, "crc") == 0 || strcmp(name, "sampled") == 0) {
-        return FCI_STATCACHE_SAMPLE;
+        *out = FCI_STATCACHE_SAMPLE;
+        return true;
     }
     if (strcmp(name, "strict") == 0 || strcmp(name, "full") == 0 || strcmp(name, "blake3") == 0) {
-        return FCI_STATCACHE_STRICT;
+        *out = FCI_STATCACHE_STRICT;
+        return true;
     }
-    return FCI_STATCACHE_FAST;
+    return false;
 }
 
 const char *fci_statcache_verify_name(fci_statcache_verify_t mode) {
