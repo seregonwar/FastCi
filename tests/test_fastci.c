@@ -2700,6 +2700,224 @@ static void test_env_include_paths_depscan_and_ccache(void) {
     EXPECT_TRUE(ok);
 }
 
+/* ---- 24. Long (>= 512 bytes) C/C++ #include paths in dep_scan & ccache (#4) ---- */
+static void test_long_include_paths_depscan_and_ccache(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_longinc_%llu", (unsigned long long)fci_now_ns());
+
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* Part A (all platforms, including Windows): > 600-byte #include path normalizing to sub/deep.h */
+    char sub_dir[FCI_MAX_PATH], sub_hdr[FCI_MAX_PATH], norm_src[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(sub_dir,  sizeof(sub_dir),  root, "sub"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(sub_hdr,  sizeof(sub_hdr),  sub_dir, "deep.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(norm_src, sizeof(norm_src), root, "norm_main.c"), FCI_OK);
+
+    const char *h1 = "#define DEEP_VAL 41\n";
+    const char *h2 = "#define DEEP_VAL 42\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(sub_hdr, h1, strlen(h1), 0644U, &err), FCI_OK);
+
+    /* Build a > 600-byte include specifier ("sub/../sub/../...sub/deep.h") */
+    char norm_inc[1024];
+    size_t npos = 0;
+    for (size_t i = 0; i < 90U && npos + 8U < sizeof(norm_inc); ++i) {
+        memcpy(norm_inc + npos, "sub/../", 7U);
+        npos += 7U;
+    }
+    memcpy(norm_inc + npos, "sub/deep.h", 11U);
+    npos += 10U;
+    EXPECT_TRUE(npos > 512U);
+
+    char src_buf[1280];
+    int  sn = snprintf(src_buf, sizeof(src_buf),
+                       "#include \"%s\"\nint f(void) { return DEEP_VAL; }\n", norm_inc);
+    EXPECT_TRUE(sn > 0 && (size_t)sn < sizeof(src_buf));
+    EXPECT_EQ_U64(fci_write_file_atomic(norm_src, src_buf, (size_t)sn, 0644U, &err), FCI_OK);
+
+    const char *norm_ent[1] = {"norm_main.c"};
+    fci_dep_scan_result_t r1, r2;
+    memset(&r1, 0, sizeof(r1));
+    memset(&r2, 0, sizeof(r2));
+    EXPECT_EQ_U64(fci_dep_scan_c(root, norm_ent, 1U, NULL, 0U, false, &r1, &err), FCI_OK);
+    EXPECT_EQ_U64(r1.files_scanned, 2U);
+
+    EXPECT_EQ_U64(fci_write_file_atomic(sub_hdr, h2, strlen(h2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan_c(root, norm_ent, 1U, NULL, 0U, false, &r2, &err), FCI_OK);
+    EXPECT_EQ_U64(r2.files_scanned, 2U);
+    EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+    fci_dep_scan_result_free(&r1);
+    fci_dep_scan_result_free(&r2);
+
+    /* Part A2 (all platforms): > 600-byte ASM .include directive resolves and hashes */
+    char asm_src[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(asm_src, sizeof(asm_src), root, "norm_asm.S"), FCI_OK);
+    sn = snprintf(src_buf, sizeof(src_buf), ".include \"%s\"\n.globl f_asm\n", norm_inc);
+    EXPECT_TRUE(sn > 0 && (size_t)sn < sizeof(src_buf));
+    EXPECT_EQ_U64(fci_write_file_atomic(asm_src, src_buf, (size_t)sn, 0644U, &err), FCI_OK);
+    const char *asm_ent[1] = {"norm_asm.S"};
+    fci_dep_scan_result_t ra;
+    memset(&ra, 0, sizeof(ra));
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ASM, root, asm_ent, 1U, NULL, 0U, NULL, false, &ra, &err), FCI_OK);
+    EXPECT_EQ_U64(ra.files_scanned, 2U);
+    fci_dep_scan_result_free(&ra);
+
+    /* Part B (all platforms): unrepresentable > FCI_MAX_PATH include MUST return FCI_ERR_LIMIT */
+    char ovf_src[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(ovf_src, sizeof(ovf_src), root, "ovf_main.c"), FCI_OK);
+    size_t ovf_cap = 5120U;
+    char  *ovf_buf = (char *)malloc(ovf_cap);
+    EXPECT_TRUE(ovf_buf != NULL);
+    if (ovf_buf != NULL) {
+        size_t opos = 0;
+        memcpy(ovf_buf + opos, "#include \"", 10U);
+        opos += 10U;
+        for (unsigned i = 0; i < 750U && opos + 16U < ovf_cap - 32U; ++i) {
+            int wn = snprintf(ovf_buf + opos, ovf_cap - opos, "d%04u/", i);
+            if (wn > 0) opos += (size_t)wn;
+        }
+        memcpy(ovf_buf + opos, "deep.h\"\n", 9U);
+        opos += 8U;
+        EXPECT_TRUE(opos > FCI_MAX_PATH);
+        EXPECT_EQ_U64(fci_write_file_atomic(ovf_src, ovf_buf, opos, 0644U, &err), FCI_OK);
+        free(ovf_buf);
+
+        const char *ovf_ent[1] = {"ovf_main.c"};
+        fci_dep_scan_result_t rovf;
+        memset(&rovf, 0, sizeof(rovf));
+        EXPECT_EQ_U64(fci_dep_scan_c(root, ovf_ent, 1U, NULL, 0U, false, &rovf, &err), FCI_ERR_LIMIT);
+        fci_dep_scan_result_free(&rovf);
+    }
+
+#if !defined(FCI_OS_WINDOWS)
+    /* Part C (POSIX): genuinely nested filesystem path > 511 bytes + real ccache invalidation */
+    char rel_deep[1024];
+    size_t dpos = 0;
+    for (unsigned i = 0; i < 12U; ++i) {
+        int wn = snprintf(rel_deep + dpos, sizeof(rel_deep) - dpos,
+                          "nested_segment_%02u_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/", i);
+        EXPECT_TRUE(wn > 0);
+        dpos += (size_t)wn;
+    }
+    int wn_tail = snprintf(rel_deep + dpos, sizeof(rel_deep) - dpos, "deep_target.h");
+    EXPECT_TRUE(wn_tail > 0);
+    dpos += (size_t)wn_tail;
+    EXPECT_TRUE(dpos > 512U);
+
+    char deep_hdr_path[FCI_MAX_PATH], deep_src_path[FCI_MAX_PATH];
+    char cdir[FCI_MAX_PATH], obj[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(deep_hdr_path, sizeof(deep_hdr_path), root, rel_deep), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(deep_src_path, sizeof(deep_src_path), root, "deep_main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cdir,          sizeof(cdir),          root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj,           sizeof(obj),           root, "deep_main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe,           sizeof(exe),           root, "deep_prog"), FCI_OK);
+
+    EXPECT_EQ_U64(fci_write_file_atomic(deep_hdr_path, h1, strlen(h1), 0644U, &err), FCI_OK);
+    sn = snprintf(src_buf, sizeof(src_buf),
+                  "#include \"%s\"\nint main(void) { return DEEP_VAL; }\n", rel_deep);
+    EXPECT_TRUE(sn > 0 && (size_t)sn < sizeof(src_buf));
+    EXPECT_EQ_U64(fci_write_file_atomic(deep_src_path, src_buf, (size_t)sn, 0644U, &err), FCI_OK);
+
+    const char *deep_ent[1] = {"deep_main.c"};
+    fci_dep_scan_result_t rd1, rd2;
+    memset(&rd1, 0, sizeof(rd1));
+    memset(&rd2, 0, sizeof(rd2));
+    EXPECT_EQ_U64(fci_dep_scan_c(root, deep_ent, 1U, NULL, 0U, false, &rd1, &err), FCI_OK);
+    EXPECT_EQ_U64(rd1.files_scanned, 2U);
+    EXPECT_EQ_U64(rd1.unresolved_system_includes, 0U);
+
+    /* Also verify angle-bracket <...> include > 511 bytes via -I search dir */
+    char deep_ang_src[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(deep_ang_src, sizeof(deep_ang_src), root, "deep_ang.c"), FCI_OK);
+    sn = snprintf(src_buf, sizeof(src_buf),
+                  "#include <%s>\nint g(void) { return DEEP_VAL; }\n", rel_deep);
+    EXPECT_TRUE(sn > 0 && (size_t)sn < sizeof(src_buf));
+    EXPECT_EQ_U64(fci_write_file_atomic(deep_ang_src, src_buf, (size_t)sn, 0644U, &err), FCI_OK);
+    const char *ang_ent[1]  = {"deep_ang.c"};
+    const char *ang_dirs[1] = {root};
+    fci_dep_scan_result_t rang;
+    memset(&rang, 0, sizeof(rang));
+    EXPECT_EQ_U64(fci_dep_scan_c(root, ang_ent, 1U, ang_dirs, 1U, false, &rang, &err), FCI_OK);
+    EXPECT_EQ_U64(rang.files_scanned, 2U);
+    EXPECT_EQ_U64(rang.unresolved_system_includes, 0U);
+    fci_dep_scan_result_free(&rang);
+
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe_argv[2] = {cc, "--version"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe_argv;
+    pspec.argc = 2U;
+    fci_proc_result_t pres;
+    bool has_cc = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+
+    if (has_cc) {
+        fci_ccache_opts_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.cache_dir = cdir;
+
+        const char *cc_argv[5]   = {cc, "-c", deep_src_path, "-o", obj};
+        const char *link_argv[4] = {cc, obj, "-o", exe};
+        const char *run_argv[1]  = {exe};
+        fci_ccache_stats_t s1, s2, s3;
+
+        /* Cold build -> exit code 41 */
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 5U, &s1, &err), FCI_OK);
+        EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
+        {
+            fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls));
+            ls.argv = link_argv; ls.argc = 4U;
+            fci_proc_result_t lr;
+            EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)lr.exit_code, 0U);
+            fci_proc_result_free(&lr);
+
+            fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs));
+            rs.argv = run_argv; rs.argc = 1U;
+            fci_proc_result_t rr;
+            EXPECT_EQ_U64(fci_proc_run(&rs, &rr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)rr.exit_code, 41U);
+            fci_proc_result_free(&rr);
+        }
+
+        /* Warm build -> cache HIT */
+        (void)fci_remove_file(obj);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 5U, &s2, &err), FCI_OK);
+        EXPECT_TRUE(s2.cache_hit && s2.exit_code == 0);
+
+        /* Mutate > 511-byte nested header -> MUST invalidate digest and cache MISS -> 42 */
+        EXPECT_EQ_U64(fci_write_file_atomic(deep_hdr_path, h2, strlen(h2), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_dep_scan_c(root, deep_ent, 1U, NULL, 0U, false, &rd2, &err), FCI_OK);
+        EXPECT_EQ_U64(rd2.files_scanned, 2U);
+        EXPECT_TRUE(!fci_digest_eq(&rd1.combined_digest, &rd2.combined_digest));
+
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 5U, &s3, &err), FCI_OK);
+        EXPECT_TRUE(!s3.cache_hit && s3.exit_code == 0);
+        {
+            fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls));
+            ls.argv = link_argv; ls.argc = 4U;
+            fci_proc_result_t lr;
+            EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)lr.exit_code, 0U);
+            fci_proc_result_free(&lr);
+
+            fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs));
+            rs.argv = run_argv; rs.argc = 1U;
+            fci_proc_result_t rr;
+            EXPECT_EQ_U64(fci_proc_run(&rs, &rr, NULL), FCI_OK);
+            EXPECT_EQ_U64((uint64_t)rr.exit_code, 42U);
+            fci_proc_result_free(&rr);
+        }
+    }
+    fci_dep_scan_result_free(&rd1);
+    fci_dep_scan_result_free(&rd2);
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(void) {
     printf("Running FastCi %s test suite (%s | %s | ASM=%s)\n",
            FCI_VERSION_STR, fci_os_host_name(),
@@ -2729,6 +2947,7 @@ int main(void) {
     RUN_TEST(test_os_cas_blob_mem_and_depscan_statcache);
     RUN_TEST(test_remote_cas_http_framing_security);
     RUN_TEST(test_env_include_paths_depscan_and_ccache);
+    RUN_TEST(test_long_include_paths_depscan_and_ccache);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());
