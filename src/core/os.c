@@ -1805,7 +1805,9 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     }
 
     if (pid == 0) {
-        /* Async-signal-safe child path only */
+        /* Async-signal-safe child path only. Put the job in its own process group
+         * so a timeout can terminate descendants that inherit stdout/stderr. */
+        (void)setpgid(0, 0);
         if (!spec->inherit_stdio) {
             (void)dup2(out_pipe[1], STDOUT_FILENO);
             if (spec->merge_stderr) {
@@ -1824,6 +1826,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     }
 
     /* Parent */
+    (void)setpgid(pid, pid);
     if (out_pipe[1] >= 0) { close(out_pipe[1]); out_pipe[1] = -1; }
     if (err_pipe[1] >= 0) { close(err_pipe[1]); err_pipe[1] = -1; }
     if (out_pipe[0] >= 0) set_nonblock(out_pipe[0]);
@@ -1835,6 +1838,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
 
     uint64_t deadline_ns = (spec->timeout_ms > 0) ? (t0 + spec->timeout_ms * 1000000ULL) : 0;
     bool     killed_term = false;
+    bool     hard_stop   = false;
     uint64_t kill_at_ns  = 0;
 
     int           status = 0;
@@ -1843,18 +1847,25 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     bool reaped = false;
 
     while (!reaped || out_pipe[0] >= 0 || err_pipe[0] >= 0) {
-        if (!reaped && deadline_ns > 0) {
+        if (deadline_ns > 0) {
             uint64_t now = fci_now_ns();
             if (now >= deadline_ns) {
                 res->timed_out = true;
                 if (!killed_term) {
-                    (void)kill(pid, SIGTERM);
+                    (void)kill(-pid, SIGTERM);
                     killed_term = true;
                     kill_at_ns  = now + 200000000ULL; /* 200ms grace */
                 } else if (now >= kill_at_ns) {
-                    (void)kill(pid, SIGKILL);
+                    (void)kill(-pid, SIGKILL);
+                    if (now >= kill_at_ns + 200000000ULL) hard_stop = true;
                 }
             }
+        }
+        if (hard_stop) {
+            /* A descendant escaped the group and still holds the capture pipes. */
+            if (out_pipe[0] >= 0) { close(out_pipe[0]); out_pipe[0] = -1; }
+            if (err_pipe[0] >= 0) { close(err_pipe[0]); err_pipe[0] = -1; }
+            break;
         }
 
         struct pollfd pfds[2];
@@ -1933,6 +1944,13 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
 
     if (out_pipe[0] >= 0) close(out_pipe[0]);
     if (err_pipe[0] >= 0) close(err_pipe[0]);
+
+    if (!reaped) {
+        pid_t w = waitpid(pid, &status, 0);
+        if (w == pid) {
+            reaped = true;
+        }
+    }
 
     for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
     free(child_argv);

@@ -2918,6 +2918,30 @@ static void test_long_include_paths_depscan_and_ccache(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+#if !defined(FCI_OS_WINDOWS)
+/* A timeout must kill descendants or stop draining inherited capture pipes. */
+static void test_job_timeout_background_children(void) {
+    const char *argv[3] = {"/bin/sh", "-c", "sleep 5 & echo done"};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 3U;
+    spec.timeout_ms       = 300U;
+    spec.max_output_bytes = 4096U;
+
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    fci_err_t err;
+    fci_err_clear(&err);
+    uint64_t t0 = fci_now_ns();
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    uint64_t elapsed_ns = fci_now_ns() - t0;
+    EXPECT_TRUE(res.timed_out);
+    EXPECT_TRUE(elapsed_ns < 3000000000ULL);
+    fci_proc_result_free(&res);
+}
+#endif
+
 /* Clang -MJ produces a side file that must be restored on a cache hit. */
 static void test_ccache_mj_side_output(void) {
     const char *probe_argv[2] = {"clang", "--version"};
@@ -3035,6 +3059,8 @@ int main(void) {
     RUN_TEST(test_direct_spawn_and_statcache_sched);
 #if defined(FCI_OS_WINDOWS)
     RUN_TEST(test_windows_child_path_resolution);
+#else
+    RUN_TEST(test_job_timeout_background_children);
 #endif
     RUN_TEST(test_multilang_wrap_cache);
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);
