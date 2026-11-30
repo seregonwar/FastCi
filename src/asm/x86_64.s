@@ -43,7 +43,7 @@ fci_asm_blake3_rounds: #! void(ptr, ptr)
     punpcklqdq %xmm7, %xmm10
     movdqa     %xmm6, %xmm11
     punpckhqdq %xmm7, %xmm11
-    /* ---- Round 0 ---- */
+    # ---- Round 0 ----
     paddd      %xmm1, %xmm0
     paddd      %xmm8, %xmm0
     pxor       %xmm0, %xmm3
@@ -119,7 +119,7 @@ fci_asm_blake3_rounds: #! void(ptr, ptr)
     pshufd     $0xB1, %xmm6, %xmm11
     pshufd     $0x1E, %xmm5, %xmm7
     punpckhqdq %xmm7, %xmm11
-    /* ---- Round 1 ---- */
+    # ---- Round 1 ----
     paddd      %xmm1, %xmm0
     paddd      %xmm8, %xmm0
     pxor       %xmm0, %xmm3
@@ -195,7 +195,7 @@ fci_asm_blake3_rounds: #! void(ptr, ptr)
     pshufd     $0xB1, %xmm6, %xmm11
     pshufd     $0x1E, %xmm5, %xmm7
     punpckhqdq %xmm7, %xmm11
-    /* ---- Round 2 ---- */
+    # ---- Round 2 ----
     paddd      %xmm1, %xmm0
     paddd      %xmm8, %xmm0
     pxor       %xmm0, %xmm3
@@ -271,7 +271,7 @@ fci_asm_blake3_rounds: #! void(ptr, ptr)
     pshufd     $0xB1, %xmm6, %xmm11
     pshufd     $0x1E, %xmm5, %xmm7
     punpckhqdq %xmm7, %xmm11
-    /* ---- Round 3 ---- */
+    # ---- Round 3 ----
     paddd      %xmm1, %xmm0
     paddd      %xmm8, %xmm0
     pxor       %xmm0, %xmm3
@@ -347,7 +347,7 @@ fci_asm_blake3_rounds: #! void(ptr, ptr)
     pshufd     $0xB1, %xmm6, %xmm11
     pshufd     $0x1E, %xmm5, %xmm7
     punpckhqdq %xmm7, %xmm11
-    /* ---- Round 4 ---- */
+    # ---- Round 4 ----
     paddd      %xmm1, %xmm0
     paddd      %xmm8, %xmm0
     pxor       %xmm0, %xmm3
@@ -423,7 +423,7 @@ fci_asm_blake3_rounds: #! void(ptr, ptr)
     pshufd     $0xB1, %xmm6, %xmm11
     pshufd     $0x1E, %xmm5, %xmm7
     punpckhqdq %xmm7, %xmm11
-    /* ---- Round 5 ---- */
+    # ---- Round 5 ----
     paddd      %xmm1, %xmm0
     paddd      %xmm8, %xmm0
     pxor       %xmm0, %xmm3
@@ -499,7 +499,7 @@ fci_asm_blake3_rounds: #! void(ptr, ptr)
     pshufd     $0xB1, %xmm6, %xmm11
     pshufd     $0x1E, %xmm5, %xmm7
     punpckhqdq %xmm7, %xmm11
-    /* ---- Round 6 ---- */
+    # ---- Round 6 ----
     paddd      %xmm1, %xmm0
     paddd      %xmm8, %xmm0
     pxor       %xmm0, %xmm3
