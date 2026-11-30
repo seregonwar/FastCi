@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="290" viewBox="0 0 960 290" role="img">
-<title>FastCi Benchmark History over last 7 main runs</title>
+<title>FastCi Benchmark History over last 8 main runs</title>
 <rect width="960" height="290" rx="12" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
-<text x="24" y="32" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="16" font-weight="700" fill="#1f2328">Trend across main commits (last 7 runs)</text>
+<text x="24" y="32" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="16" font-weight="700" fill="#1f2328">Trend across main commits (last 8 runs)</text>
 <rect x="24" y="52" width="444" height="190" rx="8" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
 <text x="38" y="74" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">Warm 12-Job DAG Latency (ms, lower is better)</text>
 <line x1="76" y1="224.0" x2="452" y2="224.0" stroke="#d1d9e0" stroke-width="1" stroke-dasharray="3,3"/>
@@ -10,38 +10,42 @@
 <text x="70" y="159.0" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9.5" fill="#59636e">28.1</text>
 <line x1="76" y1="88.0" x2="452" y2="88.0" stroke="#d1d9e0" stroke-width="1" stroke-dasharray="3,3"/>
 <text x="70" y="91.0" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9.5" fill="#59636e">56.1</text>
-<polyline fill="none" stroke="#0969da" stroke-width="2.2" points="76.0,204.4 138.7,201.7 201.3,211.8 264.0,210.9 326.7,210.4 389.3,207.0 452.0,209.3"/>
+<polyline fill="none" stroke="#0969da" stroke-width="2.2" points="76.0,204.4 129.7,201.7 183.4,211.8 237.1,210.9 290.9,210.4 344.6,207.0 398.3,209.3 452.0,203.4"/>
 <circle cx="76.0" cy="204.4" r="3.2" fill="#0969da"/>
-<circle cx="138.7" cy="201.7" r="3.2" fill="#0969da"/>
-<circle cx="201.3" cy="211.8" r="3.2" fill="#0969da"/>
-<circle cx="264.0" cy="210.9" r="3.2" fill="#0969da"/>
-<circle cx="326.7" cy="210.4" r="3.2" fill="#0969da"/>
-<circle cx="389.3" cy="207.0" r="3.2" fill="#0969da"/>
-<circle cx="452.0" cy="209.3" r="3.2" fill="#0969da"/>
-<polyline fill="none" stroke="#1a7f37" stroke-width="2.2" points="76.0,219.7 138.7,221.0 201.3,219.1 264.0,221.1 326.7,215.3 389.3,217.9 452.0,219.8"/>
+<circle cx="129.7" cy="201.7" r="3.2" fill="#0969da"/>
+<circle cx="183.4" cy="211.8" r="3.2" fill="#0969da"/>
+<circle cx="237.1" cy="210.9" r="3.2" fill="#0969da"/>
+<circle cx="290.9" cy="210.4" r="3.2" fill="#0969da"/>
+<circle cx="344.6" cy="207.0" r="3.2" fill="#0969da"/>
+<circle cx="398.3" cy="209.3" r="3.2" fill="#0969da"/>
+<circle cx="452.0" cy="203.4" r="3.2" fill="#0969da"/>
+<polyline fill="none" stroke="#1a7f37" stroke-width="2.2" points="76.0,219.7 129.7,221.0 183.4,219.1 237.1,221.1 290.9,215.3 344.6,217.9 398.3,219.8 452.0,217.9"/>
 <circle cx="76.0" cy="219.7" r="3.2" fill="#1a7f37"/>
-<circle cx="138.7" cy="221.0" r="3.2" fill="#1a7f37"/>
-<circle cx="201.3" cy="219.1" r="3.2" fill="#1a7f37"/>
-<circle cx="264.0" cy="221.1" r="3.2" fill="#1a7f37"/>
-<circle cx="326.7" cy="215.3" r="3.2" fill="#1a7f37"/>
-<circle cx="389.3" cy="217.9" r="3.2" fill="#1a7f37"/>
-<circle cx="452.0" cy="219.8" r="3.2" fill="#1a7f37"/>
-<polyline fill="none" stroke="#8250df" stroke-width="2.2" points="76.0,204.5 138.7,208.5 201.3,213.9 264.0,213.6 326.7,208.6 389.3,209.3 452.0,198.1"/>
+<circle cx="129.7" cy="221.0" r="3.2" fill="#1a7f37"/>
+<circle cx="183.4" cy="219.1" r="3.2" fill="#1a7f37"/>
+<circle cx="237.1" cy="221.1" r="3.2" fill="#1a7f37"/>
+<circle cx="290.9" cy="215.3" r="3.2" fill="#1a7f37"/>
+<circle cx="344.6" cy="217.9" r="3.2" fill="#1a7f37"/>
+<circle cx="398.3" cy="219.8" r="3.2" fill="#1a7f37"/>
+<circle cx="452.0" cy="217.9" r="3.2" fill="#1a7f37"/>
+<polyline fill="none" stroke="#8250df" stroke-width="2.2" points="76.0,204.5 129.7,208.5 183.4,213.9 237.1,213.6 290.9,208.6 344.6,209.3 398.3,198.1 452.0,212.3"/>
 <circle cx="76.0" cy="204.5" r="3.2" fill="#8250df"/>
-<circle cx="138.7" cy="208.5" r="3.2" fill="#8250df"/>
-<circle cx="201.3" cy="213.9" r="3.2" fill="#8250df"/>
-<circle cx="264.0" cy="213.6" r="3.2" fill="#8250df"/>
-<circle cx="326.7" cy="208.6" r="3.2" fill="#8250df"/>
-<circle cx="389.3" cy="209.3" r="3.2" fill="#8250df"/>
-<circle cx="452.0" cy="198.1" r="3.2" fill="#8250df"/>
-<polyline fill="none" stroke="#bf3989" stroke-width="2.2" points="76.0,170.6 138.7,105.7 201.3,167.0 264.0,156.8 326.7,115.5 389.3,149.5 452.0,149.0"/>
+<circle cx="129.7" cy="208.5" r="3.2" fill="#8250df"/>
+<circle cx="183.4" cy="213.9" r="3.2" fill="#8250df"/>
+<circle cx="237.1" cy="213.6" r="3.2" fill="#8250df"/>
+<circle cx="290.9" cy="208.6" r="3.2" fill="#8250df"/>
+<circle cx="344.6" cy="209.3" r="3.2" fill="#8250df"/>
+<circle cx="398.3" cy="198.1" r="3.2" fill="#8250df"/>
+<circle cx="452.0" cy="212.3" r="3.2" fill="#8250df"/>
+<polyline fill="none" stroke="#bf3989" stroke-width="2.2" points="76.0,170.6 129.7,105.7 183.4,167.0 237.1,156.8 290.9,115.5 344.6,149.5 398.3,149.0 452.0,175.0"/>
 <circle cx="76.0" cy="170.6" r="3.2" fill="#bf3989"/>
-<circle cx="138.7" cy="105.7" r="3.2" fill="#bf3989"/>
-<circle cx="201.3" cy="167.0" r="3.2" fill="#bf3989"/>
-<circle cx="264.0" cy="156.8" r="3.2" fill="#bf3989"/>
-<circle cx="326.7" cy="115.5" r="3.2" fill="#bf3989"/>
-<circle cx="389.3" cy="149.5" r="3.2" fill="#bf3989"/>
-<circle cx="452.0" cy="149.0" r="3.2" fill="#bf3989"/>
+<circle cx="129.7" cy="105.7" r="3.2" fill="#bf3989"/>
+<circle cx="183.4" cy="167.0" r="3.2" fill="#bf3989"/>
+<circle cx="237.1" cy="156.8" r="3.2" fill="#bf3989"/>
+<circle cx="290.9" cy="115.5" r="3.2" fill="#bf3989"/>
+<circle cx="344.6" cy="149.5" r="3.2" fill="#bf3989"/>
+<circle cx="398.3" cy="149.0" r="3.2" fill="#bf3989"/>
+<circle cx="452.0" cy="175.0" r="3.2" fill="#bf3989"/>
 <rect x="492" y="52" width="444" height="190" rx="8" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
 <text x="506" y="74" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="600" fill="#1f2328">CRC32C HW Kernel Throughput (MB/s, higher is better)</text>
 <line x1="544" y1="224.0" x2="920" y2="224.0" stroke="#d1d9e0" stroke-width="1" stroke-dasharray="3,3"/>
@@ -50,38 +54,42 @@
 <text x="538" y="159.0" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9.5" fill="#59636e">6,257</text>
 <line x1="544" y1="88.0" x2="920" y2="88.0" stroke="#d1d9e0" stroke-width="1" stroke-dasharray="3,3"/>
 <text x="538" y="91.0" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9.5" fill="#59636e">12,514</text>
-<polyline fill="none" stroke="#0969da" stroke-width="2.2" points="544.0,147.0 606.7,148.9 669.3,120.2 732.0,123.3 794.7,124.1 857.3,128.9 920.0,125.4"/>
+<polyline fill="none" stroke="#0969da" stroke-width="2.2" points="544.0,147.0 597.7,148.9 651.4,120.2 705.1,123.3 758.9,124.1 812.6,128.9 866.3,125.4 920.0,139.7"/>
 <circle cx="544.0" cy="147.0" r="3.2" fill="#0969da"/>
-<circle cx="606.7" cy="148.9" r="3.2" fill="#0969da"/>
-<circle cx="669.3" cy="120.2" r="3.2" fill="#0969da"/>
-<circle cx="732.0" cy="123.3" r="3.2" fill="#0969da"/>
-<circle cx="794.7" cy="124.1" r="3.2" fill="#0969da"/>
-<circle cx="857.3" cy="128.9" r="3.2" fill="#0969da"/>
-<circle cx="920.0" cy="125.4" r="3.2" fill="#0969da"/>
-<polyline fill="none" stroke="#1a7f37" stroke-width="2.2" points="544.0,141.9 606.7,122.4 669.3,128.2 732.0,121.2 794.7,119.5 857.3,139.0 920.0,142.4"/>
+<circle cx="597.7" cy="148.9" r="3.2" fill="#0969da"/>
+<circle cx="651.4" cy="120.2" r="3.2" fill="#0969da"/>
+<circle cx="705.1" cy="123.3" r="3.2" fill="#0969da"/>
+<circle cx="758.9" cy="124.1" r="3.2" fill="#0969da"/>
+<circle cx="812.6" cy="128.9" r="3.2" fill="#0969da"/>
+<circle cx="866.3" cy="125.4" r="3.2" fill="#0969da"/>
+<circle cx="920.0" cy="139.7" r="3.2" fill="#0969da"/>
+<polyline fill="none" stroke="#1a7f37" stroke-width="2.2" points="544.0,141.9 597.7,122.4 651.4,128.2 705.1,121.2 758.9,119.5 812.6,139.0 866.3,142.4 920.0,137.1"/>
 <circle cx="544.0" cy="141.9" r="3.2" fill="#1a7f37"/>
-<circle cx="606.7" cy="122.4" r="3.2" fill="#1a7f37"/>
-<circle cx="669.3" cy="128.2" r="3.2" fill="#1a7f37"/>
-<circle cx="732.0" cy="121.2" r="3.2" fill="#1a7f37"/>
-<circle cx="794.7" cy="119.5" r="3.2" fill="#1a7f37"/>
-<circle cx="857.3" cy="139.0" r="3.2" fill="#1a7f37"/>
-<circle cx="920.0" cy="142.4" r="3.2" fill="#1a7f37"/>
-<polyline fill="none" stroke="#8250df" stroke-width="2.2" points="544.0,170.5 606.7,164.1 669.3,135.9 732.0,141.9 794.7,152.6 857.3,156.9 920.0,145.4"/>
+<circle cx="597.7" cy="122.4" r="3.2" fill="#1a7f37"/>
+<circle cx="651.4" cy="128.2" r="3.2" fill="#1a7f37"/>
+<circle cx="705.1" cy="121.2" r="3.2" fill="#1a7f37"/>
+<circle cx="758.9" cy="119.5" r="3.2" fill="#1a7f37"/>
+<circle cx="812.6" cy="139.0" r="3.2" fill="#1a7f37"/>
+<circle cx="866.3" cy="142.4" r="3.2" fill="#1a7f37"/>
+<circle cx="920.0" cy="137.1" r="3.2" fill="#1a7f37"/>
+<polyline fill="none" stroke="#8250df" stroke-width="2.2" points="544.0,170.5 597.7,164.1 651.4,135.9 705.1,141.9 758.9,152.6 812.6,156.9 866.3,145.4 920.0,146.0"/>
 <circle cx="544.0" cy="170.5" r="3.2" fill="#8250df"/>
-<circle cx="606.7" cy="164.1" r="3.2" fill="#8250df"/>
-<circle cx="669.3" cy="135.9" r="3.2" fill="#8250df"/>
-<circle cx="732.0" cy="141.9" r="3.2" fill="#8250df"/>
-<circle cx="794.7" cy="152.6" r="3.2" fill="#8250df"/>
-<circle cx="857.3" cy="156.9" r="3.2" fill="#8250df"/>
-<circle cx="920.0" cy="145.4" r="3.2" fill="#8250df"/>
-<polyline fill="none" stroke="#bf3989" stroke-width="2.2" points="544.0,105.7 606.7,137.2 669.3,114.1 732.0,123.8 794.7,135.7 857.3,112.1 920.0,125.5"/>
+<circle cx="597.7" cy="164.1" r="3.2" fill="#8250df"/>
+<circle cx="651.4" cy="135.9" r="3.2" fill="#8250df"/>
+<circle cx="705.1" cy="141.9" r="3.2" fill="#8250df"/>
+<circle cx="758.9" cy="152.6" r="3.2" fill="#8250df"/>
+<circle cx="812.6" cy="156.9" r="3.2" fill="#8250df"/>
+<circle cx="866.3" cy="145.4" r="3.2" fill="#8250df"/>
+<circle cx="920.0" cy="146.0" r="3.2" fill="#8250df"/>
+<polyline fill="none" stroke="#bf3989" stroke-width="2.2" points="544.0,105.7 597.7,137.2 651.4,114.1 705.1,123.8 758.9,135.7 812.6,112.1 866.3,125.5 920.0,107.6"/>
 <circle cx="544.0" cy="105.7" r="3.2" fill="#bf3989"/>
-<circle cx="606.7" cy="137.2" r="3.2" fill="#bf3989"/>
-<circle cx="669.3" cy="114.1" r="3.2" fill="#bf3989"/>
-<circle cx="732.0" cy="123.8" r="3.2" fill="#bf3989"/>
-<circle cx="794.7" cy="135.7" r="3.2" fill="#bf3989"/>
-<circle cx="857.3" cy="112.1" r="3.2" fill="#bf3989"/>
-<circle cx="920.0" cy="125.5" r="3.2" fill="#bf3989"/>
+<circle cx="597.7" cy="137.2" r="3.2" fill="#bf3989"/>
+<circle cx="651.4" cy="114.1" r="3.2" fill="#bf3989"/>
+<circle cx="705.1" cy="123.8" r="3.2" fill="#bf3989"/>
+<circle cx="758.9" cy="135.7" r="3.2" fill="#bf3989"/>
+<circle cx="812.6" cy="112.1" r="3.2" fill="#bf3989"/>
+<circle cx="866.3" cy="125.5" r="3.2" fill="#bf3989"/>
+<circle cx="920.0" cy="107.6" r="3.2" fill="#bf3989"/>
 <rect x="28" y="261" width="12" height="12" rx="3" fill="#0969da"/>
 <text x="46" y="271" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11.5" fill="#1f2328">Linux Fil-C</text>
 <rect x="173" y="261" width="12" height="12" rx="3" fill="#1a7f37"/>
