@@ -41,7 +41,9 @@ typedef struct {
  *   - Zig (`zig build-obj/build-lib/build-exe` with `-femit-bin=`)
  *   - Swift (`swiftc` single-target emit)
  *   - JS/TS bundlers (`esbuild` with `--outfile=`)
- * Falls back transparently to direct execution for link commands or complex invocations. */
+ *   - Final GCC/Clang link commands (used as CMAKE_<LANG>_LINKER_LAUNCHER),
+ *     including MinGW `--out-implib` side outputs
+ * Falls back transparently to direct execution for unsupported invocations. */
 fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
                              const char *const *argv, size_t argc,
                              fci_ccache_stats_t *stats_out,

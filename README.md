@@ -70,8 +70,10 @@ irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1
 ### 3. Accelerate Your Build Immediately
 
 ```bash
-# Drop-in compiler cache for CMake + Ninja (GCC, Clang, MSVC cl.exe)
-cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER_LAUNCHER=fastci -DCMAKE_CXX_COMPILER_LAUNCHER=fastci
+# Drop-in compiler + link cache for CMake + Ninja (GCC, Clang, MSVC cl.exe)
+cmake -S . -B build -G Ninja \
+  -DCMAKE_C_COMPILER_LAUNCHER=fastci -DCMAKE_CXX_COMPILER_LAUNCHER=fastci \
+  -DCMAKE_C_LINKER_LAUNCHER=fastci -DCMAKE_CXX_LINKER_LAUNCHER=fastci
 cmake --build build --parallel
 
 # Drop-in compiler cache for Rust / Cargo
@@ -169,6 +171,7 @@ Additional correctness guarantees:
 - **Globs & exclusions**: Pure C11 `*`, `?`, `**`, and `!exclude` pattern matching in `inputs` and `critical_inputs`.
 - **Shim-resilient compiler fingerprinting**: Caches real compiler identity (`rustc -vV`, `zig version`, MSVC `cl` banner, `--version`) rather than hashing proxy wrappers like `rustup` or `xcrun`.
 - **Response-file expansion (`@file.rsp`)**: Bounded recursive parsing in `fastci wrap` for cache keying while passing original unexpanded `argv` to the compiler (respecting Windows' 32 KiB command-line limit).
+- **Final link cache**: Set `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.29+) to reuse executables/shared libraries. Link keys hash every object/library by content and ignore build-directory paths; MinGW `--out-implib` side outputs are restored too.
 
 ### Shared Remote CAS for Ephemeral CI Runners
 
@@ -216,7 +219,7 @@ Reports (`--report`, `--summary`) track runner-weighted billed milliseconds save
 | `fastci init` | Auto-detect repository ecosystems (9 build systems) and generate `fastci.json` |
 | `fastci run <file>` | Execute DAG with local/remote CAS, `--verify-inputs`, `--trace`, `--report`, `--summary` |
 | `fastci validate <file>` / `plan <file>` | Validate manifest schema/cycles and print topological execution plan |
-| `fastci wrap -- <tool> <args...>` | Cache compiler invocations (`cc`, `c++`, `cl.exe`, `rustc`, `zig`, `swiftc`, `esbuild`) |
+| `fastci wrap -- <tool> <args...>` | Cache compiler invocations and final links (`cc`, `c++`, `cl.exe`, `rustc`, `zig`, `swiftc`, `esbuild`) |
 | `fastci remote-serve` | Start the built-in multi-threaded HTTP/1.1 Keep-Alive Remote CAS server |
 | `fastci doctor [--json]` | Inspect SIMD/ASM support, local CAS health, toolchains, and Remote CAS latency |
 | `fastci deps [opts] <files...>` | Run the 10-language SIMD dependency scanner (`--lang auto`, `--json`) |

@@ -619,6 +619,103 @@ static void test_ccache_wrapper(void) {
 #endif
 }
 
+/* ---- 8b. Link cache (`CMAKE_<LANG>_LINKER_LAUNCHER`) end-to-end (POSIX) ---- */
+#if !defined(FCI_OS_WINDOWS)
+static bool link_test_run(const char *const *argv, size_t argc) {
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv;
+    spec.argc = argc;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    fci_status_t st = fci_proc_run(&spec, &res, NULL);
+    bool ok = (st == FCI_OK && res.exit_code == 0);
+    fci_proc_result_free(&res);
+    return ok;
+}
+#endif
+
+static void test_link_cache(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') {
+        cc = "cc";
+    }
+    const char *probe_argv[2] = {cc, "--version"};
+    if (!link_test_run(probe_argv, 2U)) {
+        return; /* no system compiler in PATH */
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH];
+    char src_a[FCI_MAX_PATH], src_b[FCI_MAX_PATH];
+    char obj_a[FCI_MAX_PATH], obj_b[FCI_MAX_PATH], app[FCI_MAX_PATH];
+    char other[FCI_MAX_PATH], other_a[FCI_MAX_PATH], other_b[FCI_MAX_PATH], other_app[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_link_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src_a, sizeof(src_a), root, "a.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src_b, sizeof(src_b), root, "b.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj_a, sizeof(obj_a), root, "a.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj_b, sizeof(obj_b), root, "b.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(other, sizeof(other), root, "other"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(other_a, sizeof(other_a), root, "other/a.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(other_b, sizeof(other_b), root, "other/b.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(other_app, sizeof(other_app), root, "other/app"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(other, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *a1 = "int a(void) { return 7; }\n";
+    const char *b1 = "int a(void); int main(void) { return a() == 7 ? 0 : 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src_a, a1, strlen(a1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src_b, b1, strlen(b1), 0644U, &err), FCI_OK);
+
+    const char *cc_a[6] = {cc, "-O2", "-c", src_a, "-o", obj_a};
+    const char *cc_b[6] = {cc, "-O2", "-c", src_b, "-o", obj_b};
+    EXPECT_TRUE(link_test_run(cc_a, 6U));
+    EXPECT_TRUE(link_test_run(cc_b, 6U));
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+
+    const char *link_argv[5] = {cc, obj_a, obj_b, "-o", app};
+    fci_ccache_stats_t st1, st2, st3, st4;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app));
+    const char *run_app[2] = {app, NULL};
+    EXPECT_TRUE(link_test_run(run_app, 1U));
+
+    /* Same object contents from another build directory -> link cache hit. */
+    EXPECT_EQ_U64(fci_copy_file(obj_a, other_a, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_copy_file(obj_b, other_b, &err), FCI_OK);
+    const char *link_other[5] = {cc, other_a, other_b, "-o", other_app};
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_other, 5U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(other_app));
+
+    /* Remove the output and link again in place -> HIT restores it. */
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cache_hit && fci_file_exists(app));
+
+    /* Changing one object invalidates the link key. */
+    const char *a2 = "int a(void) { return 9; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src_a, a2, strlen(a2), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_a, 6U));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st4, &err), FCI_OK);
+    EXPECT_EQ_U64(st4.exit_code, 0);
+    EXPECT_TRUE(st4.cacheable && !st4.cache_hit && fci_file_exists(app));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 9. Persistent statcache + zero-copy link/move fast I/O ---- */
 static void test_statcache_and_fast_io(void) {
     char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH], f3[FCI_MAX_PATH];
@@ -4085,6 +4182,7 @@ int main(void) {
     RUN_TEST(test_e2e_parallel_dag_and_cache);
     RUN_TEST(test_ccache_wrapper);
     RUN_TEST(test_ccache_mj_side_output);
+    RUN_TEST(test_link_cache);
     RUN_TEST(test_statcache_and_fast_io);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);

@@ -44,7 +44,7 @@ inputs:
     required: false
     default: ''
   enable-cmake-launcher:
-    description: 'Export CMAKE_C_COMPILER_LAUNCHER=fastci and CMAKE_CXX_COMPILER_LAUNCHER=fastci.'
+    description: 'Export CMAKE_C/CXX_COMPILER_LAUNCHER and CMAKE_C/CXX_LINKER_LAUNCHER=fastci.'
     required: false
     default: 'false'
   enable-rustc-wrapper:
@@ -224,6 +224,8 @@ runs:
           {
             echo "CMAKE_C_COMPILER_LAUNCHER=$INSTALL_DIR/fastci"
             echo "CMAKE_CXX_COMPILER_LAUNCHER=$INSTALL_DIR/fastci"
+            echo "CMAKE_C_LINKER_LAUNCHER=$INSTALL_DIR/fastci"
+            echo "CMAKE_CXX_LINKER_LAUNCHER=$INSTALL_DIR/fastci"
           } >> "$GITHUB_ENV"
         fi
         if [ "$INPUT_ENABLE_RUSTC" = "true" ]; then
@@ -327,6 +329,8 @@ runs:
         if ($env:INPUT_ENABLE_CMAKE -eq "true") {
           "CMAKE_C_COMPILER_LAUNCHER=$binPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CMAKE_CXX_COMPILER_LAUNCHER=$binPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CMAKE_C_LINKER_LAUNCHER=$binPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CMAKE_CXX_LINKER_LAUNCHER=$binPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
         }
         if ($env:INPUT_ENABLE_RUSTC -eq "true") {
           "RUSTC_WRAPPER=$binPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
