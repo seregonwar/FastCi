@@ -1349,6 +1349,7 @@ fci_status_t fci_walk_files_ex(const char *root, bool skip_vcs, bool follow_link
         return fci_err_set(err, FCI_ERR_INVAL, "invalid walk_files arguments");
     }
     fci_stat_t st;
+    memset(&st, 0, sizeof(st));
     (void)fci_stat(root, &st);
     if (!st.exists) {
         return fci_err_set(err, FCI_ERR_NOTFOUND, "path not found: %s", root);
