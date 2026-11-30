@@ -31,13 +31,19 @@
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
 #  include <process.h>
 #  include <windows.h>
 #else
+#  include <errno.h>
 #  include <fcntl.h>
+#  include <netdb.h>
 #  include <pthread.h>
+#  include <sys/socket.h>
 #  include <sys/stat.h>
 #  include <time.h>
+#  include <unistd.h>
 #endif
 
 static int g_passed = 0;
@@ -1978,6 +1984,721 @@ static void test_os_cas_blob_mem_and_depscan_statcache(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- 22. Remote CAS HTTP/1.1 framing & request smuggling security regression (#2) ---- */
+static bool test_raw_http_exchange(uint16_t port, const char *req, size_t req_len,
+                                   char *resp_out, size_t resp_cap, size_t *resp_len_out) {
+    if (resp_cap == 0U) return false;
+    resp_out[0] = '\0';
+    if (resp_len_out != NULL) *resp_len_out = 0U;
+
+    char port_str[16];
+    (void)snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo("127.0.0.1", port_str, &hints, &res) != 0 || res == NULL) {
+        return false;
+    }
+
+#if defined(FCI_OS_WINDOWS)
+    SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (s == INVALID_SOCKET) {
+        freeaddrinfo(res);
+        return false;
+    }
+    DWORD tv = 3000U;
+    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, (int)sizeof(tv));
+    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, (int)sizeof(tv));
+    if (connect(s, res->ai_addr, (int)res->ai_addrlen) != 0) {
+        closesocket(s);
+        freeaddrinfo(res);
+        return false;
+    }
+    freeaddrinfo(res);
+
+    size_t sent = 0;
+    while (sent < req_len) {
+        int n = send(s, req + sent, (int)(req_len - sent), 0);
+        if (n <= 0) {
+            closesocket(s);
+            return false;
+        }
+        sent += (size_t)n;
+    }
+
+    size_t got = 0;
+    while (got + 1U < resp_cap) {
+        int n = recv(s, resp_out + got, (int)(resp_cap - 1U - got), 0);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    resp_out[got] = '\0';
+    closesocket(s);
+#else
+    int s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (s < 0) {
+        freeaddrinfo(res);
+        return false;
+    }
+    struct timeval tv;
+    tv.tv_sec  = 3;
+    tv.tv_usec = 0;
+    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
+    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv));
+    if (connect(s, res->ai_addr, res->ai_addrlen) != 0) {
+        (void)close(s);
+        freeaddrinfo(res);
+        return false;
+    }
+    freeaddrinfo(res);
+
+    size_t sent = 0;
+    while (sent < req_len) {
+        ssize_t n = send(s, req + sent, req_len - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            (void)close(s);
+            return false;
+        }
+        if (n == 0) {
+            (void)close(s);
+            return false;
+        }
+        sent += (size_t)n;
+    }
+
+    size_t got = 0;
+    while (got + 1U < resp_cap) {
+        ssize_t n = recv(s, resp_out + got, resp_cap - 1U - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    resp_out[got] = '\0';
+    (void)close(s);
+#endif
+    if (resp_len_out != NULL) *resp_len_out = got;
+    return got > 0U;
+}
+
+static void test_remote_cas_http_framing_security(void) {
+    char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_frm_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+
+    uint16_t       bound_port = 0;
+    volatile int   ready      = 0;
+    test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.workers        = 2U;
+    srv_arg.opts.max_mb         = 16U;
+    srv_arg.opts.max_requests   = 17U;
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+#else
+    pthread_t sth;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&sth, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+
+    for (uint32_t w = 0; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    static const char k_hex_a[] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    static const char k_hex_b[] =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    char req[1024];
+    char resp[4096];
+
+    /* 1. TE + CL smuggling attempt with pipelined GET /metrics -> 400 + close, NO /metrics */
+    int rn = snprintf(req, sizeof(req),
+                      "PUT /cas/%s HTTP/1.1\r\n"
+                      "Host: 127.0.0.1\r\n"
+                      "Transfer-Encoding: chunked\r\n"
+                      "Content-Length: 5\r\n\r\n"
+                      "0\r\n\r\n"
+                      "GET /metrics HTTP/1.1\r\n"
+                      "Host: 127.0.0.1\r\n\r\n",
+                      k_hex_a);
+    EXPECT_TRUE(rn > 0);
+    EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn, resp, sizeof(resp), NULL));
+    EXPECT_TRUE(strncmp(resp, "HTTP/1.1 400 ", 13U) == 0);
+    EXPECT_TRUE(strstr(resp, "Connection: close") != NULL);
+    EXPECT_TRUE(strstr(resp, "\"requests\"") == NULL);
+    EXPECT_TRUE(strstr(resp + 13U, "HTTP/1.1 ") == NULL);
+
+    /* 2. Transfer-Encoding alone + pipelined GET /healthz -> 501 + close, NO /healthz */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n"
+                  "Transfer-Encoding: chunked\r\n\r\n"
+                  "0\r\n\r\n"
+                  "GET /healthz HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n\r\n",
+                  k_hex_a);
+    EXPECT_TRUE(rn > 0);
+    EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn, resp, sizeof(resp), NULL));
+    EXPECT_TRUE(strncmp(resp, "HTTP/1.1 501 ", 13U) == 0);
+    EXPECT_TRUE(strstr(resp, "Connection: close") != NULL);
+    EXPECT_TRUE(strstr(resp + 13U, "HTTP/1.1 ") == NULL);
+
+    /* 3. Conflicting duplicate Content-Length -> 400 + close */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n"
+                  "Content-Length: 5\r\n"
+                  "Content-Length: 10\r\n\r\n"
+                  "hello",
+                  k_hex_a);
+    EXPECT_TRUE(rn > 0);
+    EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn, resp, sizeof(resp), NULL));
+    EXPECT_TRUE(strncmp(resp, "HTTP/1.1 400 ", 13U) == 0);
+    EXPECT_TRUE(strstr(resp, "Connection: close") != NULL);
+
+    /* 4. Identical duplicate Content-Length -> 400 + close */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n"
+                  "Content-Length: 5\r\n"
+                  "Content-Length: 5\r\n\r\n"
+                  "hello",
+                  k_hex_a);
+    EXPECT_TRUE(rn > 0);
+    EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn, resp, sizeof(resp), NULL));
+    EXPECT_TRUE(strncmp(resp, "HTTP/1.1 400 ", 13U) == 0);
+    EXPECT_TRUE(strstr(resp, "Connection: close") != NULL);
+
+    /* 5-10. Malformed / negative / signed / comma / empty / overflowing Content-Length -> 400 */
+    static const char *const k_bad_cl[6] = {
+        "5abc", "-1", "+5", "5, 5", "", "99999999999999999999999999999"
+    };
+    for (size_t i = 0; i < 6U; ++i) {
+        rn = snprintf(req, sizeof(req),
+                      "PUT /cas/%s HTTP/1.1\r\n"
+                      "Host: 127.0.0.1\r\n"
+                      "Content-Length: %s\r\n\r\n"
+                      "hello",
+                      k_hex_a, k_bad_cl[i]);
+        EXPECT_TRUE(rn > 0);
+        EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn, resp, sizeof(resp), NULL));
+        EXPECT_TRUE(strncmp(resp, "HTTP/1.1 400 ", 13U) == 0);
+        EXPECT_TRUE(strstr(resp, "Connection: close") != NULL);
+    }
+
+    /* 11. Whitespace before ':' in header name -> 400 + close */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n"
+                  "Content-Length : 5\r\n\r\n"
+                  "hello",
+                  k_hex_a);
+    EXPECT_TRUE(rn > 0);
+    EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn, resp, sizeof(resp), NULL));
+    EXPECT_TRUE(strncmp(resp, "HTTP/1.1 400 ", 13U) == 0);
+    EXPECT_TRUE(strstr(resp, "Connection: close") != NULL);
+
+    /* 12. Obs-fold header continuation -> 400 + close */
+    rn = snprintf(req, sizeof(req),
+                  "GET /healthz HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n"
+                  " continued\r\n\r\n");
+    EXPECT_TRUE(rn > 0);
+    EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn, resp, sizeof(resp), NULL));
+    EXPECT_TRUE(strncmp(resp, "HTTP/1.1 400 ", 13U) == 0);
+    EXPECT_TRUE(strstr(resp, "Connection: close") != NULL);
+
+    /* 13. Non-zero Content-Length on GET with smuggled pipelined request -> 400 + close */
+    rn = snprintf(req, sizeof(req),
+                  "GET /healthz HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n"
+                  "Content-Length: 44\r\n\r\n"
+                  "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    EXPECT_TRUE(rn > 0);
+    EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn, resp, sizeof(resp), NULL));
+    EXPECT_TRUE(strncmp(resp, "HTTP/1.1 400 ", 13U) == 0);
+    EXPECT_TRUE(strstr(resp, "Connection: close") != NULL);
+    EXPECT_TRUE(strstr(resp, "\"requests\"") == NULL);
+    EXPECT_TRUE(strstr(resp + 13U, "HTTP/1.1 ") == NULL);
+
+    /* 14. PUT without Content-Length -> 411 Length Required + close */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n\r\n",
+                  k_hex_a);
+    EXPECT_TRUE(rn > 0);
+    EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn, resp, sizeof(resp), NULL));
+    EXPECT_TRUE(strncmp(resp, "HTTP/1.1 411 ", 13U) == 0);
+    EXPECT_TRUE(strstr(resp, "Connection: close") != NULL);
+
+    /* 15. PUT on invalid route with body + pipelined GET /healthz -> 404 + close (no smuggling) */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /invalid-route HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n"
+                  "Content-Length: 5\r\n\r\n"
+                  "hello"
+                  "GET /healthz HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n\r\n");
+    EXPECT_TRUE(rn > 0);
+    EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn, resp, sizeof(resp), NULL));
+    EXPECT_TRUE(strncmp(resp, "HTTP/1.1 404 ", 13U) == 0);
+    EXPECT_TRUE(strstr(resp, "Connection: close") != NULL);
+    EXPECT_TRUE(strstr(resp + 13U, "HTTP/1.1 ") == NULL);
+
+    /* 16-17. Valid pipelined Keep-Alive PUT + GET on one connection MUST succeed cleanly */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n"
+                  "Content-Length: 5\r\n"
+                  "Connection: keep-alive\r\n\r\n"
+                  "hello"
+                  "GET /cas/%s HTTP/1.1\r\n"
+                  "Host: 127.0.0.1\r\n"
+                  "Connection: close\r\n\r\n",
+                  k_hex_b, k_hex_b);
+    EXPECT_TRUE(rn > 0);
+    EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn, resp, sizeof(resp), NULL));
+    EXPECT_TRUE(strncmp(resp, "HTTP/1.1 201 ", 13U) == 0);
+    const char *second_resp = strstr(resp + 13U, "HTTP/1.1 200 ");
+    EXPECT_TRUE(second_resp != NULL);
+    EXPECT_TRUE(strstr(second_resp, "\r\n\r\nhello") != NULL);
+
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)sth, 5000U);
+    (void)CloseHandle((HANDLE)sth);
+#else
+    (void)pthread_join(sth, NULL);
+#endif
+    EXPECT_EQ_U64(srv_arg.rc, FCI_OK);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 23. Environment include paths in dep_scan & C/C++ ccache regression (#1) ---- */
+typedef struct {
+    const char *name;
+    bool        was_set;
+    char       *orig_val;
+} test_env_slot_t;
+
+static void test_env_set_var(const char *name, const char *val) {
+#if defined(FCI_OS_WINDOWS)
+    (void)_putenv_s(name, val != NULL ? val : "");
+#else
+    if (val != NULL) {
+        (void)setenv(name, val, 1);
+    } else {
+        (void)unsetenv(name);
+    }
+#endif
+}
+
+static void test_env_save_all(test_env_slot_t *slots, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const char *cur = fci_getenv(slots[i].name);
+        slots[i].was_set  = (cur != NULL);
+        slots[i].orig_val = NULL;
+        if (cur != NULL) {
+            size_t len = strlen(cur);
+            slots[i].orig_val = (char *)malloc(len + 1U);
+            if (slots[i].orig_val != NULL) {
+                memcpy(slots[i].orig_val, cur, len + 1U);
+            }
+        }
+    }
+}
+
+static void test_env_restore_all(test_env_slot_t *slots, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (slots[i].was_set && slots[i].orig_val != NULL) {
+            test_env_set_var(slots[i].name, slots[i].orig_val);
+        } else {
+            test_env_set_var(slots[i].name, NULL);
+        }
+        free(slots[i].orig_val);
+        slots[i].orig_val = NULL;
+    }
+}
+
+static void test_env_include_paths_depscan_and_ccache(void) {
+    test_env_slot_t saved[7] = {
+        {"CPATH",                 false, NULL},
+        {"C_INCLUDE_PATH",        false, NULL},
+        {"CPLUS_INCLUDE_PATH",    false, NULL},
+        {"OBJC_INCLUDE_PATH",     false, NULL},
+        {"OBJCPLUS_INCLUDE_PATH", false, NULL},
+        {"INCLUDE",               false, NULL},
+        {"EXTERNAL_INCLUDE",      false, NULL}
+    };
+    test_env_save_all(saved, 7U);
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH];
+    char inc_a[FCI_MAX_PATH], inc_b[FCI_MAX_PATH];
+    char hdr_a[FCI_MAX_PATH], hdr_b[FCI_MAX_PATH];
+    char src_c[FCI_MAX_PATH], src_cpp[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_envinc_%llu", (unsigned long long)fci_now_ns());
+
+    bool ok = true;
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    if (fci_path_join(cdir,    sizeof(cdir),    root, "cas") != FCI_OK ||
+        fci_path_join(inc_a,   sizeof(inc_a),   root, "include-a") != FCI_OK ||
+        fci_path_join(inc_b,   sizeof(inc_b),   root, "include-b") != FCI_OK ||
+        fci_path_join(hdr_a,   sizeof(hdr_a),   inc_a, "config.h") != FCI_OK ||
+        fci_path_join(hdr_b,   sizeof(hdr_b),   inc_b, "config.h") != FCI_OK ||
+        fci_path_join(src_c,   sizeof(src_c),   root, "main.c") != FCI_OK ||
+        fci_path_join(src_cpp, sizeof(src_cpp), root, "main.cpp") != FCI_OK ||
+        fci_path_join(obj,     sizeof(obj),     root, "main.o") != FCI_OK ||
+        fci_path_join(exe,     sizeof(exe),     root, "prog") != FCI_OK) {
+        ok = false;
+    }
+
+    const char *ha1  = "#define CONFIG_VAL 10\n";
+    const char *hb1  = "#define CONFIG_VAL 20\n";
+    const char *src1 = "#include <config.h>\nint main(void) { return CONFIG_VAL; }\n";
+    const char *cpp1 = "#include <config.h>\nint main() { return CONFIG_VAL; }\n";
+
+    if (ok &&
+        (fci_write_file_atomic(hdr_a,   ha1,  strlen(ha1),  0644U, &err) != FCI_OK ||
+         fci_write_file_atomic(hdr_b,   hb1,  strlen(hb1),  0644U, &err) != FCI_OK ||
+         fci_write_file_atomic(src_c,   src1, strlen(src1), 0644U, &err) != FCI_OK ||
+         fci_write_file_atomic(src_cpp, cpp1, strlen(cpp1), 0644U, &err) != FCI_OK)) {
+        ok = false;
+    }
+
+    /* Part A: direct dep_scan resolution of CPATH / C_INCLUDE_PATH / CPLUS_INCLUDE_PATH / INCLUDE */
+    if (ok) {
+        for (size_t i = 0; i < 5U; ++i) test_env_set_var(saved[i].name, NULL);
+
+        const char *c_ent[1]   = {"main.c"};
+        const char *cpp_ent[1] = {"main.cpp"};
+        fci_dep_scan_result_t ra, rb, rc, rcpp, rm1, rm2;
+        memset(&ra,   0, sizeof(ra));
+        memset(&rb,   0, sizeof(rb));
+        memset(&rc,   0, sizeof(rc));
+        memset(&rcpp, 0, sizeof(rcpp));
+        memset(&rm1,  0, sizeof(rm1));
+        memset(&rm2,  0, sizeof(rm2));
+
+        test_env_set_var("CPATH", inc_a);
+        if (fci_dep_scan_c(root, c_ent, 1U, NULL, 0U, false, &ra, &err) != FCI_OK ||
+            ra.files_scanned != 2U || ra.unresolved_system_includes != 0U) {
+            ok = false;
+        }
+        test_env_set_var("CPATH", inc_b);
+        if (fci_dep_scan_c(root, c_ent, 1U, NULL, 0U, false, &rb, &err) != FCI_OK ||
+            rb.files_scanned != 2U || rb.unresolved_system_includes != 0U ||
+            fci_digest_eq(&ra.combined_digest, &rb.combined_digest)) {
+            ok = false;
+        }
+        test_env_set_var("CPATH", NULL);
+
+        test_env_set_var("C_INCLUDE_PATH", inc_a);
+        if (fci_dep_scan_c(root, c_ent, 1U, NULL, 0U, false, &rc, &err) != FCI_OK ||
+            rc.files_scanned != 2U || !fci_digest_eq(&ra.combined_digest, &rc.combined_digest)) {
+            ok = false;
+        }
+        test_env_set_var("C_INCLUDE_PATH", NULL);
+
+        test_env_set_var("CPLUS_INCLUDE_PATH", inc_b);
+        if (fci_dep_scan_c(root, cpp_ent, 1U, NULL, 0U, false, &rcpp, &err) != FCI_OK ||
+            rcpp.files_scanned != 2U || rcpp.unresolved_system_includes != 0U) {
+            ok = false;
+        }
+        test_env_set_var("CPLUS_INCLUDE_PATH", NULL);
+
+        /* MSVC INCLUDE mode via fci_dep_scan_ex (verified on every platform) */
+        fci_dep_scan_c_opts_t mopts;
+        memset(&mopts, 0, sizeof(mopts));
+        mopts.use_msvc_env = true;
+        test_env_set_var("INCLUDE", inc_a);
+        if (fci_dep_scan_ex(FCI_LANG_C, root, c_ent, 1U, NULL, 0U, &mopts, NULL, false, &rm1, &err) != FCI_OK ||
+            rm1.files_scanned != 2U || rm1.unresolved_system_includes != 0U) {
+            ok = false;
+        }
+        test_env_set_var("INCLUDE", inc_b);
+        if (fci_dep_scan_ex(FCI_LANG_C, root, c_ent, 1U, NULL, 0U, &mopts, NULL, false, &rm2, &err) != FCI_OK ||
+            rm2.files_scanned != 2U || fci_digest_eq(&rm1.combined_digest, &rm2.combined_digest)) {
+            ok = false;
+        }
+
+        fci_dep_scan_result_free(&ra);
+        fci_dep_scan_result_free(&rb);
+        fci_dep_scan_result_free(&rc);
+        fci_dep_scan_result_free(&rcpp);
+        fci_dep_scan_result_free(&rm1);
+        fci_dep_scan_result_free(&rm2);
+    }
+
+    /* Part B: End-to-end ccache compilation + linking + execution with env include paths */
+    if (ok) {
+        test_env_restore_all(saved, 7U);
+        test_env_save_all(saved, 7U);
+        for (size_t i = 0; i < 5U; ++i) test_env_set_var(saved[i].name, NULL);
+
+        fci_ccache_opts_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.cache_dir = cdir;
+
+#if !defined(FCI_OS_WINDOWS)
+        const char *cc = fci_getenv("CC");
+        if (cc == NULL || cc[0] == '\0') cc = "cc";
+        const char *probe_argv[2] = {cc, "--version"};
+        fci_proc_spec_t pspec;
+        memset(&pspec, 0, sizeof(pspec));
+        pspec.argv = probe_argv;
+        pspec.argc = 2U;
+        fci_proc_result_t pres;
+        bool has_cc = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+        fci_proc_result_free(&pres);
+
+        if (has_cc) {
+            const char *cc_argv[5]   = {cc, "-c", src_c, "-o", obj};
+            const char *link_argv[4] = {cc, obj, "-o", exe};
+            const char *run_argv[1]  = {exe};
+            fci_ccache_stats_t s1, s2, s3, s4, s5, s6;
+
+            /* 1. Cold build with CPATH=inc_a -> exit code 10 */
+            test_env_set_var("CPATH", inc_a);
+            if (fci_ccache_exec(&copts, cc_argv, 5U, &s1, &err) != FCI_OK ||
+                !s1.cacheable || s1.cache_hit || s1.exit_code != 0) {
+                ok = false;
+            }
+            if (ok) {
+                fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls));
+                ls.argv = link_argv; ls.argc = 4U;
+                fci_proc_result_t lr;
+                if (fci_proc_run(&ls, &lr, NULL) != FCI_OK || lr.exit_code != 0) ok = false;
+                fci_proc_result_free(&lr);
+            }
+            if (ok) {
+                fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs));
+                rs.argv = run_argv; rs.argc = 1U;
+                fci_proc_result_t rr;
+                if (fci_proc_run(&rs, &rr, NULL) != FCI_OK || rr.exit_code != 10) ok = false;
+                fci_proc_result_free(&rr);
+            }
+
+            /* 2. Warm build with same CPATH=inc_a -> cache HIT, still returns 10 */
+            if (ok) {
+                (void)fci_remove_file(obj);
+                if (fci_ccache_exec(&copts, cc_argv, 5U, &s2, &err) != FCI_OK ||
+                    !s2.cache_hit || s2.exit_code != 0) {
+                    ok = false;
+                }
+            }
+
+            /* 3. Switch CPATH=inc_b (same argv!) -> MUST cache MISS and return 20! */
+            if (ok) {
+                test_env_set_var("CPATH", inc_b);
+                if (fci_ccache_exec(&copts, cc_argv, 5U, &s3, &err) != FCI_OK ||
+                    s3.cache_hit || s3.exit_code != 0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls));
+                ls.argv = link_argv; ls.argc = 4U;
+                fci_proc_result_t lr;
+                if (fci_proc_run(&ls, &lr, NULL) != FCI_OK || lr.exit_code != 0) ok = false;
+                fci_proc_result_free(&lr);
+            }
+            if (ok) {
+                fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs));
+                rs.argv = run_argv; rs.argc = 1U;
+                fci_proc_result_t rr;
+                if (fci_proc_run(&rs, &rr, NULL) != FCI_OK || rr.exit_code != 20) ok = false;
+                fci_proc_result_free(&rr);
+            }
+
+            /* 4. Mutate header inside inc_b in-place -> MUST cache MISS and return 30! */
+            if (ok) {
+                const char *hb2 = "#define CONFIG_VAL 30\n";
+                if (fci_write_file_atomic(hdr_b, hb2, strlen(hb2), 0644U, &err) != FCI_OK ||
+                    fci_ccache_exec(&copts, cc_argv, 5U, &s4, &err) != FCI_OK ||
+                    s4.cache_hit || s4.exit_code != 0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls));
+                ls.argv = link_argv; ls.argc = 4U;
+                fci_proc_result_t lr;
+                if (fci_proc_run(&ls, &lr, NULL) != FCI_OK || lr.exit_code != 0) ok = false;
+                fci_proc_result_free(&lr);
+            }
+            if (ok) {
+                fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs));
+                rs.argv = run_argv; rs.argc = 1U;
+                fci_proc_result_t rr;
+                if (fci_proc_run(&rs, &rr, NULL) != FCI_OK || rr.exit_code != 30) ok = false;
+                fci_proc_result_free(&rr);
+            }
+
+            /* 5. C_INCLUDE_PATH switching inc_a (10) -> inc_b (30) */
+            if (ok) {
+                test_env_set_var("CPATH", NULL);
+                test_env_set_var("C_INCLUDE_PATH", inc_a);
+                if (fci_ccache_exec(&copts, cc_argv, 5U, &s5, &err) != FCI_OK ||
+                    s5.cache_hit || s5.exit_code != 0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                test_env_set_var("C_INCLUDE_PATH", inc_b);
+                if (fci_ccache_exec(&copts, cc_argv, 5U, &s6, &err) != FCI_OK ||
+                    s6.cache_hit || s6.exit_code != 0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls));
+                ls.argv = link_argv; ls.argc = 4U;
+                fci_proc_result_t lr;
+                if (fci_proc_run(&ls, &lr, NULL) != FCI_OK || lr.exit_code != 0) ok = false;
+                fci_proc_result_free(&lr);
+            }
+            if (ok) {
+                fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs));
+                rs.argv = run_argv; rs.argc = 1U;
+                fci_proc_result_t rr;
+                if (fci_proc_run(&rs, &rr, NULL) != FCI_OK || rr.exit_code != 30) ok = false;
+                fci_proc_result_free(&rr);
+            }
+        }
+#else
+        /* Windows MSVC cl.exe end-to-end test with INCLUDE env var */
+        const char *probe_argv[1] = {"cl"};
+        fci_proc_spec_t pspec;
+        memset(&pspec, 0, sizeof(pspec));
+        pspec.argv = probe_argv;
+        pspec.argc = 1U;
+        fci_proc_result_t pres;
+        bool has_cl = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK &&
+                       (pres.stdout_len > 0U || pres.stderr_len > 0U));
+        fci_proc_result_free(&pres);
+
+        if (has_cl) {
+            char win_obj[FCI_MAX_PATH], win_exe[FCI_MAX_PATH];
+            char fo_arg[FCI_MAX_PATH + 8U], fe_arg[FCI_MAX_PATH + 8U];
+            char inc_val_a[8192], inc_val_b[8192];
+            const char *orig_inc = (saved[5].was_set && saved[5].orig_val != NULL)
+                                   ? saved[5].orig_val : "";
+
+            if (fci_path_join(win_obj, sizeof(win_obj), root, "main.obj") != FCI_OK ||
+                fci_path_join(win_exe, sizeof(win_exe), root, "prog.exe") != FCI_OK) {
+                ok = false;
+            }
+            (void)snprintf(fo_arg, sizeof(fo_arg), "/Fo:%s", win_obj);
+            (void)snprintf(fe_arg, sizeof(fe_arg), "/Fe:%s", win_exe);
+            (void)snprintf(inc_val_a, sizeof(inc_val_a), "%s;%s", inc_a, orig_inc);
+            (void)snprintf(inc_val_b, sizeof(inc_val_b), "%s;%s", inc_b, orig_inc);
+
+            const char *cl_argv[5]   = {"cl", "/nologo", "/c", src_c, fo_arg};
+            const char *link_argv[4] = {"cl", "/nologo", win_obj, fe_arg};
+            const char *run_argv[1]  = {win_exe};
+            fci_ccache_stats_t s1, s2, s3, s4;
+
+            if (ok) {
+                test_env_set_var("INCLUDE", inc_val_a);
+                if (fci_ccache_exec(&copts, cl_argv, 5U, &s1, &err) != FCI_OK ||
+                    !s1.cacheable || s1.cache_hit || s1.exit_code != 0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls));
+                ls.argv = link_argv; ls.argc = 4U;
+                fci_proc_result_t lr;
+                if (fci_proc_run(&ls, &lr, NULL) != FCI_OK || lr.exit_code != 0) ok = false;
+                fci_proc_result_free(&lr);
+            }
+            if (ok) {
+                fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs));
+                rs.argv = run_argv; rs.argc = 1U;
+                fci_proc_result_t rr;
+                if (fci_proc_run(&rs, &rr, NULL) != FCI_OK || rr.exit_code != 10) ok = false;
+                fci_proc_result_free(&rr);
+            }
+
+            if (ok) {
+                (void)fci_remove_file(win_obj);
+                if (fci_ccache_exec(&copts, cl_argv, 5U, &s2, &err) != FCI_OK ||
+                    !s2.cache_hit || s2.exit_code != 0) {
+                    ok = false;
+                }
+            }
+
+            if (ok) {
+                test_env_set_var("INCLUDE", inc_val_b);
+                if (fci_ccache_exec(&copts, cl_argv, 5U, &s3, &err) != FCI_OK ||
+                    s3.cache_hit || s3.exit_code != 0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls));
+                ls.argv = link_argv; ls.argc = 4U;
+                fci_proc_result_t lr;
+                if (fci_proc_run(&ls, &lr, NULL) != FCI_OK || lr.exit_code != 0) ok = false;
+                fci_proc_result_free(&lr);
+            }
+            if (ok) {
+                fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs));
+                rs.argv = run_argv; rs.argc = 1U;
+                fci_proc_result_t rr;
+                if (fci_proc_run(&rs, &rr, NULL) != FCI_OK || rr.exit_code != 20) ok = false;
+                fci_proc_result_free(&rr);
+            }
+
+            if (ok) {
+                const char *hb2 = "#define CONFIG_VAL 30\n";
+                if (fci_write_file_atomic(hdr_b, hb2, strlen(hb2), 0644U, &err) != FCI_OK ||
+                    fci_ccache_exec(&copts, cl_argv, 5U, &s4, &err) != FCI_OK ||
+                    s4.cache_hit || s4.exit_code != 0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls));
+                ls.argv = link_argv; ls.argc = 4U;
+                fci_proc_result_t lr;
+                if (fci_proc_run(&ls, &lr, NULL) != FCI_OK || lr.exit_code != 0) ok = false;
+                fci_proc_result_free(&lr);
+            }
+            if (ok) {
+                fci_proc_spec_t rs; memset(&rs, 0, sizeof(rs));
+                rs.argv = run_argv; rs.argc = 1U;
+                fci_proc_result_t rr;
+                if (fci_proc_run(&rs, &rr, NULL) != FCI_OK || rr.exit_code != 30) ok = false;
+                fci_proc_result_free(&rr);
+            }
+        }
+#endif
+    }
+
+    test_env_restore_all(saved, 7U);
+    (void)fci_remove_tree(root, NULL);
+    EXPECT_TRUE(ok);
+}
+
 int main(void) {
     printf("Running FastCi %s test suite (%s | %s | ASM=%s)\n",
            FCI_VERSION_STR, fci_os_host_name(),
@@ -2005,6 +2726,8 @@ int main(void) {
     RUN_TEST(test_security_route_and_exclusion_guards);
     RUN_TEST(test_blake3_hash4_and_multichunk);
     RUN_TEST(test_os_cas_blob_mem_and_depscan_statcache);
+    RUN_TEST(test_remote_cas_http_framing_security);
+    RUN_TEST(test_env_include_paths_depscan_and_ccache);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

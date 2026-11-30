@@ -27,6 +27,135 @@ static bool cc_ascii_ieq(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+static bool cc_ascii_istarts(const char *s, const char *prefix) {
+    while (*prefix != '\0') {
+        if (*s == '\0' || tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) {
+            return false;
+        }
+        s++;
+        prefix++;
+    }
+    return true;
+}
+
+typedef enum {
+    CC_DIALECT_C = 0,
+    CC_DIALECT_CPP,
+    CC_DIALECT_OBJC,
+    CC_DIALECT_OBJCPP
+} cc_dialect_t;
+
+static bool cc_is_cpp_driver(const char *tname, const char *const *parse_argv, size_t parse_argc) {
+    if (tname == NULL) return false;
+    if (strcmp(tname, "zig") == 0 && parse_argc >= 2U && strcmp(parse_argv[1], "c++") == 0) {
+        return true;
+    }
+    return strstr(tname, "++") != NULL;
+}
+
+static cc_dialect_t cc_detect_dialect(const char *src_file, bool cpp_driver) {
+    if (src_file != NULL) {
+        const char *dot = strrchr(src_file, '.');
+        if (dot != NULL) {
+            if (cc_ascii_ieq(dot, ".mm")) {
+                return CC_DIALECT_OBJCPP;
+            }
+            if (cc_ascii_ieq(dot, ".m")) {
+                return cpp_driver ? CC_DIALECT_OBJCPP : CC_DIALECT_OBJC;
+            }
+            if (strcmp(dot, ".C") == 0 ||
+                cc_ascii_ieq(dot, ".cc") || cc_ascii_ieq(dot, ".cpp") ||
+                cc_ascii_ieq(dot, ".cxx") || cc_ascii_ieq(dot, ".c++") ||
+                cc_ascii_ieq(dot, ".cp") || cc_ascii_ieq(dot, ".cu")) {
+                return CC_DIALECT_CPP;
+            }
+        }
+    }
+    return cpp_driver ? CC_DIALECT_CPP : CC_DIALECT_C;
+}
+
+typedef struct {
+    const char **items;
+    char       **owned;
+    size_t       count;
+    size_t       cap;
+    size_t       owned_count;
+    size_t       owned_cap;
+} cc_dir_vec_t;
+
+static void cc_dir_vec_free(cc_dir_vec_t *v) {
+    if (v == NULL) return;
+    for (size_t i = 0; i < v->owned_count; ++i) {
+        free(v->owned[i]);
+    }
+    free(v->owned);
+    free(v->items);
+    memset(v, 0, sizeof(*v));
+}
+
+static bool cc_dir_vec_push_ref(cc_dir_vec_t *v, const char *s) {
+    if (s == NULL || s[0] == '\0') return true;
+    if (v->count == v->cap) {
+        size_t       ncap = (v->cap == 0U) ? 16U : (v->cap * 2U);
+        const char **ni   = (const char **)realloc(v->items, ncap * sizeof(const char *));
+        if (ni == NULL) return false;
+        v->items = ni;
+        v->cap   = ncap;
+    }
+    v->items[v->count++] = s;
+    return true;
+}
+
+static bool cc_dir_vec_push_copy(cc_dir_vec_t *v, const char *s, size_t len) {
+    if (v->owned_count == v->owned_cap) {
+        size_t ncap = (v->owned_cap == 0U) ? 16U : (v->owned_cap * 2U);
+        char **no   = (char **)realloc(v->owned, ncap * sizeof(char *));
+        if (no == NULL) return false;
+        v->owned     = no;
+        v->owned_cap = ncap;
+    }
+    char *cp = (char *)malloc(len + 1U);
+    if (cp == NULL) return false;
+    memcpy(cp, s, len);
+    cp[len] = '\0';
+    v->owned[v->owned_count++] = cp;
+    return cc_dir_vec_push_ref(v, cp);
+}
+
+static bool cc_dir_vec_append_env(cc_dir_vec_t *v, const char *env_name,
+                                  char sep, bool empty_is_dot, bool strip_quotes) {
+    const char *ev = fci_getenv(env_name);
+    if (ev == NULL || ev[0] == '\0') {
+        return true;
+    }
+    const char *p = ev;
+    for (;;) {
+        const char *q    = strchr(p, sep);
+        size_t      slen = (q != NULL) ? (size_t)(q - p) : strlen(p);
+        const char *seg  = p;
+        if (strip_quotes) {
+            while (slen > 0U && (seg[0] == ' ' || seg[0] == '\t')) { seg++; slen--; }
+            while (slen > 0U && (seg[slen - 1U] == ' ' || seg[slen - 1U] == '\t')) { slen--; }
+            if (slen >= 2U && seg[0] == '"' && seg[slen - 1U] == '"') {
+                seg++;
+                slen -= 2U;
+            }
+        }
+        if (slen == 0U) {
+            if (empty_is_dot && !cc_dir_vec_push_ref(v, ".")) {
+                return false;
+            }
+        } else {
+            if (!cc_dir_vec_push_copy(v, seg, slen)) {
+                return false;
+            }
+        }
+        if (q == NULL) break;
+        p = q + 1;
+    }
+    return true;
+}
+
 static bool has_c_source_ext(const char *arg) {
     const char *dot = strrchr(arg, '.');
     if (dot == NULL) return false;
@@ -1212,21 +1341,37 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
 
     /* ---- C / C++ / ObjC / CUDA / ASM compiler cache (`gcc`, `clang`, `cl`, `zig cc`, ...) ---- */
     bool        is_msvc       = (strcmp(tname, "cl") == 0 || strcmp(tname, "clang-cl") == 0);
+    bool        cpp_driver    = cc_is_cpp_driver(tname, parse_argv, parse_argc);
     bool        compile_only  = false;
     bool        bail          = false;
+    bool        no_std_inc    = false;
+    bool        no_std_inc_pp = false;
     const char *src_file      = NULL;
     const char *obj_file      = NULL;
     const char *dep_file      = NULL;
     bool        wants_dep     = false;
     bool        show_includes = false;
 
-    const char **inc_dirs   = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
-    size_t       inc_count  = 0;
-    const char **norm_flags = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
-    size_t       flag_count = 0;
+    const char **iquote_dirs     = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    size_t       iquote_count    = 0;
+    const char **i_dirs          = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    size_t       i_count         = 0;
+    const char **isystem_dirs    = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    size_t       isystem_count   = 0;
+    const char **idirafter_dirs  = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    size_t       idirafter_count = 0;
+    const char **ext_i_dirs      = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    size_t       ext_i_count     = 0;
+    const char **norm_flags      = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    size_t       flag_count      = 0;
 
-    if (inc_dirs == NULL || norm_flags == NULL) {
-        free(inc_dirs);
+    if (iquote_dirs == NULL || i_dirs == NULL || isystem_dirs == NULL ||
+        idirafter_dirs == NULL || ext_i_dirs == NULL || norm_flags == NULL) {
+        free(iquote_dirs);
+        free(i_dirs);
+        free(isystem_dirs);
+        free(idirafter_dirs);
+        free(ext_i_dirs);
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM parsing compiler arguments");
@@ -1246,12 +1391,22 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
             norm_flags[flag_count++] = a;
         } else if (strcmp(a, "-E") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "-MM") == 0 ||
                    strcmp(a, "-S") == 0 || strcmp(a, "-x") == 0 || strcmp(a, "-") == 0 ||
+                   strcmp(a, "-I-") == 0 ||
                    strcmp(a, "-ftest-coverage") == 0 || strcmp(a, "--coverage") == 0 ||
                    strcmp(a, "-fprofile-generate") == 0 || strcmp(a, "-fprofile-use") == 0 ||
                    strcmp(a, "/P") == 0 || strcmp(a, "/E") == 0 ||
                    strcmp(a, "/Zi") == 0 || strcmp(a, "/ZI") == 0 ||
                    strcmp(a, "-Zi") == 0 || strcmp(a, "-ZI") == 0) {
             bail = true;
+        } else if (!is_msvc && strcmp(a, "-nostdinc") == 0) {
+            no_std_inc               = true;
+            norm_flags[flag_count++] = a;
+        } else if (!is_msvc && strcmp(a, "-nostdinc++") == 0) {
+            no_std_inc_pp            = true;
+            norm_flags[flag_count++] = a;
+        } else if (is_msvc && (strcmp(a, "/X") == 0 || strcmp(a, "-X") == 0)) {
+            no_std_inc               = true;
+            norm_flags[flag_count++] = a;
         } else if (cc_ascii_ieq(a, "/showIncludes") || cc_ascii_ieq(a, "-showIncludes")) {
             show_includes            = true;
             norm_flags[flag_count++] = a;
@@ -1264,22 +1419,55 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
             obj_file = a + 4;
         } else if ((strncmp(a, "/Fo", 3U) == 0 || strncmp(a, "-Fo", 3U) == 0) && a[3] != '\0') {
             obj_file = a + 3;
-        } else if (strcmp(a, "-I") == 0 || strcmp(a, "-isystem") == 0 ||
-                   strcmp(a, "-iquote") == 0 || strcmp(a, "/I") == 0) {
+        } else if (strcmp(a, "-I") == 0 || strcmp(a, "/I") == 0) {
             if (i + 1U >= parse_argc) { bail = true; break; }
             const char *dir          = parse_argv[++i];
-            inc_dirs[inc_count++]    = dir;
+            i_dirs[i_count++]        = dir;
             norm_flags[flag_count++] = a;
             norm_flags[flag_count++] = dir;
         } else if (strncmp(a, "-I", 2U) == 0 && a[2] != '\0') {
-            inc_dirs[inc_count++]    = a + 2;
+            i_dirs[i_count++]        = a + 2;
             norm_flags[flag_count++] = a;
         } else if (strncmp(a, "/I", 2U) == 0 && a[2] != '\0') {
-            inc_dirs[inc_count++]    = a + 2;
+            i_dirs[i_count++]        = a + 2;
             norm_flags[flag_count++] = a;
+        } else if (strcmp(a, "-iquote") == 0) {
+            if (i + 1U >= parse_argc) { bail = true; break; }
+            const char *dir              = parse_argv[++i];
+            iquote_dirs[iquote_count++]  = dir;
+            norm_flags[flag_count++]     = a;
+            norm_flags[flag_count++]     = dir;
+        } else if (strncmp(a, "-iquote", 7U) == 0 && a[7] != '\0') {
+            iquote_dirs[iquote_count++] = a + 7;
+            norm_flags[flag_count++]    = a;
+        } else if (strcmp(a, "-isystem") == 0) {
+            if (i + 1U >= parse_argc) { bail = true; break; }
+            const char *dir                = parse_argv[++i];
+            isystem_dirs[isystem_count++]  = dir;
+            norm_flags[flag_count++]       = a;
+            norm_flags[flag_count++]       = dir;
         } else if (strncmp(a, "-isystem", 8U) == 0 && a[8] != '\0') {
-            inc_dirs[inc_count++]    = a + 8;
-            norm_flags[flag_count++] = a;
+            isystem_dirs[isystem_count++] = a + 8;
+            norm_flags[flag_count++]      = a;
+        } else if (strcmp(a, "-idirafter") == 0) {
+            if (i + 1U >= parse_argc) { bail = true; break; }
+            const char *dir                    = parse_argv[++i];
+            idirafter_dirs[idirafter_count++]  = dir;
+            norm_flags[flag_count++]           = a;
+            norm_flags[flag_count++]           = dir;
+        } else if (strncmp(a, "-idirafter", 10U) == 0 && a[10] != '\0') {
+            idirafter_dirs[idirafter_count++] = a + 10;
+            norm_flags[flag_count++]          = a;
+        } else if (is_msvc && (cc_ascii_ieq(a, "/external:I") || cc_ascii_ieq(a, "-external:I"))) {
+            if (i + 1U >= parse_argc) { bail = true; break; }
+            const char *dir            = parse_argv[++i];
+            ext_i_dirs[ext_i_count++]  = dir;
+            norm_flags[flag_count++]   = a;
+            norm_flags[flag_count++]   = dir;
+        } else if (is_msvc && (cc_ascii_istarts(a, "/external:I") || cc_ascii_istarts(a, "-external:I")) &&
+                   a[11] != '\0') {
+            ext_i_dirs[ext_i_count++] = a + 11;
+            norm_flags[flag_count++]  = a;
         } else if (!is_msvc && (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0)) {
             wants_dep                = true;
             norm_flags[flag_count++] = a;
@@ -1312,7 +1500,11 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     }
 
     if (bail) {
-        free(inc_dirs);
+        free(iquote_dirs);
+        free(i_dirs);
+        free(isystem_dirs);
+        free(idirafter_dirs);
+        free(ext_i_dirs);
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
         fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
@@ -1328,7 +1520,74 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     fci_err_t   cerr;
     fci_err_clear(&cerr);
     if (fci_cas_open(&cas, cdir, 1U, &cerr) != FCI_OK) {
-        free(inc_dirs);
+        free(iquote_dirs);
+        free(i_dirs);
+        free(isystem_dirs);
+        free(idirafter_dirs);
+        free(ext_i_dirs);
+        free(norm_flags);
+        rsp_vec_free(&rsp_expanded);
+        fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
+        st_local.total_ns = fci_now_ns() - t_total;
+        if (stats_out != NULL) *stats_out = st_local;
+        return st;
+    }
+
+    /* Assemble compiler-ordered include search directories including env vars:
+     *   GCC/Clang: -I -> CPATH -> -isystem -> lang C*_INCLUDE_PATH (unless -nostdinc) -> -idirafter
+     *   MSVC:      /I -> INCLUDE (unless /X) -> /external:I -> EXTERNAL_INCLUDE (unless /X) */
+    cc_dir_vec_t scan_dirs;
+    memset(&scan_dirs, 0, sizeof(scan_dirs));
+    bool dirs_ok = true;
+    for (size_t i = 0; i < i_count && dirs_ok; ++i) {
+        dirs_ok = cc_dir_vec_push_ref(&scan_dirs, i_dirs[i]);
+    }
+    if (is_msvc) {
+        if (dirs_ok && !no_std_inc) {
+            dirs_ok = cc_dir_vec_append_env(&scan_dirs, "INCLUDE", ';', false, true);
+        }
+        for (size_t i = 0; i < ext_i_count && dirs_ok; ++i) {
+            dirs_ok = cc_dir_vec_push_ref(&scan_dirs, ext_i_dirs[i]);
+        }
+        if (dirs_ok && !no_std_inc) {
+            dirs_ok = cc_dir_vec_append_env(&scan_dirs, "EXTERNAL_INCLUDE", ';', false, true);
+        }
+    } else {
+#if defined(FCI_OS_WINDOWS)
+        const char posix_sep = ';';
+#else
+        const char posix_sep = ':';
+#endif
+        if (dirs_ok) {
+            dirs_ok = cc_dir_vec_append_env(&scan_dirs, "CPATH", posix_sep, true, false);
+        }
+        for (size_t i = 0; i < isystem_count && dirs_ok; ++i) {
+            dirs_ok = cc_dir_vec_push_ref(&scan_dirs, isystem_dirs[i]);
+        }
+        if (dirs_ok && !no_std_inc) {
+            cc_dialect_t dialect = cc_detect_dialect(src_file, cpp_driver);
+            if (dialect == CC_DIALECT_C) {
+                dirs_ok = cc_dir_vec_append_env(&scan_dirs, "C_INCLUDE_PATH", posix_sep, true, false);
+            } else if (dialect == CC_DIALECT_CPP && !no_std_inc_pp) {
+                dirs_ok = cc_dir_vec_append_env(&scan_dirs, "CPLUS_INCLUDE_PATH", posix_sep, true, false);
+            } else if (dialect == CC_DIALECT_OBJC) {
+                dirs_ok = cc_dir_vec_append_env(&scan_dirs, "OBJC_INCLUDE_PATH", posix_sep, true, false);
+            } else if (dialect == CC_DIALECT_OBJCPP && !no_std_inc_pp) {
+                dirs_ok = cc_dir_vec_append_env(&scan_dirs, "OBJCPLUS_INCLUDE_PATH", posix_sep, true, false);
+            }
+        }
+        for (size_t i = 0; i < idirafter_count && dirs_ok; ++i) {
+            dirs_ok = cc_dir_vec_push_ref(&scan_dirs, idirafter_dirs[i]);
+        }
+    }
+
+    if (!dirs_ok) {
+        cc_dir_vec_free(&scan_dirs);
+        free(iquote_dirs);
+        free(i_dirs);
+        free(isystem_dirs);
+        free(idirafter_dirs);
+        free(ext_i_dirs);
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
         fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
@@ -1352,15 +1611,26 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
         }
     }
 
-    fci_lang_t            src_lang = fci_lang_detect_ext(src_file);
+    fci_lang_t src_lang = fci_lang_detect_ext(src_file);
     if (src_lang == FCI_LANG_AUTO) {
         src_lang = FCI_LANG_C;
     }
+    fci_dep_scan_c_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.quote_dirs       = iquote_dirs;
+    copts.quote_dir_count  = iquote_count;
+    copts.use_env_includes = false; /* already merged into scan_dirs in compiler precedence order */
+    copts.use_msvc_env     = false;
+    copts.no_std_inc       = no_std_inc;
+    copts.no_std_inc_pp    = no_std_inc_pp;
+    copts.force_cpp        = cpp_driver;
+
     const char           *entries[1] = {src_file};
     fci_dep_scan_result_t dres;
     fci_err_clear(&cerr);
-    fci_status_t dst = fci_dep_scan(src_lang, cwd, entries, 1U, inc_dirs, inc_count,
-                                    sc, false, &dres, &cerr);
+    fci_status_t dst = fci_dep_scan_ex(src_lang, cwd, entries, 1U,
+                                       scan_dirs.items, scan_dirs.count,
+                                       &copts, sc, false, &dres, &cerr);
     if (sc != NULL) {
         (void)fci_statcache_flush(sc, NULL);
         fci_statcache_close(sc);
@@ -1370,7 +1640,12 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
 
     if (dst != FCI_OK) {
         fci_dep_scan_result_free(&dres);
-        free(inc_dirs);
+        cc_dir_vec_free(&scan_dirs);
+        free(iquote_dirs);
+        free(i_dirs);
+        free(isystem_dirs);
+        free(idirafter_dirs);
+        free(ext_i_dirs);
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
         fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
@@ -1381,11 +1656,30 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
 
     fci_blake3_t h;
     fci_blake3_init(&h);
-    hash_str(&h, "fastci-cc-v3");
+    hash_str(&h, "fastci-cc-v4");
     hash_str(&h, fci_os_host_name());
     hash_compiler_identity(&h, parse_argv[0], cdir, tname);
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
+    }
+    /* Hash compiler environment include-path inputs (distinguishing unset vs set) */
+    static const char *const k_inc_env[] = {
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "OBJC_INCLUDE_PATH",
+        "OBJCPLUS_INCLUDE_PATH",
+        "INCLUDE",
+        "EXTERNAL_INCLUDE"
+    };
+    for (size_t i = 0; i < sizeof(k_inc_env) / sizeof(k_inc_env[0]); ++i) {
+        const char *ev      = fci_getenv(k_inc_env[i]);
+        uint8_t     present = (ev != NULL) ? 1U : 0U;
+        hash_str(&h, k_inc_env[i]);
+        fci_blake3_update(&h, &present, 1U);
+        if (ev != NULL) {
+            hash_str(&h, ev);
+        }
     }
     if (dep_file != NULL) {
         hash_str(&h, "with_dep");
@@ -1396,7 +1690,12 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     fci_blake3_final(&h, &obj_key);
 
     fci_dep_scan_result_free(&dres);
-    free(inc_dirs);
+    cc_dir_vec_free(&scan_dirs);
+    free(iquote_dirs);
+    free(i_dirs);
+    free(isystem_dirs);
+    free(idirafter_dirs);
+    free(ext_i_dirs);
     free(norm_flags);
 
     const char *cc_outs[2];

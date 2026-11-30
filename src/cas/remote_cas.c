@@ -1641,6 +1641,120 @@ static bool srv_route_path(const char *uri, const char *storage_dir,
     return (n > 0 && (size_t)n < fs_cap);
 }
 
+/* Strict RFC 9110/9112 HTTP/1.1 framing helpers for Remote CAS server */
+static bool http_is_tchar(uint8_t ch) {
+    if ((ch >= '0' && ch <= '9') ||
+        (ch >= 'A' && ch <= 'Z') ||
+        (ch >= 'a' && ch <= 'z')) {
+        return true;
+    }
+    switch (ch) {
+        case '!': case '#': case '$': case '%': case '&': case '\'':
+        case '*': case '+': case '-': case '.': case '^': case '_':
+        case '`': case '|': case '~':
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool http_name_ieq(const uint8_t *name, size_t nlen, const char *lit) {
+    size_t llen = strlen(lit);
+    if (nlen != llen) return false;
+    for (size_t i = 0; i < nlen; ++i) {
+        uint8_t a = name[i];
+        uint8_t b = (uint8_t)lit[i];
+        if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + 32U);
+        if (b >= 'A' && b <= 'Z') b = (uint8_t)(b + 32U);
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static bool http_parse_content_length(const uint8_t *val, size_t vlen, uint64_t *out) {
+    if (val == NULL || vlen == 0U || out == NULL) {
+        return false;
+    }
+    uint64_t acc = 0U;
+    for (size_t i = 0; i < vlen; ++i) {
+        uint8_t ch = val[i];
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        uint64_t digit = (uint64_t)(ch - '0');
+        if (acc > ((uint64_t)INT64_MAX - digit) / 10ULL) {
+            return false;
+        }
+        acc = acc * 10ULL + digit;
+    }
+    *out = acc;
+    return true;
+}
+
+static bool http_parse_request_line(const uint8_t *line, size_t len,
+                                    char *method, size_t mcap,
+                                    char *uri, size_t ucap,
+                                    char *proto, size_t pcap) {
+    if (line == NULL || len == 0U) return false;
+    size_t i = 0;
+
+    size_t m_start = i;
+    while (i < len && line[i] != ' ') {
+        if (!http_is_tchar(line[i])) return false;
+        i++;
+    }
+    size_t m_len = i - m_start;
+    if (m_len == 0U || m_len >= mcap || i >= len || line[i] != ' ') return false;
+    i++; /* exact single SP */
+
+    size_t u_start = i;
+    while (i < len && line[i] != ' ') {
+        if (line[i] <= 0x20U || line[i] >= 0x7FU) return false;
+        i++;
+    }
+    size_t u_len = i - u_start;
+    if (u_len == 0U || u_len >= ucap || i >= len || line[i] != ' ') return false;
+    i++; /* exact single SP */
+
+    size_t p_start = i;
+    size_t p_len   = len - p_start;
+    if (p_len != 8U || p_len >= pcap) return false;
+    if (memcmp(line + p_start, "HTTP/1.1", 8U) != 0 &&
+        memcmp(line + p_start, "HTTP/1.0", 8U) != 0) {
+        return false;
+    }
+
+    memcpy(method, line + m_start, m_len);
+    method[m_len] = '\0';
+    memcpy(uri, line + u_start, u_len);
+    uri[u_len] = '\0';
+    memcpy(proto, line + p_start, p_len);
+    proto[p_len] = '\0';
+    return true;
+}
+
+static bool http_value_has_token_ci(const uint8_t *val, size_t vlen, const char *tok) {
+    size_t tlen = strlen(tok);
+    size_t i    = 0;
+    while (i < vlen) {
+        while (i < vlen && (val[i] == ' ' || val[i] == '\t' || val[i] == ',')) i++;
+        size_t start = i;
+        while (i < vlen && val[i] != ',') i++;
+        size_t end = i;
+        while (end > start && (val[end - 1U] == ' ' || val[end - 1U] == '\t')) end--;
+        if (end - start == tlen && http_name_ieq(val + start, tlen, tok)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void srv_count_error(srv_ctx_t *ctx) {
+    fci_mutex_lock(ctx->mu);
+    ctx->errors++;
+    fci_mutex_unlock(ctx->mu);
+}
+
 static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
     const fci_remote_serve_opts_t *opts = ctx->opts;
     sock_set_nodelay(c);
@@ -1729,75 +1843,198 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
         }
         req_idx++;
 
-        /* Parse request line: METHOD URI HTTP/1.x */
+        /* Reject embedded NUL bytes inside the header block */
+        for (size_t i = 0; i < hdr_end; ++i) {
+            if (hbuf[i] == 0x00U) {
+                srv_count_error(ctx);
+                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"malformed headers\"}", false);
+                return;
+            }
+        }
+
+        /* Parse request line strictly delimited by CRLF (reject bare CR/LF) */
         char   method[16];
         char   uri[256];
         char   proto[16];
-        proto[0] = '\0';
-        size_t first_nl = 0;
-        while (first_nl < hdr_end && hbuf[first_nl] != '\r' && hbuf[first_nl] != '\n') {
-            first_nl++;
+        size_t first_crlf = 0;
+        while (first_crlf + 1U < hdr_end &&
+               !(hbuf[first_crlf] == '\r' && hbuf[first_crlf + 1U] == '\n')) {
+            if (hbuf[first_crlf] == '\r' || hbuf[first_crlf] == '\n') {
+                srv_count_error(ctx);
+                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"bare CR/LF in request line\"}", false);
+                return;
+            }
+            first_crlf++;
         }
-        char   req_line[320];
-        size_t rl_copy = (first_nl < sizeof(req_line) - 1U) ? first_nl : (sizeof(req_line) - 1U);
-        memcpy(req_line, hbuf, rl_copy);
-        req_line[rl_copy] = '\0';
-
-        if (sscanf(req_line, "%15s %255s %15s", method, uri, proto) < 2) {
+        if (first_crlf + 1U >= hdr_end ||
+            !http_parse_request_line(hbuf, first_crlf,
+                                     method, sizeof(method),
+                                     uri, sizeof(uri),
+                                     proto, sizeof(proto))) {
+            srv_count_error(ctx);
             srv_send_simple(c, 400, "Bad Request", "{\"error\":\"bad request line\"}", false);
             return;
         }
 
-        bool    keep_alive  = (strcmp(proto, "HTTP/1.1") == 0) && !is_last;
-        int64_t content_len = 0;
-        char    auth_tok[512];
-        char    req_b3[65];
+        bool     keep_alive            = (strcmp(proto, "HTTP/1.1") == 0) && !is_last;
+        bool     has_transfer_encoding = false;
+        bool     has_content_length    = false;
+        bool     dup_content_length    = false;
+        bool     bad_content_length    = false;
+        bool     bad_blake3_hdr        = false;
+        uint64_t content_len           = 0;
+        char     auth_tok[512];
+        char     req_b3[65];
         auth_tok[0] = '\0';
         req_b3[0]   = '\0';
 
-        size_t pos = first_nl;
-        while (pos < hdr_end) {
-            while (pos < hdr_end && (hbuf[pos] == '\r' || hbuf[pos] == '\n')) pos++;
-            if (pos >= hdr_end) break;
+        /* Parse header fields directly from hbuf (no truncation blind spots) */
+        size_t pos       = first_crlf + 2U;
+        size_t hdr_limit = hdr_end - 2U; /* points to final terminating CRLF */
+        while (pos < hdr_limit) {
             size_t start = pos;
-            while (pos < hdr_end && hbuf[pos] != '\r' && hbuf[pos] != '\n') pos++;
-            size_t llen = pos - start;
-            if (llen == 0) continue;
-
-            char   line[640];
-            size_t lcopy = (llen < sizeof(line) - 1U) ? llen : (sizeof(line) - 1U);
-            memcpy(line, hbuf + start, lcopy);
-            line[lcopy] = '\0';
-
-            if (ascii_starts_with_ci(line, "content-length:")) {
-                const char *v = line + 15U;
-                while (*v == ' ' || *v == '\t') v++;
-                content_len = (int64_t)strtoll(v, NULL, 10);
-            } else if (ascii_starts_with_ci(line, "connection:")) {
-                const char *v = line + 11U;
-                if (ascii_contains_ci(v, "close")) {
-                    keep_alive = false;
-                } else if (ascii_contains_ci(v, "keep-alive") && !is_last) {
-                    keep_alive = true;
+            while (pos + 1U < hdr_end && !(hbuf[pos] == '\r' && hbuf[pos + 1U] == '\n')) {
+                if (hbuf[pos] == '\r' || hbuf[pos] == '\n') {
+                    srv_count_error(ctx);
+                    srv_send_simple(c, 400, "Bad Request", "{\"error\":\"bare CR/LF in header\"}", false);
+                    return;
                 }
-            } else if (ascii_starts_with_ci(line, "authorization:")) {
-                const char *v = line + 14U;
-                while (*v == ' ' || *v == '\t') v++;
-                if (ascii_starts_with_ci(v, "bearer ")) {
-                    v += 7U;
-                    while (*v == ' ' || *v == '\t') v++;
-                    size_t tl = strlen(v);
-                    if (tl < sizeof(auth_tok)) {
-                        memcpy(auth_tok, v, tl + 1U);
+                pos++;
+            }
+            if (pos + 1U >= hdr_end) {
+                srv_count_error(ctx);
+                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"malformed header line\"}", false);
+                return;
+            }
+            size_t         llen = pos - start;
+            const uint8_t *line = hbuf + start;
+            pos += 2U; /* skip CRLF */
+            if (llen == 0U) {
+                break;
+            }
+            /* Reject obs-fold (RFC 9112 section 5.2) */
+            if (line[0] == ' ' || line[0] == '\t') {
+                srv_count_error(ctx);
+                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"obs-fold not permitted\"}", false);
+                return;
+            }
+
+            /* Find ':' and validate every field-name byte as RFC 9110 tchar (no whitespace before ':') */
+            size_t colon = 0;
+            while (colon < llen && line[colon] != ':') {
+                if (!http_is_tchar(line[colon])) {
+                    srv_count_error(ctx);
+                    srv_send_simple(c, 400, "Bad Request", "{\"error\":\"invalid header field name\"}", false);
+                    return;
+                }
+                colon++;
+            }
+            if (colon == 0U || colon >= llen) {
+                srv_count_error(ctx);
+                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"malformed header field\"}", false);
+                return;
+            }
+
+            const uint8_t *name = line;
+            size_t         nlen = colon;
+
+            size_t v_start = colon + 1U;
+            size_t v_end   = llen;
+            while (v_start < v_end && (line[v_start] == ' ' || line[v_start] == '\t')) v_start++;
+            while (v_end > v_start && (line[v_end - 1U] == ' ' || line[v_end - 1U] == '\t')) v_end--;
+            const uint8_t *val  = line + v_start;
+            size_t         vlen = v_end - v_start;
+
+            /* Reject control characters in header field values */
+            for (size_t vi = 0; vi < vlen; ++vi) {
+                if ((val[vi] < 0x20U && val[vi] != '\t') || val[vi] == 0x7FU) {
+                    srv_count_error(ctx);
+                    srv_send_simple(c, 400, "Bad Request", "{\"error\":\"control char in header value\"}", false);
+                    return;
+                }
+            }
+
+            if (http_name_ieq(name, nlen, "transfer-encoding")) {
+                has_transfer_encoding = true;
+            } else if (http_name_ieq(name, nlen, "content-length")) {
+                if (has_content_length) {
+                    dup_content_length = true;
+                } else {
+                    has_content_length = true;
+                    if (!http_parse_content_length(val, vlen, &content_len)) {
+                        bad_content_length = true;
                     }
                 }
-            } else if (ascii_starts_with_ci(line, "x-fastci-blake3:")) {
-                const char *v = line + 16U;
-                while (*v == ' ' || *v == '\t') v++;
-                if (strlen(v) >= 64U) {
-                    memcpy(req_b3, v, 64U);
-                    req_b3[64] = '\0';
+            } else if (http_name_ieq(name, nlen, "connection")) {
+                if (http_value_has_token_ci(val, vlen, "close")) {
+                    keep_alive = false;
+                } else if (http_value_has_token_ci(val, vlen, "keep-alive") && !is_last) {
+                    keep_alive = true;
                 }
+            } else if (http_name_ieq(name, nlen, "authorization")) {
+                if (vlen >= 7U && http_name_ieq(val, 7U, "bearer ")) {
+                    size_t ti = 7U;
+                    while (ti < vlen && (val[ti] == ' ' || val[ti] == '\t')) ti++;
+                    size_t tl = vlen - ti;
+                    if (tl < sizeof(auth_tok)) {
+                        memcpy(auth_tok, val + ti, tl);
+                        auth_tok[tl] = '\0';
+                    }
+                }
+            } else if (http_name_ieq(name, nlen, "x-fastci-blake3")) {
+                if (vlen == 64U) {
+                    memcpy(req_b3, val, 64U);
+                    req_b3[64] = '\0';
+                } else {
+                    bad_blake3_hdr = true;
+                }
+            }
+        }
+
+        /* Enforce strict RFC 9112 framing BEFORE any route dispatch; close connection on any ambiguity */
+        if (has_transfer_encoding && has_content_length) {
+            srv_count_error(ctx);
+            srv_send_simple(c, 400, "Bad Request",
+                            "{\"error\":\"conflicting transfer-encoding and content-length\"}", false);
+            return;
+        }
+        if (has_transfer_encoding) {
+            srv_count_error(ctx);
+            srv_send_simple(c, 501, "Not Implemented",
+                            "{\"error\":\"transfer-encoding not supported\"}", false);
+            return;
+        }
+        if (dup_content_length) {
+            srv_count_error(ctx);
+            srv_send_simple(c, 400, "Bad Request",
+                            "{\"error\":\"duplicate content-length\"}", false);
+            return;
+        }
+        if (bad_content_length) {
+            srv_count_error(ctx);
+            srv_send_simple(c, 400, "Bad Request",
+                            "{\"error\":\"invalid content-length\"}", false);
+            return;
+        }
+        if ((strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) &&
+            has_content_length && content_len > 0U) {
+            srv_count_error(ctx);
+            srv_send_simple(c, 400, "Bad Request",
+                            "{\"error\":\"unexpected request body on GET/HEAD\"}", false);
+            return;
+        }
+        if (strcmp(method, "PUT") == 0) {
+            if (!has_content_length) {
+                srv_count_error(ctx);
+                srv_send_simple(c, 411, "Length Required",
+                                "{\"error\":\"content-length required for PUT\"}", false);
+                return;
+            }
+            if (content_len > (uint64_t)RC_MAX_BODY_BYTES) {
+                srv_count_error(ctx);
+                srv_send_simple(c, 413, "Payload Too Large",
+                                "{\"error\":\"body exceeds limit\"}", false);
+                return;
             }
         }
 
@@ -1858,12 +2095,11 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
 
         char fs_path[FCI_MAX_PATH];
         if (!srv_route_path(uri, opts->storage_dir, fs_path, sizeof(fs_path))) {
-            fci_mutex_lock(ctx->mu);
-            ctx->errors++;
-            fci_mutex_unlock(ctx->mu);
-            srv_send_simple(c, 404, "Not Found", "{\"error\":\"invalid CAS route\"}", keep_alive);
+            srv_count_error(ctx);
+            bool route_ka = keep_alive && (content_len == 0U) && (strcmp(method, "PUT") != 0);
+            srv_send_simple(c, 404, "Not Found", "{\"error\":\"invalid CAS route\"}", route_ka);
+            if (!route_ka) return;
             size_t rem = hlen - hdr_end;
-            if (!keep_alive) return;
             if (rem > 0) memmove(hbuf, hbuf + hdr_end, rem);
             hlen = rem;
             continue;
@@ -1945,10 +2181,17 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
 
         if (strcmp(method, "PUT") == 0) {
             if (opts->read_only) {
+                srv_count_error(ctx);
                 srv_send_simple(c, 403, "Forbidden", "{\"error\":\"server is read-only\"}", false);
                 return;
             }
-            if (content_len < 0 || content_len > (int64_t)RC_MAX_BODY_BYTES) {
+            if (bad_blake3_hdr) {
+                srv_count_error(ctx);
+                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"invalid blake3 header\"}", false);
+                return;
+            }
+            if (content_len > (uint64_t)RC_MAX_BODY_BYTES) {
+                srv_count_error(ctx);
                 srv_send_simple(c, 413, "Payload Too Large", "{\"error\":\"body exceeds limit\"}", false);
                 return;
             }

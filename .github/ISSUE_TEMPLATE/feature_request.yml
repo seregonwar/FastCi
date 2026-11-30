@@ -1,0 +1,51 @@
+name: Feature request
+description: Propose a new capability, language/compiler integration, or workflow improvement.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Compiler / language support (`fastci cc` / `fastci wrap` / `dep_scan`)
+        - Local or Remote CAS
+        - DAG scheduler / Manifest schema
+        - Platform / Assembly / Fil-C support
+        - GitHub Actions / CI integration
+        - CLI / DX / Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: Describe the build bottleneck, missing compiler/toolchain workflow, or limitation you are running into.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, CLI flags, manifest fields, or API you would like to see.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or alternative designs you considered.
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Target platforms, build systems (CMake/Ninja, Cargo, Gradle, Bazel, etc.), or examples.
+    validations:
+      required: false

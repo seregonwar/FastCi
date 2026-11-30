@@ -1,0 +1,45 @@
+name: Performance / Benchmark issue
+description: Report a throughput regression, slow cache hit/restore, high I/O or memory overhead, or benchmark discrepancy.
+title: "[Perf] "
+labels: ["performance"]
+body:
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform & architecture
+      options:
+        - Linux x86_64 (GCC / Clang)
+        - Linux x86_64 (Fil-C)
+        - Linux aarch64 (GCC / Clang)
+        - Linux aarch64 (Fil-C)
+        - macOS ARM64 (Apple Silicon)
+        - Windows x64 (MSVC / MASM64)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: FastCi version / commit
+      description: Version or commit range (if reporting a regression).
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload description
+      description: Build system, language, number of translation units / files, cache mode (local vs remote), and `--verify-inputs` mode.
+    validations:
+      required: true
+
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Measured timings & `fastci bench` output
+      description: Paste cold, incremental, and cache-restored timings or `fastci bench --json` output.
+      render: text
+    validations:
+      required: true

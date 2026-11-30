@@ -38,9 +38,31 @@ fci_lang_t  fci_lang_from_name(const char *name);
 fci_lang_t  fci_lang_detect_ext(const char *path);
 const char *fci_lang_name(fci_lang_t lang);
 
+/* Optional C/C++/ObjC include-resolution overrides (used by ccache and direct callers). */
+typedef struct {
+    const char *const *quote_dirs;        /* -iquote directories (quoted #include "..." only) */
+    size_t             quote_dir_count;
+    bool               use_env_includes;  /* Append CPATH / C*_INCLUDE_PATH automatically */
+    bool               use_msvc_env;      /* Append INCLUDE / EXTERNAL_INCLUDE (MSVC) */
+    bool               no_std_inc;        /* Respect -nostdinc / /X */
+    bool               no_std_inc_pp;     /* Respect -nostdinc++ */
+    bool               force_cpp;         /* Treat entry as C++ (e.g. g++ / clang++ / zig c++) */
+    bool               force_objc;        /* Treat entry as Objective-C */
+} fci_dep_scan_c_opts_t;
+
 /* Generalized multi-language transitive dependency scanner using fci_find_byte()
  * (SSE2 / MASM64 / ARM64 SWAR) and optional persistent statcache.
  * Produces a deterministic combined BLAKE3-256 digest over all reachable local files. */
+fci_status_t fci_dep_scan_ex(fci_lang_t lang,
+                             const char *workspace_root,
+                             const char *const *entry_files, size_t entry_count,
+                             const char *const *search_dirs, size_t search_dir_count,
+                             const fci_dep_scan_c_opts_t *c_opts,
+                             fci_statcache_t *statcache,
+                             bool record_paths,
+                             fci_dep_scan_result_t *out,
+                             fci_err_t *err);
+
 fci_status_t fci_dep_scan(fci_lang_t lang,
                           const char *workspace_root,
                           const char *const *entry_files, size_t entry_count,

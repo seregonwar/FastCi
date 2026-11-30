@@ -1,0 +1,89 @@
+name: Bug report
+description: Report a bug, cache correctness issue, build failure, or unexpected behavior in FastCi.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug in **FastCi**.
+        For security vulnerabilities, please use [GitHub Private Vulnerability Reporting](https://github.com/seregonwar/FastCi/security/advisories/new) instead of opening a public issue.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which subsystem is affected?
+      options:
+        - Compiler cache (`fastci cc` / `fastci wrap`)
+        - Dependency scanner (`dep_scan` / `fastci deps`)
+        - Local CAS / Statcache
+        - Remote CAS (`remote-serve` / client)
+        - DAG scheduler / Manifest parser
+        - Assembly / SIMD / Fil-C runtime
+        - GitHub Action / Installers (`action.yml`, `install.sh`, `install.ps1`)
+        - CLI / Reporting / Benchmarks
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: FastCi version / commit
+      description: Output of `fastci version` or git commit SHA.
+      placeholder: "v0.1.0 (or commit hash)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform & architecture
+      options:
+        - Linux x86_64 (GCC / Clang)
+        - Linux x86_64 (Fil-C)
+        - Linux aarch64 (GCC / Clang)
+        - Linux aarch64 (Fil-C)
+        - macOS ARM64 (Apple Silicon)
+        - Windows x64 (MSVC / MASM64)
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Description
+      description: Clear and concise summary of what went wrong.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands, manifest (`fastci.json`), compiler invocation, or environment variables needed to reproduce.
+      placeholder: |
+        1. Set environment or prepare files...
+        2. Run `fastci ...`
+        3. Observe...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Logs & `fastci doctor` output
+      description: Relevant error output, `fastci doctor`, or compiler/CI logs.
+      render: text
+    validations:
+      required: false

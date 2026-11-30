@@ -17,7 +17,7 @@ FastCi is engineered as a hardened C11 + Assembly CI/CD execution engine designe
 
 ### 2. Path Traversal & Archive Safety
 - Every manifest path (`cwd`, `inputs`, `critical_inputs`, `outputs`, `scan_deps`, `include_dirs`) and archive member is validated with `fci_path_is_safe_rel()` to reject absolute paths, Windows drive prefixes (`C:`), and `..` traversal segments.
-- `fastci remote-serve` validates every CAS URI strictly against `/(ac|cas|blobs)/[0-9a-f]{64}` before constructing any storage path.
+- `fastci remote-serve` validates every CAS URI strictly against `/(ac|cas|blobs)/[0-9a-f]{64}` before constructing any storage path, and enforces strict RFC 9112 HTTP/1.1 request framing (rejecting `Transfer-Encoding`, duplicate/malformed/overflowing `Content-Length`, whitespace before `:`, obs-fold, bare CR/LF, NUL bytes, and unexpected `GET`/`HEAD` bodies, always closing the connection on framing errors).
 
 ### 3. Cache Integrity & Pull Request Isolation
 - **Mandatory cryptographic verification**: Every downloaded Remote CAS archive is verified locally against its expected **BLAKE3-256** digest before being committed into the local cache or restored to the workspace.
