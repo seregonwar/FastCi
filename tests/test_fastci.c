@@ -393,7 +393,8 @@ static void test_cas_roundtrip_and_gc(void) {
     free(rd2);
 
     /* Tampering with .slz archive must cause BLAKE3 verification to treat entry as miss */
-    char hex[65], obj_path[FCI_MAX_PATH];
+    char hex[65];
+    char obj_path[FCI_MAX_PATH + 128U];
     fci_digest_to_hex(&key, hex);
     (void)snprintf(obj_path, sizeof(obj_path), "%s/objects/%.2s/%s.slz", cdir, hex, hex);
     EXPECT_EQ_U64(fci_write_file_atomic(obj_path, "CORRUPT", 7U, 0644U, &err), FCI_OK);

@@ -560,7 +560,8 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
         }
         out->cpu_slots = (uint32_t)iv;
     }
-    if (json_obj_get(jobj, "mem_mb", &v) == JSON_OK) {
+    if (json_obj_get(jobj, "mem_mb", &v) == JSON_OK ||
+        json_obj_get(jobj, "ram_mb", &v) == JSON_OK) {
         if (json_get_int(v, &iv) != JSON_OK || iv < 1 || iv > 1048576) {
             return fci_err_set(err, FCI_ERR_PARSE, "job '%s' invalid mem_mb", out->id);
         }

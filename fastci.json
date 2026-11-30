@@ -10,15 +10,15 @@
       },
       "cmd": ["${env.FASTCI_BIN}", "hash", "src/core/${matrix.unit}.c"],
       "inputs": ["src/core/${matrix.unit}.c"],
+      "scan_c_deps": ["src/core/${matrix.unit}.c"],
       "include_dirs": ["include"],
-      "scan_c_deps": true,
       "cpu_slots": 1,
-      "ram_mb": 32,
+      "mem_mb": 32,
       "weight": 10
     },
     {
       "id": "pack-headers",
-      "cmd": ["${env.FASTCI_BIN}", "pack", "include", ".fastci-dogfood/headers.slz", "--codec", "lz4"],
+      "cmd": ["${env.FASTCI_BIN}", "pack", ".fastci-dogfood/headers.slz", "include", "--codec", "lz4"],
       "inputs": [
         "include/fastci/types.h",
         "include/fastci/err.h",
@@ -37,7 +37,7 @@
       ],
       "outputs": [".fastci-dogfood/headers.slz"],
       "cpu_slots": 1,
-      "ram_mb": 64,
+      "mem_mb": 64,
       "weight": 20
     },
     {
@@ -47,7 +47,7 @@
       "inputs": [".fastci-dogfood/headers.slz"],
       "outputs": [".fastci-dogfood/unpacked/include/fastci/types.h"],
       "cpu_slots": 1,
-      "ram_mb": 64,
+      "mem_mb": 64,
       "weight": 15
     }
   ]

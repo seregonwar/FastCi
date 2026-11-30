@@ -64,13 +64,19 @@ static int cmd_version(void) {
 static int cmd_validate_or_plan(int argc, char **argv, bool show_plan) {
     const char *manifest  = "fastci.json";
     const char *workspace = NULL;
+    bool        have_pos  = false;
 
     for (int i = 2; i < argc; ++i) {
-        if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0) && i + 1 < argc) {
+        if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0 ||
+             strcmp(argv[i], "--manifest") == 0) &&
+            i + 1 < argc) {
             manifest = argv[++i];
         } else if ((strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--workspace") == 0) &&
                    i + 1 < argc) {
             workspace = argv[++i];
+        } else if (argv[i][0] != '-' && !have_pos) {
+            manifest = argv[i];
+            have_pos = true;
         } else {
             fprintf(stderr, "fastci: unknown option '%s'\n", argv[i]);
             return 2;
@@ -125,8 +131,11 @@ static int cmd_run(int argc, char **argv) {
     opts.use_cache = true;
     opts.fail_fast = true;
 
+    bool have_pos = false;
     for (int i = 2; i < argc; ++i) {
-        if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0) && i + 1 < argc) {
+        if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0 ||
+             strcmp(argv[i], "--manifest") == 0) &&
+            i + 1 < argc) {
             manifest = argv[++i];
         } else if ((strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--workspace") == 0) &&
                    i + 1 < argc) {
@@ -139,7 +148,8 @@ static int cmd_run(int argc, char **argv) {
         } else if ((strcmp(argv[i], "-t") == 0 || strcmp(argv[i], "--target") == 0) &&
                    i + 1 < argc) {
             opts.only_target = argv[++i];
-        } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "--cache-dir") == 0 || strcmp(argv[i], "--cache") == 0) &&
+                   i + 1 < argc) {
             opts.cache_dir = argv[++i];
         } else if (strcmp(argv[i], "--no-cache") == 0) {
             opts.use_cache = false;
@@ -155,6 +165,9 @@ static int cmd_run(int argc, char **argv) {
             summary_path = argv[++i];
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
             opts.verbose = true;
+        } else if (argv[i][0] != '-' && !have_pos) {
+            manifest = argv[i];
+            have_pos = true;
         } else {
             fprintf(stderr, "fastci run: unknown option '%s'\n", argv[i]);
             return 2;
@@ -408,7 +421,8 @@ static int cmd_cache(int argc, char **argv) {
     uint64_t    max_mb = 512U;
 
     for (int i = 3; i < argc; ++i) {
-        if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
+        if ((strcmp(argv[i], "--cache-dir") == 0 || strcmp(argv[i], "--cache") == 0) &&
+            i + 1 < argc) {
             cdir = argv[++i];
         } else if (strcmp(argv[i], "--max-mb") == 0 && i + 1 < argc) {
             max_mb = (uint64_t)strtoull(argv[++i], NULL, 10);
@@ -464,12 +478,18 @@ static int cmd_cache(int argc, char **argv) {
 static int cmd_emit_gha(int argc, char **argv) {
     const char *manifest = "fastci.json";
     const char *out_path = ".github/workflows/fastci.yml";
+    bool        have_pos = false;
 
     for (int i = 2; i < argc; ++i) {
-        if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0) && i + 1 < argc) {
+        if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0 ||
+             strcmp(argv[i], "--manifest") == 0) &&
+            i + 1 < argc) {
             manifest = argv[++i];
         } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (argv[i][0] != '-' && !have_pos) {
+            manifest = argv[i];
+            have_pos = true;
         }
     }
 
@@ -494,8 +514,10 @@ static int cmd_bench(int argc, char **argv) {
     uint32_t iters = 16U;
     bool     json  = false;
     for (int i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
+        if ((strcmp(argv[i], "--iters") == 0 || strcmp(argv[i], "--size-mb") == 0) &&
+            i + 1 < argc) {
             iters = (uint32_t)strtoul(argv[++i], NULL, 10);
+            if (iters == 0) iters = 1U;
         } else if (strcmp(argv[i], "--json") == 0) {
             json = true;
         }

@@ -175,7 +175,7 @@ static bool sb_append(strbuf_t *sb, const char *s, size_t n) {
     return true;
 }
 
-static bool sb_appendf(strbuf_t *sb, const char *fmt, ...) {
+static FCI_PRINTF(2, 3) bool sb_appendf(strbuf_t *sb, const char *fmt, ...) {
     char tmp[1024];
     va_list ap;
     va_start(ap, fmt);
