@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
   "label": "CMake+Ninja restore",
-  "message": "137 ms (3.3x vs clean)",
+  "message": "104 ms (3.5x vs clean)",
   "color": "brightgreen"
 }

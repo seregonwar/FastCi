@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
   "label": "Windows statcache",
-  "message": "5.1 us/file (11x)",
+  "message": "4.6 us/file (16x)",
   "color": "informational"
 }
