@@ -1071,6 +1071,7 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
     fci_blake3_init(&h);
     hash_str(&h, "fastci-rustc-v2");
     hash_str(&h, fci_os_host_name());
+    hash_str(&h, FCI_ARCH_NAME);
     hash_compiler_identity(&h, argv[0], cdir, "rustc");
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
@@ -1216,6 +1217,7 @@ static bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
     hash_str(&h, "fastci-wrap-v2");
     hash_str(&h, tool_kind);
     hash_str(&h, fci_os_host_name());
+    hash_str(&h, FCI_ARCH_NAME);
     hash_compiler_identity(&h, argv[0], cdir, tool_kind);
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
@@ -1683,6 +1685,7 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     fci_blake3_init(&h);
     hash_str(&h, "fastci-cc-v5");
     hash_str(&h, fci_os_host_name());
+    hash_str(&h, FCI_ARCH_NAME);
     hash_compiler_identity(&h, parse_argv[0], cdir, tname);
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);

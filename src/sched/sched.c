@@ -294,8 +294,9 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
     fci_blake3_t h;
     fci_blake3_init(&h);
 
-    hash_str_field(&h, "fastci-action-v1");
+    hash_str_field(&h, "fastci-action-v2");
     hash_str_field(&h, fci_os_host_name());
+    hash_str_field(&h, FCI_ARCH_NAME);
     hash_str_field(&h, job->id);
     hash_str_field(&h, job->cwd);
 
