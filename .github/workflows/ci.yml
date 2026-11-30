@@ -161,6 +161,17 @@ jobs:
           ctest --test-dir build-native --output-on-failure
           ./build-native/fastci bench --size-mb 8
 
+      - name: Run targeted audit reproducers (Linux x86_64 GCC)
+        if: matrix.cc == 'gcc' && matrix.arch == 'x86_64'
+        env:
+          FASTCI: ./build-native/fastci
+          CC: cc
+        run: |
+          set -euo pipefail
+          chmod +x tests/repro_issue_1_include_env.sh
+          tests/repro_issue_1_include_env.sh
+          python3 tests/repro_issue_2_http_framing.py --fastci ./build-native/fastci
+
       - name: Run Clang libFuzzer smoke suite (4 targets x 2s)
         if: matrix.cc == 'clang' && matrix.arch == 'x86_64'
         run: |
