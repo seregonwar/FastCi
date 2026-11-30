@@ -531,7 +531,7 @@ static bool try_resolve_join_norm(const char *base_dir, const char *rel_path,
 }
 
 static bool try_resolve_in_dir(const char *idir, const char *inc_name,
-                               const char *workspace_root,
+                               const char *workspace_root, const char *relative_base,
                                char *resolved_out, size_t out_cap,
                                bool *path_overflow) {
     if (idir == NULL || idir[0] == '\0') {
@@ -542,8 +542,18 @@ static bool try_resolve_in_dir(const char *idir, const char *inc_name,
         return try_resolve_join_norm(idir, inc_name, resolved_out, out_cap, path_overflow);
     }
 
-    /* Relative dir: try workspace_root/idir first, then idir relative to process CWD
-     * (matches compiler resolution of relative CPATH/C*_INCLUDE_PATH/INCLUDE entries). */
+    /* Relative dir: try the compiler's working directory first (job cwd / ccache cwd),
+     * then workspace_root/idir, then idir relative to process CWD. */
+    if (relative_base != NULL && relative_base[0] != '\0') {
+        char base_dir[FCI_MAX_PATH];
+        if (fci_path_join(base_dir, sizeof(base_dir), relative_base, idir) == FCI_OK) {
+            if (try_resolve_join_norm(base_dir, inc_name, resolved_out, out_cap, path_overflow)) {
+                return true;
+            }
+        } else if (path_overflow != NULL) {
+            *path_overflow = true;
+        }
+    }
     if (workspace_root != NULL && workspace_root[0] != '\0') {
         char base_dir[FCI_MAX_PATH];
         if (fci_path_join(base_dir, sizeof(base_dir), workspace_root, idir) == FCI_OK) {
@@ -558,7 +568,7 @@ static bool try_resolve_in_dir(const char *idir, const char *inc_name,
 }
 
 static bool resolve_include_ex(const char *current_file, const char *inc_name, bool quoted,
-                               const char *workspace_root,
+                               const char *workspace_root, const char *relative_base,
                                const char *const *quote_dirs, size_t quote_dir_count,
                                const char *const *include_dirs, size_t include_dir_count,
                                char *resolved_out, size_t out_cap,
@@ -581,7 +591,7 @@ static bool resolve_include_ex(const char *current_file, const char *inc_name, b
         }
         /* 2. For #include "...", search -iquote directories before -I / env paths */
         for (size_t i = 0; i < quote_dir_count; ++i) {
-            if (try_resolve_in_dir(quote_dirs[i], inc_name, workspace_root,
+            if (try_resolve_in_dir(quote_dirs[i], inc_name, workspace_root, relative_base,
                                    resolved_out, out_cap, path_overflow)) {
                 return true;
             }
@@ -590,7 +600,7 @@ static bool resolve_include_ex(const char *current_file, const char *inc_name, b
 
     /* 3. Search explicit + compiler-ordered include_dirs */
     for (size_t i = 0; i < include_dir_count; ++i) {
-        if (try_resolve_in_dir(include_dirs[i], inc_name, workspace_root,
+        if (try_resolve_in_dir(include_dirs[i], inc_name, workspace_root, relative_base,
                                resolved_out, out_cap, path_overflow)) {
             return true;
         }
@@ -610,7 +620,7 @@ static bool resolve_include(const char *current_file, const char *inc_name, bool
                             const char *workspace_root,
                             const char *const *include_dirs, size_t include_dir_count,
                             char *resolved_out, size_t out_cap) {
-    return resolve_include_ex(current_file, inc_name, quoted, workspace_root,
+    return resolve_include_ex(current_file, inc_name, quoted, workspace_root, NULL,
                               NULL, 0U, include_dirs, include_dir_count,
                               resolved_out, out_cap, NULL);
 }
@@ -779,7 +789,7 @@ static void file_stem_of(const char *path, char *out, size_t out_cap) {
  * (or exceeds FCI_DEP_MAX_INCLUDE_LEN), or FCI_ERR_NOMEM on allocation failure. */
 static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                                   const char *current_file,
-                                  const char *workspace_root,
+                                  const char *workspace_root, const char *relative_base,
                                   const char *const *quote_dirs, size_t quote_dir_count,
                                   const char *const *include_dirs, size_t include_dir_count,
                                   path_queue_t *queue,
@@ -844,7 +854,7 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                             char resolved[FCI_MAX_PATH];
                             bool path_overflow = false;
                             bool found = resolve_include_ex(current_file, inc_name, quoted,
-                                                            workspace_root,
+                                                            workspace_root, relative_base,
                                                             quote_dirs, quote_dir_count,
                                                             include_dirs, include_dir_count,
                                                             resolved, sizeof(resolved),
@@ -877,7 +887,7 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
 /* Scan GAS / NASM / MASM assembly sources (.include, .incbin, %include, INCLUDE) */
 static fci_status_t scan_asm_buffer(const uint8_t *buf, size_t len,
                                     const char *current_file,
-                                    const char *workspace_root,
+                                    const char *workspace_root, const char *relative_base,
                                     const char *const *search_dirs, size_t search_dir_count,
                                     path_queue_t *queue,
                                     size_t *unresolved_sys) {
@@ -956,7 +966,7 @@ static fci_status_t scan_asm_buffer(const uint8_t *buf, size_t len,
                     char resolved[FCI_MAX_PATH];
                     bool path_overflow = false;
                     bool found = resolve_include_ex(current_file, inc_name, true,
-                                                    workspace_root,
+                                                    workspace_root, relative_base,
                                                     NULL, 0U,
                                                     search_dirs, search_dir_count,
                                                     resolved, sizeof(resolved),
@@ -2118,6 +2128,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
     bool no_std_pp    = (c_opts != NULL) ? c_opts->no_std_inc_pp    : false;
     bool force_cpp    = (c_opts != NULL) ? c_opts->force_cpp        : false;
     bool force_objc   = (c_opts != NULL) ? c_opts->force_objc       : false;
+    const char *relative_base = (c_opts != NULL) ? c_opts->relative_base : NULL;
 
     const char *const *quote_dirs      = (c_opts != NULL) ? c_opts->quote_dirs      : NULL;
     size_t             quote_dir_count = (c_opts != NULL) ? c_opts->quote_dir_count : 0U;
@@ -2303,13 +2314,13 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
         fci_status_t scan_st = FCI_OK;
         switch (eff_lang) {
             case FCI_LANG_C:
-                scan_st = scan_c_buffer(data, len, path, workspace_root,
+                scan_st = scan_c_buffer(data, len, path, workspace_root, relative_base,
                                         quote_dirs, quote_dir_count,
                                         eff_search_dirs, eff_search_count,
                                         &q, &out->unresolved_system_includes);
                 break;
             case FCI_LANG_ASM:
-                scan_st = scan_asm_buffer(data, len, path, workspace_root,
+                scan_st = scan_asm_buffer(data, len, path, workspace_root, relative_base,
                                           eff_search_dirs, eff_search_count,
                                           &q, &out->unresolved_system_includes);
                 break;

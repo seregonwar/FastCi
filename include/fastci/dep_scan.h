@@ -48,6 +48,7 @@ typedef struct {
     bool               no_std_inc_pp;     /* Respect -nostdinc++ */
     bool               force_cpp;         /* Treat entry as C++ (e.g. g++ / clang++ / zig c++) */
     bool               force_objc;        /* Treat entry as Objective-C */
+    const char        *relative_base;     /* Optional cwd used by the compiler for relative -I dirs */
 } fci_dep_scan_c_opts_t;
 
 /* Generalized multi-language transitive dependency scanner using fci_find_byte()

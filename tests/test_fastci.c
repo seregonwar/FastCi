@@ -2918,6 +2918,41 @@ static void test_long_include_paths_depscan_and_ccache(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Relative include dirs must resolve against the job cwd, like the compiler. */
+static void test_dep_scan_relative_base(void) {
+    char root[FCI_MAX_PATH], sub[FCI_MAX_PATH], inc[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], hdr[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_relbase_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(sub, sizeof(sub), root, "sub"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(inc, sizeof(inc), sub,  "inc"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), sub,  "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), inc,  "config.h"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(inc, &err), FCI_OK);
+    const char *src_body = "#include \"config.h\"\nint f(void) { return V; }\n";
+    const char *hdr_body = "#define V 1\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_body, strlen(src_body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, hdr_body, strlen(hdr_body), 0644U, &err), FCI_OK);
+
+    const char *entries[1] = {"sub/main.c"};
+    const char *dirs[1]    = {"inc"};
+    fci_dep_scan_c_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.use_env_includes = false;
+    copts.relative_base    = sub;
+
+    fci_dep_scan_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_C, root, entries, 1U, dirs, 1U,
+                                  &copts, NULL, false, &res, &err), FCI_OK);
+    EXPECT_EQ_U64(res.files_scanned, 2U);
+    fci_dep_scan_result_free(&res);
+    (void)fci_remove_tree(root, NULL);
+}
+
 #if !defined(FCI_OS_WINDOWS)
 /* A timeout must kill descendants or stop draining inherited capture pipes. */
 static void test_job_timeout_background_children(void) {
@@ -3050,6 +3085,7 @@ int main(void) {
     RUN_TEST(test_arena_and_safety);
     RUN_TEST(test_manifest_and_dag);
     RUN_TEST(test_dep_scanner);
+    RUN_TEST(test_dep_scan_relative_base);
     RUN_TEST(test_cas_roundtrip_and_gc);
     RUN_TEST(test_e2e_parallel_dag_and_cache);
     RUN_TEST(test_ccache_wrapper);

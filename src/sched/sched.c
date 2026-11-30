@@ -402,12 +402,26 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
     if (job->scan_c_deps_count > 0) {
         hash_str_field(&h, "deps_graph");
         hash_str_field(&h, fci_lang_name(job->scan_deps_lang));
+
+        char scan_base[FCI_MAX_PATH];
+        if (job->cwd != NULL && job->cwd[0] != '\0') {
+            fci_status_t jst = fci_path_join(scan_base, sizeof(scan_base),
+                                             p->workspace_root, job->cwd);
+            if (jst != FCI_OK) return jst;
+        } else {
+            (void)snprintf(scan_base, sizeof(scan_base), "%s", p->workspace_root);
+        }
+        fci_dep_scan_c_opts_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.use_env_includes = true;
+        copts.relative_base    = scan_base;
+
         fci_dep_scan_result_t dres;
-        fci_status_t st = fci_dep_scan(job->scan_deps_lang,
-                                       p->workspace_root,
-                                       job->scan_c_deps, job->scan_c_deps_count,
-                                       job->include_dirs, job->include_dirs_count,
-                                       sc, false, &dres, err);
+        fci_status_t st = fci_dep_scan_ex(job->scan_deps_lang,
+                                          p->workspace_root,
+                                          job->scan_c_deps, job->scan_c_deps_count,
+                                          job->include_dirs, job->include_dirs_count,
+                                          &copts, sc, false, &dres, err);
         if (st != FCI_OK) {
             return st;
         }
