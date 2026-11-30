@@ -122,7 +122,7 @@ static void test_asm_differential_kernels(void) {
     /* RFC 3720 Castagnoli CRC32C check value */
     EXPECT_EQ_U64(fci_crc32c("", 0U), 0x00000000U);
     EXPECT_EQ_U64(fci_crc32c("123456789", 9U), 0xE3069283U);
-    EXPECT_EQ_U64(fci_c_crc32c(0U, "123456789", 9U), 0xE3069283U);
+    EXPECT_EQ_U64(~fci_c_crc32c(~0U, (const uint8_t *)"123456789", 9U), 0xE3069283U);
 
     uint8_t zeros[32];
     uint8_t ones[32];
@@ -165,7 +165,7 @@ static void test_asm_differential_kernels(void) {
         }
 
         /* CRC32C differential */
-        uint32_t c_crc   = fci_c_crc32c(0x12345678U, exact, n);
+        uint32_t c_crc   = ~fci_c_crc32c(~0x12345678U, exact, n);
         uint32_t asm_crc = fci_crc32c_update(0x12345678U, exact, n);
         EXPECT_EQ_U64(asm_crc, c_crc);
 
@@ -199,7 +199,7 @@ static void test_asm_differential_kernels(void) {
 /* ---- 3. Arena allocator & checked arithmetic ---- */
 static void test_arena_and_safety(void) {
     fci_arena_t a;
-    fci_arena_init(&a, 4096U);
+    EXPECT_TRUE(fci_arena_init(&a, 4096U));
 
     for (size_t i = 0; i < 200U; ++i) {
         void *p = fci_arena_alloc(&a, 37U + (i % 64U));
@@ -208,10 +208,10 @@ static void test_arena_and_safety(void) {
     }
     char *s = fci_arena_strdup(&a, "fastci-hardened");
     EXPECT_STREQ(s, "fastci-hardened");
-    EXPECT_TRUE(a.total_allocated > 4096U);
+    EXPECT_TRUE(a.bytes_reserved > 4096U);
 
     fci_arena_reset(&a);
-    EXPECT_EQ_U64(a.total_used, 0U);
+    EXPECT_EQ_U64(a.bytes_allocated, 0U);
     fci_arena_destroy(&a);
 
     /* Path traversal security tests */

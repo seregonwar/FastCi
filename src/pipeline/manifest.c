@@ -935,7 +935,9 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
         return fci_err_set(err, FCI_ERR_INVAL, "invalid manifest_parse arguments");
     }
     memset(out, 0, sizeof(*out));
-    fci_arena_init(&out->arena, 32U * 1024U);
+    if (!fci_arena_init(&out->arena, 32U * 1024U)) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "failed to initialize manifest arena");
+    }
 
     JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
     if (ja == NULL) {

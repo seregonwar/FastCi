@@ -5,6 +5,7 @@
 #include "fastci/bench.h"
 #include "fastci/asm_kernels.h"
 #include "fastci/cas.h"
+#include "fastci/cpu.h"
 #include "fastci/hash.h"
 #include "fastci/os.h"
 

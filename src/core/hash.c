@@ -38,7 +38,7 @@ static void detect_cpu_once(void) {
 
     c.arch_name    = FCI_ARCH_NAME;
     c.filc_runtime = (FCI_FILC != 0);
-#ifdef FCI_USE_ASM
+#if FCI_HAS_ASM_KERNELS
     c.asm_compiled = true;
 #else
     c.asm_compiled = false;
@@ -245,7 +245,7 @@ uint32_t fci_crc32c_update(uint32_t prev_crc, const void *data, size_t len) {
     if (len == 0 || p == NULL) {
         return prev_crc;
     }
-#ifdef FCI_USE_ASM
+#if FCI_HAS_ASM_KERNELS
     const fci_cpu_caps_t *caps = fci_cpu_caps();
 #  if defined(FCI_ARCH_X86_64)
     if (FCI_LIKELY(caps->has_sse42)) {
@@ -269,7 +269,7 @@ uint64_t fci_mix64(const void *data, size_t len, uint64_t seed) {
     if (p == NULL) {
         len = 0;
     }
-#ifdef FCI_USE_ASM
+#if FCI_HAS_ASM_KERNELS
     return fci_asm_mix64(p, len, seed);
 #else
     return fci_c_mix64(p, len, seed);
@@ -280,7 +280,7 @@ size_t fci_find_byte(const uint8_t *buf, size_t len, uint8_t needle) {
     if (buf == NULL || len == 0) {
         return 0;
     }
-#ifdef FCI_USE_ASM
+#if FCI_HAS_ASM_KERNELS
     return fci_asm_find_byte(buf, len, (uint32_t)needle);
 #else
     return fci_c_find_byte(buf, len, (uint32_t)needle);
@@ -332,7 +332,7 @@ static void b3_compress(const uint32_t cv[8], const uint8_t block[64],
     state[14] = (uint32_t)block_len;
     state[15] = (uint32_t)flags;
 
-#ifdef FCI_USE_ASM
+#if FCI_HAS_ASM_KERNELS
     fci_asm_blake3_rounds(state, msg);
 #else
     fci_c_blake3_rounds(state, msg);

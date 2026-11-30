@@ -11,7 +11,8 @@
 
 #include "fastci/types.h"
 
-#ifdef FCI_USE_ASM
+#if defined(FCI_USE_ASM) && (FCI_USE_ASM != 0)
+#  define FCI_HAS_ASM_KERNELS 1
 /* 7-round BLAKE3 permutation over 16x uint32 state in-place using 16x uint32 msg words.
  * Signature: void(ptr, ptr) */
 extern void fci_asm_blake3_rounds(uint32_t state[16], const uint32_t msg[16]);
@@ -29,6 +30,8 @@ extern size_t fci_asm_find_byte(const uint8_t *buf, size_t len, uint32_t needle)
 /* Fast 64-bit multiply-fold hash over buf[0..len) with seed.
  * Signature: uint64_t(ptr, size_t, uint64_t) */
 extern uint64_t fci_asm_mix64(const uint8_t *buf, size_t len, uint64_t seed);
+#else
+#  define FCI_HAS_ASM_KERNELS 0
 #endif
 
 /* Bit-exact pure-C11 reference kernels (always compiled for fallback & differential tests) */

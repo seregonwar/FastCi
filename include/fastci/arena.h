@@ -6,6 +6,8 @@
 
 #include "fastci/types.h"
 
+#define FCI_ARENA_ALIGN 16U
+
 typedef struct fci_arena_block fci_arena_block_t;
 
 typedef struct {

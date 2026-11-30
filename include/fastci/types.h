@@ -13,6 +13,7 @@
 #define FCI_VERSION_MINOR 1
 #define FCI_VERSION_PATCH 0
 #define FCI_VERSION_STRING "0.1.0"
+#define FCI_VERSION_STR    FCI_VERSION_STRING
 
 /* Compiler & Fil-C detection */
 #if defined(__FILC__)
@@ -20,6 +21,7 @@
 #else
 #  define FCI_FILC 0
 #endif
+#define FCI_IS_FILC FCI_FILC
 
 #if defined(_MSC_VER)
 #  define FCI_CC_MSVC 1
@@ -92,7 +94,9 @@ _Static_assert(sizeof(int64_t)  == 8, "int64_t must be 8 bytes");
 #define FCI_MAX_JOBS           1024U
 #define FCI_MAX_DEPS_PER_JOB   64U
 #define FCI_MAX_MATRIX_COMBOS  256U
+#define FCI_MAX_MATRIX         FCI_MAX_MATRIX_COMBOS
 #define FCI_MAX_ARGS           512U
+#define FCI_MAX_ARGV           FCI_MAX_ARGS
 #define FCI_MAX_ENV            128U
 #define FCI_MAX_OUTPUTS        64U
 #define FCI_MAX_INPUTS         128U
@@ -100,6 +104,7 @@ _Static_assert(sizeof(int64_t)  == 8, "int64_t must be 8 bytes");
 #define FCI_MAX_INCLUDE_FILES  16384U
 #define FCI_MAX_LOG_BYTES      (16U * 1024U * 1024U)
 #define FCI_MAX_MANIFEST_BYTES (8U * 1024U * 1024U)
+#define FCI_MAX_ARCHIVE_BYTES  (2ULL * 1024ULL * 1024ULL * 1024ULL)
 #define FCI_MAX_WORKERS        256U
 
 /* Overflow-checked unsigned arithmetic */

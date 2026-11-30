@@ -17,6 +17,7 @@ typedef enum {
     FCI_ERR_CYCLE       =  -5,
     FCI_ERR_NOTFOUND    =  -6,
     FCI_ERR_UNSAFE_PATH =  -7,
+    FCI_ERR_UNSAFE      =  -7,
     FCI_ERR_LIMIT       =  -8,
     FCI_ERR_TIMEOUT     =  -9,
     FCI_ERR_SPAWN       = -10,

@@ -40,6 +40,9 @@ void fci_blake3_final(const fci_blake3_t *self, fci_digest_t *out);
 
 /* One-shot BLAKE3-256 over buffer or file */
 void         fci_blake3_hash(const void *input, size_t input_len, fci_digest_t *out);
+static inline void fci_blake3(const void *input, size_t input_len, fci_digest_t *out) {
+    fci_blake3_hash(input, input_len, out);
+}
 fci_status_t fci_blake3_file(const char *path, fci_digest_t *out, uint64_t *bytes_out, fci_err_t *err);
 
 /* Domain-separated length-prefixed helper for deterministic action-key hashing */

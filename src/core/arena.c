@@ -9,7 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define FCI_ARENA_ALIGN      16U
 #define FCI_ARENA_MIN_BLOCK  4096U
 #define FCI_ARENA_DEF_BLOCK  (64U * 1024U)
 
