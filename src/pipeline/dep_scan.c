@@ -1974,12 +1974,15 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
     const char *const *quote_dirs      = (c_opts != NULL) ? c_opts->quote_dirs      : NULL;
     size_t             quote_dir_count = (c_opts != NULL) ? c_opts->quote_dir_count : 0U;
 
-    bool has_c_entries = (lang == FCI_LANG_C);
+    bool has_c_entries = (lang == FCI_LANG_C || lang == FCI_LANG_ASM);
     if (!has_c_entries && lang == FCI_LANG_AUTO) {
         for (size_t i = 0; i < entry_count; ++i) {
-            if (entry_files[i] != NULL && fci_lang_detect_ext(entry_files[i]) == FCI_LANG_C) {
-                has_c_entries = true;
-                break;
+            if (entry_files[i] != NULL) {
+                fci_lang_t el = fci_lang_detect_ext(entry_files[i]);
+                if (el == FCI_LANG_C || el == FCI_LANG_ASM) {
+                    has_c_entries = true;
+                    break;
+                }
             }
         }
     }

@@ -42,6 +42,7 @@
 #  include <pthread.h>
 #  include <sys/socket.h>
 #  include <sys/stat.h>
+#  include <sys/time.h>
 #  include <time.h>
 #  include <unistd.h>
 #endif
@@ -2285,7 +2286,7 @@ static void test_remote_cas_http_framing_security(void) {
 #else
     (void)pthread_join(sth, NULL);
 #endif
-    EXPECT_EQ_U64(srv_arg.rc, FCI_OK);
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
     (void)fci_remove_tree(root, NULL);
 }
 
