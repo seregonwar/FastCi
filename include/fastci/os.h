@@ -31,6 +31,8 @@ typedef struct {
     bool     is_symlink;
     uint64_t size;
     int64_t  mtime_ns;
+    int64_t  ctime_ns;
+    uint64_t inode_id;
     uint32_t mode;
 } fci_stat_t;
 

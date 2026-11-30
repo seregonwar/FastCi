@@ -221,7 +221,8 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Optimize Windows runner I/O (exclude workspace from Defender)
+      - name: Optimize Windows runner I/O (trusted non-PR builds only)
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           try {

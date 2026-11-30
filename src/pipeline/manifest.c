@@ -512,6 +512,36 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
             return st;
         }
     }
+    if (json_obj_get(jobj, "critical_inputs", &v) == JSON_OK) {
+        fci_status_t st = parse_str_array(a, v, "critical_inputs", FCI_MAX_INPUTS, true,
+                                          p->workspace_root, mat, mat_n,
+                                          out->env, out->env_count,
+                                          p->global_env, p->global_env_count,
+                                          &out->critical_inputs, &out->critical_inputs_count, err);
+        if (st != FCI_OK) {
+            return st;
+        }
+    }
+    if (json_obj_get(jobj, "verify_inputs", &v) == JSON_OK) {
+        if (!json_is_string(v)) {
+            return fci_err_set(err, FCI_ERR_PARSE, "job '%s' verify_inputs must be string", out->id);
+        }
+        const char *vs   = NULL;
+        uint32_t    vlen = 0;
+        (void)json_get_string(v, &vs, &vlen);
+        char *vexp = expand_vars(a, vs, (size_t)vlen, p->workspace_root,
+                                 mat, mat_n, out->env, out->env_count,
+                                 p->global_env, p->global_env_count, err);
+        if (vexp == NULL) {
+            return err ? err->code : FCI_ERR_PARSE;
+        }
+        if (!fci_statcache_verify_from_name(vexp, &out->verify_inputs)) {
+            return fci_err_set(err, FCI_ERR_PARSE,
+                               "job '%s' invalid verify_inputs '%s' (expected fast|sample|strict)",
+                               out->id, vexp);
+        }
+        out->has_verify_inputs = true;
+    }
     if (json_obj_get(jobj, "outputs", &v) == JSON_OK) {
         fci_status_t st = parse_str_array(a, v, "outputs", FCI_MAX_OUTPUTS, true,
                                           p->workspace_root, mat, mat_n,
@@ -576,7 +606,8 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
     out->retries       = 0U;
     out->timeout_ms    = 0ULL;
     out->weight        = 10U;
-    out->cacheable     = (out->inputs_count > 0 || out->outputs_count > 0 || out->scan_c_deps_count > 0);
+    out->cacheable     = (out->inputs_count > 0 || out->critical_inputs_count > 0 ||
+                          out->outputs_count > 0 || out->scan_c_deps_count > 0);
     out->allow_failure = false;
 
     int64_t iv = 0;
@@ -1013,6 +1044,43 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
         out->cache_dir = arena_dup_json_str(&out->arena, v);
     } else {
         out->cache_dir = fci_arena_strdup(&out->arena, ".fastci/cache");
+    }
+
+    out->verify_inputs = FCI_STATCACHE_FAST;
+    if (json_obj_get(root, "verify_inputs", &v) == JSON_OK) {
+        if (!json_is_string(v)) {
+            json_arena_destroy(ja);
+            fci_arena_destroy(&out->arena);
+            return fci_err_set(err, FCI_ERR_PARSE, "'verify_inputs' must be string");
+        }
+        char *vstr = arena_dup_json_str(&out->arena, v);
+        if (vstr == NULL || !fci_statcache_verify_from_name(vstr, &out->verify_inputs)) {
+            json_arena_destroy(ja);
+            fci_arena_destroy(&out->arena);
+            return fci_err_set(err, FCI_ERR_PARSE,
+                               "invalid 'verify_inputs' (expected fast|sample|strict)");
+        }
+    }
+
+    if (json_obj_get(root, "remote_cache", &v) == JSON_OK && json_is_string(v)) {
+        const char *rs   = NULL;
+        uint32_t    rlen = 0;
+        (void)json_get_string(v, &rs, &rlen);
+        if (rlen > 0) {
+            out->remote_cache = expand_vars(&out->arena, rs, (size_t)rlen, out->workspace_root,
+                                            NULL, 0, NULL, 0, NULL, 0, err);
+            if (out->remote_cache == NULL) {
+                json_arena_destroy(ja);
+                fci_arena_destroy(&out->arena);
+                return err ? err->code : FCI_ERR_PARSE;
+            }
+        }
+    }
+    if (json_obj_get(root, "remote_read_only", &v) == JSON_OK) {
+        bool ro = false;
+        if (json_get_bool(v, &ro) == JSON_OK) {
+            out->remote_read_only = ro;
+        }
     }
 
     int64_t iv = 0;

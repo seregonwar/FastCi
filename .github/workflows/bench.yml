@@ -71,6 +71,13 @@ jobs:
           cd ~/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}
           ./setup.sh
 
+      - name: Ensure real-build benchmark tools (ninja, ccache)
+        run: |
+          set -euo pipefail
+          if ! command -v ninja >/dev/null 2>&1 || ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache || true
+          fi
+
       - name: Build & Benchmark (Fil-C + SaRCAsm)
         run: |
           set -euo pipefail
@@ -87,6 +94,8 @@ jobs:
             --target "${{ matrix.target }}" \
             --label "${{ matrix.label }}" \
             --toolchain "Fil-C v${FILC_VERSION} + SaRCAsm" \
+            --real-builds \
+            --real-cc gcc \
             --out "$RUNNER_TEMP/bench-part/${{ matrix.target }}.json"
 
       - uses: actions/upload-artifact@v4
@@ -128,6 +137,18 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
+      - name: Ensure real-build benchmark tools (ninja, ccache, sccache)
+        run: |
+          set -euo pipefail
+          if [ "$(uname -s)" = "Linux" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache || true
+            if ! command -v sccache >/dev/null 2>&1; then
+              sudo apt-get install -y -qq sccache || true
+            fi
+          elif [ "$(uname -s)" = "Darwin" ]; then
+            brew install -q ninja ccache sccache || true
+          fi
+
       - name: Build & Benchmark
         run: |
           set -euo pipefail
@@ -143,6 +164,8 @@ jobs:
             --target "${{ matrix.target }}" \
             --label "${{ matrix.label }}" \
             --toolchain "${{ matrix.toolchain }}" \
+            --real-builds \
+            --real-cc "${{ matrix.cc }}" \
             --out "$RUNNER_TEMP/bench-part/${{ matrix.target }}.json"
 
       - uses: actions/upload-artifact@v4
@@ -165,12 +188,39 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Optimize Windows runner I/O (exclude workspace & temp from Defender)
+      - name: Optimize Windows runner I/O (trusted non-PR builds only)
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           try {
             Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE","$env:RUNNER_TEMP" -ErrorAction SilentlyContinue
           } catch {}
+
+      - name: Ensure Ninja, ccache & MSVC environment for real-world benchmarks
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress ninja 2>$null
+          }
+          if (-not (Get-Command ccache -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress ccache 2>$null
+          }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+            if (Test-Path $vcvars) {
+              cmd.exe /c "`"$vcvars`" >nul && set" | ForEach-Object {
+                if ($_ -match '^([^=]+)=(.*)$') {
+                  if ($matches[1] -ieq 'PATH') {
+                    $matches[2] -split ';' | Where-Object { $_ } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                  } else {
+                    "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+                  }
+                }
+              }
+            }
+          }
 
       - name: Build & Benchmark (MSVC + MASM64)
         shell: pwsh
@@ -184,6 +234,8 @@ jobs:
             --target windows-x64-msvc `
             --label "Windows x64 (MSVC+MASM64)" `
             --toolchain "MSVC Release + MASM64" `
+            --real-builds `
+            --real-cc cl `
             --out "$env:RUNNER_TEMP\bench-part\windows-x64-msvc.json"
 
       - uses: actions/upload-artifact@v4

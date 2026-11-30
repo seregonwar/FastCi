@@ -263,11 +263,15 @@ fci_status_t fci_stat(const char *path, fci_stat_t *out) {
     sz.LowPart  = fad.nFileSizeLow;
     sz.HighPart = fad.nFileSizeHigh;
     out->size   = (uint64_t)sz.QuadPart;
-    ULARGE_INTEGER mt;
+    ULARGE_INTEGER mt, ct;
     mt.LowPart  = fad.ftLastWriteTime.dwLowDateTime;
     mt.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+    ct.LowPart  = fad.ftCreationTime.dwLowDateTime;
+    ct.HighPart = fad.ftCreationTime.dwHighDateTime;
     const uint64_t epoch_diff = 116444736000000000ULL;
     out->mtime_ns = (mt.QuadPart > epoch_diff) ? (int64_t)((mt.QuadPart - epoch_diff) * 100ULL) : 0;
+    out->ctime_ns = (ct.QuadPart > epoch_diff) ? (int64_t)((ct.QuadPart - epoch_diff) * 100ULL) : 0;
+    out->inode_id = (uint64_t)fad.dwFileAttributes;
     out->mode     = out->is_dir ? 0755U : 0644U;
     return FCI_OK;
 #else
@@ -277,22 +281,23 @@ fci_status_t fci_stat(const char *path, fci_stat_t *out) {
     }
     out->exists     = true;
     out->is_symlink = S_ISLNK(st.st_mode);
+    struct stat eff = st;
     if (out->is_symlink) {
         struct stat target;
         if (stat(path, &target) == 0) {
-            out->is_dir = S_ISDIR(target.st_mode);
-            out->size   = (uint64_t)target.st_size;
-            out->mode   = (uint32_t)(target.st_mode & 07777U);
+            eff = target;
         }
-    } else {
-        out->is_dir = S_ISDIR(st.st_mode);
-        out->size   = (uint64_t)st.st_size;
-        out->mode   = (uint32_t)(st.st_mode & 07777U);
     }
+    out->is_dir   = S_ISDIR(eff.st_mode);
+    out->size     = (uint64_t)eff.st_size;
+    out->mode     = (uint32_t)(eff.st_mode & 07777U);
+    out->inode_id = (((uint64_t)eff.st_dev) << 32) ^ (uint64_t)eff.st_ino;
 #  if defined(FCI_OS_MACOS)
-    out->mtime_ns = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + (int64_t)st.st_mtimespec.tv_nsec;
+    out->mtime_ns = (int64_t)eff.st_mtimespec.tv_sec * 1000000000LL + (int64_t)eff.st_mtimespec.tv_nsec;
+    out->ctime_ns = (int64_t)eff.st_ctimespec.tv_sec * 1000000000LL + (int64_t)eff.st_ctimespec.tv_nsec;
 #  else
-    out->mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+    out->mtime_ns = (int64_t)eff.st_mtim.tv_sec * 1000000000LL + (int64_t)eff.st_mtim.tv_nsec;
+    out->ctime_ns = (int64_t)eff.st_ctim.tv_sec * 1000000000LL + (int64_t)eff.st_ctim.tv_nsec;
 #  endif
     return FCI_OK;
 #endif

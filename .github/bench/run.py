@@ -228,6 +228,10 @@ def main():
     ap.add_argument("--toolchain", default="", help="Compiler/runtime description")
     ap.add_argument("--iters", type=int, default=12, help="Iterations for fastci bench")
     ap.add_argument("--repeats", type=int, default=3, help="Pipeline benchmark repeats (best-of-N)")
+    ap.add_argument("--real-builds", action="store_true",
+                    help="Also run real-world CMake+Ninja, Cargo, and Gradle comparative benchmarks")
+    ap.add_argument("--real-cc", default=None,
+                    help="Explicit C compiler for CMake+Ninja real-world benchmark")
     ap.add_argument("--out", required=True, help="Output JSON file path")
     args = ap.parse_args()
 
@@ -243,10 +247,17 @@ def main():
 
     pipe = bench_pipeline(fastci_bin, repeats=args.repeats)
     repo_deps = bench_repo_deps(fastci_bin, repo_dir)
+    real_builds = None
+    if args.real_builds:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import real_builds as rb_mod
+        real_builds = rb_mod.run_all_real_builds(fastci_bin, c_compiler=args.real_cc)
     gmeta = git_meta(repo_dir)
 
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
         "target": args.target,
         "label": args.label,
         "toolchain": args.toolchain,
@@ -273,6 +284,7 @@ def main():
         "micro": best_micro,
         "pipeline": pipe,
         "repo_deps": repo_deps,
+        "real_builds": real_builds,
     }
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

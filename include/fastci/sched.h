@@ -9,6 +9,7 @@
 #include "fastci/err.h"
 #include "fastci/hash.h"
 #include "fastci/manifest.h"
+#include "fastci/statcache.h"
 #include "fastci/types.h"
 
 typedef enum {
@@ -37,6 +38,7 @@ typedef struct {
     uint64_t        sys_us;
     uint64_t        peak_rss_kb;
     uint64_t        cache_archive_bytes;
+    bool            remote_cached;
     char           *stdout_buf;
     size_t          stdout_len;
     char           *stderr_buf;
@@ -47,9 +49,14 @@ typedef struct {
 typedef struct {
     uint32_t    max_workers;   /* 0 = auto (logical CPU count) */
     uint64_t    max_ram_mb;    /* 0 = auto (80% of system RAM) */
-    bool        use_cache;     /* default true */
-    bool        no_stat_cache; /* disable persistent mtime+size BLAKE3 statcache */
-    bool        fail_fast;     /* default true */
+    bool                   use_cache;        /* default true */
+    bool                   no_stat_cache;    /* disable persistent statcache */
+    bool                   has_verify_inputs;/* override pipeline verify_inputs */
+    fci_statcache_verify_t verify_inputs;    /* fast | sample | strict */
+    const char            *remote_cache_url; /* override pipeline/env remote CAS URL */
+    const char            *remote_token;     /* optional bearer token */
+    bool                   remote_read_only; /* disable remote pushes */
+    bool                   fail_fast;        /* default true */
     bool        verbose;
     bool        dry_run;
     const char *only_target;   /* optional: run only this job and its transitive deps */
@@ -66,6 +73,14 @@ typedef struct {
     uint64_t       max_job_rss_kb;
     uint64_t       statcache_hits;
     uint64_t       statcache_misses;
+    uint64_t       statcache_verified_hits;
+    uint64_t       statcache_tamper_detected;
+    uint64_t       remote_hits;
+    uint64_t       remote_misses;
+    uint64_t       remote_uploads;
+    uint64_t       remote_errors;
+    uint64_t       remote_bytes_rx;
+    uint64_t       remote_bytes_tx;
     uint32_t       direct_spawns;
     uint32_t       jobs_passed;
     uint32_t       jobs_cached;

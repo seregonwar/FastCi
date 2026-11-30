@@ -9,6 +9,7 @@
 #include "fastci/dep_scan.h"
 #include "fastci/err.h"
 #include "fastci/os.h"
+#include "fastci/statcache.h"
 #include "fastci/types.h"
 
 typedef struct {
@@ -26,6 +27,8 @@ typedef struct {
 
     const char **inputs;        /* files/dirs hashed into CAS key */
     size_t       inputs_count;
+    const char **critical_inputs; /* files/dirs ALWAYS verified with full BLAKE3-256 (strict) */
+    size_t       critical_inputs_count;
     const char **outputs;       /* relative files/dirs packed into CAS on success */
     size_t       outputs_count;
     const char **scan_c_deps;   /* optional entry files for transitive dep hashing (scan_deps/scan_c_deps) */
@@ -33,6 +36,9 @@ typedef struct {
     fci_lang_t   scan_deps_lang;/* language for transitive dependency scanner (default AUTO) */
     const char **include_dirs;  /* include/module search dirs for dependency scanning */
     size_t       include_dirs_count;
+
+    bool                   has_verify_inputs;
+    fci_statcache_verify_t verify_inputs; /* per-job override: fast | sample | strict */
 
     fci_env_kv_t *env;
     size_t        env_count;
@@ -54,9 +60,12 @@ typedef struct {
     fci_arena_t   arena;
     const char   *name;
     const char   *version;
-    const char   *workspace_root;
-    const char   *cache_dir;
-    uint32_t      default_workers;
+    const char            *workspace_root;
+    const char            *cache_dir;
+    const char            *remote_cache;     /* optional file://, http://, https:// URL */
+    bool                   remote_read_only; /* pull-only remote cache */
+    fci_statcache_verify_t verify_inputs;    /* pipeline default: fast | sample | strict */
+    uint32_t               default_workers;
     uint64_t      max_ram_mb;
     fci_env_kv_t *global_env;
     size_t        global_env_count;

@@ -98,6 +98,7 @@ def cmd_merge(args):
             "micro": d.get("micro", {}),
             "pipeline": d.get("pipeline", {}),
             "repo_deps": d.get("repo_deps"),
+            "real_builds": d.get("real_builds"),
         }
         commit = commit or d.get("commit", "")
         subject = subject or d.get("subject", "")
@@ -221,6 +222,78 @@ def build_summary_md(result, baseline):
             f"to **{wp.get('warm_wall_ms', 0):.1f} ms** (**{wp.get('speedup', 1):.1f}x faster**, "
             f"saving **{saved_billed:.1f} billed ms** per run)."
         )
+        lines.append("")
+
+    # Real-world comparative build benchmarks table (CMake+Ninja, Cargo, Gradle)
+    rb_rows = []
+    for tid in ordered_targets(targets):
+        t = targets[tid]
+        rb = t.get("real_builds")
+        if not isinstance(rb, dict):
+            continue
+        label = SHORT_LABEL.get(tid, t.get("label", tid))
+
+        cm = rb.get("cmake_ninja") or {}
+        if cm.get("status") == "ok":
+            b = cm["baseline"]
+            fci = cm["fastci"]
+            cc = cm.get("ccache") or {}
+            cc_str = (
+                f"{cc['cache_restored_ms']:.0f} ms"
+                if cc.get("status") == "ok"
+                else "n/a"
+            )
+            sp_wrap = b["clean_rebuild_ms"] / max(fci["cache_restored_ms"], 0.1)
+            sp_dag = b["clean_rebuild_ms"] / max(fci["dag_restore_ms"], 0.1)
+            rb_rows.append(
+                f"| **{label}** | CMake + Ninja (32 TUs) "
+                f"| {b['cold_ms']:.0f} ms | {b['incremental_ms']:.0f} ms "
+                f"| {b['clean_rebuild_ms']:.0f} ms | `ccache`: {cc_str} "
+                f"| **{fci['cache_restored_ms']:.0f} ms** ({fmt_times(sp_wrap)}) "
+                f"| **{fci['dag_restore_ms']:.1f} ms** ({fmt_times(sp_dag)}) |"
+            )
+
+        cg = rb.get("cargo") or {}
+        if cg.get("status") == "ok":
+            b = cg["baseline"]
+            fci = cg["fastci"]
+            sc = cg.get("sccache") or {}
+            sc_str = (
+                f"{sc['cache_restored_ms']:.0f} ms"
+                if sc.get("status") == "ok"
+                else "n/a"
+            )
+            sp_wrap = b["clean_rebuild_ms"] / max(fci["cache_restored_ms"], 0.1)
+            sp_dag = b["clean_rebuild_ms"] / max(fci["dag_restore_ms"], 0.1)
+            rb_rows.append(
+                f"| **{label}** | Cargo (3 crates) "
+                f"| {b['cold_ms']:.0f} ms | {b['incremental_ms']:.0f} ms "
+                f"| {b['clean_rebuild_ms']:.0f} ms | `sccache`: {sc_str} "
+                f"| **{fci['cache_restored_ms']:.0f} ms** ({fmt_times(sp_wrap)}) "
+                f"| **{fci['dag_restore_ms']:.1f} ms** ({fmt_times(sp_dag)}) |"
+            )
+
+        gr = rb.get("gradle") or {}
+        if gr.get("status") == "ok":
+            b = gr["baseline"]
+            fci = gr["fastci"]
+            sp_dag = b["cold_ms"] / max(fci["cache_restored_ms"], 0.1)
+            rb_rows.append(
+                f"| **{label}** | Java / Gradle (24 classes) "
+                f"| {b['cold_ms']:.0f} ms | {b['incremental_ms']:.0f} ms "
+                f"| {b['cold_ms']:.0f} ms | Gradle `--build-cache`: {b['gradle_cache_restored_ms']:.0f} ms "
+                f"| — | **{fci['cache_restored_ms']:.1f} ms** ({fmt_times(sp_dag)}) |"
+            )
+
+    if rb_rows:
+        lines.append("### Real-World Comparative Build Benchmarks (Cold · Incremental · Cache-Restored)")
+        lines.append("")
+        lines.append(
+            "| Target | Workload | Cold | Incremental | Clean Rebuild (no cache) | "
+            "Comparator Cache Restore | FastCi Wrapper Restore | FastCi DAG CAS Restore |"
+        )
+        lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+        lines.extend(rb_rows)
         lines.append("")
 
     return "\n".join(lines)
@@ -413,6 +486,122 @@ def render_trend_svg(history, mode):
     return "\n".join(out)
 
 
+def render_real_builds_svg(result, mode):
+    """Render comparative real-world build benchmark SVG (CMake+Ninja, Cargo, Java/Gradle)."""
+    c = THEME[mode]
+    W, H = 960, 440
+    targets = result.get("targets", {})
+    tids = ordered_targets(targets)
+    sha = (result.get("commit") or "")[:7]
+    date = (result.get("timestamp") or "")[:10]
+
+    # Pick representative targets that have real_builds data (prefer Linux x64, Windows x64, macOS ARM64, Fil-C)
+    pref = [
+        "linux-x86_64-gcc",
+        "windows-x64-msvc",
+        "macos-arm64-clang",
+        "linux-x86_64-filc",
+        "linux-aarch64-gcc",
+        "linux-aarch64-filc",
+    ]
+    ordered = [t for t in pref if t in targets and isinstance(targets[t].get("real_builds"), dict)]
+    for t in tids:
+        if t not in ordered and isinstance(targets[t].get("real_builds"), dict):
+            ordered.append(t)
+
+    out = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img">',
+        f'<title>FastCi Real-World Comparative Build Benchmarks ({esc(sha)})</title>',
+        f'<rect width="{W}" height="{H}" rx="12" fill="{c["bg"]}" stroke="{c["line"]}" stroke-width="1"/>',
+        f'<text x="24" y="34" font-family="{FONT}" font-size="18" font-weight="700" fill="{c["fg"]}">Real-World Build Benchmarks: Cold vs Incremental vs Cache-Restored</text>',
+        f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{c["muted"]}">CMake+Ninja vs ccache/FastCi · Cargo vs sccache/FastCi · Gradle vs FastCi · commit {esc(sha)} · {esc(date)} (lower ms is faster)</text>',
+        f'<line x1="24" y1="68" x2="{W - 24}" y2="68" stroke="{c["line"]}" stroke-width="1"/>',
+    ]
+
+    cards = [
+        ("cmake_ninja", "CMake + Ninja (32 C11 TUs)", "ccache", 24, 82, 294, 334),
+        ("cargo",       "Cargo (3-crate Rust WS)",    "sccache", 333, 82, 294, 334),
+        ("gradle",      "Java / Gradle (24 classes)", "gradle_cache", 642, 82, 294, 334),
+    ]
+
+    for key, title, comp_key, cx, cy, cw, ch in cards:
+        out.append(f'<rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="8" fill="{c["card"]}" stroke="{c["line"]}" stroke-width="1"/>')
+        out.append(f'<text x="{cx + 14}" y="{cy + 24}" font-family="{FONT}" font-size="13.5" font-weight="600" fill="{c["fg"]}">{esc(title)}</text>')
+
+        entries = []
+        for tid in ordered:
+            rb = (targets[tid].get("real_builds") or {}).get(key) or {}
+            if rb.get("status") == "ok":
+                entries.append((tid, rb))
+        entries = entries[:4]
+
+        if not entries:
+            out.append(f'<text x="{cx + 14}" y="{cy + 60}" font-family="{FONT}" font-size="11.5" fill="{c["muted"]}">No runners reported this workload yet.</text>')
+            continue
+
+        max_ms = 1.0
+        for _, rb in entries:
+            b = rb["baseline"]
+            max_ms = max(max_ms, float(b.get("cold_ms", 1.0)), float(b.get("clean_rebuild_ms", 1.0)))
+
+        legend = (
+            "Gray=Cold · Amber=ccache · Blue=FastCi wrap · Green=DAG"
+            if key == "cmake_ninja"
+            else ("Gray=Cold · Amber=sccache · Blue=FastCi wrap · Green=DAG"
+                  if key == "cargo"
+                  else "Gray=Cold · Amber=Gradle cache · Green=FastCi DAG")
+        )
+        out.append(f'<text x="{cx + 14}" y="{cy + 40}" font-family="{FONT}" font-size="9.5" fill="{c["muted"]}">{esc(legend)}</text>')
+
+        bx = cx + 14
+        bmax = cw - 86
+        ry = cy + 60
+        row_step = 66
+
+        for tid, rb in entries:
+            lbl = SHORT_LABEL.get(tid, tid)
+            b = rb["baseline"]
+            fci = rb["fastci"]
+            cold_ms = float(b.get("clean_rebuild_ms", b.get("cold_ms", 1.0)))
+            if key == "gradle":
+                comp_ms = float(b.get("gradle_cache_restored_ms", 0))
+                comp_lbl = "Gradle"
+                wrap_ms = None
+                dag_ms = float(fci.get("cache_restored_ms", 1.0))
+            else:
+                comp_obj = rb.get(comp_key) or {}
+                comp_ms = float(comp_obj["cache_restored_ms"]) if comp_obj.get("status") == "ok" else None
+                comp_lbl = comp_key
+                wrap_ms = float(fci.get("cache_restored_ms", 1.0))
+                dag_ms = float(fci.get("dag_restore_ms", 1.0))
+
+            sp = cold_ms / max(dag_ms if wrap_ms is None else wrap_ms, 0.1)
+            out.append(f'<text x="{bx}" y="{ry}" font-family="{FONT}" font-size="11" font-weight="600" fill="{c["fg"]}">{esc(lbl)}</text>')
+            out.append(f'<text x="{cx + cw - 12}" y="{ry}" text-anchor="end" font-family="{FONT}" font-size="10.5" font-weight="600" fill="{c["win"]}">{esc(fmt_times(sp))} faster</text>')
+
+            bars = [("Cold", cold_ms, c["bar"])]
+            if comp_ms is not None and comp_ms > 0:
+                bars.append((comp_lbl, comp_ms, c["warn"]))
+            if wrap_ms is not None:
+                bars.append(("FastCi", wrap_ms, c["accent"]))
+            bars.append(("DAG", dag_ms, c["win"]))
+
+            by = ry + 6
+            bh = 9 if len(bars) <= 3 else 7
+            gap = 3 if len(bars) <= 3 else 2
+            for blbl, bval, bcol in bars:
+                bw = max(3.0, (bval / max_ms) * bmax)
+                out.append(f'<rect x="{bx}" y="{by}" width="{bw:.1f}" height="{bh}" rx="2.5" fill="{bcol}"/>')
+                val_txt = f"{bval:.1f}ms" if bval < 100 else f"{bval:.0f}ms"
+                out.append(f'<text x="{bx + bw + 5:.1f}" y="{by + bh - 1}" font-family="{FONT}" font-size="9" fill="{c["fg"]}">{esc(blbl)} {val_txt}</text>')
+                by += bh + gap
+
+            ry += row_step
+
+    out.append("</svg>")
+    return "\n".join(out)
+
+
 def write_badge(path, label, message, color="brightgreen"):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     data = {"schemaVersion": 1, "label": label, "message": message, "color": color}
@@ -455,6 +644,8 @@ def cmd_publish(args):
             f.write(render_hero_svg(newest, mode))
         with open(os.path.join(svg_dir, f"trend-{mode}.svg"), "w", encoding="utf-8") as f:
             f.write(render_trend_svg(history, mode))
+        with open(os.path.join(svg_dir, f"real-builds-{mode}.svg"), "w", encoding="utf-8") as f:
+            f.write(render_real_builds_svg(newest, mode))
 
     bdir = os.path.join(site, "badges")
     targets = newest.get("targets", {})
@@ -509,6 +700,34 @@ def cmd_publish(args):
             f"{rss_mb:.1f} MiB",
             "success",
         )
+        rb = targets["linux-x86_64-gcc"].get("real_builds") or {}
+        cm = rb.get("cmake_ninja") or {}
+        if cm.get("status") == "ok":
+            sp = cm["baseline"]["clean_rebuild_ms"] / max(cm["fastci"]["cache_restored_ms"], 0.1)
+            write_badge(
+                os.path.join(bdir, "cmake-fastci.json"),
+                "CMake+Ninja restore",
+                f"{cm['fastci']['cache_restored_ms']:.0f} ms ({fmt_times(sp)} vs clean)",
+                "brightgreen",
+            )
+        cg = rb.get("cargo") or {}
+        if cg.get("status") == "ok":
+            sp = cg["baseline"]["clean_rebuild_ms"] / max(cg["fastci"]["cache_restored_ms"], 0.1)
+            write_badge(
+                os.path.join(bdir, "cargo-fastci.json"),
+                "Cargo restore",
+                f"{cg['fastci']['cache_restored_ms']:.0f} ms ({fmt_times(sp)} vs clean)",
+                "brightgreen",
+            )
+        gr = rb.get("gradle") or {}
+        if gr.get("status") == "ok":
+            sp = gr["baseline"]["cold_ms"] / max(gr["fastci"]["cache_restored_ms"], 0.1)
+            write_badge(
+                os.path.join(bdir, "gradle-fastci.json"),
+                "Gradle DAG restore",
+                f"{gr['fastci']['cache_restored_ms']:.1f} ms ({fmt_times(sp)} vs cold)",
+                "brightgreen",
+            )
 
     base = history[-2] if len(history) >= 2 else None
     dash = [
@@ -518,6 +737,8 @@ def cmd_publish(args):
         "No bot commits touch `main`.",
         "",
         "![FastCi Benchmarks](svg/hero-light.svg)",
+        "",
+        "![FastCi Real-World Build Benchmarks](svg/real-builds-light.svg)",
         "",
         "![FastCi Trends](svg/trend-light.svg)",
         "",

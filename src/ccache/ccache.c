@@ -8,6 +8,7 @@
 #include "fastci/dep_scan.h"
 #include "fastci/hash.h"
 #include "fastci/os.h"
+#include "fastci/remote_cas.h"
 #include "fastci/statcache.h"
 
 #include <ctype.h>
@@ -145,6 +146,37 @@ static const char *resolve_cache_dir(const fci_ccache_opts_t *opts) {
     return (cdir != NULL && cdir[0] != '\0') ? cdir : ".fastci/cache";
 }
 
+static fci_statcache_verify_t resolve_verify_mode(const fci_ccache_opts_t *opts) {
+    if (opts != NULL && opts->has_verify_inputs) {
+        return opts->verify_inputs;
+    }
+    const char *ev = fci_getenv("FASTCI_VERIFY_INPUTS");
+    fci_statcache_verify_t mode = FCI_STATCACHE_FAST;
+    if (ev != NULL && ev[0] != '\0') {
+        (void)fci_statcache_verify_from_name(ev, &mode);
+    }
+    return mode;
+}
+
+static fci_remote_cas_t *open_remote_cas_if_configured(const fci_ccache_opts_t *opts) {
+    const char *rurl = (opts != NULL && opts->remote_url != NULL && opts->remote_url[0] != '\0')
+                       ? opts->remote_url
+                       : fci_getenv("FASTCI_REMOTE_CACHE");
+    if (rurl == NULL || rurl[0] == '\0') {
+        return NULL;
+    }
+    const char *env_ro = fci_getenv("FASTCI_REMOTE_READ_ONLY");
+    bool        ro     = (opts != NULL && opts->remote_read_only) ||
+                         (env_ro != NULL && (strcmp(env_ro, "1") == 0 ||
+                                             strcmp(env_ro, "true") == 0));
+    fci_remote_cas_opts_t ropts;
+    memset(&ropts, 0, sizeof(ropts));
+    ropts.url          = rurl;
+    ropts.bearer_token = (opts != NULL) ? opts->remote_token : NULL;
+    ropts.read_only    = ro;
+    return fci_remote_cas_open(&ropts, NULL);
+}
+
 static fci_status_t run_direct(const char *const *argv, size_t argc,
                                int *exit_code_out, uint64_t *exec_ns_out, fci_err_t *err) {
     fci_proc_spec_t spec;
@@ -162,66 +194,276 @@ static fci_status_t run_direct(const char *const *argv, size_t argc,
     return st;
 }
 
-/* Shared helper: try CAS blob lookup/store for up to 2 output artifacts (primary + optional depfile) */
+/* Shared helper: try CAS + Remote CAS lookup/store for 1..4 output artifacts
+ * plus optional captured stdout/stderr replay (MSVC `/showIncludes`, Cargo `rustc --json`). */
 static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
                                          const char *const *argv, size_t argc,
                                          const char *tool_kind,
                                          const char *src_file,
-                                         const char *primary_out,
-                                         const char *secondary_out,
-                                         const fci_digest_t *obj_key,
+                                         const char *const *out_paths,
+                                         size_t out_count,
+                                         bool replay_stdout,
+                                         bool replay_stderr,
+                                         const fci_digest_t *base_key,
                                          fci_cas_t *cas,
                                          uint64_t t_total,
                                          fci_ccache_stats_t *st_local,
                                          fci_err_t *err) {
+    if (out_count == 0 || out_count > 4U) {
+        return run_direct(argv, argc, &st_local->exit_code, &st_local->exec_ns, err);
+    }
     (void)snprintf(st_local->tool_kind, sizeof(st_local->tool_kind), "%s", tool_kind);
-    fci_digest_to_hex(obj_key, st_local->key_hex);
+    fci_digest_to_hex(base_key, st_local->key_hex);
 
-    fci_digest_t sec_key;
-    memset(&sec_key, 0, sizeof(sec_key));
-    if (secondary_out != NULL) {
+    fci_digest_t keys[4];
+    keys[0] = *base_key;
+    for (size_t i = 1U; i < out_count; ++i) {
         fci_blake3_t dh;
         fci_blake3_init(&dh);
-        fci_blake3_update(&dh, obj_key->bytes, 32U);
-        hash_str(&dh, "secondary-artifact");
-        fci_blake3_final(&dh, &sec_key);
+        fci_blake3_update(&dh, base_key->bytes, 32U);
+        char tag[32];
+        (void)snprintf(tag, sizeof(tag), "artifact-%zu", i);
+        hash_str(&dh, tag);
+        fci_blake3_final(&dh, &keys[i]);
     }
 
-    bool      obj_hit = false;
-    bool      sec_hit = (secondary_out == NULL);
+    fci_digest_t stdout_key, stderr_key;
+    memset(&stdout_key, 0, sizeof(stdout_key));
+    memset(&stderr_key, 0, sizeof(stderr_key));
+    if (replay_stdout) {
+        fci_blake3_t sh;
+        fci_blake3_init(&sh);
+        fci_blake3_update(&sh, base_key->bytes, 32U);
+        hash_str(&sh, "captured-stdout-v1");
+        fci_blake3_final(&sh, &stdout_key);
+    }
+    if (replay_stderr) {
+        fci_blake3_t sh;
+        fci_blake3_init(&sh);
+        fci_blake3_update(&sh, base_key->bytes, 32U);
+        hash_str(&sh, "captured-stderr-v1");
+        fci_blake3_final(&sh, &stderr_key);
+    }
+
+    fci_remote_cas_t *rc = open_remote_cas_if_configured(opts);
+
+    bool      all_hit  = true;
+    bool      from_rem = false;
     fci_err_t cerr;
-    fci_err_clear(&cerr);
-    if (fci_cas_get_blob(cas, obj_key, primary_out, &obj_hit, &cerr) == FCI_OK && obj_hit) {
-        if (secondary_out != NULL) {
-            (void)fci_cas_get_blob(cas, &sec_key, secondary_out, &sec_hit, &cerr);
-        }
-        if (sec_hit) {
-            st_local->cache_hit = true;
-            st_local->exit_code = 0;
-            st_local->total_ns  = fci_now_ns() - t_total;
-            if (opts != NULL && opts->verbose) {
-                fprintf(stderr, "[fastci %s] HIT  %s (%zu files, %.2f ms) -> %s\n",
-                        tool_kind, src_file, st_local->headers_hashed,
-                        (double)st_local->total_ns / 1e6, primary_out);
+
+    /* Check/restore every output blob (falling back to Remote CAS on local miss) */
+    for (size_t i = 0; i < out_count; ++i) {
+        bool hit = false;
+        fci_err_clear(&cerr);
+        if (fci_cas_get_blob(cas, &keys[i], out_paths[i], &hit, &cerr) != FCI_OK || !hit) {
+            if (rc != NULL) {
+                bool rhit = false;
+                (void)fci_remote_cas_fetch_blob(rc, cas, &keys[i], &rhit);
+                if (rhit) {
+                    fci_err_clear(&cerr);
+                    if (fci_cas_get_blob(cas, &keys[i], out_paths[i], &hit, &cerr) == FCI_OK &&
+                        hit) {
+                        from_rem = true;
+                    }
+                }
             }
-            return FCI_OK;
+        }
+        if (!hit) {
+            all_hit = false;
+            break;
         }
     }
 
-    fci_status_t st = run_direct(argv, argc, &st_local->exit_code, &st_local->exec_ns, err);
-    if (st == FCI_OK && st_local->exit_code == 0 && fci_file_exists(primary_out)) {
-        (void)fci_cas_put_blob(cas, obj_key, primary_out, NULL);
-        if (secondary_out != NULL && fci_file_exists(secondary_out)) {
-            (void)fci_cas_put_blob(cas, &sec_key, secondary_out, NULL);
+    char stdout_tmp[FCI_MAX_PATH];
+    char stderr_tmp[FCI_MAX_PATH];
+    stdout_tmp[0] = '\0';
+    stderr_tmp[0] = '\0';
+
+    if (all_hit && replay_stdout) {
+        bool shit = false;
+        char tmp_name[96];
+        (void)snprintf(tmp_name, sizeof(tmp_name), "so_%.16s_%llu.tmp",
+                       st_local->key_hex, (unsigned long long)fci_now_ns());
+        if (fci_path_join(stdout_tmp, sizeof(stdout_tmp), cas->root_dir, tmp_name) == FCI_OK) {
+            fci_err_clear(&cerr);
+            if (fci_cas_get_blob(cas, &stdout_key, stdout_tmp, &shit, &cerr) != FCI_OK || !shit) {
+                if (rc != NULL) {
+                    bool rhit = false;
+                    (void)fci_remote_cas_fetch_blob(rc, cas, &stdout_key, &rhit);
+                    if (rhit) {
+                        fci_err_clear(&cerr);
+                        (void)fci_cas_get_blob(cas, &stdout_key, stdout_tmp, &shit, &cerr);
+                    }
+                }
+            }
+        }
+        if (!shit) {
+            all_hit = false;
+            if (stdout_tmp[0] != '\0') (void)fci_remove_file(stdout_tmp);
+            stdout_tmp[0] = '\0';
         }
     }
+
+    if (all_hit && replay_stderr) {
+        bool ehit = false;
+        char tmp_name[96];
+        (void)snprintf(tmp_name, sizeof(tmp_name), "se_%.16s_%llu.tmp",
+                       st_local->key_hex, (unsigned long long)fci_now_ns());
+        if (fci_path_join(stderr_tmp, sizeof(stderr_tmp), cas->root_dir, tmp_name) == FCI_OK) {
+            fci_err_clear(&cerr);
+            if (fci_cas_get_blob(cas, &stderr_key, stderr_tmp, &ehit, &cerr) != FCI_OK || !ehit) {
+                if (rc != NULL) {
+                    bool rhit = false;
+                    (void)fci_remote_cas_fetch_blob(rc, cas, &stderr_key, &rhit);
+                    if (rhit) {
+                        fci_err_clear(&cerr);
+                        (void)fci_cas_get_blob(cas, &stderr_key, stderr_tmp, &ehit, &cerr);
+                    }
+                }
+            }
+        }
+        if (!ehit) {
+            all_hit = false;
+            if (stdout_tmp[0] != '\0') (void)fci_remove_file(stdout_tmp);
+            if (stderr_tmp[0] != '\0') (void)fci_remove_file(stderr_tmp);
+            stdout_tmp[0] = '\0';
+            stderr_tmp[0] = '\0';
+        }
+    }
+
+    if (all_hit) {
+        if (replay_stdout && stdout_tmp[0] != '\0') {
+            uint8_t *sbuf = NULL;
+            size_t   slen = 0;
+            if (fci_read_file(stdout_tmp, 4U * 1024U * 1024U, &sbuf, &slen, NULL) == FCI_OK &&
+                sbuf != NULL && slen > 0) {
+                (void)fwrite(sbuf, 1U, slen, stdout);
+                (void)fflush(stdout);
+                free(sbuf);
+            }
+            (void)fci_remove_file(stdout_tmp);
+        }
+        if (replay_stderr && stderr_tmp[0] != '\0') {
+            uint8_t *ebuf = NULL;
+            size_t   elen = 0;
+            if (fci_read_file(stderr_tmp, 4U * 1024U * 1024U, &ebuf, &elen, NULL) == FCI_OK &&
+                ebuf != NULL && elen > 0) {
+                (void)fwrite(ebuf, 1U, elen, stderr);
+                (void)fflush(stderr);
+                free(ebuf);
+            }
+            (void)fci_remove_file(stderr_tmp);
+        }
+        fci_remote_cas_close(rc);
+        st_local->cache_hit  = true;
+        st_local->remote_hit = from_rem;
+        st_local->exit_code  = 0;
+        st_local->total_ns   = fci_now_ns() - t_total;
+        if (opts != NULL && opts->verbose) {
+            fprintf(stderr, "[fastci %s] %s %s (%zu files, %.2f ms) -> %s\n",
+                    tool_kind, from_rem ? "RHIT" : "HIT ", src_file, st_local->headers_hashed,
+                    (double)st_local->total_ns / 1e6, out_paths[0]);
+        }
+        return FCI_OK;
+    }
+
+    /* Cache miss: execute compiler directly (capturing stdio if replay is requested) */
+    fci_status_t st = FCI_OK;
+    if (replay_stdout || replay_stderr) {
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv          = argv;
+        spec.argc          = argc;
+        spec.inherit_stdio = false;
+        fci_proc_result_t res;
+        memset(&res, 0, sizeof(res));
+        st = fci_proc_run(&spec, &res, err);
+        st_local->exit_code = res.exit_code;
+        st_local->exec_ns   = res.duration_ns;
+        if (res.stdout_buf != NULL && res.stdout_len > 0) {
+            (void)fwrite(res.stdout_buf, 1U, res.stdout_len, stdout);
+            (void)fflush(stdout);
+        }
+        if (res.stderr_buf != NULL && res.stderr_len > 0) {
+            (void)fwrite(res.stderr_buf, 1U, res.stderr_len, stderr);
+            (void)fflush(stderr);
+        }
+        if (st == FCI_OK && res.exit_code == 0) {
+            bool all_exist = true;
+            for (size_t i = 0; i < out_count; ++i) {
+                if (!fci_file_exists(out_paths[i])) {
+                    all_exist = false;
+                    break;
+                }
+            }
+            if (all_exist) {
+                if (replay_stdout) {
+                    char tmp_name[96];
+                    (void)snprintf(tmp_name, sizeof(tmp_name), "so_put_%.16s_%llu.tmp",
+                                   st_local->key_hex, (unsigned long long)fci_now_ns());
+                    if (fci_path_join(stdout_tmp, sizeof(stdout_tmp), cas->root_dir, tmp_name) == FCI_OK) {
+                        const char *sptr = (res.stdout_buf != NULL) ? res.stdout_buf : "";
+                        if (fci_write_file_atomic(stdout_tmp, sptr, res.stdout_len, 0644U, NULL) == FCI_OK) {
+                            if (fci_cas_put_blob(cas, &stdout_key, stdout_tmp, NULL) == FCI_OK &&
+                                rc != NULL) {
+                                fci_remote_cas_push_blob(rc, cas, &stdout_key);
+                            }
+                            (void)fci_remove_file(stdout_tmp);
+                        }
+                    }
+                }
+                if (replay_stderr) {
+                    char tmp_name[96];
+                    (void)snprintf(tmp_name, sizeof(tmp_name), "se_put_%.16s_%llu.tmp",
+                                   st_local->key_hex, (unsigned long long)fci_now_ns());
+                    if (fci_path_join(stderr_tmp, sizeof(stderr_tmp), cas->root_dir, tmp_name) == FCI_OK) {
+                        const char *eptr = (res.stderr_buf != NULL) ? res.stderr_buf : "";
+                        if (fci_write_file_atomic(stderr_tmp, eptr, res.stderr_len, 0644U, NULL) == FCI_OK) {
+                            if (fci_cas_put_blob(cas, &stderr_key, stderr_tmp, NULL) == FCI_OK &&
+                                rc != NULL) {
+                                fci_remote_cas_push_blob(rc, cas, &stderr_key);
+                            }
+                            (void)fci_remove_file(stderr_tmp);
+                        }
+                    }
+                }
+                for (size_t i = 0; i < out_count; ++i) {
+                    if (fci_cas_put_blob(cas, &keys[i], out_paths[i], NULL) == FCI_OK &&
+                        rc != NULL) {
+                        fci_remote_cas_push_blob(rc, cas, &keys[i]);
+                    }
+                }
+            }
+        }
+        fci_proc_result_free(&res);
+    } else {
+        st = run_direct(argv, argc, &st_local->exit_code, &st_local->exec_ns, err);
+        if (st == FCI_OK && st_local->exit_code == 0) {
+            bool all_exist = true;
+            for (size_t i = 0; i < out_count; ++i) {
+                if (!fci_file_exists(out_paths[i])) {
+                    all_exist = false;
+                    break;
+                }
+            }
+            if (all_exist) {
+                for (size_t i = 0; i < out_count; ++i) {
+                    if (fci_cas_put_blob(cas, &keys[i], out_paths[i], NULL) == FCI_OK &&
+                        rc != NULL) {
+                        fci_remote_cas_push_blob(rc, cas, &keys[i]);
+                    }
+                }
+            }
+        }
+    }
+    fci_remote_cas_close(rc);
 
     st_local->total_ns = fci_now_ns() - t_total;
     if (opts != NULL && opts->verbose) {
         fprintf(stderr, "[fastci %s] MISS %s (%zu files, scan=%.2f ms, exec=%.2f ms) -> %s\n",
                 tool_kind, src_file, st_local->headers_hashed,
                 (double)st_local->scan_ns / 1e6,
-                (double)st_local->exec_ns / 1e6, primary_out);
+                (double)st_local->exec_ns / 1e6, out_paths[0]);
     }
     return st;
 }
@@ -245,8 +487,11 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
     const char  *crate_type     = NULL;
     const char  *extra_filename = "";
     bool         wants_dep_info = false;
+    bool         wants_metadata = false;
     bool         wants_link     = true;
     bool         saw_emit       = false;
+    bool         has_debuginfo  = false;
+    bool         json_stderr    = false;
     bool         bail           = false;
 
     const char **extern_paths = (const char **)calloc(argc + 1U, sizeof(const char *));
@@ -266,6 +511,9 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
             strcmp(a, "--print") == 0 || strncmp(a, "--print=", 8U) == 0 ||
             strncmp(a, "@", 1U) == 0 || strcmp(a, "--test") == 0) {
             bail = true;
+        } else if (strcmp(a, "-g") == 0) {
+            has_debuginfo            = true;
+            norm_flags[flag_count++] = a;
         } else if (strcmp(a, "-o") == 0) {
             if (i + 1U >= argc) { bail = true; break; }
             out_file = argv[++i];
@@ -295,9 +543,10 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
         } else if (strncmp(a, "--emit=", 7U) == 0) {
             saw_emit       = true;
             wants_dep_info = (strstr(a + 7, "dep-info") != NULL);
+            wants_metadata = (strstr(a + 7, "metadata") != NULL);
             wants_link     = (strstr(a + 7, "link") != NULL);
-            if (strstr(a + 7, "metadata") != NULL || strstr(a + 7, "asm") != NULL ||
-                strstr(a + 7, "llvm") != NULL || strstr(a + 7, "mir") != NULL) {
+            if (strstr(a + 7, "asm") != NULL || strstr(a + 7, "llvm") != NULL ||
+                strstr(a + 7, "mir") != NULL || strstr(a + 7, "obj") != NULL) {
                 bail = true;
             }
             norm_flags[flag_count++] = a;
@@ -305,11 +554,19 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
             const char *cval = argv[++i];
             if (strncmp(cval, "extra-filename=", 15U) == 0) {
                 extra_filename = cval + 15;
+            } else if (strncmp(cval, "debuginfo=", 10U) == 0 &&
+                       strcmp(cval + 10, "0") != 0 && strcmp(cval + 10, "none") != 0) {
+                has_debuginfo = true;
             }
             norm_flags[flag_count++] = a;
             norm_flags[flag_count++] = cval;
         } else if (strncmp(a, "-Cextra-filename=", 17U) == 0) {
             extra_filename = a + 17;
+            norm_flags[flag_count++] = a;
+        } else if (strncmp(a, "-Cdebuginfo=", 12U) == 0) {
+            if (strcmp(a + 12, "0") != 0 && strcmp(a + 12, "none") != 0) {
+                has_debuginfo = true;
+            }
             norm_flags[flag_count++] = a;
         } else if (strcmp(a, "--extern") == 0 && i + 1U < argc) {
             const char *ev = argv[++i];
@@ -325,6 +582,10 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
                 extern_paths[extern_count++] = eq + 1;
             }
             norm_flags[flag_count++] = a;
+        } else if (strncmp(a, "--json=", 7U) == 0 ||
+                   strcmp(a, "--error-format=json") == 0) {
+            json_stderr              = true;
+            norm_flags[flag_count++] = a;
         } else if (a[0] == '-') {
             norm_flags[flag_count++] = a;
         } else if (has_ext(a, ".rs")) {
@@ -334,36 +595,86 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
         }
     }
 
-    char derived_out[FCI_MAX_PATH];
-    char derived_dep[FCI_MAX_PATH];
-    const char *primary_out   = out_file;
-    const char *secondary_out = NULL;
+    char        out_buf[4][FCI_MAX_PATH];
+    const char *out_ptrs[4];
+    size_t      out_count = 0;
 
-    if (!bail && primary_out == NULL && out_dir != NULL && crate_name != NULL && wants_link) {
+    if (!bail && out_file != NULL) {
+        out_ptrs[out_count++] = out_file;
+    } else if (!bail && out_dir != NULL && crate_name != NULL) {
         if (strcmp(crate_name, "build_script_build") == 0) {
             bail = true;
         } else if (crate_type != NULL &&
                    (strcmp(crate_type, "rlib") == 0 || strcmp(crate_type, "lib") == 0)) {
-            char fname[256];
-            (void)snprintf(fname, sizeof(fname), "lib%s%s.rlib", crate_name, extra_filename);
-            if (fci_path_join(derived_out, sizeof(derived_out), out_dir, fname) == FCI_OK) {
-                primary_out = derived_out;
+            if (wants_link) {
+                char fname[256];
+                (void)snprintf(fname, sizeof(fname), "lib%s%s.rlib", crate_name, extra_filename);
+                if (fci_path_join(out_buf[out_count], sizeof(out_buf[0]), out_dir, fname) != FCI_OK) {
+                    bail = true;
+                } else {
+                    out_ptrs[out_count] = out_buf[out_count];
+                    out_count++;
+                }
             }
-            if (wants_dep_info) {
+            if (!bail && wants_metadata) {
+                char mname[256];
+                (void)snprintf(mname, sizeof(mname), "lib%s%s.rmeta", crate_name, extra_filename);
+                if (fci_path_join(out_buf[out_count], sizeof(out_buf[0]), out_dir, mname) != FCI_OK) {
+                    bail = true;
+                } else {
+                    out_ptrs[out_count] = out_buf[out_count];
+                    out_count++;
+                }
+            }
+            if (!bail && wants_dep_info) {
                 char dfname[256];
                 (void)snprintf(dfname, sizeof(dfname), "%s%s.d", crate_name, extra_filename);
-                if (fci_path_join(derived_dep, sizeof(derived_dep), out_dir, dfname) == FCI_OK) {
-                    secondary_out = derived_dep;
+                if (fci_path_join(out_buf[out_count], sizeof(out_buf[0]), out_dir, dfname) != FCI_OK) {
+                    bail = true;
+                } else {
+                    out_ptrs[out_count] = out_buf[out_count];
+                    out_count++;
+                }
+            }
+        } else if (crate_type != NULL && strcmp(crate_type, "bin") == 0 && wants_link &&
+                   !wants_metadata) {
+#if defined(FCI_OS_WINDOWS)
+            if (has_debuginfo) {
+                bail = true; /* Windows bin + debuginfo emits sidecar .pdb */
+            }
+            const char *exe_ext = ".exe";
+#else
+            (void)has_debuginfo;
+            const char *exe_ext = "";
+#endif
+            if (!bail) {
+                char bname[256];
+                (void)snprintf(bname, sizeof(bname), "%s%s%s", crate_name, extra_filename, exe_ext);
+                if (fci_path_join(out_buf[out_count], sizeof(out_buf[0]), out_dir, bname) != FCI_OK) {
+                    bail = true;
+                } else {
+                    out_ptrs[out_count] = out_buf[out_count];
+                    out_count++;
+                }
+            }
+            if (!bail && wants_dep_info) {
+                char dfname[256];
+                (void)snprintf(dfname, sizeof(dfname), "%s%s.d", crate_name, extra_filename);
+                if (fci_path_join(out_buf[out_count], sizeof(out_buf[0]), out_dir, dfname) != FCI_OK) {
+                    bail = true;
+                } else {
+                    out_ptrs[out_count] = out_buf[out_count];
+                    out_count++;
                 }
             }
         } else {
             bail = true;
         }
-    } else if (saw_emit && !wants_link) {
+    } else if (saw_emit && !wants_link && !wants_metadata) {
         bail = true;
     }
 
-    if (bail || src_file == NULL || primary_out == NULL) {
+    if (bail || src_file == NULL || out_count == 0) {
         free(extern_paths);
         free(norm_flags);
         return false;
@@ -383,6 +694,9 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
     fci_statcache_t *sc = NULL;
     if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
         sc = fci_statcache_open(scpath);
+        if (sc != NULL) {
+            fci_statcache_set_verify(sc, resolve_verify_mode(opts));
+        }
     }
 
     uint64_t t_scan = fci_now_ns();
@@ -455,7 +769,7 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
     fci_blake3_final(&h, &key);
     st_local->cacheable = true;
     *rc_out = exec_with_blob_cache(opts, argv, argc, "rustc", src_file,
-                                   primary_out, secondary_out, &key,
+                                   out_ptrs, out_count, false, json_stderr, &key,
                                    &cas, t_total, st_local, err);
     return true;
 }
@@ -524,11 +838,23 @@ static bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
     if (fci_getcwd(cwd, sizeof(cwd), NULL) != FCI_OK) {
         cwd[0] = '\0';
     }
+    char scpath[FCI_MAX_PATH];
+    fci_statcache_t *sc = NULL;
+    if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
+        sc = fci_statcache_open(scpath);
+        if (sc != NULL) {
+            fci_statcache_set_verify(sc, resolve_verify_mode(opts));
+        }
+    }
     const char *entries[1] = {src_file};
     fci_dep_scan_result_t dres;
     fci_err_clear(&cerr);
     fci_status_t dst = fci_dep_scan(lang, cwd, entries, 1U, NULL, 0U,
-                                    NULL, false, &dres, &cerr);
+                                    sc, false, &dres, &cerr);
+    if (sc != NULL) {
+        (void)fci_statcache_flush(sc, NULL);
+        fci_statcache_close(sc);
+    }
     st_local->scan_ns        = fci_now_ns() - t_scan;
     st_local->headers_hashed = dres.files_scanned;
     if (dst != FCI_OK) {
@@ -553,8 +879,9 @@ static bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
     fci_digest_t key;
     fci_blake3_final(&h, &key);
     st_local->cacheable = true;
+    const char *outs[1] = {out_file};
     *rc_out = exec_with_blob_cache(opts, argv, argc, tool_kind, src_file,
-                                   out_file, NULL, &key,
+                                   outs, 1U, false, false, &key,
                                    &cas, t_total, st_local, err);
     return true;
 }
@@ -636,12 +963,14 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     }
 
     /* ---- C / C++ / ObjC / CUDA / ASM compiler cache (`gcc`, `clang`, `cl`, `zig cc`, ...) ---- */
-    bool        compile_only = false;
-    bool        bail         = false;
-    const char *src_file     = NULL;
-    const char *obj_file     = NULL;
-    const char *dep_file     = NULL;
-    bool        wants_dep    = false;
+    bool        is_msvc       = (strcmp(tname, "cl") == 0 || strcmp(tname, "clang-cl") == 0);
+    bool        compile_only  = false;
+    bool        bail          = false;
+    const char *src_file      = NULL;
+    const char *obj_file      = NULL;
+    const char *dep_file      = NULL;
+    bool        wants_dep     = false;
+    bool        show_includes = false;
 
     const char **inc_dirs   = (const char **)calloc(argc + 1U, sizeof(const char *));
     size_t       inc_count  = 0;
@@ -671,16 +1000,21 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
                    strncmp(a, "@", 1U) == 0 ||
                    strcmp(a, "-ftest-coverage") == 0 || strcmp(a, "--coverage") == 0 ||
                    strcmp(a, "-fprofile-generate") == 0 || strcmp(a, "-fprofile-use") == 0 ||
-                   strcmp(a, "/P") == 0 || strcmp(a, "/E") == 0) {
+                   strcmp(a, "/P") == 0 || strcmp(a, "/E") == 0 ||
+                   strcmp(a, "/Zi") == 0 || strcmp(a, "/ZI") == 0 ||
+                   strcmp(a, "-Zi") == 0 || strcmp(a, "-ZI") == 0) {
             bail = true;
+        } else if (cc_ascii_ieq(a, "/showIncludes") || cc_ascii_ieq(a, "-showIncludes")) {
+            show_includes            = true;
+            norm_flags[flag_count++] = a;
         } else if (strcmp(a, "-o") == 0) {
             if (i + 1U >= argc) { bail = true; break; }
             obj_file = argv[++i];
         } else if (strncmp(a, "-o", 2U) == 0 && a[2] != '\0') {
             obj_file = a + 2;
-        } else if (strncmp(a, "/Fo:", 4U) == 0 && a[4] != '\0') {
+        } else if ((strncmp(a, "/Fo:", 4U) == 0 || strncmp(a, "-Fo:", 4U) == 0) && a[4] != '\0') {
             obj_file = a + 4;
-        } else if (strncmp(a, "/Fo", 3U) == 0 && a[3] != '\0') {
+        } else if ((strncmp(a, "/Fo", 3U) == 0 || strncmp(a, "-Fo", 3U) == 0) && a[3] != '\0') {
             obj_file = a + 3;
         } else if (strcmp(a, "-I") == 0 || strcmp(a, "-isystem") == 0 ||
                    strcmp(a, "-iquote") == 0 || strcmp(a, "/I") == 0) {
@@ -698,17 +1032,17 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
         } else if (strncmp(a, "-isystem", 8U) == 0 && a[8] != '\0') {
             inc_dirs[inc_count++]    = a + 8;
             norm_flags[flag_count++] = a;
-        } else if (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0) {
+        } else if (!is_msvc && (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0)) {
             wants_dep                = true;
             norm_flags[flag_count++] = a;
-        } else if (strcmp(a, "-MF") == 0) {
+        } else if (!is_msvc && strcmp(a, "-MF") == 0) {
             if (i + 1U >= argc) { bail = true; break; }
             dep_file  = argv[++i];
             wants_dep = true;
-        } else if (strncmp(a, "-MF", 3U) == 0 && a[3] != '\0') {
+        } else if (!is_msvc && strncmp(a, "-MF", 3U) == 0 && a[3] != '\0') {
             dep_file  = a + 3;
             wants_dep = true;
-        } else if (strcmp(a, "-MT") == 0 || strcmp(a, "-MQ") == 0) {
+        } else if (!is_msvc && (strcmp(a, "-MT") == 0 || strcmp(a, "-MQ") == 0)) {
             if (i + 1U >= argc) { bail = true; break; }
             norm_flags[flag_count++] = a;
             norm_flags[flag_count++] = argv[++i];
@@ -759,6 +1093,15 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
         cwd[0] = '\0';
     }
 
+    char             scpath[FCI_MAX_PATH];
+    fci_statcache_t *sc = NULL;
+    if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
+        sc = fci_statcache_open(scpath);
+        if (sc != NULL) {
+            fci_statcache_set_verify(sc, resolve_verify_mode(opts));
+        }
+    }
+
     fci_lang_t            src_lang = fci_lang_detect_ext(src_file);
     if (src_lang == FCI_LANG_AUTO) {
         src_lang = FCI_LANG_C;
@@ -767,7 +1110,11 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     fci_dep_scan_result_t dres;
     fci_err_clear(&cerr);
     fci_status_t dst = fci_dep_scan(src_lang, cwd, entries, 1U, inc_dirs, inc_count,
-                                    NULL, false, &dres, &cerr);
+                                    sc, false, &dres, &cerr);
+    if (sc != NULL) {
+        (void)fci_statcache_flush(sc, NULL);
+        fci_statcache_close(sc);
+    }
     st_local.scan_ns        = fci_now_ns() - t_scan;
     st_local.headers_hashed = dres.files_scanned;
 
@@ -801,8 +1148,15 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     free(inc_dirs);
     free(norm_flags);
 
+    const char *cc_outs[2];
+    size_t      cc_out_count = 0;
+    cc_outs[cc_out_count++] = obj_file;
+    if (dep_file != NULL) {
+        cc_outs[cc_out_count++] = dep_file;
+    }
+
     fci_status_t st = exec_with_blob_cache(opts, argv, argc, "cc", src_file,
-                                           obj_file, dep_file, &obj_key,
+                                           cc_outs, cc_out_count, show_includes, false, &obj_key,
                                            &cas, t_total, &st_local, err);
     if (stats_out != NULL) *stats_out = st_local;
     return st;

@@ -122,6 +122,7 @@ set(FASTCI_LIB_SOURCES
   src/pipeline/manifest.c
   src/pipeline/dep_scan.c
   src/cas/cas.c
+  src/cas/remote_cas.c
   src/sched/sched.c
   src/ccache/ccache.c
   src/report/report.c
@@ -141,6 +142,8 @@ endif()
 if(NOT WIN32)
   find_package(Threads REQUIRED)
   target_link_libraries(fastci_core PUBLIC Threads::Threads)
+else()
+  target_link_libraries(fastci_core PUBLIC ws2_32)
 endif()
 
 # Strict compiler hardening flags on FastCi's own C11 code

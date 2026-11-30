@@ -9,6 +9,11 @@ charts, Shields.io endpoint badges, and full run history to the orphan
 free of bot commits).
 
 <picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/seregonwar/FastCi/bench-data/svg/real-builds-dark.svg">
+  <img alt="FastCi real-world comparative build benchmarks: CMake+Ninja vs ccache/FastCi, Cargo vs sccache/FastCi, and Java/Gradle vs FastCi across Linux, Windows, and macOS" src="https://raw.githubusercontent.com/seregonwar/FastCi/bench-data/svg/real-builds-light.svg">
+</picture>
+
+<picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/seregonwar/FastCi/bench-data/svg/hero-dark.svg">
   <img alt="FastCi cross-platform 12-job DAG cold vs warm latency and hardware ASM kernel throughput across Linux Fil-C, Linux GCC, macOS ARM64, and Windows MSVC+MASM64" src="https://raw.githubusercontent.com/seregonwar/FastCi/bench-data/svg/hero-light.svg">
 </picture>
@@ -46,6 +51,11 @@ free of bot commits).
 2. **Real-world 12-job multi-stage DAG pipeline** (`.github/bench/run.py`, best of 3 runs):
    - 8 parallel leaf shard jobs -> 3 mid-tier aggregation jobs -> 1 final bundle job over 24 source files.
    - Measures **Cold** (empty CAS + empty statcache) vs **Warm** (outputs deleted, restored via CAS + statcache + direct-spawn), along with Peak RSS and GitHub Actions billed-minute weighting (`1x` Linux, `2x` Windows, `10x` macOS).
+3. **Real-world comparative build benchmarks** (`.github/bench/real_builds.py`, checksum-verified outputs):
+   - **CMake + Ninja** (32-TU C11 static library + executable): Baseline vs `CMAKE_C_COMPILER_LAUNCHER=ccache` vs `CMAKE_C_COMPILER_LAUNCHER=fastci` vs FastCi DAG CAS restore across **Cold**, **1-file Incremental**, and **Clean Cache-Restored** runs.
+   - **Cargo** (3-crate offline Rust workspace `core_math -> codec -> app_cli`, `--release`): Baseline vs `RUSTC_WRAPPER=sccache` vs `RUSTC_WRAPPER=fastci` vs FastCi DAG CAS restore across **Cold**, **1-file Incremental**, and **Clean Cache-Restored** runs.
+   - **Java / Gradle** (2-module, 24-class offline Gradle project, `--no-daemon --offline`): Baseline Cold & Incremental vs Gradle local `--build-cache` clean restore vs FastCi DAG CAS restore (bypassing JVM startup on hit).
+   - Every variant executes the produced binary or JAR and asserts its exact deterministic checksum so cache hits are verified for correctness, not just speed.
 
 ### Why Windows is dramatically faster with FastCi
 
@@ -56,10 +66,11 @@ missing inline assembly under MSVC. FastCi directly eliminates each bottleneck:
 | Bottleneck on Windows CI | FastCi Optimization |
 |---|---|
 | Missing inline ASM on MSVC x64 | Dedicated **Win64 MASM64** assembly (`src/asm/x86_64_win64.asm`, SEH `PROC FRAME`) with 4x unrolled `crc32` & 2x unrolled SSE2 `find_byte` |
-| Repeated full-file hashing across runs | Persistent CRC32C-verified **`statcache.bin`** (`mtime_ns + size -> BLAKE3`) skips re-reading unchanged files |
-| Slow NTFS copy + Defender scan on CAS | Zero-copy **`CreateHardLinkA`** staging + **`MoveFileExA`** restore (no `WRITE_THROUGH` flush stall) + `CopyFileA` kernel copy + `FILE_FLAG_SEQUENTIAL_SCAN` |
+| Repeated full-file hashing across runs | Persistent CRC32C-verified **`statcache.bin` v2 (`FCS2`)** (`size + mtime_ns + ctime_ns + inode_id` + optional 12 KiB CRC32C content sampling / strict `critical_inputs`) skips re-reading unchanged files safely |
+| Slow NTFS copy + AV scan on CAS | Zero-copy **`CreateHardLinkA`** staging + **`MoveFileExA`** restore + `CopyFileA` kernel copy + `FILE_FLAG_SEQUENTIAL_SCAN` |
 | `cmd.exe /d /c` overhead per job | **Direct-spawn shell bypass** (`CreateProcessA` with `CREATE_NO_WINDOW`) for metachar-free commands, with transparent `cmd.exe` fallback for `.cmd`/`.bat` shims |
-| Real-time AV scanning of CI workspace | `fastci emit-gha` emits an automatic `Add-MpPreference -ExclusionPath` step on `windows-latest` |
+| Real-time AV scanning on trusted runners | Explicitly **opt-in** via `fastci emit-gha --unsafe-win-defender-exclude`, always guarded by `github.event_name != 'pull_request'` so untrusted PR code is never excluded |
+| Ephemeral CI runner cold caches | Shared **Remote CAS** (`file://`, native `http://`, `https://`, and `fastci remote-serve`) with local BLAKE3-256 verification and `--remote-read-only` for PR builds |
 
 ### Data & reproduction
 
@@ -69,12 +80,12 @@ missing inline assembly under MSVC. FastCi directly eliminates each bottleneck:
 - Hosted runners experience natural VM jitter: `.github/bench/report.py stage` emits non-failing
   drift notices in the workflow summary rather than failing CI on runner noise.
 
-To run the benchmark locally on Linux or macOS:
+To run the full benchmark suite (microbenchmarks + 12-job DAG + real-world CMake/Cargo/Gradle builds) locally on Linux or macOS:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFASTCI_ASM=ON
 cmake --build build --parallel
-python3 .github/bench/run.py --bin ./build/fastci --target local --label "Local" --out out/local.json
+python3 .github/bench/run.py --bin ./build/fastci --target local --label "Local" --real-builds --out out/local.json
 python3 .github/bench/report.py merge out --out out/result.json
 python3 .github/bench/report.py publish out/result.json --site out/site --preview
 ```

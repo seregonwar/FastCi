@@ -5,6 +5,7 @@
 #include "fastci/sched.h"
 #include "fastci/dep_scan.h"
 #include "fastci/os.h"
+#include "fastci/remote_cas.h"
 #include "fastci/statcache.h"
 
 #include <ctype.h>
@@ -80,12 +81,71 @@ static fci_status_t merge_job_env(const fci_pipeline_t *p, const fci_job_t *job,
     return FCI_OK;
 }
 
+static bool is_critical_input(const fci_job_t *job, const char *rel_path) {
+    for (size_t i = 0; i < job->critical_inputs_count; ++i) {
+        if (strcmp(job->critical_inputs[i], rel_path) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static fci_status_t hash_input_file(fci_statcache_t *sc, const char *fpath,
+                                    fci_statcache_verify_t verify,
                                     fci_digest_t *out_digest, fci_err_t *err) {
     if (sc != NULL) {
-        return fci_statcache_hash_file(sc, fpath, out_digest, NULL, NULL, err);
+        return fci_statcache_hash_file_ex(sc, fpath, verify, out_digest, NULL, NULL, err);
     }
     return fci_blake3_file(fpath, out_digest, NULL, err);
+}
+
+static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
+                                    const char *workspace_root, const char *job_id,
+                                    const char *rel_path, fci_statcache_verify_t verify,
+                                    fci_err_t *err) {
+    char full[FCI_MAX_PATH];
+    fci_status_t st = fci_path_join(full, sizeof(full), workspace_root, rel_path);
+    if (st != FCI_OK) return st;
+
+    fci_stat_t fst;
+    if (fci_stat(full, &fst) != FCI_OK || !fst.exists) {
+        return fci_err_set(err, FCI_ERR_NOTFOUND,
+                           "job '%s' input not found: %s", job_id, rel_path);
+    }
+    hash_str_field(h, rel_path);
+    if (fst.is_dir) {
+        fci_str_list_t files;
+        memset(&files, 0, sizeof(files));
+        st = fci_walk_files(full, true, &files, err);
+        if (st != FCI_OK) {
+            return st;
+        }
+        for (size_t k = 0; k < files.count; ++k) {
+            char fpath[FCI_MAX_PATH];
+            st = fci_path_join(fpath, sizeof(fpath), full, files.paths[k]);
+            if (st != FCI_OK) {
+                fci_str_list_free(&files);
+                return st;
+            }
+            fci_digest_t fdig;
+            st = hash_input_file(sc, fpath, verify, &fdig, err);
+            if (st != FCI_OK) {
+                fci_str_list_free(&files);
+                return st;
+            }
+            hash_str_field(h, files.paths[k]);
+            fci_blake3_update(h, fdig.bytes, 32U);
+        }
+        fci_str_list_free(&files);
+    } else {
+        fci_digest_t fdig;
+        st = hash_input_file(sc, full, verify, &fdig, err);
+        if (st != FCI_OK) {
+            return st;
+        }
+        fci_blake3_update(h, fdig.bytes, 32U);
+    }
+    return FCI_OK;
 }
 
 static fci_status_t compute_action_key(const fci_pipeline_t *p,
@@ -93,6 +153,7 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
                                        const fci_job_run_t *runs,
                                        const fci_env_kv_t *merged_env, size_t merged_env_n,
                                        fci_statcache_t *sc,
+                                       fci_statcache_verify_t verify_mode,
                                        fci_digest_t *out_key, fci_err_t *err) {
     fci_blake3_t h;
     fci_blake3_init(&h);
@@ -142,47 +203,26 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
     /* Explicit input files / directories */
     hash_str_field(&h, "inputs");
     for (size_t i = 0; i < job->inputs_count; ++i) {
-        char full[FCI_MAX_PATH];
-        fci_status_t st = fci_path_join(full, sizeof(full), p->workspace_root, job->inputs[i]);
-        if (st != FCI_OK) return st;
-
-        fci_stat_t fst;
-        if (fci_stat(full, &fst) != FCI_OK || !fst.exists) {
-            return fci_err_set(err, FCI_ERR_NOTFOUND,
-                               "job '%s' input not found: %s", job->id, job->inputs[i]);
+        fci_statcache_verify_t vmode = is_critical_input(job, job->inputs[i])
+                                       ? FCI_STATCACHE_STRICT
+                                       : verify_mode;
+        fci_status_t st = hash_path_entry(&h, sc, p->workspace_root, job->id,
+                                          job->inputs[i], vmode, err);
+        if (st != FCI_OK) {
+            return st;
         }
-        hash_str_field(&h, job->inputs[i]);
-        if (fst.is_dir) {
-            fci_str_list_t files;
-            memset(&files, 0, sizeof(files));
-            st = fci_walk_files(full, true, &files, err);
+    }
+
+    /* Critical inputs: ALWAYS verified with full BLAKE3-256 (immune to same-mtime/same-size edits) */
+    if (job->critical_inputs_count > 0) {
+        hash_str_field(&h, "critical_inputs");
+        for (size_t i = 0; i < job->critical_inputs_count; ++i) {
+            fci_status_t st = hash_path_entry(&h, sc, p->workspace_root, job->id,
+                                              job->critical_inputs[i],
+                                              FCI_STATCACHE_STRICT, err);
             if (st != FCI_OK) {
                 return st;
             }
-            for (size_t k = 0; k < files.count; ++k) {
-                char fpath[FCI_MAX_PATH];
-                st = fci_path_join(fpath, sizeof(fpath), full, files.paths[k]);
-                if (st != FCI_OK) {
-                    fci_str_list_free(&files);
-                    return st;
-                }
-                fci_digest_t fdig;
-                st = hash_input_file(sc, fpath, &fdig, err);
-                if (st != FCI_OK) {
-                    fci_str_list_free(&files);
-                    return st;
-                }
-                hash_str_field(&h, files.paths[k]);
-                fci_blake3_update(&h, fdig.bytes, 32U);
-            }
-            fci_str_list_free(&files);
-        } else {
-            fci_digest_t fdig;
-            st = hash_input_file(sc, full, &fdig, err);
-            if (st != FCI_OK) {
-                return st;
-            }
-            fci_blake3_update(&h, fdig.bytes, 32U);
         }
     }
 
@@ -214,7 +254,9 @@ typedef struct {
     const fci_sched_opts_t *opts;
     fci_cas_t               cas;
     bool                    cas_ready;
+    fci_remote_cas_t       *remote_cas;
     fci_statcache_t        *statcache;
+    fci_statcache_verify_t  default_verify;
     uint32_t                direct_spawns;
     fci_job_run_t          *runs;
 
@@ -412,11 +454,16 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
 
     /* Compute action key (used both for CAS and downstream Merkle invalidation) */
     if (ctx->cas_ready || job->cacheable) {
+        fci_statcache_verify_t job_verify = ctx->opts->has_verify_inputs
+                                            ? ctx->opts->verify_inputs
+                                            : (job->has_verify_inputs ? job->verify_inputs
+                                                                      : ctx->default_verify);
         st = compute_action_key(p, job, ctx->runs, merged_env, merged_env_n,
-                                ctx->statcache, &run->action_key, &err);
+                                ctx->statcache, job_verify, &run->action_key, &err);
         if (st == FCI_OK) {
             run->has_action_key = true;
-        } else if (job->inputs_count > 0 || job->scan_c_deps_count > 0) {
+        } else if (job->inputs_count > 0 || job->critical_inputs_count > 0 ||
+                   job->scan_c_deps_count > 0) {
             run->state       = FCI_JOB_FAILED;
             run->exit_code   = -1;
             run->duration_ns = fci_now_ns() - t0;
@@ -426,13 +473,28 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
         }
     }
 
-    /* 1. Try CAS lookup */
+    /* 1. Try local CAS lookup, then Remote CAS fallback (with BLAKE3 verification) */
     if (ctx->cas_ready && ctx->opts->use_cache && job->cacheable && run->has_action_key) {
         fci_cas_restore_t rest;
         fci_err_clear(&err);
-        if (fci_cas_get(&ctx->cas, &run->action_key, p->workspace_root, &rest, &err) == FCI_OK &&
-            rest.hit) {
+        bool from_remote = false;
+        bool got_hit     = (fci_cas_get(&ctx->cas, &run->action_key, p->workspace_root,
+                                        &rest, &err) == FCI_OK && rest.hit);
+        if (!got_hit && ctx->remote_cas != NULL) {
+            bool rhit = false;
+            (void)fci_remote_cas_fetch_action(ctx->remote_cas, &ctx->cas, &run->action_key, &rhit);
+            if (rhit) {
+                fci_err_clear(&err);
+                if (fci_cas_get(&ctx->cas, &run->action_key, p->workspace_root,
+                                &rest, &err) == FCI_OK && rest.hit) {
+                    got_hit     = true;
+                    from_remote = true;
+                }
+            }
+        }
+        if (got_hit) {
             run->state               = FCI_JOB_CACHED;
+            run->remote_cached       = from_remote;
             run->exit_code           = rest.exit_code;
             run->duration_ns         = fci_now_ns() - t0;
             run->saved_duration_ns   = rest.original_duration_ns;
@@ -578,7 +640,7 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
 
     run->state = FCI_JOB_OK;
 
-    /* 3. Populate CAS on clean success */
+    /* 3. Populate local CAS (and optionally push to Remote CAS) on clean success */
     if (ctx->cas_ready && ctx->opts->use_cache && job->cacheable && run->has_action_key) {
         fci_err_t cerr;
         fci_err_clear(&cerr);
@@ -590,6 +652,9 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
                         run->stderr_buf, run->stderr_len,
                         &arch_bytes, &cerr) == FCI_OK) {
             run->cache_archive_bytes = arch_bytes;
+            if (ctx->remote_cas != NULL) {
+                fci_remote_cas_push_action(ctx->remote_cas, &ctx->cas, &run->action_key);
+            }
         } else if (job->outputs_count > 0) {
             /* Declared output was missing -> fail job so build artifacts are strictly verified */
             run->state = FCI_JOB_FAILED;
@@ -729,10 +794,20 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
                                                    : (total_ram * 8U) / 10U);
     if (ram_cap < 512U) ram_cap = 512U;
 
-    ctx.max_cpu_slots = workers;
-    ctx.max_ram_mb    = ram_cap;
+    ctx.max_cpu_slots  = workers;
+    ctx.max_ram_mb     = ram_cap;
+    ctx.default_verify = opts->has_verify_inputs ? opts->verify_inputs : pipeline->verify_inputs;
+    if (!opts->has_verify_inputs) {
+        const char *env_v = fci_getenv("FASTCI_VERIFY_INPUTS");
+        if (env_v != NULL && env_v[0] != '\0') {
+            fci_statcache_verify_t parsed = ctx.default_verify;
+            if (fci_statcache_verify_from_name(env_v, &parsed)) {
+                ctx.default_verify = parsed;
+            }
+        }
+    }
 
-    /* Open CAS if caching is enabled */
+    /* Open CAS (and optional Remote CAS) if caching is enabled */
     if (opts->use_cache && !opts->dry_run) {
         const char *cdir = (opts->cache_dir != NULL && opts->cache_dir[0] != '\0')
                            ? opts->cache_dir
@@ -751,10 +826,36 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
         }
         ctx.cas_ready = true;
 
+        const char *rurl = opts->remote_cache_url;
+        if (rurl == NULL || rurl[0] == '\0') {
+            rurl = fci_getenv("FASTCI_REMOTE_CACHE");
+        }
+        if (rurl == NULL || rurl[0] == '\0') {
+            rurl = pipeline->remote_cache;
+        }
+        if (rurl != NULL && rurl[0] != '\0') {
+            const char *env_ro = fci_getenv("FASTCI_REMOTE_READ_ONLY");
+            bool        ro     = opts->remote_read_only || pipeline->remote_read_only ||
+                                 (env_ro != NULL && (strcmp(env_ro, "1") == 0 ||
+                                                     strcmp(env_ro, "true") == 0));
+            fci_remote_cas_opts_t ropts;
+            memset(&ropts, 0, sizeof(ropts));
+            ropts.url          = rurl;
+            ropts.bearer_token = opts->remote_token;
+            ropts.read_only    = ro;
+            ctx.remote_cas     = fci_remote_cas_open(&ropts, err);
+            if (ctx.remote_cas == NULL) {
+                return err ? err->code : FCI_ERR_INVAL;
+            }
+        }
+
         if (!opts->no_stat_cache) {
             char scpath[FCI_MAX_PATH];
             if (fci_path_join(scpath, sizeof(scpath), cpath, "statcache.bin") == FCI_OK) {
                 ctx.statcache = fci_statcache_open(scpath);
+                if (ctx.statcache != NULL) {
+                    fci_statcache_set_verify(ctx.statcache, ctx.default_verify);
+                }
             }
         }
     }
@@ -771,6 +872,7 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
     if (ctx.runs == NULL || ctx.rem_deps == NULL || ctx.active == NULL ||
         ctx.children == NULL || ctx.child_counts == NULL || ctx.ready == NULL ||
         ctx.mu == NULL || ctx.cv == NULL) {
+        fci_remote_cas_close(ctx.remote_cas);
         fci_statcache_close(ctx.statcache);
         free(ctx.runs);
         free(ctx.rem_deps);
@@ -787,6 +889,7 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
     if (opts->only_target != NULL && opts->only_target[0] != '\0') {
         int32_t tidx = fci_pipeline_find_job(pipeline, opts->only_target);
         if (tidx < 0) {
+            fci_remote_cas_close(ctx.remote_cas);
             fci_statcache_close(ctx.statcache);
             free(ctx.runs);
             free(ctx.rem_deps);
@@ -833,6 +936,7 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
     }
     if (!adj_ok) {
         free(cpos);
+        fci_remote_cas_close(ctx.remote_cas);
         fci_statcache_close(ctx.statcache);
         for (size_t u = 0; u < n; ++u) free(ctx.children[u]);
         free(ctx.runs);
@@ -872,6 +976,7 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
     if (threads == NULL || wargs == NULL) {
         free(threads);
         free(wargs);
+        fci_remote_cas_close(ctx.remote_cas);
         fci_statcache_close(ctx.statcache);
         for (size_t u = 0; u < n; ++u) free(ctx.children[u]);
         free(ctx.runs);
@@ -908,11 +1013,26 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
     if (ctx.statcache != NULL) {
         fci_statcache_stats_t scs;
         fci_statcache_stats(ctx.statcache, &scs);
-        summary->statcache_hits   = scs.hits;
-        summary->statcache_misses = scs.misses;
+        summary->statcache_hits            = scs.hits;
+        summary->statcache_misses          = scs.misses;
+        summary->statcache_verified_hits   = scs.verified_hits;
+        summary->statcache_tamper_detected = scs.tamper_detected;
         (void)fci_statcache_flush(ctx.statcache, NULL);
         fci_statcache_close(ctx.statcache);
         ctx.statcache = NULL;
+    }
+
+    if (ctx.remote_cas != NULL) {
+        fci_remote_cas_stats_t rcs;
+        fci_remote_cas_stats(ctx.remote_cas, &rcs);
+        summary->remote_hits     = rcs.hits;
+        summary->remote_misses   = rcs.misses;
+        summary->remote_uploads  = rcs.uploads;
+        summary->remote_errors   = rcs.errors;
+        summary->remote_bytes_rx = rcs.bytes_rx;
+        summary->remote_bytes_tx = rcs.bytes_tx;
+        fci_remote_cas_close(ctx.remote_cas);
+        ctx.remote_cas = NULL;
     }
 
     for (size_t i = 0; i < n; ++i) {

@@ -7,16 +7,23 @@
 #define FCI_CCACHE_H
 
 #include "fastci/err.h"
+#include "fastci/statcache.h"
 #include "fastci/types.h"
 
 typedef struct {
-    const char *cache_dir;
-    bool        verbose;
-    bool        disabled;
+    const char            *cache_dir;
+    const char            *remote_url;
+    const char            *remote_token;
+    bool                   remote_read_only;
+    bool                   has_verify_inputs;
+    fci_statcache_verify_t verify_inputs;
+    bool                   verbose;
+    bool                   disabled;
 } fci_ccache_opts_t;
 
 typedef struct {
     bool     cache_hit;
+    bool     remote_hit;
     bool     cacheable;
     int      exit_code;
     uint64_t total_ns;

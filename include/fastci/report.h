@@ -28,10 +28,13 @@ fci_status_t fci_report_write_markdown(const char *path,
                                        const fci_run_summary_t *summary,
                                        fci_err_t *err);
 
-/* Generate a portable GitHub Actions workflow YAML invoking FastCi for this pipeline. */
+/* Generate a portable GitHub Actions workflow YAML invoking FastCi for this pipeline.
+ * Windows Defender exclusions are DISABLED by default (`allow_defender_exclusion = false`)
+ * so workflows executing untrusted pull-request code are never silently excluded. */
 fci_status_t fci_report_emit_gha(const char *out_path,
                                  const fci_pipeline_t *pipeline,
                                  const char *manifest_rel_path,
+                                 bool allow_defender_exclusion,
                                  fci_err_t *err);
 
 #endif /* FCI_REPORT_H */

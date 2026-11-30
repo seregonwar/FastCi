@@ -11,19 +11,46 @@
 
 typedef struct fci_statcache fci_statcache_t;
 
+/* Verification strength for cached stat->BLAKE3 entries:
+ *   FAST   : matches (size, mtime_ns, ctime_ns, inode_id) in a single stat() call.
+ *   SAMPLE : checks metadata AND hardware CRC32C of head/mid/tail slices (up to 12 KiB)
+ *            to catch same-size + same-mtime in-place modifications.
+ *   STRICT : always computes full BLAKE3-256 (0% trust on filesystem metadata).
+ */
+typedef enum {
+    FCI_STATCACHE_FAST   = 0,
+    FCI_STATCACHE_SAMPLE = 1,
+    FCI_STATCACHE_STRICT = 2
+} fci_statcache_verify_t;
+
 typedef struct {
     uint64_t hits;
     uint64_t misses;
+    uint64_t verified_hits;
+    uint64_t tamper_detected;
     size_t   entries;
 } fci_statcache_stats_t;
+
+fci_statcache_verify_t fci_statcache_verify_from_name(const char *name);
+const char            *fci_statcache_verify_name(fci_statcache_verify_t mode);
 
 /* Open (or create in-memory) a persistent stat+BLAKE3 cache backed by `file_path`.
  * Missing or corrupted cache files start clean without failing. Returns NULL only on OOM. */
 fci_statcache_t *fci_statcache_open(const char *file_path);
 
-/* Hash `file_path` using BLAKE3-256, consulting `sc` first via a single stat() call.
- * If (size, mtime_ns) matches, returns the cached digest without opening or reading the file
- * (avoiding NTFS open + antivirus minifilter latency on Windows).
+/* Configure default verification policy for fci_statcache_hash_file(). */
+void fci_statcache_set_verify(fci_statcache_t *sc, fci_statcache_verify_t mode);
+
+/* Hash `file_path` with explicit verification policy (`fast`, `sample`, or `strict`). */
+fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
+                                        const char *file_path,
+                                        fci_statcache_verify_t verify,
+                                        fci_digest_t *out,
+                                        uint64_t *bytes_out,
+                                        bool *hit_out,
+                                        fci_err_t *err);
+
+/* Hash `file_path` using BLAKE3-256 with the cache's default verification policy.
  * Thread-safe. If `sc` is NULL, hashes directly via fci_blake3_file(). */
 fci_status_t fci_statcache_hash_file(fci_statcache_t *sc,
                                      const char *file_path,

@@ -12,8 +12,10 @@
 #include "fastci/hash.h"
 #include "fastci/manifest.h"
 #include "fastci/os.h"
+#include "fastci/remote_cas.h"
 #include "fastci/report.h"
 #include "fastci/sched.h"
+#include "fastci/statcache.h"
 #include "fastci/types.h"
 
 #include "json_pal.h"
@@ -25,27 +27,34 @@
 
 static void print_usage(void) {
     fprintf(stdout,
-        "FastCi %s - Ultra-fast, low-resource C11 + Assembly CI/CD engine\n"
+        "FastCi %s - A cross-platform acceleration engine for modern CI/CD pipelines\n"
+        "Accelerates GitHub Actions, GitLab CI, LocalCI, and local builds without replacing them.\n"
         "License: GPL-3.0-only OR LicenseRef-FastCi-Commercial\n\n"
         "Usage:\n"
-        "  fastci run      [-f fastci.json] [-j N] [--ram MB] [--target ID]\n"
-        "                  [--cache-dir DIR] [--no-cache] [--no-stat-cache]\n"
-        "                  [--keep-going] [--dry-run] [--report FILE]\n"
-        "                  [--trace FILE] [--summary FILE] [-v]\n"
-        "  fastci init     [--dir DIR] [-o fastci.json] [--force]\n"
-        "  fastci validate [-f fastci.json]\n"
-        "  fastci plan     [-f fastci.json]\n"
-        "  fastci wrap     [--cache-dir DIR] [-v] -- <compiler/tool> <args...>\n"
-        "                  (supports gcc/clang/cl/rustc/RUSTC_WRAPPER/zig/swiftc/esbuild)\n"
-        "  fastci cc       (alias for 'fastci wrap')\n"
-        "  fastci deps     [--lang auto|c|asm|rust|go|zig|python|js|java|csharp|swift]\n"
-        "                  [-I DIR]... [-w DIR] [--json] <files...>\n"
-        "  fastci hash     <path...>\n"
-        "  fastci pack     <out.slz> <inputs...> [--codec lz4|store|zstd] [-j N]\n"
-        "  fastci unpack   <archive> <dest_dir> [-j N]\n"
-        "  fastci cache    <stats|gc|clear> [--cache-dir DIR] [--max-mb N]\n"
-        "  fastci emit-gha [-f fastci.json] [-o .github/workflows/fastci.yml]\n"
-        "  fastci bench    [--iters N] [--json]\n"
+        "  fastci run          [-f fastci.json] [-j N] [--ram MB] [--target ID]\n"
+        "                      [--cache-dir DIR] [--no-cache] [--no-stat-cache]\n"
+        "                      [--verify-inputs fast|sample|strict]\n"
+        "                      [--remote-cache URL] [--remote-read-only] [--remote-token TOK]\n"
+        "                      [--keep-going] [--dry-run] [--report FILE]\n"
+        "                      [--trace FILE] [--summary FILE] [-v]\n"
+        "  fastci init         [--dir DIR] [-o fastci.json] [--force]\n"
+        "  fastci validate     [-f fastci.json]\n"
+        "  fastci plan         [-f fastci.json]\n"
+        "  fastci wrap         [--cache-dir DIR] [--remote-cache URL] [--remote-read-only]\n"
+        "                      [--verify-inputs fast|sample|strict] [-v] -- <tool> <args...>\n"
+        "                      (also works directly as CMAKE_C_COMPILER_LAUNCHER / RUSTC_WRAPPER)\n"
+        "  fastci cc           (alias for 'fastci wrap')\n"
+        "  fastci remote-serve --dir DIR [--host 127.0.0.1] [--port 8980]\n"
+        "                      [--token SECRET] [--read-only] [--max-requests N]\n"
+        "  fastci deps         [--lang auto|c|asm|rust|go|zig|python|js|java|csharp|swift]\n"
+        "                      [-I DIR]... [-w DIR] [--json] <files...>\n"
+        "  fastci hash         <path...>\n"
+        "  fastci pack         <out.slz> <inputs...> [--codec lz4|store|zstd] [-j N]\n"
+        "  fastci unpack       <archive> <dest_dir> [-j N]\n"
+        "  fastci cache        <stats|gc|clear> [--cache-dir DIR] [--max-mb N]\n"
+        "  fastci emit-gha     [-f fastci.json] [-o .github/workflows/fastci.yml]\n"
+        "                      [--unsafe-win-defender-exclude]\n"
+        "  fastci bench        [--iters N] [--json]\n"
         "  fastci version\n",
         FCI_VERSION_STR);
 }
@@ -161,6 +170,20 @@ static int cmd_run(int argc, char **argv) {
             opts.use_cache = false;
         } else if (strcmp(argv[i], "--no-stat-cache") == 0) {
             opts.no_stat_cache = true;
+        } else if (strcmp(argv[i], "--verify-inputs") == 0 && i + 1 < argc) {
+            const char *vname = argv[++i];
+            if (!fci_statcache_verify_from_name(vname, &opts.verify_inputs)) {
+                fprintf(stderr, "fastci run: invalid --verify-inputs '%s' (expected fast|sample|strict)\n",
+                        vname);
+                return 2;
+            }
+            opts.has_verify_inputs = true;
+        } else if (strcmp(argv[i], "--remote-cache") == 0 && i + 1 < argc) {
+            opts.remote_cache_url = argv[++i];
+        } else if (strcmp(argv[i], "--remote-token") == 0 && i + 1 < argc) {
+            opts.remote_token = argv[++i];
+        } else if (strcmp(argv[i], "--remote-read-only") == 0) {
+            opts.remote_read_only = true;
         } else if (strcmp(argv[i], "--keep-going") == 0) {
             opts.fail_fast = false;
         } else if (strcmp(argv[i], "--dry-run") == 0) {
@@ -226,7 +249,7 @@ static int cmd_run(int argc, char **argv) {
     }
 
     printf("FastCi [%s] %s | wall=%.1fms saved=%.1fms | ok=%u cached=%u failed=%u skipped=%u"
-           " | sc=%llu/%llu direct=%u | rss=%lluKiB\n",
+           " | sc=%llu/%llu remote=%llu/%llu direct=%u | rss=%lluKiB\n",
            p.name,
            summary.success ? "PASS" : "FAIL",
            (double)summary.total_wall_ns / 1e6,
@@ -235,6 +258,8 @@ static int cmd_run(int argc, char **argv) {
            summary.jobs_failed, summary.jobs_skipped,
            (unsigned long long)summary.statcache_hits,
            (unsigned long long)summary.statcache_misses,
+           (unsigned long long)summary.remote_hits,
+           (unsigned long long)summary.remote_uploads,
            summary.direct_spawns,
            (unsigned long long)summary.self_peak_rss_kb);
 
@@ -255,6 +280,19 @@ static int cmd_cc(int argc, char **argv) {
             break;
         } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
             opts.cache_dir = argv[++i];
+        } else if (strcmp(argv[i], "--remote-cache") == 0 && i + 1 < argc) {
+            opts.remote_url = argv[++i];
+        } else if (strcmp(argv[i], "--remote-token") == 0 && i + 1 < argc) {
+            opts.remote_token = argv[++i];
+        } else if (strcmp(argv[i], "--remote-read-only") == 0) {
+            opts.remote_read_only = true;
+        } else if (strcmp(argv[i], "--verify-inputs") == 0 && i + 1 < argc) {
+            const char *vname = argv[++i];
+            if (!fci_statcache_verify_from_name(vname, &opts.verify_inputs)) {
+                fprintf(stderr, "fastci wrap: invalid --verify-inputs '%s'\n", vname);
+                return 2;
+            }
+            opts.has_verify_inputs = true;
         } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--verbose") == 0) {
             opts.verbose = true;
         } else if (strcmp(argv[i], "--no-cache") == 0) {
@@ -488,9 +526,10 @@ static int cmd_cache(int argc, char **argv) {
 }
 
 static int cmd_emit_gha(int argc, char **argv) {
-    const char *manifest = "fastci.json";
-    const char *out_path = ".github/workflows/fastci.yml";
-    bool        have_pos = false;
+    const char *manifest          = "fastci.json";
+    const char *out_path          = ".github/workflows/fastci.yml";
+    bool        have_pos          = false;
+    bool        allow_def_exclude = false;
 
     for (int i = 2; i < argc; ++i) {
         if ((strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--file") == 0 ||
@@ -499,9 +538,14 @@ static int cmd_emit_gha(int argc, char **argv) {
             manifest = argv[++i];
         } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--out") == 0) && i + 1 < argc) {
             out_path = argv[++i];
+        } else if (strcmp(argv[i], "--unsafe-win-defender-exclude") == 0) {
+            allow_def_exclude = true;
         } else if (argv[i][0] != '-' && !have_pos) {
             manifest = argv[i];
             have_pos = true;
+        } else {
+            fprintf(stderr, "fastci emit-gha: unknown option '%s'\n", argv[i]);
+            return 2;
         }
     }
 
@@ -512,13 +556,61 @@ static int cmd_emit_gha(int argc, char **argv) {
         fprintf(stderr, "fastci emit-gha: %s\n", err.msg);
         return 1;
     }
-    if (fci_report_emit_gha(out_path, &p, manifest, &err) != FCI_OK) {
+    if (fci_report_emit_gha(out_path, &p, manifest, allow_def_exclude, &err) != FCI_OK) {
         fprintf(stderr, "fastci emit-gha: %s\n", err.msg);
         fci_pipeline_destroy(&p);
         return 1;
     }
-    printf("Generated GitHub Actions workflow -> %s\n", out_path);
+    printf("Generated GitHub Actions workflow -> %s%s\n",
+           out_path,
+           allow_def_exclude ? " (opt-in Windows Defender exclusion gated on non-PR events)" : "");
     fci_pipeline_destroy(&p);
+    return 0;
+}
+
+static int cmd_remote_serve(int argc, char **argv) {
+    fci_remote_serve_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.storage_dir = ".fastci/remote-cas";
+    opts.bind_host   = "127.0.0.1";
+    opts.port        = 8980U;
+
+    for (int i = 2; i < argc; ++i) {
+        if ((strcmp(argv[i], "--dir") == 0 || strcmp(argv[i], "-d") == 0) && i + 1 < argc) {
+            opts.storage_dir = argv[++i];
+        } else if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
+            opts.bind_host = argv[++i];
+        } else if ((strcmp(argv[i], "--port") == 0 || strcmp(argv[i], "-p") == 0) &&
+                   i + 1 < argc) {
+            unsigned long pv = strtoul(argv[++i], NULL, 10);
+            if (pv > 65535UL) {
+                fprintf(stderr, "fastci remote-serve: invalid port\n");
+                return 2;
+            }
+            opts.port = (uint16_t)pv;
+        } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
+            opts.bearer_token = argv[++i];
+        } else if (strcmp(argv[i], "--read-only") == 0) {
+            opts.read_only = true;
+        } else if (strcmp(argv[i], "--max-requests") == 0 && i + 1 < argc) {
+            opts.max_requests = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
+            opts.quiet = true;
+        } else {
+            fprintf(stderr, "fastci remote-serve: unknown option '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (opts.bearer_token == NULL) {
+        opts.bearer_token = fci_getenv("FASTCI_REMOTE_TOKEN");
+    }
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    if (fci_remote_cas_serve(&opts, &err) != FCI_OK) {
+        fprintf(stderr, "fastci remote-serve: %s\n", err.msg);
+        return 1;
+    }
     return 0;
 }
 
@@ -893,18 +985,46 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "pack") == 0)     return cmd_pack(argc, argv);
     if (strcmp(cmd, "unpack") == 0)   return cmd_unpack(argc, argv);
     if (strcmp(cmd, "cache") == 0)    return cmd_cache(argc, argv);
-    if (strcmp(cmd, "emit-gha") == 0) return cmd_emit_gha(argc, argv);
-    if (strcmp(cmd, "bench") == 0)    return cmd_bench(argc, argv);
+    if (strcmp(cmd, "emit-gha") == 0)     return cmd_emit_gha(argc, argv);
+    if (strcmp(cmd, "remote-serve") == 0) return cmd_remote_serve(argc, argv);
+    if (strcmp(cmd, "bench") == 0)        return cmd_bench(argc, argv);
 
-    /* Direct Cargo RUSTC_WRAPPER=fastci support (`fastci /path/to/rustc <args...>`) */
+    /* Direct compiler-launcher support:
+     *   - Cargo: RUSTC_WRAPPER=fastci (`fastci /path/to/rustc <args...>`)
+     *   - CMake: -DCMAKE_C_COMPILER_LAUNCHER=fastci (`fastci /usr/bin/cc <args...>`) */
     {
         const char *slash  = strrchr(cmd, '/');
         const char *bslash = strrchr(cmd, '\\');
         const char *base   = cmd;
         if (slash != NULL && slash + 1 > base) base = slash + 1;
         if (bslash != NULL && bslash + 1 > base) base = bslash + 1;
-        if (strcmp(base, "rustc") == 0 || strcmp(base, "rustc.exe") == 0 ||
-            strcmp(base, "RUSTC.EXE") == 0) {
+        char low[64];
+        size_t blen = strlen(base);
+        if (blen > 4U &&
+            (strcmp(base + blen - 4U, ".exe") == 0 || strcmp(base + blen - 4U, ".EXE") == 0)) {
+            blen -= 4U;
+        }
+        if (blen >= sizeof(low)) blen = sizeof(low) - 1U;
+        for (size_t i = 0; i < blen; ++i) {
+            char c = base[i];
+            low[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+        }
+        low[blen] = '\0';
+
+        static const char *const k_wrapped_tools[] = {
+            "rustc", "gcc", "g++", "cc", "c++", "clang", "clang++",
+            "cl", "clang-cl", "zig", "swiftc", "esbuild"
+        };
+        bool matched = false;
+        for (size_t i = 0; i < sizeof(k_wrapped_tools) / sizeof(k_wrapped_tools[0]); ++i) {
+            if (strcmp(low, k_wrapped_tools[i]) == 0 ||
+                strncmp(low, "gcc-", 4U) == 0 || strncmp(low, "clang-", 6U) == 0 ||
+                strncmp(low, "g++-", 4U) == 0) {
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
             fci_ccache_opts_t opts;
             memset(&opts, 0, sizeof(opts));
             fci_ccache_stats_t stats;
@@ -912,7 +1032,7 @@ int main(int argc, char **argv) {
             fci_err_clear(&err);
             if (fci_ccache_exec(&opts, (const char *const *)(argv + 1),
                                 (size_t)(argc - 1), &stats, &err) != FCI_OK) {
-                fprintf(stderr, "fastci rustc-wrapper: %s\n", err.msg);
+                fprintf(stderr, "fastci wrap: %s\n", err.msg);
                 return 1;
             }
             return stats.exit_code;

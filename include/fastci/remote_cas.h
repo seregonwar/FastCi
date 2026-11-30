@@ -1,0 +1,91 @@
+/* FastCi - Remote Content-Addressable Store (file://, native HTTP/1.1, HTTPS) + built-in server.
+ * Copyright (c) 2026 Seregon.
+ * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ */
+#ifndef FCI_REMOTE_CAS_H
+#define FCI_REMOTE_CAS_H
+
+#include "fastci/cas.h"
+#include "fastci/err.h"
+#include "fastci/hash.h"
+#include "fastci/types.h"
+
+typedef struct fci_remote_cas fci_remote_cas_t;
+
+typedef enum {
+    FCI_REMOTE_NONE  = 0,
+    FCI_REMOTE_FILE  = 1, /* file:///path (NFS / SMB / shared CI volume) */
+    FCI_REMOTE_HTTP  = 2, /* http://host[:port][/prefix] (native C11 HTTP/1.1 sockets) */
+    FCI_REMOTE_HTTPS = 3  /* https://host[:port][/prefix] (TLS via curl direct-exec) */
+} fci_remote_scheme_t;
+
+typedef struct {
+    const char *url;          /* file://, http://, or https:// */
+    const char *bearer_token; /* optional Authorization: Bearer token (or FASTCI_REMOTE_TOKEN) */
+    uint32_t    timeout_ms;   /* default 10000 ms */
+    bool        read_only;    /* pull-only mode (ideal for untrusted PR builds) */
+} fci_remote_cas_opts_t;
+
+typedef struct {
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t uploads;
+    uint64_t errors;
+    uint64_t verified_downloads;
+    uint64_t bytes_rx;
+    uint64_t bytes_tx;
+} fci_remote_cas_stats_t;
+
+/* Open a Remote CAS handle. Returns NULL on invalid URL or OOM (sets err). */
+fci_remote_cas_t *fci_remote_cas_open(const fci_remote_cas_opts_t *opts, fci_err_t *err);
+
+/* Close handle and release resources. Safe on NULL. */
+void fci_remote_cas_close(fci_remote_cas_t *rc);
+
+/* Scheme and read-only inspection. */
+fci_remote_scheme_t fci_remote_cas_scheme(const fci_remote_cas_t *rc);
+bool                fci_remote_cas_is_read_only(const fci_remote_cas_t *rc);
+
+/* Pull an action (meta JSON + BLAKE3-verified .slz archive) from remote into local `cas`.
+ * Sets *hit_out = true when fetched and verified cleanly. Remote failures degrade gracefully
+ * (returns FCI_OK with *hit_out = false and increments stats.errors). */
+fci_status_t fci_remote_cas_fetch_action(fci_remote_cas_t *rc,
+                                         const fci_cas_t *local_cas,
+                                         const fci_digest_t *action_key,
+                                         bool *hit_out);
+
+/* Push a locally-committed action (.slz archive first, then meta JSON) to remote.
+ * No-op when read_only is set. Degrades gracefully on transient network failure. */
+void fci_remote_cas_push_action(fci_remote_cas_t *rc,
+                                const fci_cas_t *local_cas,
+                                const fci_digest_t *action_key);
+
+/* Pull/push single compiler-cache blobs (`fastci wrap` / `RUSTC_WRAPPER`). */
+fci_status_t fci_remote_cas_fetch_blob(fci_remote_cas_t *rc,
+                                       const fci_cas_t *local_cas,
+                                       const fci_digest_t *key,
+                                       bool *hit_out);
+
+void fci_remote_cas_push_blob(fci_remote_cas_t *rc,
+                              const fci_cas_t *local_cas,
+                              const fci_digest_t *key);
+
+/* Thread-safe telemetry snapshot. */
+void fci_remote_cas_stats(fci_remote_cas_t *rc, fci_remote_cas_stats_t *out);
+
+/* Built-in lightweight HTTP/1.1 Remote CAS server (`fastci remote-serve`). */
+typedef struct {
+    const char *storage_dir;  /* local root storing ac/, cas/, blobs/ */
+    const char *bind_host;    /* default "127.0.0.1" */
+    uint16_t    port;         /* 0 = ephemeral OS-assigned port */
+    const char *bearer_token; /* optional required Bearer token */
+    bool        read_only;    /* reject PUT requests with 403 */
+    uint32_t    max_requests; /* 0 = serve indefinitely */
+    uint16_t   *bound_port_out; /* optional: receives actual bound port before accept loop */
+    volatile int *ready_flag;   /* optional: set to 1 once listening */
+    bool        quiet;        /* suppress startup stdout banner */
+} fci_remote_serve_opts_t;
+
+fci_status_t fci_remote_cas_serve(const fci_remote_serve_opts_t *opts, fci_err_t *err);
+
+#endif /* FCI_REMOTE_CAS_H */
