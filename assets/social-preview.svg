@@ -1,97 +1,22 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="FastCi Social Preview">
-  <defs>
-    <linearGradient id="sp-bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#090E1A"/>
-      <stop offset="50%" stop-color="#0F172A"/>
-      <stop offset="100%" stop-color="#0B1222"/>
-    </linearGradient>
-    <linearGradient id="sp-bolt" x1="0.2" y1="0" x2="0.8" y2="1">
-      <stop offset="0%" stop-color="#FDE047"/>
-      <stop offset="48%" stop-color="#FB923C"/>
-      <stop offset="100%" stop-color="#EA580C"/>
-    </linearGradient>
-    <linearGradient id="sp-accent" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#FB923C"/>
-    </linearGradient>
-    <radialGradient id="sp-glow-a" cx="22%" cy="42%" r="42%">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.18"/>
-      <stop offset="100%" stop-color="#090E1A" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="sp-glow-b" cx="80%" cy="62%" r="44%">
-      <stop offset="0%" stop-color="#F97316" stop-opacity="0.18"/>
-      <stop offset="100%" stop-color="#090E1A" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="title">
+  <title id="title">FastCi - Cross-platform CI/CD acceleration engine</title>
+  <rect width="1280" height="640" fill="#1C1A18"/>
 
-  <rect width="1280" height="640" fill="url(#sp-bg)"/>
-  <rect width="1280" height="640" fill="url(#sp-glow-a)"/>
-  <rect width="1280" height="640" fill="url(#sp-glow-b)"/>
-
-  <!-- Background architectural grid -->
-  <g stroke="#1E293B" stroke-width="1" opacity="0.45">
-    <line x1="0" y1="128" x2="1280" y2="128"/>
-    <line x1="0" y1="256" x2="1280" y2="256"/>
-    <line x1="0" y1="384" x2="1280" y2="384"/>
-    <line x1="0" y1="512" x2="1280" y2="512"/>
-    <line x1="256" y1="0" x2="256" y2="640"/>
-    <line x1="512" y1="0" x2="512" y2="640"/>
-    <line x1="768" y1="0" x2="768" y2="640"/>
-    <line x1="1024" y1="0" x2="1024" y2="640"/>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <text x="82" y="277" font-size="170" font-weight="700" letter-spacing="-5" fill="#FAF4E9">FastCi</text>
+    <text x="92" y="355" font-size="49" fill="#CCC1B4">Cross-platform CI/CD</text>
+    <text x="92" y="413" font-size="49" fill="#CCC1B4">acceleration engine</text>
   </g>
 
-  <!-- Outer frame -->
-  <rect x="28" y="28" width="1224" height="584" rx="28" fill="none" stroke="url(#sp-accent)" stroke-width="2" stroke-opacity="0.45"/>
-
-  <!-- Emblem -->
-  <g transform="translate(88, 128)">
-    <rect x="0" y="0" width="248" height="248" rx="56" fill="#0B1120" stroke="url(#sp-accent)" stroke-width="4"/>
-    <polygon points="124,26 206,74 206,174 124,222 42,174 42,74" fill="none" stroke="#38BDF8" stroke-width="2.5" stroke-opacity="0.32"/>
-    <g fill="none" stroke="#38BDF8" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M54 74 L90 74 L110 102"/>
-      <path d="M46 124 L104 124"/>
-      <path d="M54 174 L90 174 L110 146"/>
-      <path d="M154 124 L200 124" stroke="#FB923C"/>
-    </g>
-    <circle cx="54" cy="74" r="9.5" fill="#0B1324" stroke="#38BDF8" stroke-width="3.8"/>
-    <circle cx="46" cy="124" r="9.5" fill="#0B1324" stroke="#38BDF8" stroke-width="3.8"/>
-    <circle cx="54" cy="174" r="9.5" fill="#0B1324" stroke="#38BDF8" stroke-width="3.8"/>
-    <circle cx="200" cy="124" r="10.5" fill="#0B1324" stroke="#FB923C" stroke-width="3.8"/>
-    <path d="M142 42 L92 129 L129 129 L108 206 L171 112 L133 112 Z"
-          fill="url(#sp-bolt)" stroke="#FEF08A" stroke-width="2.2" stroke-linejoin="round"/>
+  <g transform="translate(818 80) scale(4.2)">
+    <path d="M36 18H86L70 36H29Z" fill="#FF805D"/>
+    <path d="M27 42H68L52 60H38L31 78H13Z" fill="#FAF4E9"/>
   </g>
 
-  <!-- Typography -->
-  <g font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
-    <text x="386" y="218" font-size="96" font-weight="800" letter-spacing="-2.5" fill="#F8FAFC">Fast<tspan fill="url(#sp-bolt)">Ci</tspan></text>
-    <rect x="390" y="242" width="180" height="5" rx="2.5" fill="url(#sp-accent)"/>
-    <text x="390" y="298" font-size="31" font-weight="600" fill="#E2E8F0">
-      Cross-Platform Acceleration Engine for CI/CD
-    </text>
-    <text x="390" y="340" font-size="21" font-weight="400" fill="#94A3B8">
-      Strict C11 + Assembly · Fil-C Memory-Safe · BLAKE3 Local &amp; Remote CAS
-    </text>
-    <text x="390" y="372" font-size="19" font-weight="400" fill="#64748B">
-      GitHub Actions · GitLab CI · LocalCI · CMake/Ninja · Cargo · Gradle
-    </text>
-  </g>
-
-  <!-- Bottom metric strip -->
-  <g transform="translate(88, 448)">
-    <rect x="0" y="0" width="256" height="106" rx="16" fill="#0F172A" stroke="#1E293B" stroke-width="2"/>
-    <text x="24" y="38" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" fill="#7DD3FC">GITHUB ACTION</text>
-    <text x="24" y="76" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="19" font-weight="700" fill="#F8FAFC">seregonwar/FastCi</text>
-
-    <rect x="282" y="0" width="256" height="106" rx="16" fill="#0F172A" stroke="#1E293B" stroke-width="2"/>
-    <text x="306" y="38" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" fill="#FDBA74">HARDWARE ASM</text>
-    <text x="306" y="76" font-family="ui-sans-serif, system-ui, sans-serif" font-size="22" font-weight="700" fill="#F8FAFC">SaRCAsm + MASM64</text>
-
-    <rect x="564" y="0" width="256" height="106" rx="16" fill="#0F172A" stroke="#1E293B" stroke-width="2"/>
-    <text x="588" y="38" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" fill="#6EE7B7">PLATFORMS</text>
-    <text x="588" y="76" font-family="ui-sans-serif, system-ui, sans-serif" font-size="22" font-weight="700" fill="#F8FAFC">Linux · Win · macOS</text>
-
-    <rect x="846" y="0" width="256" height="106" rx="16" fill="#0F172A" stroke="#1E293B" stroke-width="2"/>
-    <text x="870" y="38" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="13" fill="#C7D2FE">VERIFIED LICENSE</text>
-    <text x="870" y="76" font-family="ui-sans-serif, system-ui, sans-serif" font-size="21" font-weight="700" fill="#F8FAFC">GPLv3 | Commercial</text>
+  <path d="M92 508H1188" fill="none" stroke="#423A35" stroke-width="2"/>
+  <g font-family="Consolas, Menlo, monospace" font-size="21" letter-spacing="2" fill="#CCC1B4">
+    <text x="92" y="559">DAG SCHEDULING</text>
+    <text x="640" y="559" text-anchor="middle">COMPILER CACHE</text>
+    <text x="1188" y="559" text-anchor="end">REMOTE CAS</text>
   </g>
 </svg>
