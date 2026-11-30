@@ -974,7 +974,7 @@ fci_status_t fci_remote_cas_fetch_action(fci_remote_cas_t *rc,
 
     char exp_arch_sha[65];
     exp_arch_sha[0] = '\0';
-    if (has_archive && json_obj_get(root, "archive_sha", &v) == JSON_OK && json_is_string(v)) {
+    if (has_archive && json_obj_get(root, "archive_blake3", &v) == JSON_OK && json_is_string(v)) {
         const char *s  = NULL;
         uint32_t    sl = 0;
         (void)json_get_string(v, &s, &sl);

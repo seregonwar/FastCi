@@ -604,9 +604,16 @@ def bench_cargo(fastci_bin):
         def cargo_clean():
             clean_dir(os.path.join(ws, "target"))
 
-        # --- Variant A: Cargo baseline (no cache) ---
+        # --- Warmup (untimed): load rustup/rustc into OS page cache so all
+        #     cold builds compare apples-to-apples without first-run bias ---
         base_env = os.environ.copy()
         base_env.pop("RUSTC_WRAPPER", None)
+        reset_main()
+        cargo_clean()
+        cargo_build(env=base_env)
+        cargo_clean()
+
+        # --- Variant A: Cargo baseline (no cache) ---
         reset_main()
         cargo_clean()
         base_cold = cargo_build(env=base_env)
@@ -637,6 +644,7 @@ def bench_cargo(fastci_bin):
             sc_env["SCCACHE_IDLE_TIMEOUT"] = "60"
             try:
                 run_cmd([sccache_bin, "--stop-server"], env=sc_env, check=False)
+                run_cmd([sccache_bin, "--start-server"], env=sc_env, check=False)
                 reset_main()
                 cargo_clean()
                 sc_cold = cargo_build(env=sc_env)
@@ -873,6 +881,16 @@ def bench_gradle(fastci_bin):
             )
             out, _, _, _ = run_cmd([java, "-cp", cp, "app.Main"])
             return out.strip()
+
+        # 0. Warmup (untimed): unpack Gradle distro & plugin caches once so
+        #    baseline cold vs FastCi cold compare apples-to-apples
+        reset_main()
+        clean_builds()
+        run_cmd(
+            g_cmd(["assemble", "--no-daemon", "--offline", "--no-build-cache"]),
+            cwd=proj, env=g_env,
+        )
+        clean_builds()
 
         # 1. Gradle cold (--no-daemon --offline --no-build-cache)
         reset_main()

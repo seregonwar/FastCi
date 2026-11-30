@@ -205,6 +205,7 @@ jobs:
           if (-not (Get-Command ccache -ErrorAction SilentlyContinue)) {
             choco install -y --no-progress ccache 2>$null
           }
+          $origPaths = @($env:PATH -split ';' | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\').ToLowerInvariant() })
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (Test-Path $vswhere) {
             $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -213,7 +214,9 @@ jobs:
               cmd.exe /c "`"$vcvars`" >nul && set" | ForEach-Object {
                 if ($_ -match '^([^=]+)=(.*)$') {
                   if ($matches[1] -ieq 'PATH') {
-                    $matches[2] -split ';' | Where-Object { $_ } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                    $matches[2] -split ';' | Where-Object {
+                      $_ -and ($origPaths -notcontains $_.TrimEnd('\').ToLowerInvariant()) -and ($_ -notmatch 'WindowsApps')
+                    } | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
                   } else {
                     "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
                   }
@@ -225,6 +228,8 @@ jobs:
       - name: Build & Benchmark (MSVC + MASM64)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cmake -S . -B build-bench -DFASTCI_ASM=ON -DFASTCI_TESTS=OFF
           cmake --build build-bench --config Release --parallel
           & .\build-bench\Release\fastci.exe version

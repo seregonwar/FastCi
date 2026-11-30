@@ -296,6 +296,19 @@ def main():
         f"DAG cold={pipe['cold_wall_ms']:.1f}ms -> warm={pipe['warm_wall_ms']:.1f}ms "
         f"({pipe['speedup']:.1f}x) RSS={pipe['warm_rss_kb']}KiB"
     )
+    if real_builds:
+        parts = []
+        for k in ("cmake_ninja", "cargo", "gradle"):
+            w = real_builds.get(k) or {}
+            st = w.get("status", "missing")
+            if st == "ok":
+                fc = w.get("fastci") or {}
+                rest = fc.get("cache_restored_ms", 0)
+                dag = fc.get("dag_proc_ms", fc.get("cache_restored_proc_ms", 0))
+                parts.append(f"{k}=ok(rest={rest:.1f}ms,dag={dag:.1f}ms)")
+            else:
+                parts.append(f"{k}={st}({w.get('reason', '')})")
+        print(f"[{args.target}] real_builds: " + " | ".join(parts))
 
 
 if __name__ == "__main__":

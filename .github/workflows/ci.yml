@@ -232,12 +232,16 @@ jobs:
       - name: Configure & Build (MSVC Release + MASM64)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cmake -S . -B build-win -DFASTCI_ASM=ON -DFASTCI_TESTS=ON
           cmake --build build-win --config Release --parallel
 
       - name: Test, Benchmark & Dogfood (Windows)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $env:FASTCI_BIN = ".\build-win\Release\fastci.exe"
           $ver = & $env:FASTCI_BIN version
           $ver
