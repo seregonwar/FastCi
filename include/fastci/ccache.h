@@ -1,0 +1,37 @@
+/* FastCi - Ultra-fast content-addressed C/C++ compiler cache wrapper (`fastci cc`).
+ * Copyright (c) 2026 Seregon.
+ * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ */
+#ifndef FCI_CCACHE_H
+#define FCI_CCACHE_H
+
+#include "fastci/err.h"
+#include "fastci/types.h"
+
+typedef struct {
+    const char *cache_dir;
+    bool        verbose;
+    bool        disabled;
+} fci_ccache_opts_t;
+
+typedef struct {
+    bool     cache_hit;
+    bool     cacheable;
+    int      exit_code;
+    uint64_t total_ns;
+    uint64_t scan_ns;
+    uint64_t exec_ns;
+    size_t   headers_hashed;
+    char     key_hex[65];
+} fci_ccache_stats_t;
+
+/* Execute compiler command argv[0..argc) transparently through FastCi's CAS.
+ * Recognizes single-file compilation (`-c ... -o <obj>`), hashes compiler identity,
+ * normalized flags, source file, and full transitive #include graph via ASM dep_scan.
+ * Falls back transparently to direct execution for link commands or complex invocations. */
+fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
+                             const char *const *argv, size_t argc,
+                             fci_ccache_stats_t *stats_out,
+                             fci_err_t *err);
+
+#endif /* FCI_CCACHE_H */

@@ -1,0 +1,54 @@
+{
+  "version": "1",
+  "name": "fastci-dogfood",
+  "cache_dir": ".fastci/cas",
+  "jobs": [
+    {
+      "id": "hash-${matrix.unit}",
+      "matrix": {
+        "unit": ["arena", "hash", "os"]
+      },
+      "cmd": ["${env.FASTCI_BIN}", "hash", "src/core/${matrix.unit}.c"],
+      "inputs": ["src/core/${matrix.unit}.c"],
+      "include_dirs": ["include"],
+      "scan_c_deps": true,
+      "cpu_slots": 1,
+      "ram_mb": 32,
+      "weight": 10
+    },
+    {
+      "id": "pack-headers",
+      "cmd": ["${env.FASTCI_BIN}", "pack", "include", ".fastci-dogfood/headers.slz", "--codec", "lz4"],
+      "inputs": [
+        "include/fastci/types.h",
+        "include/fastci/err.h",
+        "include/fastci/cpu.h",
+        "include/fastci/asm_kernels.h",
+        "include/fastci/arena.h",
+        "include/fastci/hash.h",
+        "include/fastci/os.h",
+        "include/fastci/manifest.h",
+        "include/fastci/dep_scan.h",
+        "include/fastci/cas.h",
+        "include/fastci/sched.h",
+        "include/fastci/ccache.h",
+        "include/fastci/report.h",
+        "include/fastci/bench.h"
+      ],
+      "outputs": [".fastci-dogfood/headers.slz"],
+      "cpu_slots": 1,
+      "ram_mb": 64,
+      "weight": 20
+    },
+    {
+      "id": "verify-archive",
+      "needs": ["pack-headers", "hash-arena", "hash-hash", "hash-os"],
+      "cmd": ["${env.FASTCI_BIN}", "unpack", ".fastci-dogfood/headers.slz", ".fastci-dogfood/unpacked"],
+      "inputs": [".fastci-dogfood/headers.slz"],
+      "outputs": [".fastci-dogfood/unpacked/include/fastci/types.h"],
+      "cpu_slots": 1,
+      "ram_mb": 64,
+      "weight": 15
+    }
+  ]
+}

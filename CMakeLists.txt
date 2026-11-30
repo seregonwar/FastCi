@@ -1,0 +1,188 @@
+# FastCi - Hardened C11 + Assembly CI/CD pipeline engine (Fil-C + Native)
+# Copyright (c) 2026 Seregon.
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+cmake_minimum_required(VERSION 3.18)
+project(FastCi VERSION 0.1.0 LANGUAGES C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+option(FASTCI_ASM      "Enable architecture-specific Assembly kernels (SaRCAsm-compatible)" ON)
+option(FASTCI_SANITIZE "Enable AddressSanitizer + UndefinedBehaviorSanitizer (native builds)" OFF)
+option(FASTCI_TESTS    "Build FastCi unit and integration test suite" ON)
+option(FASTCI_SLZ_ZSTD "Enable Zstd codec inside slibz (OFF keeps zero external deps)" OFF)
+
+# ---- Auto-detect Fil-C compiler (__FILC__) ----
+include(CheckCSourceCompiles)
+check_c_source_compiles("
+#ifndef __FILC__
+#error not fil-c
+#endif
+int main(void) { return 0; }
+" FASTCI_IS_FILC)
+
+if(FASTCI_IS_FILC)
+  message(STATUS "FastCi: Detected Fil-C memory-safe C compiler (SaRCAsm mode enabled)")
+else()
+  message(STATUS "FastCi: Native C compiler detected (${CMAKE_C_COMPILER_ID})")
+endif()
+
+# ---- Third-party library 1: slibz (https://github.com/seregonwar/slibz) ----
+if(FASTCI_IS_FILC)
+  # Under Fil-C, build slibz in 100% memory-safe mode (no raw-pointer asm or BMI2
+  # multi-versioning), leaving third_party/slibz untouched as an upstream submodule.
+  set(FCI_SLZ_SOURCES
+    third_party/slibz/src/lz4.c
+    third_party/slibz/src/native.c
+    third_party/slibz/src/sevenz.c
+    third_party/slibz/src/crc32.c
+    third_party/slibz/src/formats.c
+    third_party/slibz/src/os.c
+    third_party/slibz/src/extract.c
+    src/vendor/slibz_lzma_unit.c
+    src/vendor/slibz_inflate_unit.c
+  )
+  add_library(slz STATIC ${FCI_SLZ_SOURCES})
+  target_include_directories(slz
+    PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/slibz/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/slibz/src
+  )
+  target_compile_definitions(slz PRIVATE SLZ_NO_BMI2)
+  set_target_properties(slz PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
+  find_package(Threads REQUIRED)
+  target_link_libraries(slz PUBLIC Threads::Threads)
+else()
+  set(SLZ_TESTS   OFF CACHE BOOL "" FORCE)
+  set(SLZ_INSTALL OFF CACHE BOOL "" FORCE)
+  set(SLZ_ZSTD    ${FASTCI_SLZ_ZSTD} CACHE BOOL "" FORCE)
+  if(FASTCI_SANITIZE)
+    set(SLZ_SANITIZE ON CACHE BOOL "" FORCE)
+  endif()
+  add_subdirectory(third_party/slibz EXCLUDE_FROM_ALL)
+endif()
+
+# ---- Third-party library 2: sJson (https://github.com/seregonwar/sJson) ----
+# Isolated compilation unit so FastCi's -Werror flags do not trip on third-party code.
+add_library(fastci_sjson STATIC src/vendor/sjson_unit.c)
+target_include_directories(fastci_sjson PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/sJson/src)
+target_compile_definitions(fastci_sjson PUBLIC JSON_ARENA_ALIGN=16U)
+if(FASTCI_SANITIZE AND NOT MSVC AND NOT FASTCI_IS_FILC)
+  target_compile_options(fastci_sjson PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+  target_link_options(fastci_sjson PUBLIC -fsanitize=address,undefined)
+endif()
+
+# ---- FastCi Assembly kernels (SaRCAsm-annotated .s for Fil-C AND Native ELF/Mach-O) ----
+set(FASTCI_ASM_SOURCES "")
+if(FASTCI_ASM AND NOT MSVC)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT WIN32 AND NOT APPLE)
+    set(FASTCI_ASM_SOURCES src/asm/x86_64.s)
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    if(APPLE)
+      set(FASTCI_ASM_SOURCES src/asm/aarch64_darwin.s)
+    elseif(NOT WIN32)
+      set(FASTCI_ASM_SOURCES src/asm/aarch64.s)
+    endif()
+  endif()
+
+  if(FASTCI_ASM_SOURCES)
+    enable_language(ASM)
+    message(STATUS "FastCi: Enabling Assembly kernel file: ${FASTCI_ASM_SOURCES}")
+    # On ARM64, enable CRC32 ISA extension when assembling aarch64.s / aarch64_darwin.s
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+      if(NOT FASTCI_IS_FILC AND NOT APPLE)
+        set_source_files_properties(${FASTCI_ASM_SOURCES} PROPERTIES COMPILE_OPTIONS "-march=armv8-a+crc")
+      endif()
+    endif()
+  else()
+    message(STATUS "FastCi: Using portable C11 reference kernels on ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}")
+  endif()
+endif()
+
+# ---- FastCi Core Static Library ----
+set(FASTCI_LIB_SOURCES
+  src/core/arena.c
+  src/core/hash.c
+  src/core/os.c
+  src/pipeline/manifest.c
+  src/pipeline/dep_scan.c
+  src/cas/cas.c
+  src/sched/sched.c
+  src/ccache/ccache.c
+  src/report/report.c
+  src/bench/bench.c
+)
+
+add_library(fastci_core STATIC ${FASTCI_LIB_SOURCES} ${FASTCI_ASM_SOURCES})
+target_include_directories(fastci_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(fastci_core PUBLIC slz fastci_sjson)
+
+if(FASTCI_ASM_SOURCES)
+  target_compile_definitions(fastci_core PUBLIC FCI_USE_ASM=1)
+else()
+  target_compile_definitions(fastci_core PUBLIC FCI_USE_ASM=0)
+endif()
+
+if(NOT WIN32)
+  find_package(Threads REQUIRED)
+  target_link_libraries(fastci_core PUBLIC Threads::Threads)
+endif()
+
+# Strict compiler hardening flags on FastCi's own C11 code
+if(MSVC)
+  target_compile_options(fastci_core PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:/W4 /WX /D_CRT_SECURE_NO_WARNINGS /wd4127 /wd4204>
+  )
+else()
+  target_compile_options(fastci_core PRIVATE
+    $<$<COMPILE_LANGUAGE:C>:
+      -Wall -Wextra -Werror -Wpedantic
+      -Wshadow -Wconversion -Wsign-conversion
+      -Wstrict-prototypes -Wmissing-prototypes
+      -Wformat=2 -Wundef -fno-common
+    >
+  )
+  # Fil-C provides memory safety via InvisiCaps + FUGC; enable stack-protector on native builds
+  if(NOT FASTCI_IS_FILC)
+    target_compile_options(fastci_core PRIVATE
+      $<$<COMPILE_LANGUAGE:C>:-fstack-protector-strong>
+    )
+  endif()
+  if(FASTCI_SANITIZE AND NOT FASTCI_IS_FILC)
+    target_compile_options(fastci_core PUBLIC
+      $<$<COMPILE_LANGUAGE:C>:-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g>
+    )
+    target_link_options(fastci_core PUBLIC -fsanitize=address,undefined)
+  endif()
+endif()
+
+# ---- FastCi CLI Executable ----
+add_executable(fastci src/main.c)
+target_link_libraries(fastci PRIVATE fastci_core)
+if(MSVC)
+  target_compile_options(fastci PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+else()
+  target_compile_options(fastci PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+endif()
+
+# ---- Unit & Integration Tests ----
+if(FASTCI_TESTS)
+  enable_testing()
+  add_executable(fastci_tests tests/test_fastci.c)
+  target_link_libraries(fastci_tests PRIVATE fastci_core)
+  if(MSVC)
+    target_compile_options(fastci_tests PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+  else()
+    target_compile_options(fastci_tests PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+  endif()
+  add_test(NAME fastci_unit_and_e2e COMMAND fastci_tests)
+endif()
+
+# ---- Install rules ----
+include(GNUInstallDirs)
+install(TARGETS fastci RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(DIRECTORY include/fastci DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

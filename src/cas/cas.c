@@ -1,0 +1,816 @@
+/* FastCi - Content-Addressable Store (CAS) backed by slibz (.slz) and sJson.
+ * Copyright (c) 2026 Seregon.
+ * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ */
+#include "fastci/cas.h"
+#include "fastci/os.h"
+
+#include "json_pal.h"
+#include "slz.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(FCI_OS_WINDOWS)
+#  include <windows.h>
+static volatile LONG64 g_cas_seq = 1;
+static uint64_t cas_next_seq(void) {
+    return (uint64_t)InterlockedIncrement64(&g_cas_seq);
+}
+#else
+static uint64_t g_cas_seq = 1;
+static uint64_t cas_next_seq(void) {
+    return __atomic_fetch_add(&g_cas_seq, 1ULL, __ATOMIC_RELAXED);
+}
+#endif
+
+/* ---- Compact Base64 encoder/decoder for lossless binary stdout/stderr inside sJson ---- */
+
+static const char k_b64_enc[65] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static char *b64_encode(const uint8_t *in, size_t len, size_t *out_len) {
+    size_t olen = ((len + 2U) / 3U) * 4U;
+    char  *out  = (char *)malloc(olen + 1U);
+    if (out == NULL) {
+        return NULL;
+    }
+    size_t i = 0, o = 0;
+    while (i + 3U <= len) {
+        uint32_t v = ((uint32_t)in[i] << 16U) | ((uint32_t)in[i + 1U] << 8U) | (uint32_t)in[i + 2U];
+        out[o++]   = k_b64_enc[(v >> 18U) & 63U];
+        out[o++]   = k_b64_enc[(v >> 12U) & 63U];
+        out[o++]   = k_b64_enc[(v >> 6U) & 63U];
+        out[o++]   = k_b64_enc[v & 63U];
+        i += 3U;
+    }
+    if (i < len) {
+        uint32_t v = ((uint32_t)in[i] << 16U);
+        if (i + 1U < len) {
+            v |= ((uint32_t)in[i + 1U] << 8U);
+        }
+        out[o++] = k_b64_enc[(v >> 18U) & 63U];
+        out[o++] = k_b64_enc[(v >> 12U) & 63U];
+        out[o++] = (i + 1U < len) ? k_b64_enc[(v >> 6U) & 63U] : '=';
+        out[o++] = '=';
+    }
+    out[o] = '\0';
+    if (out_len != NULL) {
+        *out_len = o;
+    }
+    return out;
+}
+
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static char *b64_decode(const char *in, size_t len, size_t *out_len) {
+    if (len == 0) {
+        char *empty = (char *)calloc(1U, 1U);
+        if (out_len != NULL) *out_len = 0;
+        return empty;
+    }
+    if ((len & 3U) != 0) {
+        return NULL;
+    }
+    size_t cap = (len / 4U) * 3U;
+    char  *out = (char *)malloc(cap + 1U);
+    if (out == NULL) {
+        return NULL;
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 4U) {
+        int a = b64_val((unsigned char)in[i]);
+        int b = b64_val((unsigned char)in[i + 1U]);
+        int c = (in[i + 2U] == '=') ? -2 : b64_val((unsigned char)in[i + 2U]);
+        int d = (in[i + 3U] == '=') ? -2 : b64_val((unsigned char)in[i + 3U]);
+        if (a < 0 || b < 0 || c == -1 || d == -1) {
+            free(out);
+            return NULL;
+        }
+        uint32_t v = ((uint32_t)a << 18U) | ((uint32_t)b << 12U);
+        out[o++]   = (char)((v >> 16U) & 0xFFU);
+        if (c >= 0) {
+            v |= ((uint32_t)c << 6U);
+            out[o++] = (char)((v >> 8U) & 0xFFU);
+            if (d >= 0) {
+                v |= (uint32_t)d;
+                out[o++] = (char)(v & 0xFFU);
+            }
+        }
+    }
+    out[o] = '\0';
+    if (out_len != NULL) {
+        *out_len = o;
+    }
+    return out;
+}
+
+/* ---- Path builders ---- */
+
+static fci_status_t cas_paths(const fci_cas_t *cas, const fci_digest_t *key,
+                              char *obj_path, size_t obj_cap,
+                              char *meta_path, size_t meta_cap,
+                              fci_err_t *err) {
+    char hex[65];
+    fci_digest_to_hex(key, hex);
+    char shard[3] = {hex[0], hex[1], '\0'};
+
+    if (obj_path != NULL) {
+        int n = snprintf(obj_path, obj_cap, "%s/objects/%s/%s.slz", cas->root_dir, shard, hex);
+        if (n < 0 || (size_t)n >= obj_cap) {
+            return fci_err_set(err, FCI_ERR_LIMIT, "CAS object path too long");
+        }
+    }
+    if (meta_path != NULL) {
+        int n = snprintf(meta_path, meta_cap, "%s/meta/%s/%s.json", cas->root_dir, shard, hex);
+        if (n < 0 || (size_t)n >= meta_cap) {
+            return fci_err_set(err, FCI_ERR_LIMIT, "CAS meta path too long");
+        }
+    }
+    return FCI_OK;
+}
+
+static fci_status_t cas_blob_path(const fci_cas_t *cas, const fci_digest_t *key,
+                                  char *blob_path, size_t blob_cap, fci_err_t *err) {
+    char hex[65];
+    fci_digest_to_hex(key, hex);
+    char shard[3] = {hex[0], hex[1], '\0'};
+    int  n = snprintf(blob_path, blob_cap, "%s/blobs/%s/%s.blob", cas->root_dir, shard, hex);
+    if (n < 0 || (size_t)n >= blob_cap) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "CAS blob path too long");
+    }
+    return FCI_OK;
+}
+
+static fci_status_t ensure_parent(const char *path, fci_err_t *err) {
+    const char *sl1 = strrchr(path, '/');
+    const char *sl2 = strrchr(path, '\\');
+    const char *sl  = (sl1 > sl2) ? sl1 : sl2;
+    if (sl == NULL || sl == path) {
+        return FCI_OK;
+    }
+    size_t len = (size_t)(sl - path);
+    if (len >= FCI_MAX_PATH) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "parent path too long");
+    }
+    char dir[FCI_MAX_PATH];
+    memcpy(dir, path, len);
+    dir[len] = '\0';
+    return fci_mkdir_p(dir, err);
+}
+
+/* Recursively copy a file or directory tree from src to dst */
+static fci_status_t copy_tree(const char *src, const char *dst, uint64_t *bytes_copied,
+                              fci_err_t *err) {
+    fci_stat_t st;
+    if (fci_stat(src, &st) != FCI_OK || !st.exists) {
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "output path missing: %s", src);
+    }
+    if (!st.is_dir) {
+        fci_status_t rc = fci_copy_file(src, dst, err);
+        if (rc == FCI_OK && bytes_copied != NULL) {
+            *bytes_copied += st.size;
+        }
+        return rc;
+    }
+
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    fci_status_t rc = fci_walk_files(src, false, &files, err);
+    if (rc != FCI_OK) {
+        return rc;
+    }
+    rc = fci_mkdir_p(dst, err);
+    if (rc != FCI_OK) {
+        fci_str_list_free(&files);
+        return rc;
+    }
+    for (size_t i = 0; i < files.count; ++i) {
+        char sfile[FCI_MAX_PATH];
+        char dfile[FCI_MAX_PATH];
+        rc = fci_path_join(sfile, sizeof(sfile), src, files.paths[i]);
+        if (rc != FCI_OK) break;
+        rc = fci_path_join(dfile, sizeof(dfile), dst, files.paths[i]);
+        if (rc != FCI_OK) break;
+        fci_stat_t fst;
+        (void)fci_stat(sfile, &fst);
+        rc = fci_copy_file(sfile, dfile, err);
+        if (rc != FCI_OK) break;
+        if (bytes_copied != NULL) {
+            *bytes_copied += fst.size;
+        }
+    }
+    fci_str_list_free(&files);
+    return rc;
+}
+
+fci_status_t fci_cas_open(fci_cas_t *cas, const char *root_dir, uint32_t threads, fci_err_t *err) {
+    if (cas == NULL || root_dir == NULL || root_dir[0] == '\0') {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_open arguments");
+    }
+    memset(cas, 0, sizeof(*cas));
+    size_t len = strlen(root_dir);
+    if (len >= sizeof(cas->root_dir) - 64U) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "CAS root path too long");
+    }
+    memcpy(cas->root_dir, root_dir, len + 1U);
+    cas->threads = (threads > 0) ? threads : fci_os_cpu_count();
+    if (cas->threads > 16U) {
+        cas->threads = 16U;
+    }
+    cas->codec = SLZ_CODEC_LZ4;
+
+    static const char *const k_dirs[] = {"objects", "meta", "blobs", "tmp"};
+    for (size_t i = 0; i < 4U; ++i) {
+        char sub[FCI_MAX_PATH];
+        fci_status_t st = fci_path_join(sub, sizeof(sub), cas->root_dir, k_dirs[i]);
+        if (st != FCI_OK) return st;
+        st = fci_mkdir_p(sub, err);
+        if (st != FCI_OK) return st;
+    }
+    return FCI_OK;
+}
+
+fci_status_t fci_archive_pack(const char *out_slz_path,
+                              const char *const *inputs, size_t input_count,
+                              uint32_t threads, int codec,
+                              uint64_t *files_out, uint64_t *in_bytes_out, uint64_t *out_bytes_out,
+                              fci_err_t *err) {
+    if (out_slz_path == NULL || inputs == NULL || input_count == 0) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid archive_pack arguments");
+    }
+    fci_status_t st = ensure_parent(out_slz_path, err);
+    if (st != FCI_OK) {
+        return st;
+    }
+
+    slz_create_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.codec      = (codec != 0) ? codec : SLZ_CODEC_LZ4;
+    opts.threads    = threads;
+    opts.block_size = 2U * 1024U * 1024U; /* 2 MiB blocks: low RAM & high parallelism */
+
+    int r = slz_create(out_slz_path, inputs, input_count, &opts);
+    if (r != SLZ_OK) {
+        return fci_err_set(err, FCI_ERR_ARCHIVE, "slz_create failed (%s): %s",
+                           slz_strerror(r), out_slz_path);
+    }
+    if (files_out != NULL)     *files_out     = opts.files;
+    if (in_bytes_out != NULL)  *in_bytes_out  = opts.in_bytes;
+    if (out_bytes_out != NULL) *out_bytes_out = opts.out_bytes;
+    return FCI_OK;
+}
+
+fci_status_t fci_archive_unpack(const char *archive_path, const char *dest_dir,
+                                uint32_t threads, uint64_t max_bytes,
+                                uint64_t *files_out, fci_err_t *err) {
+    if (archive_path == NULL || dest_dir == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid archive_unpack arguments");
+    }
+    fci_status_t st = fci_mkdir_p(dest_dir, err);
+    if (st != FCI_OK) {
+        return st;
+    }
+    int s_err = SLZ_OK;
+    slz_archive *a = slz_open(archive_path, &s_err);
+    if (a == NULL) {
+        return fci_err_set(err, FCI_ERR_ARCHIVE, "slz_open failed (%s): %s",
+                           slz_strerror(s_err), archive_path);
+    }
+
+    slz_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.flags     = SLZ_OVERWRITE;
+    opts.threads   = threads;
+    opts.max_total = (max_bytes > 0) ? max_bytes : FCI_MAX_ARCHIVE_BYTES;
+
+    int r = slz_extract(a, dest_dir, &opts);
+    slz_close(a);
+    if (r != SLZ_OK) {
+        return fci_err_set(err, FCI_ERR_ARCHIVE, "slz_extract failed (%s): %s",
+                           slz_strerror(r), archive_path);
+    }
+    if (files_out != NULL) {
+        *files_out = opts.files;
+    }
+    return FCI_OK;
+}
+
+fci_status_t fci_cas_put(const fci_cas_t *cas,
+                         const fci_digest_t *action_key,
+                         const char *job_id,
+                         const char *workspace_root,
+                         const char *const *rel_outputs, size_t output_count,
+                         int exit_code,
+                         uint64_t duration_ns,
+                         const char *stdout_buf, size_t stdout_len,
+                         const char *stderr_buf, size_t stderr_len,
+                         uint64_t *archive_bytes_out,
+                         fci_err_t *err) {
+    if (cas == NULL || action_key == NULL || workspace_root == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_put arguments");
+    }
+
+    char obj_path[FCI_MAX_PATH];
+    char meta_path[FCI_MAX_PATH];
+    fci_status_t st = cas_paths(cas, action_key, obj_path, sizeof(obj_path),
+                                meta_path, sizeof(meta_path), err);
+    if (st != FCI_OK) {
+        return st;
+    }
+
+    bool     has_archive   = false;
+    uint64_t archive_bytes = 0;
+    uint64_t logical_bytes = 0;
+    char     arch_hex[65];
+    arch_hex[0] = '\0';
+
+    if (output_count > 0 && rel_outputs != NULL) {
+        /* Stage outputs under <cas>/tmp/stage_<ts>_<seq>/payload/<rel> so slibz preserves
+         * exact workspace-relative hierarchy without basename collisions. */
+        uint64_t seq = cas_next_seq();
+        uint64_t ts  = fci_now_ns();
+        char     stage_root[FCI_MAX_PATH];
+        char     payload_dir[FCI_MAX_PATH];
+        int n = snprintf(stage_root, sizeof(stage_root), "%s/tmp/st_%llu_%llu",
+                         cas->root_dir, (unsigned long long)ts, (unsigned long long)seq);
+        if (n < 0 || (size_t)n >= sizeof(stage_root)) {
+            return fci_err_set(err, FCI_ERR_LIMIT, "staging path too long");
+        }
+        st = fci_path_join(payload_dir, sizeof(payload_dir), stage_root, "payload");
+        if (st != FCI_OK) return st;
+        st = fci_mkdir_p(payload_dir, err);
+        if (st != FCI_OK) return st;
+
+        for (size_t i = 0; i < output_count; ++i) {
+            if (!fci_path_is_safe_rel(rel_outputs[i])) {
+                (void)fci_remove_tree(stage_root, NULL);
+                return fci_err_set(err, FCI_ERR_UNSAFE, "unsafe output path: %s", rel_outputs[i]);
+            }
+            char src[FCI_MAX_PATH];
+            char dst[FCI_MAX_PATH];
+            st = fci_path_join(src, sizeof(src), workspace_root, rel_outputs[i]);
+            if (st == FCI_OK) {
+                st = fci_path_join(dst, sizeof(dst), payload_dir, rel_outputs[i]);
+            }
+            if (st == FCI_OK) {
+                st = copy_tree(src, dst, &logical_bytes, err);
+            }
+            if (st != FCI_OK) {
+                (void)fci_remove_tree(stage_root, NULL);
+                return st;
+            }
+        }
+
+        const char *pack_inputs[1] = {payload_dir};
+        uint64_t    files_packed   = 0;
+        uint64_t    in_b           = 0;
+        st = fci_archive_pack(obj_path, pack_inputs, 1U, cas->threads, cas->codec,
+                              &files_packed, &in_b, &archive_bytes, err);
+        (void)fci_remove_tree(stage_root, NULL);
+        if (st != FCI_OK) {
+            return st;
+        }
+
+        /* Compute BLAKE3 integrity digest of the created .slz archive */
+        fci_digest_t adig;
+        st = fci_blake3_file(obj_path, &adig, NULL, err);
+        if (st != FCI_OK) {
+            return st;
+        }
+        fci_digest_to_hex(&adig, arch_hex);
+        has_archive = true;
+    }
+
+    if (archive_bytes_out != NULL) {
+        *archive_bytes_out = archive_bytes;
+    }
+
+    /* Cap cached log sizes at 256 KiB per stream so metadata remains tiny & fast */
+    size_t max_cap_log = 256U * 1024U;
+    size_t so_len      = (stdout_buf != NULL) ? (stdout_len < max_cap_log ? stdout_len : max_cap_log) : 0;
+    size_t se_len      = (stderr_buf != NULL) ? (stderr_len < max_cap_log ? stderr_len : max_cap_log) : 0;
+    size_t b64_so_len  = 0;
+    size_t b64_se_len  = 0;
+    char  *b64_so      = (so_len > 0) ? b64_encode((const uint8_t *)stdout_buf, so_len, &b64_so_len) : NULL;
+    char  *b64_se      = (se_len > 0) ? b64_encode((const uint8_t *)stderr_buf, se_len, &b64_se_len) : NULL;
+
+    /* Serialize metadata JSON with sJson */
+    JsonArena *ja = json_arena_create(NULL, 32U * 1024U);
+    if (ja == NULL) {
+        free(b64_so);
+        free(b64_se);
+        return fci_err_set(err, FCI_ERR_NOMEM, "failed creating sJson arena for CAS meta");
+    }
+
+    JsonValue *root = json_make_object(ja);
+    (void)json_obj_setz(root, ja, "schema", json_make_int(ja, 1));
+    (void)json_obj_setz(root, ja, "job_id", json_make_stringz(ja, job_id ? job_id : ""));
+    (void)json_obj_setz(root, ja, "exit_code", json_make_int(ja, (int64_t)exit_code));
+    (void)json_obj_setz(root, ja, "duration_ns", json_make_int(ja, (int64_t)duration_ns));
+    (void)json_obj_setz(root, ja, "timestamp_ms", json_make_int(ja, fci_wall_time_ms()));
+    (void)json_obj_setz(root, ja, "has_archive", json_make_bool(ja, has_archive));
+    (void)json_obj_setz(root, ja, "archive_blake3", json_make_stringz(ja, arch_hex));
+    (void)json_obj_setz(root, ja, "archive_bytes", json_make_int(ja, (int64_t)archive_bytes));
+    (void)json_obj_setz(root, ja, "logical_bytes", json_make_int(ja, (int64_t)logical_bytes));
+    (void)json_obj_setz(root, ja, "stdout_b64",
+                        json_make_string(ja, b64_so ? b64_so : "", (uint32_t)b64_so_len));
+    (void)json_obj_setz(root, ja, "stderr_b64",
+                        json_make_string(ja, b64_se ? b64_se : "", (uint32_t)b64_se_len));
+
+    char  *json_out = NULL;
+    size_t json_len = 0;
+    JsonWriteOpts wopts;
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.trailing_nl = true;
+
+    JsonError jerr = json_write_arena(root, ja, &json_out, &json_len, &wopts);
+    free(b64_so);
+    free(b64_se);
+
+    if (jerr != JSON_OK || json_out == NULL) {
+        json_arena_destroy(ja);
+        return fci_err_set(err, FCI_ERR_IO, "sJson serialization failed for CAS metadata");
+    }
+
+    st = fci_write_file_atomic(meta_path, json_out, json_len, 0644U, err);
+    json_arena_destroy(ja);
+    return st;
+}
+
+fci_status_t fci_cas_get(const fci_cas_t *cas,
+                         const fci_digest_t *action_key,
+                         const char *workspace_root,
+                         fci_cas_restore_t *out,
+                         fci_err_t *err) {
+    if (cas == NULL || action_key == NULL || workspace_root == NULL || out == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_get arguments");
+    }
+    memset(out, 0, sizeof(*out));
+
+    char obj_path[FCI_MAX_PATH];
+    char meta_path[FCI_MAX_PATH];
+    fci_status_t st = cas_paths(cas, action_key, obj_path, sizeof(obj_path),
+                                meta_path, sizeof(meta_path), err);
+    if (st != FCI_OK) {
+        return st;
+    }
+
+    if (!fci_file_exists(meta_path)) {
+        out->hit = false;
+        return FCI_OK;
+    }
+
+    uint8_t *mdata = NULL;
+    size_t   mlen  = 0;
+    if (fci_read_file(meta_path, 4U * 1024U * 1024U, &mdata, &mlen, NULL) != FCI_OK) {
+        out->hit = false;
+        return FCI_OK;
+    }
+
+    JsonArena *ja = json_arena_create(NULL, 32U * 1024U);
+    if (ja == NULL) {
+        free(mdata);
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM creating sJson arena for CAS lookup");
+    }
+
+    JsonError  jerr = JSON_OK;
+    JsonValue *root = json_parse(ja, (const char *)mdata, mlen, &jerr);
+    free(mdata);
+    if (root == NULL || !json_is_object(root)) {
+        json_arena_destroy(ja);
+        out->hit = false;
+        return FCI_OK;
+    }
+
+    JsonValue *v          = NULL;
+    int64_t    exit_code  = 0;
+    int64_t    dur_ns     = 0;
+    int64_t    arch_bytes = 0;
+    bool       has_arch   = false;
+    const char *exp_hex   = NULL;
+    uint32_t    exp_hlen  = 0;
+
+    if (json_obj_get(root, "exit_code", &v) == JSON_OK)     (void)json_get_int(v, &exit_code);
+    if (json_obj_get(root, "duration_ns", &v) == JSON_OK)   (void)json_get_int(v, &dur_ns);
+    if (json_obj_get(root, "archive_bytes", &v) == JSON_OK) (void)json_get_int(v, &arch_bytes);
+    if (json_obj_get(root, "has_archive", &v) == JSON_OK)   (void)json_get_bool(v, &has_arch);
+    if (json_obj_get(root, "archive_blake3", &v) == JSON_OK) {
+        (void)json_get_string(v, &exp_hex, &exp_hlen);
+    }
+
+    if (has_arch) {
+        if (!fci_file_exists(obj_path)) {
+            json_arena_destroy(ja);
+            out->hit = false;
+            return FCI_OK;
+        }
+        /* Verify cryptographic integrity of the .slz archive before extracting */
+        fci_digest_t actual_dig;
+        if (fci_blake3_file(obj_path, &actual_dig, NULL, NULL) != FCI_OK) {
+            json_arena_destroy(ja);
+            out->hit = false;
+            return FCI_OK;
+        }
+        char actual_hex[65];
+        fci_digest_to_hex(&actual_dig, actual_hex);
+        if (exp_hex == NULL || exp_hlen != 64U || memcmp(actual_hex, exp_hex, 64U) != 0) {
+            /* Corrupted cache entry — treat as miss */
+            json_arena_destroy(ja);
+            out->hit = false;
+            return FCI_OK;
+        }
+
+        /* Extract archive into temp dir, then restore payload/<rel> -> workspace/<rel> */
+        uint64_t seq = cas_next_seq();
+        uint64_t ts  = fci_now_ns();
+        char     ext_root[FCI_MAX_PATH];
+        char     payload_dir[FCI_MAX_PATH];
+        int n = snprintf(ext_root, sizeof(ext_root), "%s/tmp/ex_%llu_%llu",
+                         cas->root_dir, (unsigned long long)ts, (unsigned long long)seq);
+        if (n < 0 || (size_t)n >= sizeof(ext_root)) {
+            json_arena_destroy(ja);
+            return fci_err_set(err, FCI_ERR_LIMIT, "extract temp path too long");
+        }
+
+        uint64_t extracted_files = 0;
+        st = fci_archive_unpack(obj_path, ext_root, cas->threads, FCI_MAX_ARCHIVE_BYTES,
+                                &extracted_files, err);
+        if (st != FCI_OK) {
+            (void)fci_remove_tree(ext_root, NULL);
+            json_arena_destroy(ja);
+            out->hit = false;
+            return FCI_OK;
+        }
+
+        st = fci_path_join(payload_dir, sizeof(payload_dir), ext_root, "payload");
+        if (st == FCI_OK && fci_is_dir(payload_dir)) {
+            fci_str_list_t files;
+            memset(&files, 0, sizeof(files));
+            st = fci_walk_files(payload_dir, false, &files, err);
+            if (st == FCI_OK) {
+                for (size_t i = 0; i < files.count; ++i) {
+                    if (!fci_path_is_safe_rel(files.paths[i])) {
+                        st = fci_err_set(err, FCI_ERR_UNSAFE,
+                                         "unsafe path in CAS archive: %s", files.paths[i]);
+                        break;
+                    }
+                    char sfile[FCI_MAX_PATH];
+                    char dfile[FCI_MAX_PATH];
+                    st = fci_path_join(sfile, sizeof(sfile), payload_dir, files.paths[i]);
+                    if (st == FCI_OK) {
+                        st = fci_path_join(dfile, sizeof(dfile), workspace_root, files.paths[i]);
+                    }
+                    if (st == FCI_OK) {
+                        st = fci_copy_file(sfile, dfile, err);
+                    }
+                    if (st != FCI_OK) {
+                        break;
+                    }
+                }
+                out->unpacked_files = (uint64_t)files.count;
+            }
+            fci_str_list_free(&files);
+        }
+        (void)fci_remove_tree(ext_root, NULL);
+        if (st != FCI_OK) {
+            json_arena_destroy(ja);
+            return st;
+        }
+    }
+
+    /* Decode cached stdout/stderr */
+    const char *b64 = NULL;
+    uint32_t    bln = 0;
+    if (json_obj_get(root, "stdout_b64", &v) == JSON_OK &&
+        json_get_string(v, &b64, &bln) == JSON_OK && bln > 0) {
+        out->stdout_buf = b64_decode(b64, (size_t)bln, &out->stdout_len);
+    }
+    if (json_obj_get(root, "stderr_b64", &v) == JSON_OK &&
+        json_get_string(v, &b64, &bln) == JSON_OK && bln > 0) {
+        out->stderr_buf = b64_decode(b64, (size_t)bln, &out->stderr_len);
+    }
+
+    out->hit                  = true;
+    out->exit_code            = (int)exit_code;
+    out->original_duration_ns = (dur_ns > 0) ? (uint64_t)dur_ns : 0ULL;
+    out->archive_bytes        = (arch_bytes > 0) ? (uint64_t)arch_bytes : 0ULL;
+
+    json_arena_destroy(ja);
+    return FCI_OK;
+}
+
+void fci_cas_restore_free(fci_cas_restore_t *r) {
+    if (r == NULL) {
+        return;
+    }
+    free(r->stdout_buf);
+    free(r->stderr_buf);
+    memset(r, 0, sizeof(*r));
+}
+
+fci_status_t fci_cas_put_blob(const fci_cas_t *cas, const fci_digest_t *key,
+                              const char *file_path, fci_err_t *err) {
+    if (cas == NULL || key == NULL || file_path == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_put_blob arguments");
+    }
+    char bpath[FCI_MAX_PATH];
+    fci_status_t st = cas_blob_path(cas, key, bpath, sizeof(bpath), err);
+    if (st != FCI_OK) {
+        return st;
+    }
+    return fci_copy_file(file_path, bpath, err);
+}
+
+fci_status_t fci_cas_get_blob(const fci_cas_t *cas, const fci_digest_t *key,
+                              const char *dest_path, bool *hit_out, fci_err_t *err) {
+    if (cas == NULL || key == NULL || dest_path == NULL || hit_out == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_get_blob arguments");
+    }
+    *hit_out = false;
+    char bpath[FCI_MAX_PATH];
+    fci_status_t st = cas_blob_path(cas, key, bpath, sizeof(bpath), err);
+    if (st != FCI_OK) {
+        return st;
+    }
+    if (!fci_file_exists(bpath)) {
+        return FCI_OK;
+    }
+    st = fci_copy_file(bpath, dest_path, err);
+    if (st == FCI_OK) {
+        *hit_out = true;
+    }
+    return st;
+}
+
+typedef struct {
+    char     meta_path[FCI_MAX_PATH];
+    char     obj_path[FCI_MAX_PATH];
+    int64_t  mtime_ns;
+    uint64_t bytes;
+    bool     has_obj;
+} gc_item_t;
+
+static int cmp_gc_oldest(const void *a, const void *b) {
+    const gc_item_t *x = (const gc_item_t *)a;
+    const gc_item_t *y = (const gc_item_t *)b;
+    if (x->mtime_ns < y->mtime_ns) return -1;
+    if (x->mtime_ns > y->mtime_ns) return 1;
+    return 0;
+}
+
+static fci_status_t scan_cas_entries(const fci_cas_t *cas,
+                                     gc_item_t **items_out, size_t *count_out,
+                                     fci_cas_stats_t *stats, fci_err_t *err) {
+    memset(stats, 0, sizeof(*stats));
+    *items_out = NULL;
+    *count_out = 0;
+
+    char meta_root[FCI_MAX_PATH];
+    char blobs_root[FCI_MAX_PATH];
+    fci_status_t st = fci_path_join(meta_root, sizeof(meta_root), cas->root_dir, "meta");
+    if (st != FCI_OK) return st;
+    st = fci_path_join(blobs_root, sizeof(blobs_root), cas->root_dir, "blobs");
+    if (st != FCI_OK) return st;
+
+    fci_str_list_t mfiles;
+    memset(&mfiles, 0, sizeof(mfiles));
+    if (fci_is_dir(meta_root)) {
+        st = fci_walk_files(meta_root, false, &mfiles, err);
+        if (st != FCI_OK) return st;
+    }
+
+    fci_str_list_t bfiles;
+    memset(&bfiles, 0, sizeof(bfiles));
+    if (fci_is_dir(blobs_root)) {
+        st = fci_walk_files(blobs_root, false, &bfiles, err);
+        if (st != FCI_OK) {
+            fci_str_list_free(&mfiles);
+            return st;
+        }
+    }
+
+    size_t total_n = mfiles.count + bfiles.count;
+    gc_item_t *items = NULL;
+    if (total_n > 0) {
+        items = (gc_item_t *)calloc(total_n, sizeof(gc_item_t));
+        if (items == NULL) {
+            fci_str_list_free(&mfiles);
+            fci_str_list_free(&bfiles);
+            return fci_err_set(err, FCI_ERR_NOMEM, "OOM scanning CAS entries");
+        }
+    }
+
+    size_t idx = 0;
+    for (size_t i = 0; i < mfiles.count; ++i) {
+        gc_item_t *it = &items[idx];
+        if (fci_path_join(it->meta_path, sizeof(it->meta_path), meta_root, mfiles.paths[i]) != FCI_OK) {
+            continue;
+        }
+        fci_stat_t mst;
+        if (fci_stat(it->meta_path, &mst) != FCI_OK || !mst.exists) {
+            continue;
+        }
+        it->mtime_ns = mst.mtime_ns;
+        it->bytes    = mst.size;
+        stats->total_meta_bytes += mst.size;
+
+        /* Derive matching .slz object path if name ends with .json */
+        size_t rlen = strlen(mfiles.paths[i]);
+        if (rlen > 5U && strcmp(mfiles.paths[i] + rlen - 5U, ".json") == 0) {
+            char rel_slz[FCI_MAX_PATH];
+            if (rlen + 4U < sizeof(rel_slz)) {
+                memcpy(rel_slz, mfiles.paths[i], rlen - 5U);
+                memcpy(rel_slz + rlen - 5U, ".slz", 5U);
+                char obj_root[FCI_MAX_PATH];
+                if (fci_path_join(obj_root, sizeof(obj_root), cas->root_dir, "objects") == FCI_OK &&
+                    fci_path_join(it->obj_path, sizeof(it->obj_path), obj_root, rel_slz) == FCI_OK) {
+                    fci_stat_t ost;
+                    if (fci_stat(it->obj_path, &ost) == FCI_OK && ost.exists) {
+                        it->has_obj = true;
+                        it->bytes  += ost.size;
+                        stats->total_archive_bytes += ost.size;
+                    }
+                }
+            }
+        }
+        stats->entry_count++;
+        idx++;
+    }
+
+    for (size_t i = 0; i < bfiles.count; ++i) {
+        gc_item_t *it = &items[idx];
+        if (fci_path_join(it->meta_path, sizeof(it->meta_path), blobs_root, bfiles.paths[i]) != FCI_OK) {
+            continue;
+        }
+        fci_stat_t bst;
+        if (fci_stat(it->meta_path, &bst) != FCI_OK || !bst.exists) {
+            continue;
+        }
+        it->mtime_ns = bst.mtime_ns;
+        it->bytes    = bst.size;
+        it->has_obj  = false;
+        stats->total_archive_bytes += bst.size;
+        stats->entry_count++;
+        idx++;
+    }
+
+    fci_str_list_free(&mfiles);
+    fci_str_list_free(&bfiles);
+
+    *items_out = items;
+    *count_out = idx;
+    return FCI_OK;
+}
+
+fci_status_t fci_cas_stats(const fci_cas_t *cas, fci_cas_stats_t *out, fci_err_t *err) {
+    if (cas == NULL || out == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_stats arguments");
+    }
+    gc_item_t *items = NULL;
+    size_t     count = 0;
+    fci_status_t st = scan_cas_entries(cas, &items, &count, out, err);
+    free(items);
+    return st;
+}
+
+fci_status_t fci_cas_gc(const fci_cas_t *cas, uint64_t max_bytes,
+                        fci_cas_stats_t *out, fci_err_t *err) {
+    if (cas == NULL || out == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_gc arguments");
+    }
+    gc_item_t *items = NULL;
+    size_t     count = 0;
+    fci_status_t st = scan_cas_entries(cas, &items, &count, out, err);
+    if (st != FCI_OK) {
+        return st;
+    }
+
+    uint64_t total = out->total_archive_bytes + out->total_meta_bytes;
+    if (total > max_bytes && count > 0) {
+        qsort(items, count, sizeof(gc_item_t), cmp_gc_oldest);
+        for (size_t i = 0; i < count && total > max_bytes; ++i) {
+            (void)fci_remove_file(items[i].meta_path);
+            if (items[i].has_obj) {
+                (void)fci_remove_file(items[i].obj_path);
+            }
+            total = (total > items[i].bytes) ? (total - items[i].bytes) : 0ULL;
+            out->evicted_entries++;
+            out->reclaimed_bytes += items[i].bytes;
+            if (out->entry_count > 0) {
+                out->entry_count--;
+            }
+        }
+    }
+
+    free(items);
+    return FCI_OK;
+}

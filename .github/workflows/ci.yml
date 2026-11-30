@@ -1,0 +1,240 @@
+name: FastCi CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FILC_VERSION: "0.687"
+
+jobs:
+  filc-linux:
+    name: Fil-C v0.687 (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Cache Fil-C ${{ env.FILC_VERSION }} (${{ matrix.arch }})
+        id: cache-filc
+        uses: actions/cache@v4
+        with:
+          path: ~/filc-toolchain
+          key: filc-${{ env.FILC_VERSION }}-linux-${{ matrix.arch }}-v1
+
+      - name: Install Fil-C ${{ env.FILC_VERSION }} (${{ matrix.arch }})
+        if: steps.cache-filc.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/filc-toolchain
+          TARBALL="filc-${FILC_VERSION}-linux-${{ matrix.arch }}.tar.xz"
+          URL="https://github.com/pizlonator/fil-c/releases/download/v${FILC_VERSION}/${TARBALL}"
+          curl -fSL "$URL" -o "/tmp/${TARBALL}"
+          tar -xJf "/tmp/${TARBALL}" -C ~/filc-toolchain
+          rm -f "/tmp/${TARBALL}"
+          cd ~/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}
+          ./setup.sh
+
+      - name: Configure & Build FastCi with Fil-C + SaRCAsm
+        run: |
+          set -euo pipefail
+          FILC_CC="$HOME/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}/build/bin/clang"
+          "$FILC_CC" --version
+          cmake -S . -B build-filc \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$FILC_CC" \
+            -DCMAKE_ASM_COMPILER="$FILC_CC" \
+            -DFASTCI_ASM=ON \
+            -DFASTCI_TESTS=ON
+          cmake --build build-filc -j "$(nproc)"
+
+      - name: Verify Fil-C runtime linkage & version banner
+        run: |
+          set -euo pipefail
+          ./build-filc/fastci version
+          ./build-filc/fastci version | grep -q "Fil-C"
+          ./build-filc/fastci version | grep -q "ASM Kernels : enabled"
+          ldd ./build-filc/fastci | tee /dev/stderr | grep -qi "libpizlo"
+
+      - name: Run unit, ASM differential, CAS & E2E tests (Fil-C)
+        run: |
+          set -euo pipefail
+          ctest --test-dir build-filc --output-on-failure
+
+      - name: Run test suite with FUGC_VERIFY=1 (Fil-C GC verification)
+        env:
+          FUGC_VERIFY: "1"
+        run: |
+          set -euo pipefail
+          ./build-filc/fastci_tests
+
+      - name: Run ASM vs C & slibz benchmark (Fil-C)
+        run: |
+          set -euo pipefail
+          ./build-filc/fastci bench --size-mb 8
+
+      - name: Dogfood FastCi pipeline (cold run + warm CAS verification)
+        env:
+          FASTCI_BIN: ./build-filc/fastci
+        run: |
+          set -euo pipefail
+          ./build-filc/fastci validate fastci.json
+          ./build-filc/fastci plan fastci.json
+          ./build-filc/fastci run fastci.json \
+            --report report-cold.json \
+            --trace trace-cold.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+          rm -rf .fastci-dogfood
+          ./build-filc/fastci run fastci.json \
+            --report report-warm.json \
+            --trace trace-warm.json
+          grep -Eq '"jobs_cached"[[:space:]]*:[[:space:]]*5' report-warm.json
+          test -f .fastci-dogfood/unpacked/include/fastci/types.h
+          ./build-filc/fastci cache stats --cache .fastci/cas
+
+  native-linux:
+    name: Native Linux (${{ matrix.arch }} / ${{ matrix.cc }} / ${{ matrix.mode }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            cc: gcc
+            mode: release
+            sanitize: "OFF"
+          - arch: x86_64
+            runner: ubuntu-24.04
+            cc: clang
+            mode: asan-ubsan
+            sanitize: "ON"
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            cc: gcc
+            mode: release
+            sanitize: "OFF"
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure & Build
+        run: |
+          set -euo pipefail
+          BUILD_TYPE="Release"
+          if [ "${{ matrix.sanitize }}" = "ON" ]; then
+            BUILD_TYPE="RelWithDebInfo"
+          fi
+          cmake -S . -B build-native \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DCMAKE_C_COMPILER="${{ matrix.cc }}" \
+            -DCMAKE_ASM_COMPILER="${{ matrix.cc }}" \
+            -DFASTCI_ASM=ON \
+            -DFASTCI_SANITIZE=${{ matrix.sanitize }} \
+            -DFASTCI_TESTS=ON
+          cmake --build build-native -j "$(nproc)"
+
+      - name: Run tests & benchmark
+        run: |
+          set -euo pipefail
+          ./build-native/fastci version
+          ctest --test-dir build-native --output-on-failure
+          ./build-native/fastci bench --size-mb 8
+
+      - name: Dogfood pipeline (cold + warm CAS)
+        env:
+          FASTCI_BIN: ./build-native/fastci
+        run: |
+          set -euo pipefail
+          ./build-native/fastci run fastci.json --report report-cold.json
+          rm -rf .fastci-dogfood
+          ./build-native/fastci run fastci.json --report report-warm.json
+          grep -Eq '"jobs_cached"[[:space:]]*:[[:space:]]*5' report-warm.json
+
+  native-macos:
+    name: Native macOS ARM64 (Apple Clang + Mach-O ASM + ASan/UBSan)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure & Build (Release + ASM)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-mac \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFASTCI_ASM=ON \
+            -DFASTCI_TESTS=ON
+          cmake --build build-mac -j "$(sysctl -n hw.ncpu)"
+
+      - name: Test, Benchmark & Dogfood (macOS Release)
+        env:
+          FASTCI_BIN: ./build-mac/fastci
+        run: |
+          set -euo pipefail
+          ./build-mac/fastci version
+          ./build-mac/fastci version | grep -q "ASM Kernels : enabled"
+          ctest --test-dir build-mac --output-on-failure
+          ./build-mac/fastci bench --size-mb 8
+          ./build-mac/fastci run fastci.json --report report-cold.json
+          rm -rf .fastci-dogfood
+          ./build-mac/fastci run fastci.json --report report-warm.json
+          grep -Eq '"jobs_cached"[[:space:]]*:[[:space:]]*5' report-warm.json
+
+      - name: Build & Test (ASan + UBSan)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-mac-san \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DFASTCI_ASM=ON \
+            -DFASTCI_SANITIZE=ON \
+            -DFASTCI_TESTS=ON
+          cmake --build build-mac-san -j "$(sysctl -n hw.ncpu)"
+          ctest --test-dir build-mac-san --output-on-failure
+
+  native-windows:
+    name: Native Windows x86_64 (MSVC)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure & Build (MSVC Release)
+        shell: pwsh
+        run: |
+          cmake -S . -B build-win -DFASTCI_TESTS=ON
+          cmake --build build-win --config Release --parallel
+
+      - name: Test, Benchmark & Dogfood (Windows)
+        shell: pwsh
+        run: |
+          $env:FASTCI_BIN = ".\build-win\Release\fastci.exe"
+          & $env:FASTCI_BIN version
+          ctest --test-dir build-win -C Release --output-on-failure
+          & $env:FASTCI_BIN bench --size-mb 8
+          & $env:FASTCI_BIN run fastci.json --report report-cold.json
+          Remove-Item -Recurse -Force .fastci-dogfood
+          & $env:FASTCI_BIN run fastci.json --report report-warm.json
+          if (-not (Select-String -Path report-warm.json -Pattern '"jobs_cached"\s*:\s*5' -Quiet)) { exit 1 }

@@ -1,0 +1,6 @@
+[submodule "third_party/sJson"]
+	path = third_party/sJson
+	url = https://github.com/seregonwar/sJson.git
+[submodule "third_party/slibz"]
+	path = third_party/slibz
+	url = https://github.com/seregonwar/slibz.git

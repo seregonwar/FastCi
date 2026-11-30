@@ -1,0 +1,122 @@
+/* FastCi - Cross-platform OS PAL (POSIX & Windows): spawn, threads, atomic FS, telemetry.
+ * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ */
+#ifndef FCI_OS_H
+#define FCI_OS_H
+
+#include "fastci/arena.h"
+#include "fastci/err.h"
+#include "fastci/types.h"
+
+/* High-resolution monotonic clock (nanoseconds) and wall clock (milliseconds since epoch) */
+uint64_t fci_now_ns(void);
+int64_t  fci_wall_time_ms(void);
+
+/* System & self resource telemetry */
+uint32_t fci_os_cpu_count(void);
+uint64_t fci_os_total_ram_mb(void);
+uint64_t fci_os_self_peak_rss_kb(void);
+const char *fci_os_host_name(void);
+
+/* Path validation & manipulation */
+bool         fci_path_is_safe_rel(const char *rel);
+fci_status_t fci_path_join(char *out, size_t out_cap, const char *base, const char *rel);
+fci_status_t fci_getcwd(char *out, size_t out_cap, fci_err_t *err);
+const char  *fci_getenv(const char *name);
+
+/* File & directory metadata */
+typedef struct {
+    bool     exists;
+    bool     is_dir;
+    bool     is_symlink;
+    uint64_t size;
+    int64_t  mtime_ns;
+    uint32_t mode;
+} fci_stat_t;
+
+fci_status_t fci_stat(const char *path, fci_stat_t *out);
+bool         fci_file_exists(const char *path);
+bool         fci_is_dir(const char *path);
+
+/* Hardened filesystem operations */
+fci_status_t fci_mkdir_p(const char *path, fci_err_t *err);
+fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_data,
+                           size_t *out_len, fci_err_t *err);
+fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t len,
+                                   uint32_t mode, fci_err_t *err);
+fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err);
+fci_status_t fci_remove_file(const char *path);
+fci_status_t fci_remove_tree(const char *path, fci_err_t *err);
+
+/* Deterministic recursive directory walker (sorted lexicographically by relative path) */
+typedef struct {
+    char   **paths; /* relative paths using '/' separator */
+    size_t   count;
+    size_t   cap;
+} fci_str_list_t;
+
+void         fci_str_list_free(fci_str_list_t *list);
+fci_status_t fci_str_list_push(fci_str_list_t *list, const char *s);
+void         fci_str_list_sort(fci_str_list_t *list);
+
+/* Collects regular files under root (skipping symlinks and .git/.fastci directories). */
+fci_status_t fci_walk_files(const char *root, bool skip_vcs, fci_str_list_t *out, fci_err_t *err);
+
+/* Subprocess execution */
+typedef struct {
+    const char *key;
+    const char *val;
+} fci_env_kv_t;
+
+typedef struct {
+    const char *const *argv;
+    size_t             argc;
+    const char        *cwd;
+    const fci_env_kv_t *env;
+    size_t             env_count;
+    uint64_t           timeout_ms;       /* 0 = no timeout */
+    size_t             max_output_bytes; /* 0 = FCI_MAX_LOG_BYTES */
+    bool               merge_stderr;
+    bool               inherit_stdio;    /* true for transparent wrapper e.g. `fastci cc` */
+} fci_proc_spec_t;
+
+typedef struct {
+    int      exit_code;
+    int      term_signal;
+    bool     timed_out;
+    uint64_t duration_ns;
+    uint64_t user_us;
+    uint64_t sys_us;
+    uint64_t peak_rss_kb;
+    char    *stdout_buf;
+    size_t   stdout_len;
+    char    *stderr_buf;
+    size_t   stderr_len;
+    bool     output_truncated;
+} fci_proc_result_t;
+
+fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, fci_err_t *err);
+void         fci_proc_result_free(fci_proc_result_t *res);
+
+/* Portable threading primitives */
+typedef struct fci_thread fci_thread_t;
+typedef struct fci_mutex  fci_mutex_t;
+typedef struct fci_cond   fci_cond_t;
+
+typedef void (*fci_thread_fn)(void *arg);
+
+fci_mutex_t  *fci_mutex_create(void);
+void          fci_mutex_destroy(fci_mutex_t *m);
+void          fci_mutex_lock(fci_mutex_t *m);
+void          fci_mutex_unlock(fci_mutex_t *m);
+
+fci_cond_t   *fci_cond_create(void);
+void          fci_cond_destroy(fci_cond_t *c);
+void          fci_cond_wait(fci_cond_t *c, fci_mutex_t *m);
+void          fci_cond_signal(fci_cond_t *c);
+void          fci_cond_broadcast(fci_cond_t *c);
+
+fci_thread_t *fci_thread_create(fci_thread_fn fn, void *arg);
+void          fci_thread_join(fci_thread_t *t);
+
+#endif /* FCI_OS_H */

@@ -1,0 +1,28 @@
+# Build outputs
+build/
+build-*/
+out/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+
+# FastCi runtime artifacts & caches
+.fastci/
+.fastci-dogfood/
+.fastci_t_*/
+trace.json
+report.json
+summary.md
+
+# Editors & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
