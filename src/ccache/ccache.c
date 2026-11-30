@@ -42,6 +42,22 @@ static bool has_ext(const char *arg, const char *ext) {
     return dot != NULL && cc_ascii_ieq(dot, ext);
 }
 
+/* Environment-provided C include paths affect compiler header lookup. Until
+ * the dependency scanner models their exact search semantics, bypass caching
+ * rather than risk restoring an object built against a different header. */
+static bool has_env_include_paths(void) {
+    static const char *const vars[] = {
+        "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH"
+    };
+    for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); ++i) {
+        const char *value = fci_getenv(vars[i]);
+        if (value != NULL && value[0] != '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void tool_basename(const char *cmd, char *out, size_t out_cap) {
     const char *s1 = strrchr(cmd, '/');
     const char *s2 = strrchr(cmd, '\\');
@@ -1312,6 +1328,18 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     }
 
     if (bail) {
+        free(inc_dirs);
+        free(norm_flags);
+        rsp_vec_free(&rsp_expanded);
+        fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
+        st_local.total_ns = fci_now_ns() - t_total;
+        if (stats_out != NULL) *stats_out = st_local;
+        return st;
+    }
+
+    /* Compiler search paths inherited from the environment are not yet
+     * represented in the dependency scan/cache key. Execute transparently. */
+    if (has_env_include_paths()) {
         free(inc_dirs);
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
