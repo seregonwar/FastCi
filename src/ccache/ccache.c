@@ -1349,6 +1349,7 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     const char *src_file      = NULL;
     const char *obj_file      = NULL;
     const char *dep_file      = NULL;
+    const char *mj_file       = NULL;
     bool        wants_dep     = false;
     bool        show_includes = false;
 
@@ -1398,6 +1399,21 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
                    strcmp(a, "/Zi") == 0 || strcmp(a, "/ZI") == 0 ||
                    strcmp(a, "-Zi") == 0 || strcmp(a, "-ZI") == 0) {
             bail = true;
+        } else if (strcmp(a, "-gsplit-dwarf") == 0 ||
+                   strncmp(a, "-gsplit-dwarf=", 14U) == 0 ||
+                   strcmp(a, "-save-temps") == 0 ||
+                   strncmp(a, "-save-temps=", 12U) == 0 ||
+                   strcmp(a, "-ftime-trace") == 0 ||
+                   strncmp(a, "-ftime-trace=", 13U) == 0 ||
+                   strcmp(a, "-fstack-usage") == 0 ||
+                   strcmp(a, "-fcallgraph-info") == 0 ||
+                   strcmp(a, "-fprofile-arcs") == 0 ||
+                   strcmp(a, "-fsave-optimization-record") == 0 ||
+                   strcmp(a, "-foptimization-record-file") == 0 ||
+                   strncmp(a, "-fdump-", 7U) == 0) {
+            /* These flags create side outputs that are not part of the cached
+             * object/depfile/MJ set. Compile directly until they are modeled. */
+            bail = true;
         } else if (!is_msvc && strcmp(a, "-nostdinc") == 0) {
             no_std_inc               = true;
             norm_flags[flag_count++] = a;
@@ -1419,6 +1435,15 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
             obj_file = a + 4;
         } else if ((strncmp(a, "/Fo", 3U) == 0 || strncmp(a, "-Fo", 3U) == 0) && a[3] != '\0') {
             obj_file = a + 3;
+        } else if (strcmp(a, "-MJ") == 0) {
+            if (i + 1U >= parse_argc) { bail = true; break; }
+            mj_file                  = parse_argv[++i];
+            if (mj_file[0] == '\0') { bail = true; break; }
+            norm_flags[flag_count++] = a;
+            norm_flags[flag_count++] = mj_file;
+        } else if (strncmp(a, "-MJ", 3U) == 0 && a[3] != '\0') {
+            mj_file                  = a + 3;
+            norm_flags[flag_count++] = a;
         } else if (strcmp(a, "-I") == 0 || strcmp(a, "/I") == 0) {
             if (i + 1U >= parse_argc) { bail = true; break; }
             const char *dir          = parse_argv[++i];
@@ -1656,7 +1681,7 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
 
     fci_blake3_t h;
     fci_blake3_init(&h);
-    hash_str(&h, "fastci-cc-v4");
+    hash_str(&h, "fastci-cc-v5");
     hash_str(&h, fci_os_host_name());
     hash_compiler_identity(&h, parse_argv[0], cdir, tname);
     for (size_t i = 0; i < flag_count; ++i) {
@@ -1682,7 +1707,17 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
         }
     }
     if (dep_file != NULL) {
+        /* The cached depfile embeds the requested object target. */
         hash_str(&h, "with_dep");
+        hash_str(&h, obj_file != NULL ? obj_file : "");
+        hash_str(&h, dep_file);
+    }
+    if (mj_file != NULL) {
+        /* Clang's -MJ JSON embeds the output and working directory. */
+        hash_str(&h, "with_mj");
+        hash_str(&h, obj_file != NULL ? obj_file : "");
+        hash_str(&h, mj_file);
+        hash_str(&h, cwd);
     }
     fci_blake3_update(&h, dres.combined_digest.bytes, 32U);
 
@@ -1698,11 +1733,14 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     free(ext_i_dirs);
     free(norm_flags);
 
-    const char *cc_outs[2];
+    const char *cc_outs[3];
     size_t      cc_out_count = 0;
     cc_outs[cc_out_count++] = obj_file;
     if (dep_file != NULL) {
         cc_outs[cc_out_count++] = dep_file;
+    }
+    if (mj_file != NULL) {
+        cc_outs[cc_out_count++] = mj_file;
     }
 
     fci_status_t st = exec_with_blob_cache(opts, argv, argc, "cc", src_file,

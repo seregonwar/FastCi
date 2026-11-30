@@ -2918,6 +2918,58 @@ static void test_long_include_paths_depscan_and_ccache(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Clang -MJ produces a side file that must be restored on a cache hit. */
+static void test_ccache_mj_side_output(void) {
+    const char *probe_argv[2] = {"clang", "--version"};
+    fci_proc_spec_t probe;
+    memset(&probe, 0, sizeof(probe));
+    probe.argv = probe_argv;
+    probe.argc = 2U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    if (fci_proc_run(&probe, &pres, NULL) != FCI_OK || pres.exit_code != 0) {
+        fci_proc_result_free(&pres);
+        return; /* clang is not available in this environment */
+    }
+    fci_proc_result_free(&pres);
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH], mj[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_mj_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src,  sizeof(src),  root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj,  sizeof(obj),  root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(mj,   sizeof(mj),   root, "unit.json"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+    const char *body = "int fci_mj_unit(void) { return 7; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, body, strlen(body), 0644U, &err), FCI_OK);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+
+    const char *cargv[7] = {"clang", "-c", src, "-o", obj, "-MJ", mj};
+    fci_ccache_stats_t s1, s2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, cargv, 7U, &s1, &err), FCI_OK);
+    EXPECT_EQ_U64(s1.exit_code, 0);
+    EXPECT_TRUE(s1.cacheable);
+    EXPECT_TRUE(!s1.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj) && fci_file_exists(mj));
+
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(mj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, cargv, 7U, &s2, &err), FCI_OK);
+    EXPECT_EQ_U64(s2.exit_code, 0);
+    EXPECT_TRUE(s2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj) && fci_file_exists(mj));
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 #if defined(FCI_OS_WINDOWS)
 /* A bare command must be resolved against the manifest env.PATH, not the parent PATH. */
 static void test_windows_child_path_resolution(void) {
@@ -2977,6 +3029,7 @@ int main(void) {
     RUN_TEST(test_cas_roundtrip_and_gc);
     RUN_TEST(test_e2e_parallel_dag_and_cache);
     RUN_TEST(test_ccache_wrapper);
+    RUN_TEST(test_ccache_mj_side_output);
     RUN_TEST(test_statcache_and_fast_io);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);
