@@ -93,7 +93,7 @@ static bool resolve_compiler_path(const char *cmd, char *out, size_t out_cap) {
             dir[dlen] = '\0';
             char cand[FCI_MAX_PATH];
             if (fci_path_join(cand, sizeof(cand), dir, cmd) == FCI_OK &&
-                fci_file_exists(cand) && !fci_is_dir(cand)) {
+                fci_is_regular_file(cand)) {
                 (void)snprintf(out, out_cap, "%s", cand);
                 return true;
             }
@@ -101,7 +101,7 @@ static bool resolve_compiler_path(const char *cmd, char *out, size_t out_cap) {
             char cand_exe[FCI_MAX_PATH];
             int  n = snprintf(cand_exe, sizeof(cand_exe), "%s.exe", cand);
             if (n > 0 && (size_t)n < sizeof(cand_exe) &&
-                fci_file_exists(cand_exe) && !fci_is_dir(cand_exe)) {
+                fci_is_regular_file(cand_exe)) {
                 (void)snprintf(out, out_cap, "%s", cand_exe);
                 return true;
             }
@@ -169,7 +169,7 @@ static void hash_compiler_identity(fci_blake3_t *h, const char *cmd,
                 have_tc_path = (tn > 0 && (size_t)tn < sizeof(tc_file));
             }
 
-            if (have_tc_path && fci_file_exists(tc_file)) {
+            if (have_tc_path) {
                 uint8_t *vdata = NULL;
                 size_t   vlen  = 0;
                 if (fci_read_file(tc_file, 128U, &vdata, &vlen, NULL) == FCI_OK &&
@@ -522,86 +522,71 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
         }
     }
 
-    char stdout_tmp[FCI_MAX_PATH];
-    char stderr_tmp[FCI_MAX_PATH];
-    stdout_tmp[0] = '\0';
-    stderr_tmp[0] = '\0';
+    uint8_t *sbuf = NULL;
+    size_t   slen = 0U;
+    uint8_t *ebuf = NULL;
+    size_t   elen = 0U;
 
     if (all_hit && replay_stdout) {
         bool shit = false;
-        char tmp_name[96];
-        (void)snprintf(tmp_name, sizeof(tmp_name), "so_%.16s_%llu.tmp",
-                       st_local->key_hex, (unsigned long long)fci_now_ns());
-        if (fci_path_join(stdout_tmp, sizeof(stdout_tmp), cas->root_dir, tmp_name) == FCI_OK) {
-            fci_err_clear(&cerr);
-            if (fci_cas_get_blob(cas, &stdout_key, stdout_tmp, &shit, &cerr) != FCI_OK || !shit) {
-                if (rc != NULL) {
-                    bool rhit = false;
-                    (void)fci_remote_cas_fetch_blob(rc, cas, &stdout_key, &rhit);
-                    if (rhit) {
-                        fci_err_clear(&cerr);
-                        (void)fci_cas_get_blob(cas, &stdout_key, stdout_tmp, &shit, &cerr);
-                    }
+        fci_err_clear(&cerr);
+        if (fci_cas_read_blob(cas, &stdout_key, 4U * 1024U * 1024U,
+                              &sbuf, &slen, &shit, &cerr) != FCI_OK || !shit) {
+            if (rc != NULL) {
+                bool rhit = false;
+                (void)fci_remote_cas_fetch_blob(rc, cas, &stdout_key, &rhit);
+                if (rhit) {
+                    fci_err_clear(&cerr);
+                    (void)fci_cas_read_blob(cas, &stdout_key, 4U * 1024U * 1024U,
+                                            &sbuf, &slen, &shit, &cerr);
                 }
             }
         }
         if (!shit) {
             all_hit = false;
-            if (stdout_tmp[0] != '\0') (void)fci_remove_file(stdout_tmp);
-            stdout_tmp[0] = '\0';
+            free(sbuf);
+            sbuf = NULL;
+            slen = 0U;
         }
     }
 
     if (all_hit && replay_stderr) {
         bool ehit = false;
-        char tmp_name[96];
-        (void)snprintf(tmp_name, sizeof(tmp_name), "se_%.16s_%llu.tmp",
-                       st_local->key_hex, (unsigned long long)fci_now_ns());
-        if (fci_path_join(stderr_tmp, sizeof(stderr_tmp), cas->root_dir, tmp_name) == FCI_OK) {
-            fci_err_clear(&cerr);
-            if (fci_cas_get_blob(cas, &stderr_key, stderr_tmp, &ehit, &cerr) != FCI_OK || !ehit) {
-                if (rc != NULL) {
-                    bool rhit = false;
-                    (void)fci_remote_cas_fetch_blob(rc, cas, &stderr_key, &rhit);
-                    if (rhit) {
-                        fci_err_clear(&cerr);
-                        (void)fci_cas_get_blob(cas, &stderr_key, stderr_tmp, &ehit, &cerr);
-                    }
+        fci_err_clear(&cerr);
+        if (fci_cas_read_blob(cas, &stderr_key, 4U * 1024U * 1024U,
+                              &ebuf, &elen, &ehit, &cerr) != FCI_OK || !ehit) {
+            if (rc != NULL) {
+                bool rhit = false;
+                (void)fci_remote_cas_fetch_blob(rc, cas, &stderr_key, &rhit);
+                if (rhit) {
+                    fci_err_clear(&cerr);
+                    (void)fci_cas_read_blob(cas, &stderr_key, 4U * 1024U * 1024U,
+                                            &ebuf, &elen, &ehit, &cerr);
                 }
             }
         }
         if (!ehit) {
             all_hit = false;
-            if (stdout_tmp[0] != '\0') (void)fci_remove_file(stdout_tmp);
-            if (stderr_tmp[0] != '\0') (void)fci_remove_file(stderr_tmp);
-            stdout_tmp[0] = '\0';
-            stderr_tmp[0] = '\0';
+            free(sbuf);
+            free(ebuf);
+            sbuf = NULL;
+            ebuf = NULL;
+            slen = 0U;
+            elen = 0U;
         }
     }
 
     if (all_hit) {
-        if (replay_stdout && stdout_tmp[0] != '\0') {
-            uint8_t *sbuf = NULL;
-            size_t   slen = 0;
-            if (fci_read_file(stdout_tmp, 4U * 1024U * 1024U, &sbuf, &slen, NULL) == FCI_OK &&
-                sbuf != NULL && slen > 0) {
-                (void)fwrite(sbuf, 1U, slen, stdout);
-                (void)fflush(stdout);
-                free(sbuf);
-            }
-            (void)fci_remove_file(stdout_tmp);
+        if (replay_stdout && sbuf != NULL && slen > 0U) {
+            (void)fwrite(sbuf, 1U, slen, stdout);
+            (void)fflush(stdout);
         }
-        if (replay_stderr && stderr_tmp[0] != '\0') {
-            uint8_t *ebuf = NULL;
-            size_t   elen = 0;
-            if (fci_read_file(stderr_tmp, 4U * 1024U * 1024U, &ebuf, &elen, NULL) == FCI_OK &&
-                ebuf != NULL && elen > 0) {
-                (void)fwrite(ebuf, 1U, elen, stderr);
-                (void)fflush(stderr);
-                free(ebuf);
-            }
-            (void)fci_remove_file(stderr_tmp);
+        if (replay_stderr && ebuf != NULL && elen > 0U) {
+            (void)fwrite(ebuf, 1U, elen, stderr);
+            (void)fflush(stderr);
         }
+        free(sbuf);
+        free(ebuf);
         fci_remote_cas_close(rc);
         st_local->cache_hit  = true;
         st_local->remote_hit = from_rem;
@@ -646,33 +631,17 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
             }
             if (all_exist) {
                 if (replay_stdout) {
-                    char tmp_name[96];
-                    (void)snprintf(tmp_name, sizeof(tmp_name), "so_put_%.16s_%llu.tmp",
-                                   st_local->key_hex, (unsigned long long)fci_now_ns());
-                    if (fci_path_join(stdout_tmp, sizeof(stdout_tmp), cas->root_dir, tmp_name) == FCI_OK) {
-                        const char *sptr = (res.stdout_buf != NULL) ? res.stdout_buf : "";
-                        if (fci_write_file_atomic(stdout_tmp, sptr, res.stdout_len, 0644U, NULL) == FCI_OK) {
-                            if (fci_cas_put_blob(cas, &stdout_key, stdout_tmp, NULL) == FCI_OK &&
-                                rc != NULL) {
-                                fci_remote_cas_push_blob(rc, cas, &stdout_key);
-                            }
-                            (void)fci_remove_file(stdout_tmp);
-                        }
+                    const char *sptr = (res.stdout_buf != NULL) ? res.stdout_buf : "";
+                    if (fci_cas_put_blob_mem(cas, &stdout_key, sptr, res.stdout_len, NULL) == FCI_OK &&
+                        rc != NULL) {
+                        fci_remote_cas_push_blob(rc, cas, &stdout_key);
                     }
                 }
                 if (replay_stderr) {
-                    char tmp_name[96];
-                    (void)snprintf(tmp_name, sizeof(tmp_name), "se_put_%.16s_%llu.tmp",
-                                   st_local->key_hex, (unsigned long long)fci_now_ns());
-                    if (fci_path_join(stderr_tmp, sizeof(stderr_tmp), cas->root_dir, tmp_name) == FCI_OK) {
-                        const char *eptr = (res.stderr_buf != NULL) ? res.stderr_buf : "";
-                        if (fci_write_file_atomic(stderr_tmp, eptr, res.stderr_len, 0644U, NULL) == FCI_OK) {
-                            if (fci_cas_put_blob(cas, &stderr_key, stderr_tmp, NULL) == FCI_OK &&
-                                rc != NULL) {
-                                fci_remote_cas_push_blob(rc, cas, &stderr_key);
-                            }
-                            (void)fci_remove_file(stderr_tmp);
-                        }
+                    const char *eptr = (res.stderr_buf != NULL) ? res.stderr_buf : "";
+                    if (fci_cas_put_blob_mem(cas, &stderr_key, eptr, res.stderr_len, NULL) == FCI_OK &&
+                        rc != NULL) {
+                        fci_remote_cas_push_blob(rc, cas, &stderr_key);
                     }
                 }
                 for (size_t i = 0; i < out_count; ++i) {

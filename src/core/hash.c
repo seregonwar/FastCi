@@ -393,8 +393,19 @@ static void b3_chunk_update(fci_b3_chunk_state_t *cs, const uint8_t *in, size_t 
                         (uint8_t)(cs->flags | start_flag), words);
             memcpy(cs->cv, words, 8U * sizeof(uint32_t));
             cs->blocks_compressed++;
-            memset(cs->buf, 0, sizeof(cs->buf));
             cs->buf_len = 0;
+        }
+        /* Fast path: compress full 64-byte blocks directly from caller input without
+         * copying through cs->buf (strictly > BLOCK_LEN leaves the final block in cs->buf). */
+        while (cs->buf_len == 0U && len > FCI_BLAKE3_BLOCK_LEN) {
+            uint8_t start_flag = (cs->blocks_compressed == 0) ? (uint8_t)B3_FLAG_CHUNK_START : 0U;
+            uint32_t words[16];
+            b3_compress(cs->cv, in, FCI_BLAKE3_BLOCK_LEN, cs->chunk_counter,
+                        (uint8_t)(cs->flags | start_flag), words);
+            memcpy(cs->cv, words, 8U * sizeof(uint32_t));
+            cs->blocks_compressed++;
+            in  += FCI_BLAKE3_BLOCK_LEN;
+            len -= FCI_BLAKE3_BLOCK_LEN;
         }
         size_t want = FCI_BLAKE3_BLOCK_LEN - (size_t)cs->buf_len;
         size_t take = (len < want) ? len : want;
@@ -434,6 +445,33 @@ static b3_output_t b3_parent_output(const uint8_t left_cv[32], const uint8_t rig
 static void b3_cv_to_bytes(const uint32_t cv[8], uint8_t out[32]) {
     for (size_t i = 0; i < 8U; ++i) {
         fci_store_le32(out + i * 4U, cv[i]);
+    }
+}
+
+void fci_c_blake3_hash4(uint32_t out_cvs[32],
+                        const uint8_t *chunks4,
+                        const uint32_t params[12]) {
+    uint64_t base_counter = ((uint64_t)params[9] << 32) | (uint64_t)params[8];
+    uint8_t  base_flags   = (uint8_t)(params[10] & 0xFFU);
+    for (size_t ch = 0; ch < 4U; ++ch) {
+        uint32_t cv[8];
+        memcpy(cv, params, 8U * sizeof(uint32_t));
+        const uint8_t *chunk = chunks4 + ch * FCI_BLAKE3_CHUNK_LEN;
+        uint64_t       ctr   = base_counter + (uint64_t)ch;
+        for (size_t blk = 0; blk < 16U; ++blk) {
+            uint8_t fl = base_flags;
+            if (blk == 0U) {
+                fl = (uint8_t)(fl | B3_FLAG_CHUNK_START);
+            }
+            if (blk == 15U) {
+                fl = (uint8_t)(fl | B3_FLAG_CHUNK_END);
+            }
+            uint32_t words[16];
+            b3_compress(cv, chunk + blk * FCI_BLAKE3_BLOCK_LEN,
+                        FCI_BLAKE3_BLOCK_LEN, ctr, fl, words);
+            memcpy(cv, words, 8U * sizeof(uint32_t));
+        }
+        memcpy(out_cvs + ch * 8U, cv, 8U * sizeof(uint32_t));
     }
 }
 
@@ -485,6 +523,34 @@ void fci_blake3_update(fci_blake3_t *self, const void *input, size_t input_len) 
             b3_add_chunk_cv(self, cv_bytes, total_chunks);
             b3_chunk_init(&self->chunk, self->key, total_chunks, self->chunk.flags);
         }
+#if FCI_HAS_ASM_KERNELS
+        /* 4-way SIMD batch path: when at a clean chunk boundary and strictly more than
+         * 4 full chunks remain (guaranteeing at least 1 trailing byte so none of these
+         * 4 chunks can be the sole root chunk), compress 4 chunks (4096 B) in parallel. */
+        while (b3_chunk_len(&self->chunk) == 0U &&
+               input_len > 4U * FCI_BLAKE3_CHUNK_LEN &&
+               (uint32_t)(self->chunk.chunk_counter & 0xFFFFFFFFULL) <= 0xFFFFFFFCU) {
+            uint32_t params[12];
+            uint32_t cvs[32];
+            memcpy(params, self->key, 8U * sizeof(uint32_t));
+            params[8]  = (uint32_t)(self->chunk.chunk_counter & 0xFFFFFFFFULL);
+            params[9]  = (uint32_t)(self->chunk.chunk_counter >> 32);
+            params[10] = (uint32_t)self->chunk.flags;
+            params[11] = 0U;
+
+            fci_asm_blake3_hash4(cvs, in, params);
+
+            uint64_t base_ctr = self->chunk.chunk_counter;
+            for (size_t ch = 0; ch < 4U; ++ch) {
+                uint8_t cv_bytes[32];
+                b3_cv_to_bytes(&cvs[ch * 8U], cv_bytes);
+                b3_add_chunk_cv(self, cv_bytes, base_ctr + (uint64_t)ch + 1ULL);
+            }
+            b3_chunk_init(&self->chunk, self->key, base_ctr + 4ULL, self->chunk.flags);
+            in        += 4U * FCI_BLAKE3_CHUNK_LEN;
+            input_len -= 4U * FCI_BLAKE3_CHUNK_LEN;
+        }
+#endif
         size_t want = FCI_BLAKE3_CHUNK_LEN - b3_chunk_len(&self->chunk);
         size_t take = (input_len < want) ? input_len : want;
         b3_chunk_update(&self->chunk, in, take);

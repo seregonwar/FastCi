@@ -68,6 +68,11 @@ fci_status_t fci_cas_put_blob(const fci_cas_t *cas, const fci_digest_t *key,
                               const char *file_path, fci_err_t *err);
 fci_status_t fci_cas_get_blob(const fci_cas_t *cas, const fci_digest_t *key,
                               const char *dest_path, bool *hit_out, fci_err_t *err);
+fci_status_t fci_cas_put_blob_mem(const fci_cas_t *cas, const fci_digest_t *key,
+                                  const void *data, size_t len, fci_err_t *err);
+fci_status_t fci_cas_read_blob(const fci_cas_t *cas, const fci_digest_t *key,
+                               size_t max_bytes, uint8_t **out_data, size_t *out_len,
+                               bool *hit_out, fci_err_t *err);
 
 /* Inspect CAS statistics and optionally prune oldest entries until total size <= max_bytes. */
 fci_status_t fci_cas_stats(const fci_cas_t *cas, fci_cas_stats_t *out, fci_err_t *err);

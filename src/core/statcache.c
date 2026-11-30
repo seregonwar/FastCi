@@ -179,6 +179,23 @@ static bool sc_sample_file_crc32c(const char *path, uint64_t file_size, uint32_t
     return true;
 }
 
+/* Identical head/middle/tail CRC32C sample computed directly from an in-memory buffer. */
+static uint32_t sc_sample_buf_crc32c(const uint8_t *data, size_t len) {
+    if (len == 0U || data == NULL) {
+        return 0U;
+    }
+    if (len <= (size_t)SC_SAMPLE_MAX) {
+        return fci_crc32c(data, len);
+    }
+    uint8_t buf[SC_SAMPLE_MAX];
+    size_t  mid = (len / 2U) - ((size_t)SC_SAMPLE_SLICE / 2U);
+    memcpy(buf, data, (size_t)SC_SAMPLE_SLICE);
+    memcpy(buf + (size_t)SC_SAMPLE_SLICE, data + mid, (size_t)SC_SAMPLE_SLICE);
+    memcpy(buf + (2U * (size_t)SC_SAMPLE_SLICE),
+           data + (len - (size_t)SC_SAMPLE_SLICE), (size_t)SC_SAMPLE_SLICE);
+    return fci_crc32c(buf, (size_t)SC_SAMPLE_MAX);
+}
+
 static bool sc_grow(fci_statcache_t *sc, size_t min_cap) {
     size_t new_cap = (sc->cap > 0) ? sc->cap : SC_INIT_CAP;
     while (new_cap < min_cap) {
@@ -279,7 +296,7 @@ static bool sc_upsert_unlocked(fci_statcache_t *sc, const char *path, uint32_t p
 }
 
 static void sc_load_file(fci_statcache_t *sc) {
-    if (sc->file_path[0] == '\0' || !fci_file_exists(sc->file_path)) {
+    if (sc->file_path[0] == '\0') {
         return;
     }
     uint8_t *data = NULL;
@@ -511,6 +528,128 @@ fci_status_t fci_statcache_hash_file(fci_statcache_t *sc,
         fci_mutex_unlock(sc->mu);
     }
     return fci_statcache_hash_file_ex(sc, file_path, mode, out, bytes_out, hit_out, err);
+}
+
+void fci_statcache_hash_buffer(fci_statcache_t *sc,
+                               const char *file_path,
+                               const uint8_t *data, size_t len,
+                               fci_digest_t *out,
+                               bool *hit_out) {
+    if (hit_out != NULL) {
+        *hit_out = false;
+    }
+    if (out == NULL) {
+        return;
+    }
+    if (sc == NULL || file_path == NULL || file_path[0] == '\0') {
+        fci_blake3(data, len, out);
+        return;
+    }
+
+    size_t plen_sz = strlen(file_path);
+    if (plen_sz == 0U || plen_sz >= FCI_MAX_PATH) {
+        fci_blake3(data, len, out);
+        return;
+    }
+
+    fci_stat_t fst;
+    if (fci_stat(file_path, &fst) != FCI_OK || !fst.exists || fst.is_dir ||
+        fst.size != (uint64_t)len) {
+        fci_blake3(data, len, out);
+        return;
+    }
+
+    uint32_t               plen         = (uint32_t)plen_sz;
+    uint64_t               h            = fci_mix64(file_path, plen, SC_HASH_SEED);
+    bool                   have_prev    = false;
+    bool                   meta_same_mt = false;
+    uint32_t               sample_crc   = 0U;
+    uint32_t               sample_flags = 0U;
+    fci_statcache_verify_t verify       = FCI_STATCACHE_FAST;
+    fci_digest_t           prev_dig;
+    memset(&prev_dig, 0, sizeof(prev_dig));
+
+    fci_mutex_lock(sc->mu);
+    verify = sc->default_verify;
+    sc_slot_t *slot = sc_find_slot(sc, file_path, plen, h);
+    if (slot != NULL) {
+        have_prev    = true;
+        prev_dig     = slot->digest;
+        meta_same_mt = (slot->size == fst.size && slot->mtime_ns == fst.mtime_ns);
+
+        bool full_meta_ok = meta_same_mt &&
+                            slot->ctime_ns == fst.ctime_ns &&
+                            slot->inode_id == fst.inode_id;
+
+        if (verify == FCI_STATCACHE_FAST && full_meta_ok) {
+            *out = slot->digest;
+            sc->hits++;
+            fci_mutex_unlock(sc->mu);
+            if (hit_out != NULL) {
+                *hit_out = true;
+            }
+            return;
+        }
+        if (verify == FCI_STATCACHE_SAMPLE && full_meta_ok &&
+            (slot->flags & SC_FLAG_HAS_CRC) != 0U) {
+            uint32_t     exp_crc = slot->sample_crc32c;
+            fci_digest_t cand    = slot->digest;
+            fci_mutex_unlock(sc->mu);
+
+            uint32_t got_crc = sc_sample_buf_crc32c(data, len);
+            if (got_crc == exp_crc) {
+                fci_mutex_lock(sc->mu);
+                sc->hits++;
+                sc->verified_hits++;
+                fci_mutex_unlock(sc->mu);
+                *out = cand;
+                if (hit_out != NULL) {
+                    *hit_out = true;
+                }
+                return;
+            }
+            fci_mutex_lock(sc->mu);
+            sc->misses++;
+            sc->tamper_detected++;
+            fci_mutex_unlock(sc->mu);
+            sample_crc   = got_crc;
+            sample_flags = SC_FLAG_HAS_CRC;
+            goto do_hash;
+        }
+        if (meta_same_mt && !full_meta_ok) {
+            sc->tamper_detected++;
+        }
+    }
+    sc->misses++;
+    fci_mutex_unlock(sc->mu);
+
+do_hash:
+    {
+        fci_digest_t dig;
+        fci_blake3(data, len, &dig);
+
+        if (have_prev && meta_same_mt && verify == FCI_STATCACHE_STRICT &&
+            !fci_digest_eq(&prev_dig, &dig)) {
+            fci_mutex_lock(sc->mu);
+            sc->tamper_detected++;
+            fci_mutex_unlock(sc->mu);
+        }
+
+        if (verify == FCI_STATCACHE_SAMPLE && sample_flags == 0U) {
+            sample_crc   = sc_sample_buf_crc32c(data, len);
+            sample_flags = SC_FLAG_HAS_CRC;
+        }
+
+        fci_mutex_lock(sc->mu);
+        if (sc_upsert_unlocked(sc, file_path, plen,
+                               fst.size, fst.mtime_ns, fst.ctime_ns, fst.inode_id,
+                               sample_crc, sample_flags, &dig)) {
+            sc->dirty = true;
+        }
+        fci_mutex_unlock(sc->mu);
+
+        *out = dig;
+    }
 }
 
 void fci_statcache_stats(fci_statcache_t *sc, fci_statcache_stats_t *out) {

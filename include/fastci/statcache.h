@@ -59,6 +59,16 @@ fci_status_t fci_statcache_hash_file(fci_statcache_t *sc,
                                      bool *hit_out,
                                      fci_err_t *err);
 
+/* Compute or reuse a cached BLAKE3-256 digest for `file_path` whose complete contents
+ * are already in memory (`data`, `len`). Honors the cache's default verification policy
+ * (FAST / SAMPLE / STRICT) without re-reading the file from disk, and populates `sc`
+ * on misses so subsequent calls hit immediately. Thread-safe; safe when `sc` is NULL. */
+void fci_statcache_hash_buffer(fci_statcache_t *sc,
+                               const char *file_path,
+                               const uint8_t *data, size_t len,
+                               fci_digest_t *out,
+                               bool *hit_out);
+
 /* Query hit/miss/entry counters (thread-safe). */
 void fci_statcache_stats(fci_statcache_t *sc, fci_statcache_stats_t *out);
 

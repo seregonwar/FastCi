@@ -1721,6 +1721,263 @@ static void test_security_route_and_exclusion_guards(void) {
     EXPECT_TRUE(fci_manifest_parse_mem(k_bad_excl, sizeof(k_bad_excl) - 1U, ".", &p, &err) != FCI_OK);
 }
 
+/* ---- 20. Phase 5: 4-way SIMD BLAKE3 hash4 differential & multi-chunk streaming equivalence ---- */
+static void test_blake3_hash4_and_multichunk(void) {
+    /* Exact-sized heap buffers ensure Fil-C / ASan catch any 1-byte out-of-bounds over-read */
+    uint8_t  *inputs = (uint8_t *)malloc(4U * 1024U);
+    uint32_t *out_c  = (uint32_t *)malloc(32U * sizeof(uint32_t));
+    uint32_t *out_a  = (uint32_t *)malloc(32U * sizeof(uint32_t));
+    EXPECT_TRUE(inputs != NULL && out_c != NULL && out_a != NULL);
+
+    static const uint32_t k_iv[8] = {
+        0x6A09E667U, 0xBB67AE85U, 0x3C6EF372U, 0xA54FF53AU,
+        0x510E527FU, 0x9B05688CU, 0x1F83D9ABU, 0x5BE0CD19U
+    };
+    static const uint64_t k_counters[4] = {
+        0ULL,
+        1ULL,
+        0xFFFFFFFCULL, /* maximum low-32 base counter without carry across 4 lanes */
+        0x123456789ABCDEF0ULL
+    };
+
+    for (size_t t = 0; t < 4U; ++t) {
+        for (size_t i = 0; i < 4096U; ++i) {
+            inputs[i] = (uint8_t)((i * 37U + t * 101U + 13U) & 0xFFU);
+        }
+        uint32_t params[12];
+        for (uint32_t k = 0; k < 8U; ++k) {
+            params[k] = k_iv[k] ^ (uint32_t)(t * 0x01010101U);
+        }
+        params[8]  = (uint32_t)(k_counters[t] & 0xFFFFFFFFULL);
+        params[9]  = (uint32_t)(k_counters[t] >> 32);
+        params[10] = (t == 0U) ? 0U : 16U;
+        params[11] = 0U;
+
+        memset(out_c, 0xAA, 32U * sizeof(uint32_t));
+        memset(out_a, 0x55, 32U * sizeof(uint32_t));
+        fci_c_blake3_hash4(out_c, inputs, params);
+#if FCI_HAS_ASM_KERNELS
+        fci_asm_blake3_hash4(out_a, inputs, params);
+#else
+        fci_c_blake3_hash4(out_a, inputs, params);
+#endif
+        EXPECT_TRUE(memcmp(out_c, out_a, 32U * sizeof(uint32_t)) == 0);
+    }
+
+    free(inputs);
+    free(out_c);
+    free(out_a);
+
+    /* Multi-chunk equivalence: one-shot (exercises 4-way SIMD batch path for len > 4096)
+     * vs 31-byte streaming (never enters 4-way batch path; exercises 1-way rounds kernel). */
+    static const size_t k_sizes[] = {
+        0U, 1U, 64U, 1024U, 1025U, 4095U, 4096U, 4097U,
+        8191U, 8192U, 8193U, 12289U, 16384U, 16385U, 65536U
+    };
+    const size_t max_sz = 65536U;
+    uint8_t *big = (uint8_t *)malloc(max_sz);
+    EXPECT_TRUE(big != NULL);
+    for (size_t i = 0; i < max_sz; ++i) {
+        big[i] = (uint8_t)(i % 251U);
+    }
+
+    for (size_t si = 0; si < sizeof(k_sizes) / sizeof(k_sizes[0]); ++si) {
+        size_t n = k_sizes[si];
+        fci_digest_t d_one, d_stream;
+        fci_blake3(big, n, &d_one);
+
+        fci_blake3_t st;
+        fci_blake3_init(&st);
+        size_t pos = 0;
+        while (pos < n) {
+            size_t step = n - pos;
+            if (step > 31U) {
+                step = 31U;
+            }
+            fci_blake3_update(&st, big + pos, step);
+            pos += step;
+        }
+        fci_blake3_final(&st, &d_stream);
+        EXPECT_TRUE(fci_digest_eq(&d_one, &d_stream));
+    }
+
+    /* Official BLAKE3-256 test vectors for 4096, 16384, and 65536 bytes of (i % 251) */
+    fci_digest_t d4k, d16k, d64k;
+    char hex4k[65], hex16k[65], hex64k[65];
+    fci_blake3(big, 4096U, &d4k);
+    fci_blake3(big, 16384U, &d16k);
+    fci_blake3(big, 65536U, &d64k);
+    fci_digest_to_hex(&d4k, hex4k);
+    fci_digest_to_hex(&d16k, hex16k);
+    fci_digest_to_hex(&d64k, hex64k);
+    EXPECT_STREQ(hex4k,  "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969");
+    EXPECT_STREQ(hex16k, "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4");
+    EXPECT_STREQ(hex64k, "68d647e619a930e7b1082f74f334b0c65a315725569bdc123f0ee11881717bfe");
+
+    free(big);
+}
+
+/* ---- 21. Phase 5: OS fast-paths, in-memory CAS blobs & dep_scan statcache integration ---- */
+static void test_os_cas_blob_mem_and_depscan_statcache(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], sc_path[FCI_MAX_PATH];
+    char sub[FCI_MAX_PATH], src_f[FCI_MAX_PATH], dst_f[FCI_MAX_PATH], missing_dst[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_p5_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir,        sizeof(cdir),        root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(sc_path,     sizeof(sc_path),     root, "statcache.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(sub,         sizeof(sub),         root, "sub"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src_f,       sizeof(src_f),       root, "sub/exec.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dst_f,       sizeof(dst_f),       root, "restored/exec.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing_dst, sizeof(missing_dst), root, "never_created/out.bin"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(sub, &err), FCI_OK);
+    /* Second fci_mkdir_p on existing directory exercises fast-path */
+    EXPECT_EQ_U64(fci_mkdir_p(sub, &err), FCI_OK);
+    EXPECT_TRUE(!fci_is_regular_file(sub));
+    EXPECT_TRUE(!fci_is_regular_file(src_f));
+
+    const char *bin_payload = "#!/bin/sh\necho fastci-restore-ok\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src_f, bin_payload, strlen(bin_payload), 0755U, &err), FCI_OK);
+    EXPECT_TRUE(fci_is_regular_file(src_f));
+
+    /* fci_restore_file on missing src must return FCI_ERR_NOTFOUND without creating dst parent */
+    EXPECT_EQ_U64(fci_restore_file(missing_dst, missing_dst, &err), FCI_ERR_NOTFOUND);
+    {
+        char never_dir[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(never_dir, sizeof(never_dir), root, "never_created"), FCI_OK);
+        EXPECT_TRUE(!fci_is_dir(never_dir));
+    }
+
+    /* fci_restore_file copies payload and preserves executable mode bit on POSIX */
+    EXPECT_EQ_U64(fci_restore_file(src_f, dst_f, &err), FCI_OK);
+    EXPECT_TRUE(fci_is_regular_file(dst_f));
+    uint8_t *got = NULL;
+    size_t   glen = 0;
+    EXPECT_EQ_U64(fci_read_file(dst_f, 4096U, &got, &glen, &err), FCI_OK);
+    EXPECT_EQ_U64(glen, strlen(bin_payload));
+    EXPECT_TRUE(memcmp(got, bin_payload, glen) == 0);
+    free(got);
+#if !defined(FCI_OS_WINDOWS)
+    {
+        fci_stat_t dst_st;
+        EXPECT_EQ_U64(fci_stat(dst_f, &dst_st), FCI_OK);
+        EXPECT_TRUE((dst_st.mode & 0111U) != 0U);
+    }
+#endif
+
+    /* In-memory CAS blob put/read (including 0-byte blob) */
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 1U, &err), FCI_OK);
+    fci_digest_t bk, bk_empty;
+    fci_blake3("blob-mem-key", 12U, &bk);
+    fci_blake3("blob-empty-key", 14U, &bk_empty);
+
+    bool hit = true;
+    uint8_t *bdata = NULL;
+    size_t   blen  = 99U;
+    EXPECT_EQ_U64(fci_cas_read_blob(&cas, &bk, 4096U, &bdata, &blen, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit && bdata == NULL && blen == 0U);
+
+    const char *stdout_msg = "compiler warning: unused variable\n";
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas, &bk, stdout_msg, strlen(stdout_msg), &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_read_blob(&cas, &bk, 4096U, &bdata, &blen, &hit, &err), FCI_OK);
+    EXPECT_TRUE(hit && bdata != NULL && blen == strlen(stdout_msg));
+    EXPECT_TRUE(memcmp(bdata, stdout_msg, blen) == 0);
+    free(bdata);
+    bdata = NULL;
+
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas, &bk_empty, "", 0U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_read_blob(&cas, &bk_empty, 4096U, &bdata, &blen, &hit, &err), FCI_OK);
+    EXPECT_TRUE(hit && blen == 0U);
+    free(bdata);
+    bdata = NULL;
+
+    /* dep_scan + statcache integration (FAST / SAMPLE / tamper + multi-line block comments) */
+    char ws[FCI_MAX_PATH], c_main[FCI_MAX_PATH], c_hdr[FCI_MAX_PATH];
+    char rs_main[FCI_MAX_PATH], rs_sub[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(ws,      sizeof(ws),      root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(c_main,  sizeof(c_main),  ws, "src/main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(c_hdr,   sizeof(c_hdr),   ws, "inc/defs.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_main, sizeof(rs_main), ws, "rs/lib.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_sub,  sizeof(rs_sub),  ws, "rs/util.rs"), FCI_OK);
+
+    const char *c_src =
+        "/* multi-line block\n"
+        "   #include \"fake1.h\"\n"
+        "*/ /* immediate second block\n"
+        "#include \"fake2.h\"\n"
+        "*/\n"
+        "#include \"defs.h\"\n"
+        "int f(void) { return DEF_VAL; }\n";
+    const char *h_src = "#define DEF_VAL 1001\n";
+    const char *r_src =
+        "/* block\nmod fake_mod;\n*/\n"
+        "pub mod util; // inline comment\n"
+        "pub fn clean_line_no_slash() -> i32 { 42 }\n";
+    const char *r_sub = "pub fn helper() -> i32 { 7 }\n";
+
+    EXPECT_EQ_U64(fci_write_file_atomic(c_main,  c_src, strlen(c_src), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(c_hdr,   h_src, strlen(h_src), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_main, r_src, strlen(r_src), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_sub,  r_sub, strlen(r_sub), 0644U, &err), FCI_OK);
+
+    fci_stat_t hdr_st_orig;
+    EXPECT_EQ_U64(fci_stat(c_hdr, &hdr_st_orig), FCI_OK);
+
+    fci_statcache_t *sc = fci_statcache_open(sc_path);
+    EXPECT_TRUE(sc != NULL);
+    fci_statcache_set_verify(sc, FCI_STATCACHE_SAMPLE);
+
+    const char *c_entries[1] = {"src/main.c"};
+    const char *c_idirs[1]   = {"inc"};
+    fci_dep_scan_result_t dr1, dr2, dr3, dr4;
+
+    /* Scan 1: cold misses populate statcache */
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_C, ws, c_entries, 1U, c_idirs, 1U, sc, false, &dr1, &err), FCI_OK);
+    EXPECT_EQ_U64(dr1.files_scanned, 2U);
+    fci_statcache_stats_t scs;
+    fci_statcache_stats(sc, &scs);
+    EXPECT_EQ_U64(scs.misses, 2U);
+    EXPECT_EQ_U64(scs.hits, 0U);
+    EXPECT_EQ_U64(scs.entries, 2U);
+
+    /* Scan 2: warm SAMPLE verified hits without re-hashing BLAKE3 */
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_C, ws, c_entries, 1U, c_idirs, 1U, sc, false, &dr2, &err), FCI_OK);
+    EXPECT_TRUE(fci_digest_eq(&dr1.combined_digest, &dr2.combined_digest));
+    fci_statcache_stats(sc, &scs);
+    EXPECT_EQ_U64(scs.hits, 2U);
+    EXPECT_EQ_U64(scs.verified_hits, 2U);
+
+    /* Mutate header in-place preserving exact size & mtime -> SAMPLE MUST detect tamper! */
+    EXPECT_TRUE(test_overwrite_preserve_mtime(c_hdr, 19U, '9', hdr_st_orig.mtime_ns));
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_C, ws, c_entries, 1U, c_idirs, 1U, sc, false, &dr3, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&dr1.combined_digest, &dr3.combined_digest));
+    fci_statcache_stats(sc, &scs);
+    EXPECT_TRUE(scs.tamper_detected >= 1U);
+
+    /* Switch to FAST mode -> immediate hits on both files */
+    fci_statcache_set_verify(sc, FCI_STATCACHE_FAST);
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_C, ws, c_entries, 1U, c_idirs, 1U, sc, false, &dr4, &err), FCI_OK);
+    EXPECT_TRUE(fci_digest_eq(&dr3.combined_digest, &dr4.combined_digest));
+    fci_statcache_stats(sc, &scs);
+    EXPECT_EQ_U64(scs.hits, 5U); /* 2 from scan2 + 1 clean file from scan3 + 2 from scan4 */
+
+    /* Rust scanner with block comments + inline // + comment-free lines */
+    const char *rs_entries[1] = {"rs/lib.rs"};
+    fci_dep_scan_result_t rdr;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, ws, rs_entries, 1U, NULL, 0U, sc, false, &rdr, &err), FCI_OK);
+    EXPECT_EQ_U64(rdr.files_scanned, 2U);
+
+    fci_dep_scan_result_free(&dr1);
+    fci_dep_scan_result_free(&dr2);
+    fci_dep_scan_result_free(&dr3);
+    fci_dep_scan_result_free(&dr4);
+    fci_dep_scan_result_free(&rdr);
+    fci_statcache_close(sc);
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(void) {
     printf("Running FastCi %s test suite (%s | %s | ASM=%s)\n",
            FCI_VERSION_STR, fci_os_host_name(),
@@ -1746,6 +2003,8 @@ int main(void) {
     RUN_TEST(test_remote_cas_mt_keepalive_and_ping);
     RUN_TEST(test_globs_exclusions_and_toolchain_cmd);
     RUN_TEST(test_security_route_and_exclusion_guards);
+    RUN_TEST(test_blake3_hash4_and_multichunk);
+    RUN_TEST(test_os_cas_blob_mem_and_depscan_statcache);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

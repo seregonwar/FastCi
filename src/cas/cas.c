@@ -645,12 +645,64 @@ fci_status_t fci_cas_get_blob(const fci_cas_t *cas, const fci_digest_t *key,
     if (st != FCI_OK) {
         return st;
     }
-    if (!fci_file_exists(bpath)) {
-        return FCI_OK;
-    }
-    st = fci_copy_file(bpath, dest_path, err);
+    fci_err_t rerr;
+    fci_err_clear(&rerr);
+    st = fci_restore_file(bpath, dest_path, &rerr);
     if (st == FCI_OK) {
         *hit_out = true;
+        return FCI_OK;
+    }
+    if (st == FCI_ERR_NOTFOUND) {
+        return FCI_OK;
+    }
+    if (err != NULL) {
+        *err = rerr;
+    }
+    return st;
+}
+
+fci_status_t fci_cas_put_blob_mem(const fci_cas_t *cas, const fci_digest_t *key,
+                                  const void *data, size_t len, fci_err_t *err) {
+    if (cas == NULL || key == NULL || (data == NULL && len > 0U)) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_put_blob_mem arguments");
+    }
+    char bpath[FCI_MAX_PATH];
+    fci_status_t st = cas_blob_path(cas, key, bpath, sizeof(bpath), err);
+    if (st != FCI_OK) {
+        return st;
+    }
+    if (fci_file_exists(bpath)) {
+        return FCI_OK;
+    }
+    return fci_write_file_atomic(bpath, data, len, 0644U, err);
+}
+
+fci_status_t fci_cas_read_blob(const fci_cas_t *cas, const fci_digest_t *key,
+                               size_t max_bytes, uint8_t **out_data, size_t *out_len,
+                               bool *hit_out, fci_err_t *err) {
+    if (cas == NULL || key == NULL || out_data == NULL || out_len == NULL || hit_out == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_read_blob arguments");
+    }
+    *out_data = NULL;
+    *out_len  = 0U;
+    *hit_out  = false;
+    char bpath[FCI_MAX_PATH];
+    fci_status_t st = cas_blob_path(cas, key, bpath, sizeof(bpath), err);
+    if (st != FCI_OK) {
+        return st;
+    }
+    fci_err_t rerr;
+    fci_err_clear(&rerr);
+    st = fci_read_file(bpath, max_bytes, out_data, out_len, &rerr);
+    if (st == FCI_OK) {
+        *hit_out = true;
+        return FCI_OK;
+    }
+    if (st == FCI_ERR_NOTFOUND) {
+        return FCI_OK;
+    }
+    if (err != NULL) {
+        *err = rerr;
     }
     return st;
 }

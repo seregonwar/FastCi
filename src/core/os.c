@@ -44,6 +44,7 @@
 #  include <time.h>
 #  include <unistd.h>
 #  if defined(FCI_OS_MACOS)
+#    include <sys/clonefile.h>
 #    include <sys/sysctl.h>
 #  endif
 extern char **environ;
@@ -372,6 +373,11 @@ bool fci_is_dir(const char *path) {
     return (fci_stat(path, &st) == FCI_OK) && st.exists && st.is_dir;
 }
 
+bool fci_is_regular_file(const char *path) {
+    fci_stat_t st;
+    return (fci_stat(path, &st) == FCI_OK) && st.exists && !st.is_dir;
+}
+
 static int mkdir_single(const char *p) {
 #if defined(FCI_OS_WINDOWS)
     if (_mkdir(p) == 0 || errno == EEXIST) {
@@ -389,6 +395,9 @@ static int mkdir_single(const char *p) {
 fci_status_t fci_mkdir_p(const char *path, fci_err_t *err) {
     if (path == NULL || path[0] == '\0') {
         return fci_err_set(err, FCI_ERR_INVAL, "empty directory path");
+    }
+    if (fci_is_dir(path)) {
+        return FCI_OK;
     }
     size_t len = strlen(path);
     if (len >= FCI_MAX_PATH) {
@@ -635,6 +644,57 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
     return FCI_OK;
 }
 
+#if !defined(FCI_OS_WINDOWS)
+static int copy_fd_to_fd(int in_fd, int out_fd) {
+#  if defined(FCI_OS_LINUX) && !FCI_IS_FILC && \
+      defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27))
+    for (;;) {
+        ssize_t n = copy_file_range(in_fd, NULL, out_fd, NULL, 16U * 1024U * 1024U, 0U);
+        if (n == 0) {
+            return 0;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EXDEV || errno == ENOSYS || errno == EOPNOTSUPP || errno == EINVAL) {
+                break; /* fall through to stack-buffered read/write */
+            }
+            return -1;
+        }
+    }
+#  endif
+    uint8_t buf[65536];
+    for (;;) {
+        ssize_t r = read(in_fd, buf, sizeof(buf));
+        if (r == 0) {
+            return 0;
+        }
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        size_t off = 0;
+        while (off < (size_t)r) {
+            ssize_t w = write(out_fd, buf + off, (size_t)r - off);
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                return -1;
+            }
+            if (w == 0) {
+                errno = EIO;
+                return -1;
+            }
+            off += (size_t)w;
+        }
+    }
+}
+#endif
+
 fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
     if (src == NULL || dst == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid copy_file arguments");
@@ -669,15 +729,99 @@ fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
     return fci_err_set(err, FCI_ERR_IO, "CopyFile failed: %s -> %s (err=%lu)",
                        src, dst, (unsigned long)GetLastError());
 #else
-    uint8_t *data = NULL;
-    size_t   len  = 0;
-    rc = fci_read_file(src, 0, &data, &len, err);
+    char     tmp_path[FCI_MAX_PATH];
+    uint64_t seq = next_tmp_seq();
+    uint64_t ts  = fci_now_ns();
+    int      n   = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%llu.%llu",
+                            dst, (unsigned long long)ts, (unsigned long long)seq);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "atomic copy temp path too long");
+    }
+    int in_fd = open(src, O_RDONLY);
+    if (in_fd < 0) {
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "cannot open source file: %s", src);
+    }
+    mode_t fmode  = (st.mode != 0U) ? (mode_t)(st.mode & 0777U) : (mode_t)0644U;
+    int    out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, fmode);
+    if (out_fd < 0) {
+        (void)close(in_fd);
+        return fci_err_set(err, FCI_ERR_IO, "cannot create temp copy file: %s (%s)",
+                           tmp_path, strerror(errno));
+    }
+    int cp_rc = copy_fd_to_fd(in_fd, out_fd);
+    int cp_er = errno;
+    if (cp_rc == 0 && st.mode != 0U) {
+        (void)fchmod(out_fd, fmode);
+    }
+    int cl_rc = close(out_fd);
+    int cl_er = errno;
+    (void)close(in_fd);
+    if (cp_rc != 0 || cl_rc != 0) {
+        (void)unlink(tmp_path);
+        return fci_err_set(err, FCI_ERR_IO, "copy failed: %s -> %s (%s)",
+                           src, dst, strerror(cp_rc != 0 ? cp_er : cl_er));
+    }
+    if (rename(tmp_path, dst) != 0) {
+        int rn_er = errno;
+        (void)unlink(tmp_path);
+        return fci_err_set(err, FCI_ERR_IO, "atomic rename failed: %s -> %s (%s)",
+                           tmp_path, dst, strerror(rn_er));
+    }
+    return FCI_OK;
+#endif
+}
+
+fci_status_t fci_restore_file(const char *src, const char *dst, fci_err_t *err) {
+    if (src == NULL || dst == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid restore_file arguments");
+    }
+    fci_stat_t st;
+    fci_status_t rc = fci_stat(src, &st);
+    if (rc != FCI_OK || !st.exists || st.is_dir) {
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
+    }
+    rc = ensure_parent_dir(dst, err);
     if (rc != FCI_OK) {
         return rc;
     }
-    rc = fci_write_file_atomic(dst, data, len, st.mode, err);
-    free(data);
-    return rc;
+#if defined(FCI_OS_WINDOWS)
+    if (CopyFileA(src, dst, FALSE)) {
+        return FCI_OK;
+    }
+    return fci_err_set(err, FCI_ERR_IO, "CopyFile restore failed: %s -> %s (err=%lu)",
+                       src, dst, (unsigned long)GetLastError());
+#else
+#  if defined(FCI_OS_MACOS)
+    (void)unlink(dst);
+    if (clonefile(src, dst, 0U) == 0) {
+        return FCI_OK;
+    }
+#  endif
+    int in_fd = open(src, O_RDONLY);
+    if (in_fd < 0) {
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "cannot open source file: %s", src);
+    }
+    mode_t fmode  = (st.mode != 0U) ? (mode_t)(st.mode & 0777U) : (mode_t)0644U;
+    int    out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, fmode);
+    if (out_fd < 0) {
+        int oe = errno;
+        (void)close(in_fd);
+        return fci_err_set(err, FCI_ERR_IO, "cannot open restore target: %s (%s)",
+                           dst, strerror(oe));
+    }
+    int cp_rc = copy_fd_to_fd(in_fd, out_fd);
+    int cp_er = errno;
+    if (cp_rc == 0 && (st.mode & 0111U) != 0U) {
+        (void)fchmod(out_fd, fmode);
+    }
+    int cl_rc = close(out_fd);
+    int cl_er = errno;
+    (void)close(in_fd);
+    if (cp_rc != 0 || cl_rc != 0) {
+        return fci_err_set(err, FCI_ERR_IO, "restore copy failed: %s -> %s (%s)",
+                           src, dst, strerror(cp_rc != 0 ? cp_er : cl_er));
+    }
+    return FCI_OK;
 #endif
 }
 
