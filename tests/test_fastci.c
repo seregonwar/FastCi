@@ -2918,6 +2918,51 @@ static void test_long_include_paths_depscan_and_ccache(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+#if defined(FCI_OS_WINDOWS)
+/* A bare command must be resolved against the manifest env.PATH, not the parent PATH. */
+static void test_windows_child_path_resolution(void) {
+    char root[FCI_MAX_PATH];
+    char bin[FCI_MAX_PATH];
+    char probe[FCI_MAX_PATH];
+    char system_dir[FCI_MAX_PATH];
+    char system_cmd[FCI_MAX_PATH];
+
+    (void)snprintf(root, sizeof(root), ".fastci_t_winpath_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(bin, sizeof(bin), root, "bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(probe, sizeof(probe), bin, "fastci_path_probe.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(bin, NULL), FCI_OK);
+
+    UINT sd = GetSystemDirectoryA(system_dir, (UINT)sizeof(system_dir));
+    EXPECT_TRUE(sd > 0U && (size_t)sd < sizeof(system_dir));
+    EXPECT_EQ_U64(fci_path_join(system_cmd, sizeof(system_cmd), system_dir, "cmd.exe"), FCI_OK);
+    EXPECT_TRUE(CopyFileA(system_cmd, probe, FALSE) != 0);
+
+    fci_env_kv_t env[1];
+    env[0].key = "PATH";
+    env[0].val = bin;
+
+    const char *argv[4] = {"fastci_path_probe", "/c", "exit", "0"};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 4U;
+    spec.env              = env;
+    spec.env_count        = 1U;
+    spec.max_output_bytes = 4096U;
+
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    EXPECT_EQ_U64(res.exit_code, 0);
+    fci_proc_result_free(&res);
+
+    (void)fci_remove_tree(root, NULL);
+}
+#endif
+
 int main(void) {
     printf("Running FastCi %s test suite (%s | %s | ASM=%s)\n",
            FCI_VERSION_STR, fci_os_host_name(),
@@ -2935,6 +2980,9 @@ int main(void) {
     RUN_TEST(test_statcache_and_fast_io);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);
+#if defined(FCI_OS_WINDOWS)
+    RUN_TEST(test_windows_child_path_resolution);
+#endif
     RUN_TEST(test_multilang_wrap_cache);
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);
     RUN_TEST(test_remote_cas_file_backend);

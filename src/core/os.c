@@ -1386,6 +1386,33 @@ static bool append_win_quoted(char **dst, size_t *len, size_t *cap, const char *
     return true;
 }
 
+/* Resolve a bare command against the child environment's PATH before CreateProcess.
+ * CreateProcessA(NULL, ...) searches the parent PATH, which can disagree with the
+ * manifest env.PATH that the child actually receives. */
+static bool win_resolve_child_command(const fci_env_kv_t *env, size_t env_count,
+                                      const char *cmd, char *out, size_t out_cap) {
+    if (env == NULL || env_count == 0U || cmd == NULL || cmd[0] == '\0' ||
+        out == NULL || out_cap == 0U) {
+        return false;
+    }
+    const char *path_override = NULL;
+    for (size_t i = 0; i < env_count; ++i) {
+        if (env[i].key != NULL && _stricmp(env[i].key, "PATH") == 0) {
+            path_override = env[i].val;
+            break;
+        }
+    }
+    if (path_override == NULL || path_override[0] == '\0') {
+        return false;
+    }
+    /* Let CreateProcess handle qualified/relative paths. */
+    if (strpbrk(cmd, "\\/:") != NULL) {
+        return false;
+    }
+    DWORD n = SearchPathA(path_override, cmd, ".exe", (DWORD)out_cap, out, NULL);
+    return n > 0U && (size_t)n < out_cap;
+}
+
 static char *build_win_env_block(const fci_env_kv_t *overrides, size_t count) {
     if (overrides == NULL || count == 0) {
         return NULL;
@@ -1463,6 +1490,13 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
 
     char *env_block = build_win_env_block(spec->env, spec->env_count);
 
+    char        app_path[FCI_MAX_PATH];
+    const char *app_name = NULL;
+    if (win_resolve_child_command(spec->env, spec->env_count, spec->argv[0],
+                                  app_path, sizeof(app_path))) {
+        app_name = app_path;
+    }
+
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
@@ -1501,7 +1535,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     }
 
     DWORD create_flags = spec->inherit_stdio ? 0U : CREATE_NO_WINDOW;
-    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, inherit, create_flags, env_block,
+    BOOL ok = CreateProcessA(app_name, cmdline, NULL, NULL, inherit, create_flags, env_block,
                              (spec->cwd != NULL && spec->cwd[0] != '\0') ? spec->cwd : NULL,
                              &si, &pi);
     free(cmdline);
