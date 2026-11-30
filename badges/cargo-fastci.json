@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
   "label": "Cargo restore",
-  "message": "58 ms (3.4x vs clean)",
+  "message": "48 ms (2.8x vs clean)",
   "color": "brightgreen"
 }
