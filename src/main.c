@@ -869,6 +869,12 @@ static bool has_file_in(const char *dir, const char *name) {
     return fci_stat(p, &st) == FCI_OK && st.exists && !st.is_dir;
 }
 
+static bool has_dir_in(const char *dir, const char *name) {
+    char p[FCI_MAX_PATH];
+    if (fci_path_join(p, sizeof(p), dir, name) != FCI_OK) return false;
+    return fci_is_dir(p);
+}
+
 static bool has_ext_in(const char *dir, const char *ext) {
     fci_str_list_t list;
     memset(&list, 0, sizeof(list));
@@ -1067,24 +1073,42 @@ static int cmd_init(int argc, char **argv) {
     uint32_t   detected = 0;
 
     if (has_file_in(dir, "CMakeLists.txt")) {
-        const char *in[]  = {"CMakeLists.txt", "include", "src"};
+        const char *in[3];
+        size_t      n_in = 0;
+        const char *sd[2];
+        size_t      n_sd = 0;
         const char *out[] = {"build"};
-        const char *sd[]  = {"include", "src"};
+        in[n_in++] = "CMakeLists.txt";
+        if (has_dir_in(dir, "include")) {
+            in[n_in++] = "include";
+            sd[n_sd++] = "include";
+        }
+        if (has_dir_in(dir, "src")) {
+            in[n_in++] = "src";
+            sd[n_sd++] = "src";
+        }
         init_add_job(ja, jobs, "c-build",
                      "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel",
-                     NULL, in, 3U, out, 1U, NULL, 0U, "c", sd, 2U);
+                     NULL, in, n_in, out, 1U, NULL, 0U, "c", sd, n_sd);
         init_add_job(ja, jobs, "c-test",
                      "ctest --test-dir build --output-on-failure --parallel",
                      "c-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
         detected++;
     }
     if (has_file_in(dir, "Cargo.toml")) {
-        const char *in[]  = {"Cargo.toml", "src"};
+        const char *in[2];
+        size_t      n_in = 0;
+        const char *sd[1];
+        size_t      n_sd = 0;
         const char *out[] = {"target/release"};
-        const char *sd[]  = {"src"};
+        in[n_in++] = "Cargo.toml";
+        if (has_dir_in(dir, "src")) {
+            in[n_in++] = "src";
+            sd[n_sd++] = "src";
+        }
         init_add_job(ja, jobs, "rust-build",
                      "cargo build --release",
-                     NULL, in, 2U, out, 1U, NULL, 0U, "rust", sd, 1U);
+                     NULL, in, n_in, out, 1U, NULL, 0U, "rust", sd, n_sd);
         init_add_job(ja, jobs, "rust-test",
                      "cargo test --release",
                      "rust-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
@@ -1100,11 +1124,18 @@ static int cmd_init(int argc, char **argv) {
         detected++;
     }
     if (has_file_in(dir, "build.zig")) {
-        const char *in[]  = {"build.zig", "src"};
+        const char *in[2];
+        size_t      n_in = 0;
+        const char *sd[1];
+        size_t      n_sd = 0;
         const char *out[] = {"zig-out"};
-        const char *sd[]  = {"src"};
+        in[n_in++] = "build.zig";
+        if (has_dir_in(dir, "src")) {
+            in[n_in++] = "src";
+            sd[n_sd++] = "src";
+        }
         init_add_job(ja, jobs, "zig-build", "zig build -Doptimize=ReleaseFast",
-                     NULL, in, 2U, out, 1U, NULL, 0U, "zig", sd, 1U);
+                     NULL, in, n_in, out, 1U, NULL, 0U, "zig", sd, n_sd);
         init_add_job(ja, jobs, "zig-test", "zig build test",
                      "zig-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
         detected++;
@@ -1117,18 +1148,28 @@ static int cmd_init(int argc, char **argv) {
         detected++;
     }
     if (has_file_in(dir, "package.json")) {
-        const char *in[] = {"package.json", "src"};
-        const char *sd[] = {"src"};
+        const char *in[2];
+        size_t      n_in = 0;
+        const char *sd[1];
+        size_t      n_sd = 0;
+        in[n_in++] = "package.json";
+        if (has_dir_in(dir, "src")) {
+            in[n_in++] = "src";
+            sd[n_sd++] = "src";
+        }
         init_add_job(ja, jobs, "js-build", "npm run build",
-                     NULL, in, 2U, NULL, 0U, NULL, 0U, "js", sd, 1U);
+                     NULL, in, n_in, NULL, 0U, NULL, 0U, "js", sd, n_sd);
         init_add_job(ja, jobs, "js-test", "npm test",
                      "js-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
         detected++;
     }
     if (has_file_in(dir, "pom.xml")) {
-        const char *in[] = {"pom.xml", "src"};
+        const char *in[2];
+        size_t      n_in = 0;
+        in[n_in++] = "pom.xml";
+        if (has_dir_in(dir, "src")) in[n_in++] = "src";
         init_add_job(ja, jobs, "java-build", "mvn -B -T 1C test-compile",
-                     NULL, in, 2U, NULL, 0U, NULL, 0U, "java", NULL, 0U);
+                     NULL, in, n_in, NULL, 0U, NULL, 0U, "java", NULL, 0U);
         init_add_job(ja, jobs, "java-test", "mvn -B -T 1C test",
                      "java-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
         detected++;
@@ -1146,9 +1187,12 @@ static int cmd_init(int argc, char **argv) {
         detected++;
     }
     if (has_file_in(dir, "Package.swift")) {
-        const char *in[] = {"Package.swift", "Sources"};
+        const char *in[2];
+        size_t      n_in = 0;
+        in[n_in++] = "Package.swift";
+        if (has_dir_in(dir, "Sources")) in[n_in++] = "Sources";
         init_add_job(ja, jobs, "swift-build", "swift build -c release",
-                     NULL, in, 2U, NULL, 0U, NULL, 0U, "swift", NULL, 0U);
+                     NULL, in, n_in, NULL, 0U, NULL, 0U, "swift", NULL, 0U);
         init_add_job(ja, jobs, "swift-test", "swift test",
                      "swift-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
         detected++;
