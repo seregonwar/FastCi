@@ -6,8 +6,10 @@
 #include "fastci/asm_kernels.h"
 #include "fastci/cas.h"
 #include "fastci/cpu.h"
+#include "fastci/dep_scan.h"
 #include "fastci/hash.h"
 #include "fastci/os.h"
+#include "fastci/statcache.h"
 
 #include "json_pal.h"
 #include "slz.h"
@@ -192,6 +194,126 @@ fci_status_t fci_bench_run(uint32_t iterations, bool json_output,
             (void)fci_archive_unpack(tmp_slz, tmp_out, fci_os_cpu_count(), 0, NULL, NULL);
         }
         res.slz_unpack_mbps = mbps((uint64_t)slz_iters * buf_sz, fci_now_ns() - t0);
+
+        /* 7. Statcache cold BLAKE3 vs warm mtime+size hit latency (32 files x 32 KiB) */
+        char sc_dir[FCI_MAX_PATH];
+        char sc_bin[FCI_MAX_PATH];
+        if (fci_path_join(sc_dir, sizeof(sc_dir), tmp_dir, "sc_files") == FCI_OK &&
+            fci_path_join(sc_bin, sizeof(sc_bin), tmp_dir, "statcache.bin") == FCI_OK &&
+            fci_mkdir_p(sc_dir, NULL) == FCI_OK) {
+            const size_t n_sc = 32U;
+            char fpaths[32][FCI_MAX_PATH];
+            bool all_ok = true;
+            for (size_t i = 0; i < n_sc; ++i) {
+                char fn[32];
+                (void)snprintf(fn, sizeof(fn), "unit_%02zu.c", i);
+                if (fci_path_join(fpaths[i], sizeof(fpaths[i]), sc_dir, fn) != FCI_OK ||
+                    fci_write_file_atomic(fpaths[i], buf, 32768U, 0644U, NULL) != FCI_OK) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            fci_statcache_t *sc = all_ok ? fci_statcache_open(sc_bin) : NULL;
+            if (sc != NULL) {
+                fci_digest_t dig;
+                t0 = fci_now_ns();
+                for (size_t i = 0; i < n_sc; ++i) {
+                    (void)fci_statcache_hash_file(sc, fpaths[i], &dig, NULL, NULL, NULL);
+                }
+                uint64_t dt_cold = fci_now_ns() - t0;
+                res.statcache_cold_us = ((double)dt_cold / 1e3) / (double)n_sc;
+
+                t0 = fci_now_ns();
+                for (uint32_t r = 0; r < 4U; ++r) {
+                    for (size_t i = 0; i < n_sc; ++i) {
+                        (void)fci_statcache_hash_file(sc, fpaths[i], &dig, NULL, NULL, NULL);
+                    }
+                }
+                uint64_t dt_hot = fci_now_ns() - t0;
+                res.statcache_hot_us = ((double)dt_hot / 1e3) / (double)(n_sc * 4U);
+                fci_statcache_close(sc);
+            }
+        }
+
+        /* 8. Multi-language transitive dependency scanner throughput */
+        char ds_dir[FCI_MAX_PATH];
+        if (fci_path_join(ds_dir, sizeof(ds_dir), tmp_dir, "deps_src") == FCI_OK &&
+            fci_mkdir_p(ds_dir, NULL) == FCI_OK) {
+            static const char k_main_rs[] =
+                "mod alpha;\nmod beta;\nfn main() { alpha::run(); beta::run(); }\n";
+            static const char k_alpha_rs[] =
+                "// synthetic rust module\npub fn run() {}\n";
+            static const char k_beta_rs[] =
+                "mod gamma;\npub fn run() { gamma::go(); }\n";
+            static const char k_gamma_rs[] =
+                "pub fn go() {}\n";
+            char p1[FCI_MAX_PATH], p2[FCI_MAX_PATH], p3[FCI_MAX_PATH], p4[FCI_MAX_PATH];
+            if (fci_path_join(p1, sizeof(p1), ds_dir, "main.rs") == FCI_OK &&
+                fci_path_join(p2, sizeof(p2), ds_dir, "alpha.rs") == FCI_OK &&
+                fci_path_join(p3, sizeof(p3), ds_dir, "beta.rs") == FCI_OK &&
+                fci_path_join(p4, sizeof(p4), ds_dir, "gamma.rs") == FCI_OK &&
+                fci_write_file_atomic(p1, k_main_rs, sizeof(k_main_rs) - 1U, 0644U, NULL) == FCI_OK &&
+                fci_write_file_atomic(p2, k_alpha_rs, sizeof(k_alpha_rs) - 1U, 0644U, NULL) == FCI_OK &&
+                fci_write_file_atomic(p3, k_beta_rs, sizeof(k_beta_rs) - 1U, 0644U, NULL) == FCI_OK &&
+                fci_write_file_atomic(p4, k_gamma_rs, sizeof(k_gamma_rs) - 1U, 0644U, NULL) == FCI_OK) {
+                /* Pad alpha.rs to ~64 KiB for realistic throughput measurement */
+                size_t pad_sz = 65536U;
+                char  *padded = (char *)malloc(pad_sz);
+                if (padded != NULL) {
+                    memcpy(padded, k_alpha_rs, sizeof(k_alpha_rs) - 1U);
+                    memset(padded + sizeof(k_alpha_rs) - 1U, ' ',
+                           pad_sz - (sizeof(k_alpha_rs) - 1U));
+                    for (size_t off = 80U; off < pad_sz; off += 80U) {
+                        padded[off - 1U] = '\n';
+                    }
+                    (void)fci_write_file_atomic(p2, padded, pad_sz, 0644U, NULL);
+                    free(padded);
+                }
+                const char *entries[1] = {"main.rs"};
+                uint64_t    total_b    = 0;
+                uint32_t    ds_iters   = (iterations > 8U) ? 8U : iterations;
+                t0 = fci_now_ns();
+                for (uint32_t it = 0; it < ds_iters; ++it) {
+                    fci_dep_scan_result_t dr;
+                    if (fci_dep_scan(FCI_LANG_AUTO, ds_dir, entries, 1U, NULL, 0U,
+                                     NULL, false, &dr, NULL) == FCI_OK) {
+                        total_b += dr.bytes_scanned;
+                        fci_dep_scan_result_free(&dr);
+                    }
+                }
+                res.dep_scan_mbps = mbps(total_b, fci_now_ns() - t0);
+            }
+        }
+
+        /* 9. End-to-end CAS put (hardlink staging) + get (zero-copy move restore) on 1 MiB artifact */
+        char cas_root[FCI_MAX_PATH];
+        char cas_ws[FCI_MAX_PATH];
+        char cas_art[FCI_MAX_PATH];
+        if (fci_path_join(cas_root, sizeof(cas_root), tmp_dir, "cas") == FCI_OK &&
+            fci_path_join(cas_ws, sizeof(cas_ws), tmp_dir, "ws") == FCI_OK &&
+            fci_path_join(cas_art, sizeof(cas_art), cas_ws, "artifact.bin") == FCI_OK &&
+            fci_mkdir_p(cas_ws, NULL) == FCI_OK &&
+            fci_write_file_atomic(cas_art, buf, buf_sz, 0644U, NULL) == FCI_OK) {
+            fci_cas_t cas;
+            if (fci_cas_open(&cas, cas_root, fci_os_cpu_count(), NULL) == FCI_OK) {
+                fci_digest_t akey;
+                fci_blake3("bench-cas-key", 13U, &akey);
+                const char *outs[1] = {"artifact.bin"};
+                t0 = fci_now_ns();
+                (void)fci_cas_put(&cas, &akey, "bench", cas_ws, outs, 1U,
+                                  0, 1000000ULL, NULL, 0, NULL, 0, NULL, NULL);
+                res.cas_pack_ms = (double)(fci_now_ns() - t0) / 1e6;
+
+                (void)fci_remove_file(cas_art);
+                fci_cas_restore_t rest;
+                memset(&rest, 0, sizeof(rest));
+                t0 = fci_now_ns();
+                (void)fci_cas_get(&cas, &akey, cas_ws, &rest, NULL);
+                res.cas_restore_ms = (double)(fci_now_ns() - t0) / 1e6;
+                fci_cas_restore_free(&rest);
+            }
+        }
+
         (void)fci_remove_tree(tmp_dir, NULL);
     }
 
@@ -223,6 +345,11 @@ fci_status_t fci_bench_run(uint32_t iterations, bool json_output,
                "  \"sjson_parse_us\": %.3f,\n"
                "  \"slz_pack_mbps\": %.2f,\n"
                "  \"slz_unpack_mbps\": %.2f,\n"
+               "  \"dep_scan_mbps\": %.2f,\n"
+               "  \"statcache_cold_us\": %.3f,\n"
+               "  \"statcache_hot_us\": %.3f,\n"
+               "  \"cas_pack_ms\": %.3f,\n"
+               "  \"cas_restore_ms\": %.3f,\n"
                "  \"peak_rss_kb\": %llu\n"
                "}\n",
                FCI_VERSION_STR, fci_os_host_name(),
@@ -234,6 +361,9 @@ fci_status_t fci_bench_run(uint32_t iterations, bool json_output,
                res.mix64_asm_mbps, res.mix64_c_mbps,
                res.sjson_parse_us,
                res.slz_pack_mbps, res.slz_unpack_mbps,
+               res.dep_scan_mbps,
+               res.statcache_cold_us, res.statcache_hot_us,
+               res.cas_pack_ms, res.cas_restore_ms,
                (unsigned long long)res.peak_rss_kb);
     } else {
         printf("FastCi %s Benchmark (%s | %s | ASM=%s | CRC32HW=%s | CPUs=%u)\n",
@@ -253,6 +383,11 @@ fci_status_t fci_bench_run(uint32_t iterations, bool json_output,
         printf("  sJson parse : %8.3f us / manifest\n", res.sjson_parse_us);
         printf("  slibz .slz  : pack %7.1f MB/s | unpack %7.1f MB/s\n",
                res.slz_pack_mbps, res.slz_unpack_mbps);
+        printf("  dep_scan    : %8.1f MB/s (multi-lang SIMD)\n", res.dep_scan_mbps);
+        printf("  statcache   : cold %7.2f us/file | hot %7.2f us/file\n",
+               res.statcache_cold_us, res.statcache_hot_us);
+        printf("  CAS 1 MiB   : pack %7.2f ms | restore %7.2f ms\n",
+               res.cas_pack_ms, res.cas_restore_ms);
         printf("  Peak RSS    : %llu KiB\n", (unsigned long long)res.peak_rss_kb);
     }
 

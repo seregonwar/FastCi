@@ -20,6 +20,11 @@ typedef struct {
     double   sjson_parse_us;
     double   slz_pack_mbps;
     double   slz_unpack_mbps;
+    double   dep_scan_mbps;
+    double   statcache_cold_us;
+    double   statcache_hot_us;
+    double   cas_pack_ms;
+    double   cas_restore_ms;
     uint64_t peak_rss_kb;
 } fci_bench_results_t;
 

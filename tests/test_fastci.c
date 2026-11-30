@@ -15,6 +15,7 @@
 #include "fastci/os.h"
 #include "fastci/report.h"
 #include "fastci/sched.h"
+#include "fastci/statcache.h"
 #include "fastci/types.h"
 
 #include <stdio.h>
@@ -579,6 +580,362 @@ static void test_ccache_wrapper(void) {
 #endif
 }
 
+/* ---- 9. Persistent statcache + zero-copy link/move fast I/O ---- */
+static void test_statcache_and_fast_io(void) {
+    char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH], f3[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_sc_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(sc_path, sizeof(sc_path), root, "statcache.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f1, sizeof(f1), root, "a.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f2, sizeof(f2), root, "b.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f3, sizeof(f3), root, "c.bin"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *p1 = "statcache-payload-alpha-1234567890";
+    EXPECT_EQ_U64(fci_write_file_atomic(f1, p1, strlen(p1), 0644U, &err), FCI_OK);
+
+    /* Hardlink/copy and zero-copy move */
+    EXPECT_EQ_U64(fci_link_or_copy_file(f1, f2, &err), FCI_OK);
+    EXPECT_TRUE(fci_file_exists(f2));
+    EXPECT_EQ_U64(fci_move_file(f2, f3, &err), FCI_OK);
+    EXPECT_TRUE(!fci_file_exists(f2));
+    EXPECT_TRUE(fci_file_exists(f3));
+
+    fci_digest_t expected;
+    fci_blake3(p1, strlen(p1), &expected);
+
+    /* Cold miss -> hot hit -> flush -> reload hit */
+    fci_statcache_t *sc = fci_statcache_open(sc_path);
+    EXPECT_TRUE(sc != NULL);
+
+    fci_digest_t d1, d2, d3, d4;
+    bool hit = true;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d1, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_TRUE(fci_digest_eq(&d1, &expected));
+
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d2, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(hit);
+    EXPECT_TRUE(fci_digest_eq(&d2, &expected));
+
+    fci_statcache_stats_t st;
+    fci_statcache_stats(sc, &st);
+    EXPECT_EQ_U64(st.hits, 1U);
+    EXPECT_EQ_U64(st.misses, 1U);
+    EXPECT_EQ_U64(fci_statcache_flush(sc, &err), FCI_OK);
+    fci_statcache_close(sc);
+
+    /* Reopen from disk -> must hit immediately */
+    sc = fci_statcache_open(sc_path);
+    EXPECT_TRUE(sc != NULL);
+    hit = false;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d3, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(hit);
+    EXPECT_TRUE(fci_digest_eq(&d3, &expected));
+
+    /* Mutate file size -> must miss and compute new digest */
+    const char *p2 = "statcache-payload-beta-mutated-longer-bytes";
+    EXPECT_EQ_U64(fci_write_file_atomic(f1, p2, strlen(p2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d4, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_TRUE(!fci_digest_eq(&d4, &expected));
+    fci_statcache_close(sc);
+
+    /* Tampering with statcache.bin must trigger CRC32C rejection and clean start */
+    EXPECT_EQ_U64(fci_write_file_atomic(sc_path, "FCS1CORRUPT!", 12U, 0644U, &err), FCI_OK);
+    sc = fci_statcache_open(sc_path);
+    EXPECT_TRUE(sc != NULL);
+    hit = true;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d4, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    fci_statcache_close(sc);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 10. Multi-language SIMD dependency scanner (all 10 language families) ---- */
+static void test_multilang_dep_scanner(void) {
+    EXPECT_EQ_U64(fci_lang_from_name("rust"), FCI_LANG_RUST);
+    EXPECT_EQ_U64(fci_lang_from_name("ts"), FCI_LANG_JS);
+    EXPECT_EQ_U64(fci_lang_from_name("cs"), FCI_LANG_CSHARP);
+    EXPECT_EQ_U64(fci_lang_detect_ext("src/lib.rs"), FCI_LANG_RUST);
+    EXPECT_EQ_U64(fci_lang_detect_ext("pkg/main.go"), FCI_LANG_GO);
+    EXPECT_EQ_U64(fci_lang_detect_ext("src/app.zig"), FCI_LANG_ZIG);
+    EXPECT_EQ_U64(fci_lang_detect_ext("pkg/mod.py"), FCI_LANG_PYTHON);
+    EXPECT_EQ_U64(fci_lang_detect_ext("web/app.tsx"), FCI_LANG_JS);
+    EXPECT_EQ_U64(fci_lang_detect_ext("src/Main.java"), FCI_LANG_JAVA);
+    EXPECT_EQ_U64(fci_lang_detect_ext("App/Program.cs"), FCI_LANG_CSHARP);
+    EXPECT_EQ_U64(fci_lang_detect_ext("Sources/App.swift"), FCI_LANG_SWIFT);
+    EXPECT_EQ_U64(fci_lang_detect_ext("arch/kern.asm"), FCI_LANG_ASM);
+    EXPECT_STREQ(fci_lang_name(FCI_LANG_RUST), "rust");
+
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_mlang_%llu", (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    struct { const char *rel; const char *body; } files[] = {
+        /* ASM */
+        {"asm/boot.s",       ".include \"defs.inc\"\nnop\n"},
+        {"asm/defs.inc",     ".equ MAGIC, 42\n"},
+        /* Rust */
+        {"rs/main.rs",       "mod util;\nstatic D: &str = include_str!(\"data.txt\");\nfn main() {}\n"},
+        {"rs/util.rs",       "pub fn f() -> u32 { 1 }\n"},
+        {"rs/data.txt",      "rust-embed-v1\n"},
+        /* Go */
+        {"go/main.go",       "package main\n//go:embed msg.txt\nvar msg string\n"},
+        {"go/helper.go",     "package main\nfunc helper() {}\n"},
+        {"go/msg.txt",       "hello-go\n"},
+        /* Zig */
+        {"zig/main.zig",     "const m = @import(\"math.zig\");\nconst t = @embedFile(\"tbl.bin\");\n"},
+        {"zig/math.zig",     "pub fn add(a: i32, b: i32) i32 { return a + b; }\n"},
+        {"zig/tbl.bin",      "ZIGBIN"},
+        /* Python */
+        {"py/app.py",        "from helpers import run\nrun()\n"},
+        {"py/helpers.py",    "def run(): return 1\n"},
+        /* JS / TS */
+        {"js/index.ts",      "import { val } from './lib';\nconsole.log(val);\n"},
+        {"js/lib.ts",        "export const val = 7;\n"},
+        /* Java */
+        {"java/Main.java",   "import app.Util;\npublic class Main {}\n"},
+        {"java/app/Util.java","package app;\npublic class Util {}\n"},
+        /* C# */
+        {"cs/Program.cs",    "using System;\nclass Program {}\n"},
+        {"cs/Service.cs",    "class Service {}\n"},
+        /* Swift */
+        {"sw/App.swift",     "import Foundation\nstruct App {}\n"},
+        {"sw/Model.swift",   "struct Model {}\n"}
+    };
+
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        char fp[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(fp, sizeof(fp), root, files[i].rel), FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(fp, files[i].body, strlen(files[i].body), 0644U, &err), FCI_OK);
+    }
+
+    struct { fci_lang_t lang; const char *entry; const char *sdir; size_t min_files; } cases[] = {
+        {FCI_LANG_ASM,    "asm/boot.s",     "asm",  2U},
+        {FCI_LANG_RUST,   "rs/main.rs",     "rs",   3U},
+        {FCI_LANG_GO,     "go/main.go",     "go",   3U},
+        {FCI_LANG_ZIG,    "zig/main.zig",   "zig",  3U},
+        {FCI_LANG_PYTHON, "py/app.py",      "py",   2U},
+        {FCI_LANG_JS,     "js/index.ts",    "js",   2U},
+        {FCI_LANG_JAVA,   "java/Main.java", "java", 2U},
+        {FCI_LANG_CSHARP, "cs/Program.cs",  "cs",   2U},
+        {FCI_LANG_SWIFT,  "sw/App.swift",   "sw",   2U}
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *entries[1] = {cases[i].entry};
+        const char *sdirs[1]   = {cases[i].sdir};
+        fci_dep_scan_result_t r;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_AUTO, root, entries, 1U, sdirs, 1U,
+                                   NULL, true, &r, &err), FCI_OK);
+        EXPECT_TRUE(r.files_scanned >= cases[i].min_files);
+        fci_dep_scan_result_free(&r);
+    }
+
+    /* Mutating Rust embedded file must invalidate combined digest */
+    const char *rs_entries[1] = {"rs/main.rs"};
+    const char *rs_sdirs[1]   = {"rs"};
+    fci_dep_scan_result_t ra, rb;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, rs_entries, 1U, rs_sdirs, 1U,
+                               NULL, false, &ra, &err), FCI_OK);
+    char dp[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(dp, sizeof(dp), root, "rs/data.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(dp, "rust-embed-v2\n", 14U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, rs_entries, 1U, rs_sdirs, 1U,
+                               NULL, false, &rb, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&ra.combined_digest, &rb.combined_digest));
+    fci_dep_scan_result_free(&ra);
+    fci_dep_scan_result_free(&rb);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 11. Scheduler direct-spawn shell bypass + persistent statcache + scan_deps ---- */
+static void test_direct_spawn_and_statcache_sched(void) {
+    char root[FCI_MAX_PATH], rs_main[FCI_MAX_PATH], rs_mod[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_ds_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(rs_main, sizeof(rs_main), root, "src/main.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_mod,  sizeof(rs_mod),  root, "src/m.rs"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_main, "mod m;\nfn main() {}\n", 19U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_mod,  "pub fn v() -> u32 { 1 }\n", 24U, 0644U, &err), FCI_OK);
+
+    /* Simple metachar-free `shell` command ("git --version") exercises direct-spawn bypass */
+    static const char k_json[] =
+        "{"
+        "  \"name\": \"direct-spawn-test\","
+        "  \"cache_dir\": \".cache\","
+        "  \"jobs\": [{"
+        "    \"id\": \"probe\","
+        "    \"shell\": \"git --version\","
+        "    \"inputs\": [\"src/main.rs\"],"
+        "    \"scan_deps\": [\"src/main.rs\"],"
+        "    \"lang\": \"rust\","
+        "    \"search_dirs\": [\"src\"]"
+        "  }]"
+        "}";
+
+    fci_pipeline_t p;
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_json, sizeof(k_json) - 1U, root, &p, &err), FCI_OK);
+    EXPECT_EQ_U64(p.jobs[0].scan_deps_lang, FCI_LANG_RUST);
+
+    fci_sched_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.max_workers = 1U;
+    sopts.use_cache   = true;
+    sopts.fail_fast   = true;
+
+    /* Run 1: cold -> executes via direct-spawn, records statcache misses */
+    fci_run_summary_t s1;
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s1, &err), FCI_OK);
+    EXPECT_TRUE(s1.success);
+    EXPECT_EQ_U64(s1.jobs_passed, 1U);
+    EXPECT_EQ_U64(s1.direct_spawns, 1U);
+    EXPECT_TRUE(s1.statcache_misses >= 1U);
+    fci_run_summary_free(&s1);
+
+    /* Run 2: warm -> hits persistent statcache + CAS */
+    fci_run_summary_t s2;
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s2, &err), FCI_OK);
+    EXPECT_TRUE(s2.success);
+    EXPECT_EQ_U64(s2.jobs_cached, 1U);
+    EXPECT_TRUE(s2.statcache_hits >= 1U);
+    fci_run_summary_free(&s2);
+
+    /* Mutate transitive Rust module -> invalidates cache and re-runs */
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_mod, "pub fn v() -> u32 { 200 }\n", 26U, 0644U, &err), FCI_OK);
+    fci_run_summary_t s3;
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s3, &err), FCI_OK);
+    EXPECT_TRUE(s3.success);
+    EXPECT_EQ_U64(s3.jobs_passed, 1U);
+    EXPECT_EQ_U64(s3.jobs_cached, 0U);
+    fci_run_summary_free(&s3);
+
+    fci_pipeline_destroy(&p);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 12. Multi-language compiler wrapper (simulated rustc / RUSTC_WRAPPER & esbuild) ---- */
+static void test_multilang_wrap_cache(void) {
+#if !defined(FCI_OS_WINDOWS)
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], out_dir[FCI_MAX_PATH];
+    char fake_rustc[FCI_MAX_PATH], rs_src[FCI_MAX_PATH], ext_rlib[FCI_MAX_PATH];
+    char out_rlib[FCI_MAX_PATH], out_dep[FCI_MAX_PATH];
+    char fake_esb[FCI_MAX_PATH], ts_entry[FCI_MAX_PATH], ts_dep[FCI_MAX_PATH], js_out[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_wrap_%llu", (unsigned long long)fci_now_ns());
+
+    EXPECT_EQ_U64(fci_path_join(cdir,       sizeof(cdir),       root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dir,    sizeof(out_dir),    root, "out"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fake_rustc, sizeof(fake_rustc), root, "bin/rustc"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_src,     sizeof(rs_src),     root, "src/lib.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ext_rlib,   sizeof(ext_rlib),   root, "deps/libfoo.rlib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_rlib,   sizeof(out_rlib),   root, "out/libdemo.rlib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dep,    sizeof(out_dep),    root, "out/demo.d"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fake_esb,   sizeof(fake_esb),   root, "bin/esbuild"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ts_entry,   sizeof(ts_entry),   root, "web/app.ts"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ts_dep,     sizeof(ts_dep),     root, "web/dep.ts"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(js_out,     sizeof(js_out),     root, "out/bundle.js"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(out_dir, &err), FCI_OK);
+
+    const char *rustc_sh =
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"--version\" ]; then echo 'rustc 1.85.0-mock'; exit 0; fi\n"
+        "odir=''\ncrate=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    --out-dir) odir=\"$2\"; shift 2 ;;\n"
+        "    --crate-name) crate=\"$2\"; shift 2 ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "printf 'RLIB-%s' \"$crate\" > \"$odir/lib${crate}.rlib\"\n"
+        "printf '%s.rlib: lib.rs\\n' \"$crate\" > \"$odir/${crate}.d\"\n";
+
+    const char *esb_sh =
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"--version\" ]; then echo '0.25.0-mock'; exit 0; fi\n"
+        "for a in \"$@\"; do\n"
+        "  case \"$a\" in\n"
+        "    --outfile=*) printf 'BUNDLE-OK' > \"${a#--outfile=}\" ;;\n"
+        "  esac\n"
+        "done\n";
+
+    EXPECT_EQ_U64(fci_write_file_atomic(fake_rustc, rustc_sh, strlen(rustc_sh), 0755U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(fake_esb,   esb_sh,   strlen(esb_sh),   0755U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_src,   "pub fn demo() -> i32 { 42 }\n", 28U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(ext_rlib, "EXT-V1", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(ts_entry, "import { x } from './dep';\nconsole.log(x);\n", 43U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(ts_dep,   "export const x = 1;\n", 20U, 0644U, &err), FCI_OK);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+
+    /* Rust Cargo RUSTC_WRAPPER style invocation */
+    char ext_arg[FCI_MAX_PATH + 16U];
+    (void)snprintf(ext_arg, sizeof(ext_arg), "foo=%s", ext_rlib);
+    const char *r_argv[12] = {
+        fake_rustc, "--crate-name", "demo", "--crate-type", "rlib",
+        "--emit=dep-info,link", "--out-dir", out_dir, "--extern", ext_arg,
+        "-C", rs_src
+    };
+    /* Note: avoid `-C` taking rs_src as its arg — pass `-O` instead */
+    r_argv[10] = "-O";
+
+    fci_ccache_stats_t r1, r2, r3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 12U, &r1, &err), FCI_OK);
+    EXPECT_EQ_U64(r1.exit_code, 0);
+    EXPECT_TRUE(r1.cacheable && !r1.cache_hit);
+    EXPECT_STREQ(r1.tool_kind, "rustc");
+    EXPECT_TRUE(fci_file_exists(out_rlib) && fci_file_exists(out_dep));
+
+    /* Delete both outputs -> warm HIT must restore both .rlib and .d */
+    EXPECT_EQ_U64(fci_remove_file(out_rlib), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(out_dep), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 12U, &r2, &err), FCI_OK);
+    EXPECT_EQ_U64(r2.exit_code, 0);
+    EXPECT_TRUE(r2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(out_rlib) && fci_file_exists(out_dep));
+
+    /* Mutating --extern dependency crate MUST invalidate Rust cache */
+    EXPECT_EQ_U64(fci_write_file_atomic(ext_rlib, "EXT-V2-CHANGED", 14U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 12U, &r3, &err), FCI_OK);
+    EXPECT_EQ_U64(r3.exit_code, 0);
+    EXPECT_TRUE(!r3.cache_hit);
+
+    /* esbuild single-outfile caching + TS transitive dependency invalidation */
+    char of_arg[FCI_MAX_PATH + 16U];
+    (void)snprintf(of_arg, sizeof(of_arg), "--outfile=%s", js_out);
+    const char *e_argv[4] = {fake_esb, ts_entry, "--bundle", of_arg};
+    fci_ccache_stats_t e1, e2, e3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, e_argv, 4U, &e1, &err), FCI_OK);
+    EXPECT_EQ_U64(e1.exit_code, 0);
+    EXPECT_TRUE(e1.cacheable && !e1.cache_hit);
+    EXPECT_STREQ(e1.tool_kind, "esbuild");
+    EXPECT_TRUE(fci_file_exists(js_out));
+
+    EXPECT_EQ_U64(fci_remove_file(js_out), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, e_argv, 4U, &e2, &err), FCI_OK);
+    EXPECT_EQ_U64(e2.exit_code, 0);
+    EXPECT_TRUE(e2.cache_hit && fci_file_exists(js_out));
+
+    EXPECT_EQ_U64(fci_write_file_atomic(ts_dep, "export const x = 999;\n", 22U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, e_argv, 4U, &e3, &err), FCI_OK);
+    EXPECT_EQ_U64(e3.exit_code, 0);
+    EXPECT_TRUE(!e3.cache_hit);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 int main(void) {
     printf("Running FastCi %s test suite (%s | %s | ASM=%s)\n",
            FCI_VERSION_STR, fci_os_host_name(),
@@ -593,6 +950,10 @@ int main(void) {
     RUN_TEST(test_cas_roundtrip_and_gc);
     RUN_TEST(test_e2e_parallel_dag_and_cache);
     RUN_TEST(test_ccache_wrapper);
+    RUN_TEST(test_statcache_and_fast_io);
+    RUN_TEST(test_multilang_dep_scanner);
+    RUN_TEST(test_direct_spawn_and_statcache_sched);
+    RUN_TEST(test_multilang_wrap_cache);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

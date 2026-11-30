@@ -45,6 +45,8 @@ fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_dat
 fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t len,
                                    uint32_t mode, fci_err_t *err);
 fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err);
+fci_status_t fci_link_or_copy_file(const char *src, const char *dst, fci_err_t *err);
+fci_status_t fci_move_file(const char *src, const char *dst, fci_err_t *err);
 fci_status_t fci_remove_file(const char *path);
 fci_status_t fci_remove_tree(const char *path, fci_err_t *err);
 

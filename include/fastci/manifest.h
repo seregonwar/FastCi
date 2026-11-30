@@ -6,6 +6,7 @@
 #define FCI_MANIFEST_H
 
 #include "fastci/arena.h"
+#include "fastci/dep_scan.h"
 #include "fastci/err.h"
 #include "fastci/os.h"
 #include "fastci/types.h"
@@ -27,9 +28,10 @@ typedef struct {
     size_t       inputs_count;
     const char **outputs;       /* relative files/dirs packed into CAS on success */
     size_t       outputs_count;
-    const char **scan_c_deps;   /* optional C/C++ entry files for transitive #include hashing */
+    const char **scan_c_deps;   /* optional entry files for transitive dep hashing (scan_deps/scan_c_deps) */
     size_t       scan_c_deps_count;
-    const char **include_dirs;  /* include search dirs for scan_c_deps */
+    fci_lang_t   scan_deps_lang;/* language for transitive dependency scanner (default AUTO) */
+    const char **include_dirs;  /* include/module search dirs for dependency scanning */
     size_t       include_dirs_count;
 
     fci_env_kv_t *env;

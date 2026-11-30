@@ -522,7 +522,18 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
             return st;
         }
     }
-    if (json_obj_get(jobj, "scan_c_deps", &v) == JSON_OK) {
+    out->scan_deps_lang = FCI_LANG_AUTO;
+    if (json_obj_get(jobj, "scan_deps", &v) == JSON_OK) {
+        fci_status_t st = parse_str_array(a, v, "scan_deps", FCI_MAX_INPUTS, true,
+                                          p->workspace_root, mat, mat_n,
+                                          out->env, out->env_count,
+                                          p->global_env, p->global_env_count,
+                                          &out->scan_c_deps, &out->scan_c_deps_count, err);
+        if (st != FCI_OK) {
+            return st;
+        }
+    } else if (json_obj_get(jobj, "scan_c_deps", &v) == JSON_OK) {
+        out->scan_deps_lang = FCI_LANG_C;
         fci_status_t st = parse_str_array(a, v, "scan_c_deps", FCI_MAX_INPUTS, true,
                                           p->workspace_root, mat, mat_n,
                                           out->env, out->env_count,
@@ -532,7 +543,23 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
             return st;
         }
     }
-    if (json_obj_get(jobj, "include_dirs", &v) == JSON_OK) {
+    if (json_obj_get(jobj, "lang", &v) == JSON_OK) {
+        if (!json_is_string(v)) {
+            return fci_err_set(err, FCI_ERR_PARSE, "job '%s' lang must be string", out->id);
+        }
+        const char *ls   = NULL;
+        uint32_t    llen = 0;
+        (void)json_get_string(v, &ls, &llen);
+        char *lexp = expand_vars(a, ls, (size_t)llen, p->workspace_root,
+                                 mat, mat_n, out->env, out->env_count,
+                                 p->global_env, p->global_env_count, err);
+        if (lexp == NULL) {
+            return err ? err->code : FCI_ERR_PARSE;
+        }
+        out->scan_deps_lang = fci_lang_from_name(lexp);
+    }
+    if (json_obj_get(jobj, "include_dirs", &v) == JSON_OK ||
+        json_obj_get(jobj, "search_dirs", &v) == JSON_OK) {
         fci_status_t st = parse_str_array(a, v, "include_dirs", 128U, true,
                                           p->workspace_root, mat, mat_n,
                                           out->env, out->env_count,

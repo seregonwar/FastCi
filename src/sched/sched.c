@@ -5,7 +5,9 @@
 #include "fastci/sched.h"
 #include "fastci/dep_scan.h"
 #include "fastci/os.h"
+#include "fastci/statcache.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -78,10 +80,19 @@ static fci_status_t merge_job_env(const fci_pipeline_t *p, const fci_job_t *job,
     return FCI_OK;
 }
 
+static fci_status_t hash_input_file(fci_statcache_t *sc, const char *fpath,
+                                    fci_digest_t *out_digest, fci_err_t *err) {
+    if (sc != NULL) {
+        return fci_statcache_hash_file(sc, fpath, out_digest, NULL, NULL, err);
+    }
+    return fci_blake3_file(fpath, out_digest, NULL, err);
+}
+
 static fci_status_t compute_action_key(const fci_pipeline_t *p,
                                        const fci_job_t *job,
                                        const fci_job_run_t *runs,
                                        const fci_env_kv_t *merged_env, size_t merged_env_n,
+                                       fci_statcache_t *sc,
                                        fci_digest_t *out_key, fci_err_t *err) {
     fci_blake3_t h;
     fci_blake3_init(&h);
@@ -156,7 +167,7 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
                     return st;
                 }
                 fci_digest_t fdig;
-                st = fci_blake3_file(fpath, &fdig, NULL, err);
+                st = hash_input_file(sc, fpath, &fdig, err);
                 if (st != FCI_OK) {
                     fci_str_list_free(&files);
                     return st;
@@ -167,7 +178,7 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
             fci_str_list_free(&files);
         } else {
             fci_digest_t fdig;
-            st = fci_blake3_file(full, &fdig, NULL, err);
+            st = hash_input_file(sc, full, &fdig, err);
             if (st != FCI_OK) {
                 return st;
             }
@@ -175,14 +186,16 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
         }
     }
 
-    /* Automatic transitive C/C++ #include dependency graph digest */
+    /* Automatic transitive multi-language dependency graph digest */
     if (job->scan_c_deps_count > 0) {
-        hash_str_field(&h, "c_deps");
+        hash_str_field(&h, "deps_graph");
+        hash_str_field(&h, fci_lang_name(job->scan_deps_lang));
         fci_dep_scan_result_t dres;
-        fci_status_t st = fci_dep_scan_c(p->workspace_root,
-                                         job->scan_c_deps, job->scan_c_deps_count,
-                                         job->include_dirs, job->include_dirs_count,
-                                         false, &dres, err);
+        fci_status_t st = fci_dep_scan(job->scan_deps_lang,
+                                       p->workspace_root,
+                                       job->scan_c_deps, job->scan_c_deps_count,
+                                       job->include_dirs, job->include_dirs_count,
+                                       sc, false, &dres, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -201,6 +214,8 @@ typedef struct {
     const fci_sched_opts_t *opts;
     fci_cas_t               cas;
     bool                    cas_ready;
+    fci_statcache_t        *statcache;
+    uint32_t                direct_spawns;
     fci_job_run_t          *runs;
 
     uint32_t               *rem_deps;
@@ -272,6 +287,97 @@ static bool pick_next_job(sched_ctx_t *ctx, uint32_t *job_idx_out) {
     return true;
 }
 
+/* Case-insensitive ASCII comparison for shell builtin detection */
+static bool ascii_ieq(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool is_shell_builtin(const char *cmd) {
+    static const char *const k_builtins[] = {
+        "cd", "set", "export", "unset", "echo", "dir", "copy", "move", "del",
+        "erase", "rd", "rmdir", "md", "mkdir", "type", "cls", "exit", "if",
+        "for", "call", "start", "pushd", "popd", "rem", "true", "false",
+        "test", "[", ".", "source", "eval", "exec", "shift", "pwd", "umask",
+        "alias", "ulimit", "trap", "ver", "vol", "path", "assoc", "ftype",
+        "mklink", "ren", "rename", "title", "color", "prompt", "verify"
+    };
+    for (size_t i = 0; i < sizeof(k_builtins) / sizeof(k_builtins[0]); ++i) {
+        if (ascii_ieq(cmd, k_builtins[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Split a simple shell string with zero shell metacharacters directly into argv[]
+ * so we can bypass cmd.exe / /bin/sh startup latency (~30-60 ms saved per job on Windows). */
+static bool try_split_simple_shell(const char *cmd, char **buf_out,
+                                   const char **argv_out, size_t max_argv,
+                                   size_t *argc_out) {
+    *buf_out  = NULL;
+    *argc_out = 0;
+    if (cmd == NULL || cmd[0] == '\0') {
+        return false;
+    }
+
+    for (const char *p = cmd; *p != '\0'; ++p) {
+        char c = *p;
+        if (c == '|' || c == '&' || c == ';' || c == '<' || c == '>' ||
+            c == '(' || c == ')' || c == '$' || c == '`' || c == '\\' ||
+            c == '"' || c == '\'' || c == '*' || c == '?' || c == '[' ||
+            c == ']' || c == '{' || c == '}' || c == '~' || c == '!' ||
+            c == '#' || c == '=' || c == '\n' || c == '\r' || c == '%' ||
+            c == '^') {
+            return false;
+        }
+    }
+
+    size_t len = strlen(cmd);
+    char  *buf = (char *)malloc(len + 1U);
+    if (buf == NULL) {
+        return false;
+    }
+    memcpy(buf, cmd, len + 1U);
+
+    size_t argc = 0;
+    char  *p    = buf;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        if (argc >= max_argv) {
+            free(buf);
+            return false;
+        }
+        argv_out[argc++] = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t') {
+            p++;
+        }
+        if (*p != '\0') {
+            *p++ = '\0';
+        }
+    }
+
+    if (argc == 0 || is_shell_builtin(argv_out[0])) {
+        free(buf);
+        return false;
+    }
+
+    *buf_out  = buf;
+    *argc_out = argc;
+    return true;
+}
+
 static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
     const fci_pipeline_t *p   = ctx->pipeline;
     const fci_job_t      *job = &p->jobs[idx];
@@ -307,7 +413,7 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
     /* Compute action key (used both for CAS and downstream Merkle invalidation) */
     if (ctx->cas_ready || job->cacheable) {
         st = compute_action_key(p, job, ctx->runs, merged_env, merged_env_n,
-                                &run->action_key, &err);
+                                ctx->statcache, &run->action_key, &err);
         if (st == FCI_OK) {
             run->has_action_key = true;
         } else if (job->inputs_count > 0 || job->scan_c_deps_count > 0) {
@@ -356,9 +462,14 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
         (void)snprintf(cwd_full, sizeof(cwd_full), "%s", p->workspace_root);
     }
 
-    const char *shell_argv[4];
-    const char *const *run_argv = NULL;
-    size_t             run_argc = 0;
+    const char        *shell_argv[4];
+    const char        *direct_argv[FCI_MAX_ARGV];
+    char              *direct_buf      = NULL;
+    size_t             direct_argc     = 0;
+    bool               used_direct_sh  = false;
+    const char *const *run_argv        = NULL;
+    size_t             run_argc        = 0;
+
     if (job->cmd_count > 0) {
         run_argv = job->cmd;
         run_argc = job->cmd_count;
@@ -368,15 +479,22 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
         shell_argv[1] = "/d";
         shell_argv[2] = "/c";
         shell_argv[3] = job->shell_cmd;
-        run_argv      = shell_argv;
-        run_argc      = 4U;
+        size_t shell_argc = 4U;
 #else
         shell_argv[0] = "/bin/sh";
         shell_argv[1] = "-c";
         shell_argv[2] = job->shell_cmd;
-        run_argv      = shell_argv;
-        run_argc      = 3U;
+        size_t shell_argc = 3U;
 #endif
+        if (try_split_simple_shell(job->shell_cmd, &direct_buf, direct_argv,
+                                   FCI_MAX_ARGV, &direct_argc)) {
+            run_argv       = direct_argv;
+            run_argc       = direct_argc;
+            used_direct_sh = true;
+        } else {
+            run_argv = shell_argv;
+            run_argc = shell_argc;
+        }
     }
 
     fci_proc_spec_t pspec;
@@ -400,12 +518,32 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
         fci_err_clear(&err);
         run->attempts = attempt;
         st = fci_proc_run(&pspec, &pres, &err);
+        if (st == FCI_ERR_SPAWN && used_direct_sh) {
+            /* Fallback to real shell (e.g., Windows .cmd/.bat shims like npm/mvn) */
+            used_direct_sh = false;
+            pspec.argv     = shell_argv;
+#if defined(FCI_OS_WINDOWS)
+            pspec.argc     = 4U;
+#else
+            pspec.argc     = 3U;
+#endif
+            fci_proc_result_free(&pres);
+            fci_err_clear(&err);
+            st = fci_proc_run(&pspec, &pres, &err);
+        }
         if (st == FCI_OK && pres.exit_code == 0 && !pres.timed_out) {
             break;
         }
     }
 
+    free(direct_buf);
     free(merged_env);
+
+    if (used_direct_sh && st == FCI_OK) {
+        fci_mutex_lock(ctx->mu);
+        ctx->direct_spawns++;
+        fci_mutex_unlock(ctx->mu);
+    }
 
     run->duration_ns = fci_now_ns() - t0;
     run->exit_code   = pres.exit_code;
@@ -612,6 +750,13 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
             return cst;
         }
         ctx.cas_ready = true;
+
+        if (!opts->no_stat_cache) {
+            char scpath[FCI_MAX_PATH];
+            if (fci_path_join(scpath, sizeof(scpath), cpath, "statcache.bin") == FCI_OK) {
+                ctx.statcache = fci_statcache_open(scpath);
+            }
+        }
     }
 
     ctx.runs         = (fci_job_run_t *)calloc(n, sizeof(fci_job_run_t));
@@ -626,6 +771,7 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
     if (ctx.runs == NULL || ctx.rem_deps == NULL || ctx.active == NULL ||
         ctx.children == NULL || ctx.child_counts == NULL || ctx.ready == NULL ||
         ctx.mu == NULL || ctx.cv == NULL) {
+        fci_statcache_close(ctx.statcache);
         free(ctx.runs);
         free(ctx.rem_deps);
         free(ctx.active);
@@ -641,6 +787,7 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
     if (opts->only_target != NULL && opts->only_target[0] != '\0') {
         int32_t tidx = fci_pipeline_find_job(pipeline, opts->only_target);
         if (tidx < 0) {
+            fci_statcache_close(ctx.statcache);
             free(ctx.runs);
             free(ctx.rem_deps);
             free(ctx.active);
@@ -686,6 +833,7 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
     }
     if (!adj_ok) {
         free(cpos);
+        fci_statcache_close(ctx.statcache);
         for (size_t u = 0; u < n; ++u) free(ctx.children[u]);
         free(ctx.runs);
         free(ctx.rem_deps);
@@ -724,6 +872,7 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
     if (threads == NULL || wargs == NULL) {
         free(threads);
         free(wargs);
+        fci_statcache_close(ctx.statcache);
         for (size_t u = 0; u < n; ++u) free(ctx.children[u]);
         free(ctx.runs);
         free(ctx.rem_deps);
@@ -753,7 +902,18 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
     summary->total_wall_ns    = fci_now_ns() - ctx.pipeline_start_ns;
     summary->self_peak_rss_kb = fci_os_self_peak_rss_kb();
     summary->workers_used     = spawn_n;
+    summary->direct_spawns    = ctx.direct_spawns;
     summary->success          = true;
+
+    if (ctx.statcache != NULL) {
+        fci_statcache_stats_t scs;
+        fci_statcache_stats(ctx.statcache, &scs);
+        summary->statcache_hits   = scs.hits;
+        summary->statcache_misses = scs.misses;
+        (void)fci_statcache_flush(ctx.statcache, NULL);
+        fci_statcache_close(ctx.statcache);
+        ctx.statcache = NULL;
+    }
 
     for (size_t i = 0; i < n; ++i) {
         fci_job_run_t *r = &ctx.runs[i];

@@ -13,6 +13,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+static double runner_cost_multiplier(void) {
+#if defined(FCI_OS_WINDOWS)
+    return 2.0;
+#elif defined(FCI_OS_MACOS)
+    return 10.0;
+#else
+    return 1.0;
+#endif
+}
+
 fci_status_t fci_report_write_json(const char *path,
                                    const fci_pipeline_t *pipeline,
                                    const fci_run_summary_t *summary,
@@ -26,15 +36,25 @@ fci_status_t fci_report_write_json(const char *path,
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM creating sJson arena for report");
     }
 
+    double mult       = runner_cost_multiplier();
+    double wall_ms    = (double)summary->total_wall_ns / 1e6;
+    double saved_ms   = (double)summary->saved_wall_ns / 1e6;
+
     JsonValue *root = json_make_object(ja);
     (void)json_obj_setz(root, ja, "fastci_version", json_make_stringz(ja, FCI_VERSION_STR));
     (void)json_obj_setz(root, ja, "pipeline", json_make_stringz(ja, pipeline->name ? pipeline->name : ""));
     (void)json_obj_setz(root, ja, "host", json_make_stringz(ja, fci_os_host_name()));
     (void)json_obj_setz(root, ja, "filc_runtime", json_make_bool(ja, FCI_IS_FILC != 0));
     (void)json_obj_setz(root, ja, "success", json_make_bool(ja, summary->success));
-    (void)json_obj_setz(root, ja, "wall_ms", json_make_float(ja, (double)summary->total_wall_ns / 1e6));
+    (void)json_obj_setz(root, ja, "wall_ms", json_make_float(ja, wall_ms));
     (void)json_obj_setz(root, ja, "cpu_ms", json_make_float(ja, (double)summary->total_cpu_ns / 1e6));
-    (void)json_obj_setz(root, ja, "saved_ms", json_make_float(ja, (double)summary->saved_wall_ns / 1e6));
+    (void)json_obj_setz(root, ja, "saved_ms", json_make_float(ja, saved_ms));
+    (void)json_obj_setz(root, ja, "runner_cost_multiplier", json_make_float(ja, mult));
+    (void)json_obj_setz(root, ja, "billed_wall_ms", json_make_float(ja, wall_ms * mult));
+    (void)json_obj_setz(root, ja, "saved_billed_ms", json_make_float(ja, saved_ms * mult));
+    (void)json_obj_setz(root, ja, "statcache_hits", json_make_int(ja, (int64_t)summary->statcache_hits));
+    (void)json_obj_setz(root, ja, "statcache_misses", json_make_int(ja, (int64_t)summary->statcache_misses));
+    (void)json_obj_setz(root, ja, "direct_spawns", json_make_int(ja, (int64_t)summary->direct_spawns));
     (void)json_obj_setz(root, ja, "self_peak_rss_kb", json_make_int(ja, (int64_t)summary->self_peak_rss_kb));
     (void)json_obj_setz(root, ja, "max_job_rss_kb", json_make_int(ja, (int64_t)summary->max_job_rss_kb));
     (void)json_obj_setz(root, ja, "workers_used", json_make_int(ja, (int64_t)summary->workers_used));
@@ -197,18 +217,25 @@ fci_status_t fci_report_write_markdown(const char *path,
     strbuf_t sb;
     memset(&sb, 0, sizeof(sb));
 
+    double mult     = runner_cost_multiplier();
+    double wall_ms  = (double)summary->total_wall_ns / 1e6;
+    double saved_ms = (double)summary->saved_wall_ns / 1e6;
+
     (void)sb_appendf(&sb, "## FastCi Run Summary: `%s`\n\n",
                      pipeline->name ? pipeline->name : "pipeline");
     (void)sb_appendf(&sb,
                      "- **Status**: %s\n"
-                     "- **Wall time**: `%.1f ms` (saved by CAS: `%.1f ms`)\n"
+                     "- **Wall time**: `%.1f ms` (saved by CAS: `%.1f ms` | runner weight `%.0fx`: `%.1f ms` billed, `%.1f ms` saved)\n"
                      "- **Jobs**: `%u` passed, `%u` cached, `%u` failed, `%u` skipped\n"
+                     "- **I/O Fast Paths**: statcache `%llu` hits / `%llu` misses | shell-bypass direct spawns: `%u`\n"
                      "- **Workers**: `%u` | **FastCi Peak RSS**: `%llu KiB` | **Runtime**: `%s`\n\n",
                      summary->success ? "PASS" : "FAIL",
-                     (double)summary->total_wall_ns / 1e6,
-                     (double)summary->saved_wall_ns / 1e6,
+                     wall_ms, saved_ms, mult, wall_ms * mult, saved_ms * mult,
                      summary->jobs_passed, summary->jobs_cached,
                      summary->jobs_failed, summary->jobs_skipped,
+                     (unsigned long long)summary->statcache_hits,
+                     (unsigned long long)summary->statcache_misses,
+                     summary->direct_spawns,
                      summary->workers_used,
                      (unsigned long long)summary->self_peak_rss_kb,
                      FCI_IS_FILC ? "Fil-C (memory-safe)" : "Native C");
@@ -268,6 +295,13 @@ fci_status_t fci_report_emit_gha(const char *out_path,
         "      - uses: actions/checkout@v4\n"
         "        with:\n"
         "          submodules: recursive\n"
+        "      - name: Optimize Windows runner I/O (exclude workspace & CAS from Defender scan)\n"
+        "        if: runner.os == 'Windows'\n"
+        "        shell: pwsh\n"
+        "        run: |\n"
+        "          try {\n"
+        "            Add-MpPreference -ExclusionPath \"$env:GITHUB_WORKSPACE\" -ErrorAction SilentlyContinue\n"
+        "          } catch {}\n"
         "      - uses: actions/cache@v4\n"
         "        with:\n"
         "          path: %s\n"

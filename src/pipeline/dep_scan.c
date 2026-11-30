@@ -1,15 +1,162 @@
-/* FastCi - ASM-accelerated C/C++ #include dependency scanner.
+/* FastCi - ASM-accelerated multi-language transitive dependency scanner.
  * Copyright (c) 2026 Seregon.
  * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
  */
 #include "fastci/dep_scan.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define FCI_DEP_MAX_FILES  16384U
+#define FCI_DEP_MAX_FILES   16384U
 #define FCI_DEP_MAX_FILE_SZ (16U * 1024U * 1024U)
+
+static bool dep_ascii_ieq(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool dep_ascii_istarts(const uint8_t *s, size_t len, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (len < plen) {
+        return false;
+    }
+    for (size_t i = 0; i < plen; ++i) {
+        if (tolower(s[i]) != tolower((unsigned char)prefix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool dep_has_suffix(const char *s, const char *suf) {
+    size_t slen  = strlen(s);
+    size_t sufln = strlen(suf);
+    if (slen < sufln) {
+        return false;
+    }
+    return strcmp(s + (slen - sufln), suf) == 0;
+}
+
+fci_lang_t fci_lang_from_name(const char *name) {
+    if (name == NULL || name[0] == '\0' || dep_ascii_ieq(name, "auto")) {
+        return FCI_LANG_AUTO;
+    }
+    if (dep_ascii_ieq(name, "c") || dep_ascii_ieq(name, "cpp") ||
+        dep_ascii_ieq(name, "c++") || dep_ascii_ieq(name, "cxx") ||
+        dep_ascii_ieq(name, "objc") || dep_ascii_ieq(name, "cuda")) {
+        return FCI_LANG_C;
+    }
+    if (dep_ascii_ieq(name, "asm") || dep_ascii_ieq(name, "s") ||
+        dep_ascii_ieq(name, "nasm") || dep_ascii_ieq(name, "masm") ||
+        dep_ascii_ieq(name, "gas")) {
+        return FCI_LANG_ASM;
+    }
+    if (dep_ascii_ieq(name, "rust") || dep_ascii_ieq(name, "rs")) {
+        return FCI_LANG_RUST;
+    }
+    if (dep_ascii_ieq(name, "go") || dep_ascii_ieq(name, "golang")) {
+        return FCI_LANG_GO;
+    }
+    if (dep_ascii_ieq(name, "zig")) {
+        return FCI_LANG_ZIG;
+    }
+    if (dep_ascii_ieq(name, "python") || dep_ascii_ieq(name, "py")) {
+        return FCI_LANG_PYTHON;
+    }
+    if (dep_ascii_ieq(name, "js") || dep_ascii_ieq(name, "ts") ||
+        dep_ascii_ieq(name, "javascript") || dep_ascii_ieq(name, "typescript") ||
+        dep_ascii_ieq(name, "node")) {
+        return FCI_LANG_JS;
+    }
+    if (dep_ascii_ieq(name, "java") || dep_ascii_ieq(name, "kotlin") ||
+        dep_ascii_ieq(name, "kt") || dep_ascii_ieq(name, "jvm")) {
+        return FCI_LANG_JAVA;
+    }
+    if (dep_ascii_ieq(name, "csharp") || dep_ascii_ieq(name, "cs") ||
+        dep_ascii_ieq(name, "c#") || dep_ascii_ieq(name, "dotnet")) {
+        return FCI_LANG_CSHARP;
+    }
+    if (dep_ascii_ieq(name, "swift")) {
+        return FCI_LANG_SWIFT;
+    }
+    return FCI_LANG_AUTO;
+}
+
+fci_lang_t fci_lang_detect_ext(const char *path) {
+    if (path == NULL) {
+        return FCI_LANG_AUTO;
+    }
+    const char *dot = strrchr(path, '.');
+    if (dot == NULL) {
+        return FCI_LANG_AUTO;
+    }
+    if (dep_ascii_ieq(dot, ".c") || dep_ascii_ieq(dot, ".h") ||
+        dep_ascii_ieq(dot, ".cc") || dep_ascii_ieq(dot, ".hh") ||
+        dep_ascii_ieq(dot, ".cpp") || dep_ascii_ieq(dot, ".hpp") ||
+        dep_ascii_ieq(dot, ".cxx") || dep_ascii_ieq(dot, ".hxx") ||
+        dep_ascii_ieq(dot, ".m") || dep_ascii_ieq(dot, ".mm") ||
+        dep_ascii_ieq(dot, ".cu") || dep_ascii_ieq(dot, ".cuh")) {
+        return FCI_LANG_C;
+    }
+    if (dep_ascii_ieq(dot, ".s") || dep_ascii_ieq(dot, ".asm") ||
+        dep_ascii_ieq(dot, ".inc")) {
+        return FCI_LANG_ASM;
+    }
+    if (dep_ascii_ieq(dot, ".rs")) {
+        return FCI_LANG_RUST;
+    }
+    if (dep_ascii_ieq(dot, ".go")) {
+        return FCI_LANG_GO;
+    }
+    if (dep_ascii_ieq(dot, ".zig")) {
+        return FCI_LANG_ZIG;
+    }
+    if (dep_ascii_ieq(dot, ".py") || dep_ascii_ieq(dot, ".pyi")) {
+        return FCI_LANG_PYTHON;
+    }
+    if (dep_ascii_ieq(dot, ".js") || dep_ascii_ieq(dot, ".ts") ||
+        dep_ascii_ieq(dot, ".jsx") || dep_ascii_ieq(dot, ".tsx") ||
+        dep_ascii_ieq(dot, ".mjs") || dep_ascii_ieq(dot, ".cjs") ||
+        dep_ascii_ieq(dot, ".mts") || dep_ascii_ieq(dot, ".cts")) {
+        return FCI_LANG_JS;
+    }
+    if (dep_ascii_ieq(dot, ".java") || dep_ascii_ieq(dot, ".kt") ||
+        dep_ascii_ieq(dot, ".kts")) {
+        return FCI_LANG_JAVA;
+    }
+    if (dep_ascii_ieq(dot, ".cs")) {
+        return FCI_LANG_CSHARP;
+    }
+    if (dep_ascii_ieq(dot, ".swift")) {
+        return FCI_LANG_SWIFT;
+    }
+    return FCI_LANG_AUTO;
+}
+
+const char *fci_lang_name(fci_lang_t lang) {
+    switch (lang) {
+        case FCI_LANG_C:      return "c";
+        case FCI_LANG_ASM:    return "asm";
+        case FCI_LANG_RUST:   return "rust";
+        case FCI_LANG_GO:     return "go";
+        case FCI_LANG_ZIG:    return "zig";
+        case FCI_LANG_PYTHON: return "python";
+        case FCI_LANG_JS:     return "js";
+        case FCI_LANG_JAVA:   return "java";
+        case FCI_LANG_CSHARP: return "csharp";
+        case FCI_LANG_SWIFT:  return "swift";
+        case FCI_LANG_AUTO:
+        default:              return "auto";
+    }
+}
 
 typedef struct {
     char        *path;
@@ -314,30 +461,154 @@ static bool resolve_include(const char *current_file, const char *inc_name, bool
     return false;
 }
 
-/* Scan a C/C++ source buffer using SIMD/SWAR fci_find_byte() to jump between lines,
- * tracking block comments and extracting every #include "..." and #include <...>. */
-static void scan_includes_in_buffer(const uint8_t *buf, size_t len,
-                                    const char *current_file,
-                                    const char *workspace_root,
-                                    const char *const *include_dirs, size_t include_dir_count,
-                                    path_queue_t *queue,
-                                    size_t *unresolved_sys) {
+/* Advance C-style block/line comment state across a single line using SIMD fci_find_byte() */
+static void update_c_comments(const uint8_t *line, size_t line_len, bool *in_block_comment) {
+    size_t c = 0;
+    while (c < line_len) {
+        if (*in_block_comment) {
+            size_t star = fci_find_byte(line + c, line_len - c, '*');
+            if (star >= line_len - c) {
+                break;
+            }
+            c += star;
+            if (c + 1U < line_len && line[c + 1U] == '/') {
+                *in_block_comment = false;
+                c += 2U;
+            } else {
+                c++;
+            }
+        } else {
+            size_t slash = fci_find_byte(line + c, line_len - c, '/');
+            if (slash >= line_len - c) {
+                break;
+            }
+            c += slash;
+            if (c + 1U < line_len && line[c + 1U] == '/') {
+                break;
+            }
+            if (c + 1U < line_len && line[c + 1U] == '*') {
+                *in_block_comment = true;
+                c += 2U;
+            } else {
+                c++;
+            }
+        }
+    }
+}
+
+static bool try_enqueue_file(const char *base_dir, const char *rel_path, path_queue_t *queue) {
+    char cand[FCI_MAX_PATH];
+    char norm[FCI_MAX_PATH];
+    if (base_dir != NULL && base_dir[0] != '\0') {
+        if (fci_path_join(cand, sizeof(cand), base_dir, rel_path) != FCI_OK) {
+            return false;
+        }
+    } else {
+        (void)snprintf(cand, sizeof(cand), "%s", rel_path);
+    }
+    normalize_path(cand, norm, sizeof(norm));
+    if (fci_file_exists(norm) && !fci_is_dir(norm)) {
+        (void)pq_push(queue, norm);
+        return true;
+    }
+    return false;
+}
+
+static bool resolve_search_base(const char *dir, const char *workspace_root,
+                                char *out, size_t out_cap) {
+    if (dir == NULL || dir[0] == '\0') {
+        return false;
+    }
+    if (dir[0] == '/' || (dir[0] != '\0' && dir[1] == ':')) {
+        (void)snprintf(out, out_cap, "%s", dir);
+        return true;
+    }
+    if (workspace_root != NULL && workspace_root[0] != '\0') {
+        return fci_path_join(out, out_cap, workspace_root, dir) == FCI_OK;
+    }
+    (void)snprintf(out, out_cap, "%s", dir);
+    return true;
+}
+
+/* Enqueue direct child files in `dir` matching `ext` (once per directory via visited_dirs) */
+static void enqueue_dir_siblings(const char *dir, const char *ext, bool skip_go_tests,
+                                 dep_set_t *visited_dirs, path_queue_t *queue) {
+    char norm_dir[FCI_MAX_PATH];
+    normalize_path(dir, norm_dir, sizeof(norm_dir));
+    if (norm_dir[0] == '\0' || !fci_is_dir(norm_dir)) {
+        return;
+    }
+    uint64_t dh = fci_mix64(norm_dir, strlen(norm_dir), 0x9E3779B97F4A7C15ULL);
+    if (dep_set_contains(visited_dirs, norm_dir, dh)) {
+        return;
+    }
+    fci_digest_t zero_d;
+    memset(&zero_d, 0, sizeof(zero_d));
+    (void)dep_set_insert(visited_dirs, norm_dir, dh, &zero_d);
+
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files(norm_dir, false, &files, NULL) != FCI_OK) {
+        return;
+    }
+    for (size_t i = 0; i < files.count; ++i) {
+        const char *rel = files.paths[i];
+        /* Only direct siblings in this package/directory */
+        if (strchr(rel, '/') != NULL || strchr(rel, '\\') != NULL) {
+            continue;
+        }
+        if (!dep_has_suffix(rel, ext)) {
+            continue;
+        }
+        if (skip_go_tests && dep_has_suffix(rel, "_test.go")) {
+            continue;
+        }
+        (void)try_enqueue_file(norm_dir, rel, queue);
+    }
+    fci_str_list_free(&files);
+}
+
+static bool is_ident_char(uint8_t ch) {
+    return isalnum(ch) || ch == '_';
+}
+
+static bool is_path_ident_char(uint8_t ch) {
+    return isalnum(ch) || ch == '_' || ch == '.' || ch == '-';
+}
+
+static void file_stem_of(const char *path, char *out, size_t out_cap) {
+    const char *sl   = strrchr(path, '/');
+    const char *base = (sl != NULL) ? (sl + 1) : path;
+    const char *dot  = strrchr(base, '.');
+    size_t      len  = (dot != NULL) ? (size_t)(dot - base) : strlen(base);
+    if (len >= out_cap) {
+        len = out_cap - 1U;
+    }
+    memcpy(out, base, len);
+    out[len] = '\0';
+}
+
+/* Scan a C/C++ source buffer using SIMD/SWAR fci_find_byte() */
+static void scan_c_buffer(const uint8_t *buf, size_t len,
+                          const char *current_file,
+                          const char *workspace_root,
+                          const char *const *include_dirs, size_t include_dir_count,
+                          path_queue_t *queue,
+                          size_t *unresolved_sys) {
     bool   in_block_comment = false;
     size_t pos              = 0;
 
     while (pos < len) {
-        size_t nl_off = fci_find_byte(buf + pos, len - pos, '\n');
-        size_t line_end = pos + nl_off;
-        size_t line_len = nl_off;
-        const uint8_t *line = buf + pos;
+        size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
+        size_t         line_end = pos + nl_off;
+        size_t         line_len = nl_off;
+        const uint8_t *line     = buf + pos;
 
-        /* Trim trailing '\r' */
         if (line_len > 0 && line[line_len - 1U] == '\r') {
             line_len--;
         }
 
         if (!in_block_comment) {
-            /* Skip leading whitespace */
             size_t k = 0;
             while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
                 k++;
@@ -349,17 +620,16 @@ static void scan_includes_in_buffer(const uint8_t *buf, size_t len,
                 }
                 if (k + 7U <= line_len && memcmp(line + k, "include", 7U) == 0) {
                     k += 7U;
-                    /* Also allow include_next? Skip whitespace after include */
                     if (k < line_len && (line[k] == ' ' || line[k] == '\t' ||
                                          line[k] == '"' || line[k] == '<')) {
                         while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
                             k++;
                         }
                         if (k < line_len && (line[k] == '"' || line[k] == '<')) {
-                            bool    quoted = (line[k] == '"');
-                            uint8_t closer = quoted ? (uint8_t)'"' : (uint8_t)'>';
+                            bool    quoted    = (line[k] == '"');
+                            uint8_t closer    = quoted ? (uint8_t)'"' : (uint8_t)'>';
                             k++;
-                            size_t close_off = fci_find_byte(line + k, line_len - k, closer);
+                            size_t  close_off = fci_find_byte(line + k, line_len - k, closer);
                             if (close_off > 0 && close_off < (line_len - k) && close_off < 512U) {
                                 char inc_name[512];
                                 memcpy(inc_name, line + k, close_off);
@@ -380,39 +650,1060 @@ static void scan_includes_in_buffer(const uint8_t *buf, size_t len,
             }
         }
 
-        /* Update block comment state across this line (fast scan using fci_find_byte) */
-        size_t c = 0;
-        while (c < line_len) {
-            if (in_block_comment) {
-                size_t star = fci_find_byte(line + c, line_len - c, '*');
-                if (star >= line_len - c) {
-                    break;
-                }
-                c += star;
-                if (c + 1U < line_len && line[c + 1U] == '/') {
-                    in_block_comment = false;
-                    c += 2U;
+        update_c_comments(line, line_len, &in_block_comment);
+        pos = (line_end < len) ? (line_end + 1U) : len;
+    }
+}
+
+/* Scan GAS / NASM / MASM assembly sources (.include, .incbin, %include, INCLUDE) */
+static void scan_asm_buffer(const uint8_t *buf, size_t len,
+                            const char *current_file,
+                            const char *workspace_root,
+                            const char *const *search_dirs, size_t search_dir_count,
+                            path_queue_t *queue,
+                            size_t *unresolved_sys) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
+        size_t         line_end = pos + nl_off;
+        size_t         line_len = nl_off;
+        const uint8_t *line     = buf + pos;
+
+        if (line_len > 0 && line[line_len - 1U] == '\r') {
+            line_len--;
+        }
+
+        size_t k = 0;
+        while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
+            k++;
+        }
+
+        size_t arg_off = 0;
+        if (k < line_len && line[k] == '.') {
+            if (dep_ascii_istarts(line + k, line_len - k, ".include")) {
+                arg_off = k + 8U;
+            } else if (dep_ascii_istarts(line + k, line_len - k, ".incbin")) {
+                arg_off = k + 7U;
+            }
+        } else if (k < line_len && line[k] == '%') {
+            if (dep_ascii_istarts(line + k, line_len - k, "%include")) {
+                arg_off = k + 8U;
+            }
+        } else if (dep_ascii_istarts(line + k, line_len - k, "include") &&
+                   k + 7U < line_len && (line[k + 7U] == ' ' || line[k + 7U] == '\t')) {
+            arg_off = k + 7U;
+        }
+
+        if (arg_off > 0 && arg_off < line_len) {
+            size_t p = arg_off;
+            while (p < line_len && (line[p] == ' ' || line[p] == '\t')) {
+                p++;
+            }
+            if (p < line_len) {
+                char inc_name[512];
+                size_t nlen = 0;
+                if (line[p] == '"' || line[p] == '\'') {
+                    uint8_t q = line[p++];
+                    size_t  c = fci_find_byte(line + p, line_len - p, q);
+                    if (c > 0 && c < (line_len - p) && c < sizeof(inc_name)) {
+                        memcpy(inc_name, line + p, c);
+                        inc_name[c] = '\0';
+                        nlen        = c;
+                    }
                 } else {
-                    c++;
+                    size_t start = p;
+                    while (p < line_len && line[p] != ' ' && line[p] != '\t' &&
+                           line[p] != ';' && line[p] != '#' && line[p] != ',') {
+                        p++;
+                    }
+                    nlen = p - start;
+                    if (nlen > 0 && nlen < sizeof(inc_name)) {
+                        memcpy(inc_name, line + start, nlen);
+                        inc_name[nlen] = '\0';
+                    } else {
+                        nlen = 0;
+                    }
                 }
-            } else {
-                size_t slash = fci_find_byte(line + c, line_len - c, '/');
-                if (slash >= line_len - c) {
-                    break;
-                }
-                c += slash;
-                if (c + 1U < line_len && line[c + 1U] == '/') {
-                    break; /* rest of line is single-line comment */
-                }
-                if (c + 1U < line_len && line[c + 1U] == '*') {
-                    in_block_comment = true;
-                    c += 2U;
-                } else {
-                    c++;
+                if (nlen > 0) {
+                    char resolved[FCI_MAX_PATH];
+                    if (resolve_include(current_file, inc_name, true,
+                                        workspace_root, search_dirs, search_dir_count,
+                                        resolved, sizeof(resolved))) {
+                        (void)pq_push(queue, resolved);
+                    } else {
+                        (*unresolved_sys)++;
+                    }
                 }
             }
         }
 
+        pos = (line_end < len) ? (line_end + 1U) : len;
+    }
+}
+
+/* Scan Rust sources: mod foo;, include!("..."), include_str!("..."), include_bytes!("...") */
+static void scan_rust_buffer(const uint8_t *buf, size_t len,
+                             const char *current_file,
+                             const char *workspace_root,
+                             const char *const *search_dirs, size_t search_dir_count,
+                             path_queue_t *queue,
+                             size_t *unresolved_sys) {
+    bool   in_block_comment = false;
+    size_t pos              = 0;
+    char   cur_dir[FCI_MAX_PATH];
+    char   cur_stem[256];
+    dir_of_path(current_file, cur_dir, sizeof(cur_dir));
+    file_stem_of(current_file, cur_stem, sizeof(cur_stem));
+
+    while (pos < len) {
+        size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
+        size_t         line_end = pos + nl_off;
+        size_t         line_len = nl_off;
+        const uint8_t *line     = buf + pos;
+
+        if (line_len > 0 && line[line_len - 1U] == '\r') {
+            line_len--;
+        }
+
+        if (!in_block_comment) {
+            /* Strip inline // comment for simpler token matching */
+            size_t code_len = line_len;
+            for (size_t s = 0; s + 1U < line_len; ++s) {
+                if (line[s] == '/' && line[s + 1U] == '/') {
+                    code_len = s;
+                    break;
+                }
+            }
+
+            size_t k = 0;
+            while (k < code_len && (line[k] == ' ' || line[k] == '\t')) {
+                k++;
+            }
+            /* Skip optional `pub`, `pub(crate)`, `pub(super)`, `pub(in ...)` */
+            if (k + 3U <= code_len && memcmp(line + k, "pub", 3U) == 0 &&
+                (k + 3U == code_len || line[k + 3U] == ' ' || line[k + 3U] == '\t' ||
+                 line[k + 3U] == '(')) {
+                k += 3U;
+                while (k < code_len && (line[k] == ' ' || line[k] == '\t')) {
+                    k++;
+                }
+                if (k < code_len && line[k] == '(') {
+                    size_t rp = fci_find_byte(line + k, code_len - k, ')');
+                    if (rp < code_len - k) {
+                        k += rp + 1U;
+                    }
+                }
+                while (k < code_len && (line[k] == ' ' || line[k] == '\t')) {
+                    k++;
+                }
+            }
+
+            /* `[pub] mod <ident>;` */
+            if (k + 4U <= code_len && memcmp(line + k, "mod", 3U) == 0 &&
+                (line[k + 3U] == ' ' || line[k + 3U] == '\t')) {
+                k += 3U;
+                while (k < code_len && (line[k] == ' ' || line[k] == '\t')) {
+                    k++;
+                }
+                size_t id_start = k;
+                while (k < code_len && is_ident_char(line[k])) {
+                    k++;
+                }
+                size_t id_len = k - id_start;
+                while (k < code_len && (line[k] == ' ' || line[k] == '\t')) {
+                    k++;
+                }
+                if (id_len > 0 && id_len < 128U && k < code_len && line[k] == ';') {
+                    char mod_name[128];
+                    memcpy(mod_name, line + id_start, id_len);
+                    mod_name[id_len] = '\0';
+
+                    char rel1[256];
+                    char rel2[256];
+                    char rel3[384];
+                    (void)snprintf(rel1, sizeof(rel1), "%s.rs", mod_name);
+                    (void)snprintf(rel2, sizeof(rel2), "%s/mod.rs", mod_name);
+                    (void)snprintf(rel3, sizeof(rel3), "%s/%s.rs", cur_stem, mod_name);
+
+                    bool found = try_enqueue_file(cur_dir, rel1, queue) ||
+                                 try_enqueue_file(cur_dir, rel2, queue);
+                    if (!found && strcmp(cur_stem, "lib") != 0 &&
+                        strcmp(cur_stem, "main") != 0 && strcmp(cur_stem, "mod") != 0) {
+                        found = try_enqueue_file(cur_dir, rel3, queue);
+                    }
+                    if (!found) {
+                        char resolved[FCI_MAX_PATH];
+                        if (resolve_include(current_file, rel1, false,
+                                            workspace_root, search_dirs, search_dir_count,
+                                            resolved, sizeof(resolved))) {
+                            (void)pq_push(queue, resolved);
+                        } else {
+                            (*unresolved_sys)++;
+                        }
+                    }
+                }
+            }
+
+            /* Scan for `include!(`, `include_str!(`, `include_bytes!(` anywhere on line */
+            size_t scan = 0;
+            while (scan < code_len) {
+                size_t bang = fci_find_byte(line + scan, code_len - scan, '!');
+                if (bang >= code_len - scan) {
+                    break;
+                }
+                size_t bpos = scan + bang;
+                bool is_inc =
+                    (bpos >= 7U && memcmp(line + bpos - 7U, "include", 7U) == 0 &&
+                     (bpos == 7U || !is_ident_char(line[bpos - 8U]))) ||
+                    (bpos >= 11U && memcmp(line + bpos - 11U, "include_str", 11U) == 0 &&
+                     (bpos == 11U || !is_ident_char(line[bpos - 12U]))) ||
+                    (bpos >= 13U && memcmp(line + bpos - 13U, "include_bytes", 13U) == 0 &&
+                     (bpos == 13U || !is_ident_char(line[bpos - 14U])));
+                if (is_inc) {
+                    size_t q1 = fci_find_byte(line + bpos + 1U, code_len - (bpos + 1U), '"');
+                    if (q1 < code_len - (bpos + 1U)) {
+                        size_t s0 = bpos + 1U + q1 + 1U;
+                        size_t q2 = fci_find_byte(line + s0, code_len - s0, '"');
+                        if (q2 > 0 && q2 < code_len - s0 && q2 < 512U) {
+                            char inc_path[512];
+                            memcpy(inc_path, line + s0, q2);
+                            inc_path[q2] = '\0';
+                            if (!try_enqueue_file(cur_dir, inc_path, queue)) {
+                                char resolved[FCI_MAX_PATH];
+                                if (resolve_include(current_file, inc_path, true,
+                                                    workspace_root, search_dirs, search_dir_count,
+                                                    resolved, sizeof(resolved))) {
+                                    (void)pq_push(queue, resolved);
+                                }
+                            }
+                        }
+                    }
+                }
+                scan = bpos + 1U;
+            }
+        }
+
+        update_c_comments(line, line_len, &in_block_comment);
+        pos = (line_end < len) ? (line_end + 1U) : len;
+    }
+}
+
+/* Resolve a Go package import path against workspace/search dirs */
+static void resolve_go_import(const char *pkg, bool include_tests,
+                              const char *workspace_root,
+                              const char *const *search_dirs, size_t search_dir_count,
+                              dep_set_t *visited_dirs, path_queue_t *queue,
+                              size_t *unresolved_sys) {
+    char cand[FCI_MAX_PATH];
+    bool found = false;
+
+    /* Try exact relative path and progressively stripped module prefixes (e.g. github.com/u/r/pkg -> pkg) */
+    const char *sub = pkg;
+    for (int depth = 0; depth < 4 && sub != NULL && *sub != '\0' && !found; ++depth) {
+        if (workspace_root != NULL && workspace_root[0] != '\0') {
+            if (fci_path_join(cand, sizeof(cand), workspace_root, sub) == FCI_OK &&
+                fci_is_dir(cand)) {
+                enqueue_dir_siblings(cand, ".go", !include_tests, visited_dirs, queue);
+                found = true;
+                break;
+            }
+        }
+        for (size_t i = 0; i < search_dir_count && !found; ++i) {
+            char base[FCI_MAX_PATH];
+            if (resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base)) &&
+                fci_path_join(cand, sizeof(cand), base, sub) == FCI_OK &&
+                fci_is_dir(cand)) {
+                enqueue_dir_siblings(cand, ".go", !include_tests, visited_dirs, queue);
+                found = true;
+            }
+        }
+        const char *slash = strchr(sub, '/');
+        sub               = (slash != NULL) ? (slash + 1) : NULL;
+    }
+
+    if (!found) {
+        (*unresolved_sys)++;
+    }
+}
+
+/* Scan Go sources: same-package sibling .go files, import statements, and //go:embed */
+static void scan_go_buffer(const uint8_t *buf, size_t len,
+                           const char *current_file,
+                           const char *workspace_root,
+                           const char *const *search_dirs, size_t search_dir_count,
+                           dep_set_t *visited_dirs, path_queue_t *queue,
+                           size_t *unresolved_sys) {
+    bool is_test_file = dep_has_suffix(current_file, "_test.go");
+    char cur_dir[FCI_MAX_PATH];
+    dir_of_path(current_file, cur_dir, sizeof(cur_dir));
+    enqueue_dir_siblings(cur_dir, ".go", !is_test_file, visited_dirs, queue);
+
+    bool   in_block_comment = false;
+    bool   in_import_block  = false;
+    size_t pos              = 0;
+
+    while (pos < len) {
+        size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
+        size_t         line_end = pos + nl_off;
+        size_t         line_len = nl_off;
+        const uint8_t *line     = buf + pos;
+
+        if (line_len > 0 && line[line_len - 1U] == '\r') {
+            line_len--;
+        }
+
+        if (!in_block_comment) {
+            size_t k = 0;
+            while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
+                k++;
+            }
+
+            /* //go:embed <file> */
+            if (k + 10U < line_len && memcmp(line + k, "//go:embed", 10U) == 0 &&
+                (line[k + 10U] == ' ' || line[k + 10U] == '\t')) {
+                size_t p = k + 10U;
+                while (p < line_len) {
+                    while (p < line_len && (line[p] == ' ' || line[p] == '\t')) {
+                        p++;
+                    }
+                    if (p >= line_len) break;
+                    size_t s0 = p;
+                    while (p < line_len && line[p] != ' ' && line[p] != '\t') {
+                        p++;
+                    }
+                    size_t sl = p - s0;
+                    if (sl > 0 && sl < 512U) {
+                        char emb[512];
+                        memcpy(emb, line + s0, sl);
+                        emb[sl] = '\0';
+                        (void)try_enqueue_file(cur_dir, emb, queue);
+                    }
+                }
+            } else if (in_import_block) {
+                if (k < line_len && line[k] == ')') {
+                    in_import_block = false;
+                } else {
+                    size_t q1 = fci_find_byte(line + k, line_len - k, '"');
+                    if (q1 < line_len - k) {
+                        size_t s0 = k + q1 + 1U;
+                        size_t q2 = fci_find_byte(line + s0, line_len - s0, '"');
+                        if (q2 > 0 && q2 < line_len - s0 && q2 < 512U) {
+                            char pkg[512];
+                            memcpy(pkg, line + s0, q2);
+                            pkg[q2] = '\0';
+                            resolve_go_import(pkg, is_test_file, workspace_root,
+                                              search_dirs, search_dir_count,
+                                              visited_dirs, queue, unresolved_sys);
+                        }
+                    }
+                }
+            } else if (k + 6U <= line_len && memcmp(line + k, "import", 6U) == 0 &&
+                       (k + 6U == line_len || line[k + 6U] == ' ' || line[k + 6U] == '\t' ||
+                        line[k + 6U] == '(' || line[k + 6U] == '"')) {
+                size_t p = k + 6U;
+                while (p < line_len && (line[p] == ' ' || line[p] == '\t')) {
+                    p++;
+                }
+                if (p < line_len && line[p] == '(') {
+                    in_import_block = true;
+                } else {
+                    size_t q1 = fci_find_byte(line + p, line_len - p, '"');
+                    if (q1 < line_len - p) {
+                        size_t s0 = p + q1 + 1U;
+                        size_t q2 = fci_find_byte(line + s0, line_len - s0, '"');
+                        if (q2 > 0 && q2 < line_len - s0 && q2 < 512U) {
+                            char pkg[512];
+                            memcpy(pkg, line + s0, q2);
+                            pkg[q2] = '\0';
+                            resolve_go_import(pkg, is_test_file, workspace_root,
+                                              search_dirs, search_dir_count,
+                                              visited_dirs, queue, unresolved_sys);
+                        }
+                    }
+                }
+            }
+        }
+
+        update_c_comments(line, line_len, &in_block_comment);
+        pos = (line_end < len) ? (line_end + 1U) : len;
+    }
+}
+
+/* Scan Zig sources: @import("...") and @embedFile("...") */
+static void scan_zig_buffer(const uint8_t *buf, size_t len,
+                            const char *current_file,
+                            const char *workspace_root,
+                            const char *const *search_dirs, size_t search_dir_count,
+                            path_queue_t *queue,
+                            size_t *unresolved_sys) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
+        size_t         line_end = pos + nl_off;
+        size_t         line_len = nl_off;
+        const uint8_t *line     = buf + pos;
+
+        if (line_len > 0 && line[line_len - 1U] == '\r') {
+            line_len--;
+        }
+
+        size_t code_len = line_len;
+        for (size_t s = 0; s + 1U < line_len; ++s) {
+            if (line[s] == '/' && line[s + 1U] == '/') {
+                code_len = s;
+                break;
+            }
+        }
+
+        size_t scan = 0;
+        while (scan < code_len) {
+            size_t at = fci_find_byte(line + scan, code_len - scan, '@');
+            if (at >= code_len - scan) {
+                break;
+            }
+            size_t p = scan + at;
+            size_t after = 0;
+            if (p + 7U <= code_len && memcmp(line + p, "@import", 7U) == 0) {
+                after = p + 7U;
+            } else if (p + 10U <= code_len && memcmp(line + p, "@embedFile", 10U) == 0) {
+                after = p + 10U;
+            }
+            if (after > 0 && after < code_len) {
+                size_t q1 = fci_find_byte(line + after, code_len - after, '"');
+                if (q1 < code_len - after) {
+                    size_t s0 = after + q1 + 1U;
+                    size_t q2 = fci_find_byte(line + s0, code_len - s0, '"');
+                    if (q2 > 0 && q2 < code_len - s0 && q2 < 512U) {
+                        char target[512];
+                        memcpy(target, line + s0, q2);
+                        target[q2] = '\0';
+                        char resolved[FCI_MAX_PATH];
+                        if (resolve_include(current_file, target, true,
+                                            workspace_root, search_dirs, search_dir_count,
+                                            resolved, sizeof(resolved))) {
+                            (void)pq_push(queue, resolved);
+                        } else {
+                            (*unresolved_sys)++;
+                        }
+                    }
+                }
+            }
+            scan = p + 1U;
+        }
+
+        pos = (line_end < len) ? (line_end + 1U) : len;
+    }
+}
+
+/* Resolve Python module path (a/b/c -> a/b/c.py or a/b/c/__init__.py) */
+static bool try_resolve_py_mod(const char *base_dir, const char *mod_slash, path_queue_t *queue) {
+    char rel[512];
+    int  n = snprintf(rel, sizeof(rel), "%s.py", mod_slash);
+    if (n > 0 && (size_t)n < sizeof(rel) && try_enqueue_file(base_dir, rel, queue)) {
+        return true;
+    }
+    n = snprintf(rel, sizeof(rel), "%s/__init__.py", mod_slash);
+    if (n > 0 && (size_t)n < sizeof(rel) && try_enqueue_file(base_dir, rel, queue)) {
+        return true;
+    }
+    return false;
+}
+
+static void resolve_python_module(const char *cur_dir, size_t leading_dots,
+                                  const char *dotted_mod, const char *imported_sym,
+                                  const char *workspace_root,
+                                  const char *const *search_dirs, size_t search_dir_count,
+                                  path_queue_t *queue, size_t *unresolved_sys) {
+    char slash_mod[512];
+    size_t mlen = strlen(dotted_mod);
+    if (mlen >= sizeof(slash_mod)) {
+        return;
+    }
+    for (size_t i = 0; i < mlen; ++i) {
+        slash_mod[i] = (dotted_mod[i] == '.') ? '/' : dotted_mod[i];
+    }
+    slash_mod[mlen] = '\0';
+
+    if (leading_dots > 0) {
+        char base[FCI_MAX_PATH];
+        (void)snprintf(base, sizeof(base), "%s", cur_dir);
+        for (size_t d = 1U; d < leading_dots; ++d) {
+            char parent[FCI_MAX_PATH];
+            dir_of_path(base, parent, sizeof(parent));
+            (void)snprintf(base, sizeof(base), "%s", parent);
+        }
+        bool found = false;
+        if (mlen > 0) {
+            found = try_resolve_py_mod(base, slash_mod, queue);
+        }
+        if (!found && imported_sym != NULL && imported_sym[0] != '\0') {
+            char combined[512];
+            if (mlen > 0) {
+                (void)snprintf(combined, sizeof(combined), "%s/%s", slash_mod, imported_sym);
+            } else {
+                (void)snprintf(combined, sizeof(combined), "%s", imported_sym);
+            }
+            found = try_resolve_py_mod(base, combined, queue);
+        }
+        if (!found) {
+            (*unresolved_sys)++;
+        }
+        return;
+    }
+
+    if (mlen == 0) {
+        return;
+    }
+
+    if (try_resolve_py_mod(cur_dir, slash_mod, queue)) {
+        return;
+    }
+    for (size_t i = 0; i < search_dir_count; ++i) {
+        char base[FCI_MAX_PATH];
+        if (resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base)) &&
+            try_resolve_py_mod(base, slash_mod, queue)) {
+            return;
+        }
+    }
+    if (workspace_root != NULL && workspace_root[0] != '\0' &&
+        try_resolve_py_mod(workspace_root, slash_mod, queue)) {
+        return;
+    }
+    (*unresolved_sys)++;
+}
+
+/* Scan Python sources: `import a.b` and `from .pkg import sym` */
+static void scan_python_buffer(const uint8_t *buf, size_t len,
+                               const char *current_file,
+                               const char *workspace_root,
+                               const char *const *search_dirs, size_t search_dir_count,
+                               path_queue_t *queue,
+                               size_t *unresolved_sys) {
+    char cur_dir[FCI_MAX_PATH];
+    dir_of_path(current_file, cur_dir, sizeof(cur_dir));
+    size_t pos = 0;
+
+    while (pos < len) {
+        size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
+        size_t         line_end = pos + nl_off;
+        size_t         line_len = nl_off;
+        const uint8_t *line     = buf + pos;
+
+        if (line_len > 0 && line[line_len - 1U] == '\r') {
+            line_len--;
+        }
+
+        size_t hash = fci_find_byte(line, line_len, '#');
+        size_t clen = (hash < line_len) ? hash : line_len;
+
+        size_t k = 0;
+        while (k < clen && (line[k] == ' ' || line[k] == '\t')) {
+            k++;
+        }
+
+        if (k + 5U <= clen && memcmp(line + k, "from", 4U) == 0 &&
+            (line[k + 4U] == ' ' || line[k + 4U] == '\t')) {
+            k += 4U;
+            while (k < clen && (line[k] == ' ' || line[k] == '\t')) {
+                k++;
+            }
+            size_t dots = 0;
+            while (k < clen && line[k] == '.') {
+                dots++;
+                k++;
+            }
+            size_t m0 = k;
+            while (k < clen && (is_ident_char(line[k]) || line[k] == '.')) {
+                k++;
+            }
+            size_t mlen = k - m0;
+            char   mod[256];
+            if (mlen < sizeof(mod)) {
+                memcpy(mod, line + m0, mlen);
+                mod[mlen] = '\0';
+            } else {
+                mod[0] = '\0';
+            }
+
+            while (k < clen && (line[k] == ' ' || line[k] == '\t')) {
+                k++;
+            }
+            char sym[128];
+            sym[0] = '\0';
+            if (k + 6U <= clen && memcmp(line + k, "import", 6U) == 0) {
+                k += 6U;
+                while (k < clen && (line[k] == ' ' || line[k] == '\t' || line[k] == '(')) {
+                    k++;
+                }
+                size_t s0 = k;
+                while (k < clen && is_ident_char(line[k])) {
+                    k++;
+                }
+                size_t sl = k - s0;
+                if (sl > 0 && sl < sizeof(sym)) {
+                    memcpy(sym, line + s0, sl);
+                    sym[sl] = '\0';
+                }
+            }
+            resolve_python_module(cur_dir, dots, mod, sym, workspace_root,
+                                  search_dirs, search_dir_count, queue, unresolved_sys);
+        } else if (k + 7U <= clen && memcmp(line + k, "import", 6U) == 0 &&
+                   (line[k + 6U] == ' ' || line[k + 6U] == '\t')) {
+            k += 6U;
+            while (k < clen) {
+                while (k < clen && (line[k] == ' ' || line[k] == '\t' || line[k] == ',')) {
+                    k++;
+                }
+                size_t m0 = k;
+                while (k < clen && (is_ident_char(line[k]) || line[k] == '.')) {
+                    k++;
+                }
+                size_t mlen = k - m0;
+                if (mlen > 0 && mlen < 256U) {
+                    char mod[256];
+                    memcpy(mod, line + m0, mlen);
+                    mod[mlen] = '\0';
+                    resolve_python_module(cur_dir, 0U, mod, NULL, workspace_root,
+                                          search_dirs, search_dir_count, queue, unresolved_sys);
+                }
+                /* Skip optional `as alias` until next comma */
+                size_t comma = fci_find_byte(line + k, clen - k, ',');
+                if (comma >= clen - k) {
+                    break;
+                }
+                k += comma + 1U;
+            }
+        }
+
+        pos = (line_end < len) ? (line_end + 1U) : len;
+    }
+}
+
+/* Resolve a JS/TS module specifier with standard extension & index probing */
+static void resolve_js_spec(const char *spec, const char *cur_dir,
+                            const char *workspace_root,
+                            const char *const *search_dirs, size_t search_dir_count,
+                            path_queue_t *queue, size_t *unresolved_sys) {
+    static const char *const k_exts[] = {
+        "", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json",
+        "/index.ts", "/index.tsx", "/index.js", "/index.jsx"
+    };
+
+    bool is_rel = (spec[0] == '.');
+    if (is_rel) {
+        for (size_t e = 0; e < sizeof(k_exts) / sizeof(k_exts[0]); ++e) {
+            char rel[512];
+            int  n = snprintf(rel, sizeof(rel), "%s%s", spec, k_exts[e]);
+            if (n > 0 && (size_t)n < sizeof(rel) && try_enqueue_file(cur_dir, rel, queue)) {
+                return;
+            }
+        }
+        (*unresolved_sys)++;
+        return;
+    }
+
+    for (size_t i = 0; i < search_dir_count; ++i) {
+        char base[FCI_MAX_PATH];
+        if (!resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base))) {
+            continue;
+        }
+        for (size_t e = 0; e < sizeof(k_exts) / sizeof(k_exts[0]); ++e) {
+            char rel[512];
+            int  n = snprintf(rel, sizeof(rel), "%s%s", spec, k_exts[e]);
+            if (n > 0 && (size_t)n < sizeof(rel) && try_enqueue_file(base, rel, queue)) {
+                return;
+            }
+        }
+    }
+    (*unresolved_sys)++;
+}
+
+static bool extract_quoted_after(const uint8_t *line, size_t start, size_t len,
+                                 char *out, size_t out_cap) {
+    size_t p = start;
+    while (p < len && (line[p] == ' ' || line[p] == '\t' || line[p] == '(')) {
+        p++;
+    }
+    if (p >= len || (line[p] != '\'' && line[p] != '"')) {
+        return false;
+    }
+    uint8_t q = line[p++];
+    size_t  c = fci_find_byte(line + p, len - p, q);
+    if (c == 0 || c >= len - p || c >= out_cap) {
+        return false;
+    }
+    memcpy(out, line + p, c);
+    out[c] = '\0';
+    return true;
+}
+
+/* Scan JS / TypeScript sources: import ... from '...', export ... from '...', require('...') */
+static void scan_js_buffer(const uint8_t *buf, size_t len,
+                           const char *current_file,
+                           const char *workspace_root,
+                           const char *const *search_dirs, size_t search_dir_count,
+                           path_queue_t *queue,
+                           size_t *unresolved_sys) {
+    char   cur_dir[FCI_MAX_PATH];
+    dir_of_path(current_file, cur_dir, sizeof(cur_dir));
+    bool   in_block_comment = false;
+    size_t pos              = 0;
+
+    while (pos < len) {
+        size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
+        size_t         line_end = pos + nl_off;
+        size_t         line_len = nl_off;
+        const uint8_t *line     = buf + pos;
+
+        if (line_len > 0 && line[line_len - 1U] == '\r') {
+            line_len--;
+        }
+
+        if (!in_block_comment) {
+            size_t clen = line_len;
+            for (size_t s = 0; s + 1U < line_len; ++s) {
+                if (line[s] == '/' && line[s + 1U] == '/') {
+                    clen = s;
+                    break;
+                }
+            }
+
+            size_t k = 0;
+            while (k < clen && (line[k] == ' ' || line[k] == '\t')) {
+                k++;
+            }
+
+            char spec[512];
+            /* `import '...'` or `import ... from '...'` or `export ... from '...'` */
+            if ((k + 6U <= clen && memcmp(line + k, "import", 6U) == 0 &&
+                 (k + 6U == clen || line[k + 6U] == ' ' || line[k + 6U] == '\t' ||
+                  line[k + 6U] == '\'' || line[k + 6U] == '"' || line[k + 6U] == '{' ||
+                  line[k + 6U] == '*')) ||
+                (k + 6U <= clen && memcmp(line + k, "export", 6U) == 0 &&
+                 (k + 6U < clen && (line[k + 6U] == ' ' || line[k + 6U] == '\t' ||
+                  line[k + 6U] == '{' || line[k + 6U] == '*')))) {
+                bool extracted = false;
+                if (memcmp(line + k, "import", 6U) == 0 &&
+                    extract_quoted_after(line, k + 6U, clen, spec, sizeof(spec))) {
+                    extracted = true;
+                } else {
+                    for (size_t p = k + 6U; p + 4U <= clen; ++p) {
+                        if (memcmp(line + p, "from", 4U) == 0 &&
+                            (p == 0 || !is_ident_char(line[p - 1U])) &&
+                            (p + 4U == clen || !is_ident_char(line[p + 4U]))) {
+                            if (extract_quoted_after(line, p + 4U, clen, spec, sizeof(spec))) {
+                                extracted = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (extracted) {
+                    resolve_js_spec(spec, cur_dir, workspace_root,
+                                    search_dirs, search_dir_count, queue, unresolved_sys);
+                }
+            }
+
+            /* `require('...')` or dynamic `import('...')` anywhere on line */
+            size_t scan = 0;
+            while (scan < clen) {
+                size_t lp = fci_find_byte(line + scan, clen - scan, '(');
+                if (lp >= clen - scan) {
+                    break;
+                }
+                size_t lpos = scan + lp;
+                bool is_req =
+                    (lpos >= 7U && memcmp(line + lpos - 7U, "require", 7U) == 0 &&
+                     (lpos == 7U || !is_ident_char(line[lpos - 8U]))) ||
+                    (lpos >= 6U && memcmp(line + lpos - 6U, "import", 6U) == 0 &&
+                     (lpos == 6U || !is_ident_char(line[lpos - 7U])));
+                if (is_req && extract_quoted_after(line, lpos + 1U, clen, spec, sizeof(spec))) {
+                    resolve_js_spec(spec, cur_dir, workspace_root,
+                                    search_dirs, search_dir_count, queue, unresolved_sys);
+                }
+                scan = lpos + 1U;
+            }
+        }
+
+        update_c_comments(line, line_len, &in_block_comment);
+        pos = (line_end < len) ? (line_end + 1U) : len;
+    }
+}
+
+/* Scan Java / Kotlin sources: `import [static] a.b.ClassName;` */
+static void scan_java_buffer(const uint8_t *buf, size_t len,
+                             const char *workspace_root,
+                             const char *const *search_dirs, size_t search_dir_count,
+                             path_queue_t *queue,
+                             size_t *unresolved_sys) {
+    static const char *const k_roots[] = {"", "src/main/java", "src/main/kotlin", "src"};
+    static const char *const k_exts[]  = {".java", ".kt", ".kts"};
+
+    bool   in_block_comment = false;
+    size_t pos              = 0;
+
+    while (pos < len) {
+        size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
+        size_t         line_end = pos + nl_off;
+        size_t         line_len = nl_off;
+        const uint8_t *line     = buf + pos;
+
+        if (line_len > 0 && line[line_len - 1U] == '\r') {
+            line_len--;
+        }
+
+        if (!in_block_comment) {
+            size_t k = 0;
+            while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
+                k++;
+            }
+            if (k + 7U <= line_len && memcmp(line + k, "import", 6U) == 0 &&
+                (line[k + 6U] == ' ' || line[k + 6U] == '\t')) {
+                k += 6U;
+                while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
+                    k++;
+                }
+                bool is_static = false;
+                if (k + 7U <= line_len && memcmp(line + k, "static", 6U) == 0 &&
+                    (line[k + 6U] == ' ' || line[k + 6U] == '\t')) {
+                    is_static = true;
+                    k += 6U;
+                    while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
+                        k++;
+                    }
+                }
+                size_t s0 = k;
+                while (k < line_len && is_path_ident_char(line[k])) {
+                    k++;
+                }
+                size_t sl = k - s0;
+                if (sl > 0 && sl < 400U) {
+                    char slash[400];
+                    for (size_t i = 0; i < sl; ++i) {
+                        slash[i] = (line[s0 + i] == '.') ? '/' : (char)line[s0 + i];
+                    }
+                    slash[sl] = '\0';
+
+                    if (is_static) {
+                        char *last_sl = strrchr(slash, '/');
+                        if (last_sl != NULL) {
+                            *last_sl = '\0';
+                        }
+                    }
+
+                    bool found = false;
+                    for (size_t i = 0; i < search_dir_count && !found; ++i) {
+                        char base[FCI_MAX_PATH];
+                        if (!resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base))) {
+                            continue;
+                        }
+                        for (size_t e = 0; e < sizeof(k_exts) / sizeof(k_exts[0]) && !found; ++e) {
+                            char rel[512];
+                            (void)snprintf(rel, sizeof(rel), "%s%s", slash, k_exts[e]);
+                            found = try_enqueue_file(base, rel, queue);
+                        }
+                    }
+                    if (!found && workspace_root != NULL && workspace_root[0] != '\0') {
+                        for (size_t r = 0; r < sizeof(k_roots) / sizeof(k_roots[0]) && !found; ++r) {
+                            char base[FCI_MAX_PATH];
+                            if (k_roots[r][0] == '\0') {
+                                (void)snprintf(base, sizeof(base), "%s", workspace_root);
+                            } else if (fci_path_join(base, sizeof(base), workspace_root, k_roots[r]) != FCI_OK) {
+                                continue;
+                            }
+                            for (size_t e = 0; e < sizeof(k_exts) / sizeof(k_exts[0]) && !found; ++e) {
+                                char rel[512];
+                                (void)snprintf(rel, sizeof(rel), "%s%s", slash, k_exts[e]);
+                                found = try_enqueue_file(base, rel, queue);
+                            }
+                        }
+                    }
+                    if (!found) {
+                        (*unresolved_sys)++;
+                    }
+                }
+            }
+        }
+
+        update_c_comments(line, line_len, &in_block_comment);
+        pos = (line_end < len) ? (line_end + 1U) : len;
+    }
+}
+
+/* Scan C# sources: same-directory sibling .cs files + `using [global] Namespace.Sub;` */
+static void scan_csharp_buffer(const uint8_t *buf, size_t len,
+                               const char *current_file,
+                               const char *workspace_root,
+                               const char *const *search_dirs, size_t search_dir_count,
+                               dep_set_t *visited_dirs, path_queue_t *queue,
+                               size_t *unresolved_sys) {
+    char cur_dir[FCI_MAX_PATH];
+    dir_of_path(current_file, cur_dir, sizeof(cur_dir));
+    enqueue_dir_siblings(cur_dir, ".cs", false, visited_dirs, queue);
+
+    bool   in_block_comment = false;
+    size_t pos              = 0;
+
+    while (pos < len) {
+        size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
+        size_t         line_end = pos + nl_off;
+        size_t         line_len = nl_off;
+        const uint8_t *line     = buf + pos;
+
+        if (line_len > 0 && line[line_len - 1U] == '\r') {
+            line_len--;
+        }
+
+        if (!in_block_comment) {
+            size_t k = 0;
+            while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
+                k++;
+            }
+            if (k + 7U <= line_len && memcmp(line + k, "global", 6U) == 0 &&
+                (line[k + 6U] == ' ' || line[k + 6U] == '\t')) {
+                k += 6U;
+                while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
+                    k++;
+                }
+            }
+            if (k + 6U <= line_len && memcmp(line + k, "using", 5U) == 0 &&
+                (line[k + 5U] == ' ' || line[k + 5U] == '\t')) {
+                k += 5U;
+                while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
+                    k++;
+                }
+                if (k + 7U <= line_len && memcmp(line + k, "static", 6U) == 0 &&
+                    (line[k + 6U] == ' ' || line[k + 6U] == '\t')) {
+                    k += 6U;
+                    while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
+                        k++;
+                    }
+                }
+                size_t s0 = k;
+                while (k < line_len && is_path_ident_char(line[k])) {
+                    k++;
+                }
+                size_t sl = k - s0;
+                if (sl > 0 && sl < 400U && k < line_len && line[k] == ';') {
+                    char slash[400];
+                    for (size_t i = 0; i < sl; ++i) {
+                        slash[i] = (line[s0 + i] == '.') ? '/' : (char)line[s0 + i];
+                    }
+                    slash[sl] = '\0';
+
+                    bool found = false;
+                    char rel_cs[420];
+                    (void)snprintf(rel_cs, sizeof(rel_cs), "%s.cs", slash);
+                    for (size_t i = 0; i < search_dir_count && !found; ++i) {
+                        char base[FCI_MAX_PATH];
+                        char cand[FCI_MAX_PATH];
+                        if (!resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base))) {
+                            continue;
+                        }
+                        if (try_enqueue_file(base, rel_cs, queue)) {
+                            found = true;
+                        } else if (fci_path_join(cand, sizeof(cand), base, slash) == FCI_OK &&
+                                   fci_is_dir(cand)) {
+                            enqueue_dir_siblings(cand, ".cs", false, visited_dirs, queue);
+                            found = true;
+                        }
+                    }
+                    if (!found && workspace_root != NULL && workspace_root[0] != '\0') {
+                        char cand[FCI_MAX_PATH];
+                        if (try_enqueue_file(workspace_root, rel_cs, queue)) {
+                            found = true;
+                        } else if (fci_path_join(cand, sizeof(cand), workspace_root, slash) == FCI_OK &&
+                                   fci_is_dir(cand)) {
+                            enqueue_dir_siblings(cand, ".cs", false, visited_dirs, queue);
+                            found = true;
+                        }
+                    }
+                    if (!found) {
+                        (*unresolved_sys)++;
+                    }
+                }
+            }
+        }
+
+        update_c_comments(line, line_len, &in_block_comment);
+        pos = (line_end < len) ? (line_end + 1U) : len;
+    }
+}
+
+/* Scan Swift sources: same-module sibling .swift files + `import Module` under Sources/<Module> */
+static void scan_swift_buffer(const uint8_t *buf, size_t len,
+                              const char *current_file,
+                              const char *workspace_root,
+                              const char *const *search_dirs, size_t search_dir_count,
+                              dep_set_t *visited_dirs, path_queue_t *queue,
+                              size_t *unresolved_sys) {
+    char cur_dir[FCI_MAX_PATH];
+    dir_of_path(current_file, cur_dir, sizeof(cur_dir));
+    enqueue_dir_siblings(cur_dir, ".swift", false, visited_dirs, queue);
+
+    bool   in_block_comment = false;
+    size_t pos              = 0;
+
+    while (pos < len) {
+        size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
+        size_t         line_end = pos + nl_off;
+        size_t         line_len = nl_off;
+        const uint8_t *line     = buf + pos;
+
+        if (line_len > 0 && line[line_len - 1U] == '\r') {
+            line_len--;
+        }
+
+        if (!in_block_comment) {
+            size_t k = 0;
+            while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
+                k++;
+            }
+            if (k + 7U <= line_len && memcmp(line + k, "import", 6U) == 0 &&
+                (line[k + 6U] == ' ' || line[k + 6U] == '\t')) {
+                k += 6U;
+                while (k < line_len && (line[k] == ' ' || line[k] == '\t')) {
+                    k++;
+                }
+                size_t s0 = k;
+                while (k < line_len && is_ident_char(line[k])) {
+                    k++;
+                }
+                size_t sl = k - s0;
+                if (sl > 0 && sl < 128U) {
+                    char mod[128];
+                    memcpy(mod, line + s0, sl);
+                    mod[sl] = '\0';
+
+                    bool found = false;
+                    for (size_t i = 0; i < search_dir_count && !found; ++i) {
+                        char base[FCI_MAX_PATH];
+                        char cand[FCI_MAX_PATH];
+                        if (resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base)) &&
+                            fci_path_join(cand, sizeof(cand), base, mod) == FCI_OK &&
+                            fci_is_dir(cand)) {
+                            enqueue_dir_siblings(cand, ".swift", false, visited_dirs, queue);
+                            found = true;
+                        }
+                    }
+                    if (!found && workspace_root != NULL && workspace_root[0] != '\0') {
+                        char src_mod[256];
+                        char cand[FCI_MAX_PATH];
+                        (void)snprintf(src_mod, sizeof(src_mod), "Sources/%s", mod);
+                        if (fci_path_join(cand, sizeof(cand), workspace_root, src_mod) == FCI_OK &&
+                            fci_is_dir(cand)) {
+                            enqueue_dir_siblings(cand, ".swift", false, visited_dirs, queue);
+                            found = true;
+                        }
+                    }
+                    if (!found) {
+                        (*unresolved_sys)++;
+                    }
+                }
+            }
+        }
+
+        update_c_comments(line, line_len, &in_block_comment);
         pos = (line_end < len) ? (line_end + 1U) : len;
     }
 }
@@ -423,20 +1714,28 @@ static int cmp_dep_node_ptr(const void *a, const void *b) {
     return strcmp((*pa)->path, (*pb)->path);
 }
 
-fci_status_t fci_dep_scan_c(const char *workspace_root,
-                            const char *const *entry_files, size_t entry_count,
-                            const char *const *include_dirs, size_t include_dir_count,
-                            bool record_paths,
-                            fci_dep_scan_result_t *out,
-                            fci_err_t *err) {
+fci_status_t fci_dep_scan(fci_lang_t lang,
+                          const char *workspace_root,
+                          const char *const *entry_files, size_t entry_count,
+                          const char *const *search_dirs, size_t search_dir_count,
+                          fci_statcache_t *statcache,
+                          bool record_paths,
+                          fci_dep_scan_result_t *out,
+                          fci_err_t *err) {
     if (out == NULL) {
-        return fci_err_set(err, FCI_ERR_INVAL, "null out in fci_dep_scan_c");
+        return fci_err_set(err, FCI_ERR_INVAL, "null out in fci_dep_scan");
     }
     memset(out, 0, sizeof(*out));
+    (void)statcache;
 
     dep_set_t seen;
+    dep_set_t visited_dirs;
     if (!dep_set_init(&seen, 128U)) {
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM initializing dep_scan hash set");
+    }
+    if (!dep_set_init(&visited_dirs, 64U)) {
+        dep_set_free(&seen);
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM initializing dep_scan dir set");
     }
 
     path_queue_t q;
@@ -461,14 +1760,15 @@ fci_status_t fci_dep_scan_c(const char *workspace_root,
         normalize_path(full, norm, sizeof(norm));
         if (!pq_push(&q, norm)) {
             pq_free(&q);
+            dep_set_free(&visited_dirs);
             dep_set_free(&seen);
             return fci_err_set(err, FCI_ERR_NOMEM, "OOM queuing entry file");
         }
     }
 
     while (q.head < q.tail) {
-        char *path = q.items[q.head++];
-        uint64_t ph = fci_mix64(path, strlen(path), 0x9E3779B97F4A7C15ULL);
+        char    *path = q.items[q.head++];
+        uint64_t ph   = fci_mix64(path, strlen(path), 0x9E3779B97F4A7C15ULL);
         if (dep_set_contains(&seen, path, ph)) {
             free(path);
             continue;
@@ -476,17 +1776,19 @@ fci_status_t fci_dep_scan_c(const char *workspace_root,
         if (seen.count >= FCI_DEP_MAX_FILES) {
             free(path);
             pq_free(&q);
+            dep_set_free(&visited_dirs);
             dep_set_free(&seen);
             return fci_err_set(err, FCI_ERR_LIMIT, "dep_scan exceeded %u files",
                                (unsigned)FCI_DEP_MAX_FILES);
         }
 
-        uint8_t *data = NULL;
-        size_t   len  = 0;
-        fci_status_t st = fci_read_file(path, FCI_DEP_MAX_FILE_SZ, &data, &len, err);
+        uint8_t     *data = NULL;
+        size_t       len  = 0;
+        fci_status_t st   = fci_read_file(path, FCI_DEP_MAX_FILE_SZ, &data, &len, err);
         if (st != FCI_OK) {
             free(path);
             pq_free(&q);
+            dep_set_free(&visited_dirs);
             dep_set_free(&seen);
             return st;
         }
@@ -498,6 +1800,7 @@ fci_status_t fci_dep_scan_c(const char *workspace_root,
             free(data);
             free(path);
             pq_free(&q);
+            dep_set_free(&visited_dirs);
             dep_set_free(&seen);
             return fci_err_set(err, FCI_ERR_NOMEM, "OOM inserting dep_scan node");
         }
@@ -505,14 +1808,76 @@ fci_status_t fci_dep_scan_c(const char *workspace_root,
         out->files_scanned++;
         out->bytes_scanned += (uint64_t)len;
 
-        scan_includes_in_buffer(data, len, path, workspace_root,
-                                include_dirs, include_dir_count,
+        /* Auto-detect per-file language unless caller forced a specific scanner;
+         * non-code embedded assets (e.g. .bin/.png/.json) are hashed without parsing imports. */
+        fci_lang_t file_lang = fci_lang_detect_ext(path);
+        fci_lang_t eff_lang  = (lang == FCI_LANG_AUTO)
+                               ? file_lang
+                               : ((file_lang == FCI_LANG_AUTO && seen.count > 1U)
+                                  ? FCI_LANG_AUTO
+                                  : lang);
+
+        switch (eff_lang) {
+            case FCI_LANG_C:
+                scan_c_buffer(data, len, path, workspace_root,
+                              search_dirs, search_dir_count,
+                              &q, &out->unresolved_system_includes);
+                break;
+            case FCI_LANG_ASM:
+                scan_asm_buffer(data, len, path, workspace_root,
+                                search_dirs, search_dir_count,
                                 &q, &out->unresolved_system_includes);
+                break;
+            case FCI_LANG_RUST:
+                scan_rust_buffer(data, len, path, workspace_root,
+                                 search_dirs, search_dir_count,
+                                 &q, &out->unresolved_system_includes);
+                break;
+            case FCI_LANG_GO:
+                scan_go_buffer(data, len, path, workspace_root,
+                               search_dirs, search_dir_count,
+                               &visited_dirs, &q, &out->unresolved_system_includes);
+                break;
+            case FCI_LANG_ZIG:
+                scan_zig_buffer(data, len, path, workspace_root,
+                                search_dirs, search_dir_count,
+                                &q, &out->unresolved_system_includes);
+                break;
+            case FCI_LANG_PYTHON:
+                scan_python_buffer(data, len, path, workspace_root,
+                                   search_dirs, search_dir_count,
+                                   &q, &out->unresolved_system_includes);
+                break;
+            case FCI_LANG_JS:
+                scan_js_buffer(data, len, path, workspace_root,
+                               search_dirs, search_dir_count,
+                               &q, &out->unresolved_system_includes);
+                break;
+            case FCI_LANG_JAVA:
+                scan_java_buffer(data, len, workspace_root,
+                                 search_dirs, search_dir_count,
+                                 &q, &out->unresolved_system_includes);
+                break;
+            case FCI_LANG_CSHARP:
+                scan_csharp_buffer(data, len, path, workspace_root,
+                                   search_dirs, search_dir_count,
+                                   &visited_dirs, &q, &out->unresolved_system_includes);
+                break;
+            case FCI_LANG_SWIFT:
+                scan_swift_buffer(data, len, path, workspace_root,
+                                  search_dirs, search_dir_count,
+                                  &visited_dirs, &q, &out->unresolved_system_includes);
+                break;
+            case FCI_LANG_AUTO:
+            default:
+                break;
+        }
 
         free(data);
         free(path);
     }
     pq_free(&q);
+    dep_set_free(&visited_dirs);
 
     /* Sort all discovered nodes for a 100% deterministic combined digest */
     dep_node_t **sorted = NULL;
@@ -543,7 +1908,7 @@ fci_status_t fci_dep_scan_c(const char *workspace_root,
 
     fci_blake3_t hasher;
     fci_blake3_init(&hasher);
-    static const char k_tag[] = "fastci-cdeps-v1\0";
+    static const char k_tag[] = "fastci-deps-v2\0";
     fci_blake3_update(&hasher, k_tag, sizeof(k_tag));
 
     for (size_t i = 0; i < seen.count; ++i) {
@@ -568,6 +1933,16 @@ fci_status_t fci_dep_scan_c(const char *workspace_root,
     free(sorted);
     dep_set_free(&seen);
     return FCI_OK;
+}
+
+fci_status_t fci_dep_scan_c(const char *workspace_root,
+                            const char *const *entry_files, size_t entry_count,
+                            const char *const *include_dirs, size_t include_dir_count,
+                            bool record_paths,
+                            fci_dep_scan_result_t *out,
+                            fci_err_t *err) {
+    return fci_dep_scan(FCI_LANG_C, workspace_root, entry_files, entry_count,
+                        include_dirs, include_dir_count, NULL, record_paths, out, err);
 }
 
 void fci_dep_scan_result_free(fci_dep_scan_result_t *res) {

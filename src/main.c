@@ -29,11 +29,17 @@ static void print_usage(void) {
         "License: GPL-3.0-only OR LicenseRef-FastCi-Commercial\n\n"
         "Usage:\n"
         "  fastci run      [-f fastci.json] [-j N] [--ram MB] [--target ID]\n"
-        "                  [--cache-dir DIR] [--no-cache] [--keep-going] [--dry-run]\n"
-        "                  [--report FILE] [--trace FILE] [--summary FILE] [-v]\n"
+        "                  [--cache-dir DIR] [--no-cache] [--no-stat-cache]\n"
+        "                  [--keep-going] [--dry-run] [--report FILE]\n"
+        "                  [--trace FILE] [--summary FILE] [-v]\n"
+        "  fastci init     [--dir DIR] [-o fastci.json] [--force]\n"
         "  fastci validate [-f fastci.json]\n"
         "  fastci plan     [-f fastci.json]\n"
-        "  fastci cc       [--cache-dir DIR] [-v] -- <compiler> <args...>\n"
+        "  fastci wrap     [--cache-dir DIR] [-v] -- <compiler/tool> <args...>\n"
+        "                  (supports gcc/clang/cl/rustc/RUSTC_WRAPPER/zig/swiftc/esbuild)\n"
+        "  fastci cc       (alias for 'fastci wrap')\n"
+        "  fastci deps     [--lang auto|c|asm|rust|go|zig|python|js|java|csharp|swift]\n"
+        "                  [-I DIR]... [-w DIR] [--json] <files...>\n"
         "  fastci hash     <path...>\n"
         "  fastci pack     <out.slz> <inputs...> [--codec lz4|store|zstd] [-j N]\n"
         "  fastci unpack   <archive> <dest_dir> [-j N]\n"
@@ -153,6 +159,8 @@ static int cmd_run(int argc, char **argv) {
             opts.cache_dir = argv[++i];
         } else if (strcmp(argv[i], "--no-cache") == 0) {
             opts.use_cache = false;
+        } else if (strcmp(argv[i], "--no-stat-cache") == 0) {
+            opts.no_stat_cache = true;
         } else if (strcmp(argv[i], "--keep-going") == 0) {
             opts.fail_fast = false;
         } else if (strcmp(argv[i], "--dry-run") == 0) {
@@ -217,13 +225,17 @@ static int cmd_run(int argc, char **argv) {
         fprintf(stderr, "fastci: warning writing summary: %s\n", err.msg);
     }
 
-    printf("FastCi [%s] %s | wall=%.1fms saved=%.1fms | ok=%u cached=%u failed=%u skipped=%u | rss=%lluKiB\n",
+    printf("FastCi [%s] %s | wall=%.1fms saved=%.1fms | ok=%u cached=%u failed=%u skipped=%u"
+           " | sc=%llu/%llu direct=%u | rss=%lluKiB\n",
            p.name,
            summary.success ? "PASS" : "FAIL",
            (double)summary.total_wall_ns / 1e6,
            (double)summary.saved_wall_ns / 1e6,
            summary.jobs_passed, summary.jobs_cached,
            summary.jobs_failed, summary.jobs_skipped,
+           (unsigned long long)summary.statcache_hits,
+           (unsigned long long)summary.statcache_misses,
+           summary.direct_spawns,
            (unsigned long long)summary.self_peak_rss_kb);
 
     int rc = summary.success ? 0 : 1;
@@ -531,6 +543,320 @@ static int cmd_bench(int argc, char **argv) {
     return 0;
 }
 
+static bool has_file_in(const char *dir, const char *name) {
+    char       p[FCI_MAX_PATH];
+    fci_stat_t st;
+    if (fci_path_join(p, sizeof(p), dir, name) != FCI_OK) return false;
+    return fci_stat(p, &st) == FCI_OK && st.exists && !st.is_dir;
+}
+
+static bool has_ext_in(const char *dir, const char *ext) {
+    fci_str_list_t list;
+    memset(&list, 0, sizeof(list));
+    if (fci_walk_files(dir, false, &list, NULL) != FCI_OK) return false;
+    size_t elen  = strlen(ext);
+    bool   found = false;
+    for (size_t i = 0; i < list.count; ++i) {
+        size_t flen = strlen(list.paths[i]);
+        if (flen >= elen && strcmp(list.paths[i] + flen - elen, ext) == 0) {
+            found = true;
+            break;
+        }
+    }
+    fci_str_list_free(&list);
+    return found;
+}
+
+static void init_add_job(JsonArena *ja, JsonValue *jobs,
+                         const char *id, const char *shell_cmd,
+                         const char *dep_id,
+                         const char *const *inputs, size_t n_in,
+                         const char *const *outputs, size_t n_out,
+                         const char *const *scan_deps, size_t n_scan,
+                         const char *lang,
+                         const char *const *search_dirs, size_t n_dirs) {
+    JsonValue *j = json_make_object(ja);
+    (void)json_obj_setz(j, ja, "id", json_make_stringz(ja, id));
+    (void)json_obj_setz(j, ja, "shell", json_make_stringz(ja, shell_cmd));
+    if (dep_id != NULL) {
+        JsonValue *deps = json_make_array(ja);
+        (void)json_arr_push(deps, ja, json_make_stringz(ja, dep_id));
+        (void)json_obj_setz(j, ja, "needs", deps);
+    }
+    if (inputs != NULL && n_in > 0) {
+        JsonValue *arr = json_make_array(ja);
+        for (size_t i = 0; i < n_in; ++i) {
+            (void)json_arr_push(arr, ja, json_make_stringz(ja, inputs[i]));
+        }
+        (void)json_obj_setz(j, ja, "inputs", arr);
+    }
+    if (outputs != NULL && n_out > 0) {
+        JsonValue *arr = json_make_array(ja);
+        for (size_t i = 0; i < n_out; ++i) {
+            (void)json_arr_push(arr, ja, json_make_stringz(ja, outputs[i]));
+        }
+        (void)json_obj_setz(j, ja, "outputs", arr);
+    }
+    if (scan_deps != NULL && n_scan > 0) {
+        JsonValue *arr = json_make_array(ja);
+        for (size_t i = 0; i < n_scan; ++i) {
+            (void)json_arr_push(arr, ja, json_make_stringz(ja, scan_deps[i]));
+        }
+        (void)json_obj_setz(j, ja, "scan_deps", arr);
+    }
+    if (lang != NULL) {
+        (void)json_obj_setz(j, ja, "lang", json_make_stringz(ja, lang));
+    }
+    if (search_dirs != NULL && n_dirs > 0) {
+        JsonValue *arr = json_make_array(ja);
+        for (size_t i = 0; i < n_dirs; ++i) {
+            (void)json_arr_push(arr, ja, json_make_stringz(ja, search_dirs[i]));
+        }
+        (void)json_obj_setz(j, ja, "search_dirs", arr);
+    }
+    (void)json_arr_push(jobs, ja, j);
+}
+
+static int cmd_deps(int argc, char **argv) {
+    fci_lang_t  lang       = FCI_LANG_AUTO;
+    const char *workspace  = ".";
+    bool        json_out   = false;
+    const char *search[64];
+    size_t      n_search   = 0;
+    const char *entries[128];
+    size_t      n_entries  = 0;
+
+    for (int i = 2; i < argc; ++i) {
+        if ((strcmp(argv[i], "--lang") == 0 || strcmp(argv[i], "-l") == 0) && i + 1 < argc) {
+            const char *lname = argv[++i];
+            lang = fci_lang_from_name(lname);
+            if (lang == FCI_LANG_AUTO && strcmp(lname, "auto") != 0 && strcmp(lname, "AUTO") != 0) {
+                fprintf(stderr, "fastci deps: unknown language '%s'\n", lname);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "-I") == 0 && i + 1 < argc) {
+            if (n_search < 64U) search[n_search++] = argv[++i];
+        } else if (strncmp(argv[i], "-I", 2) == 0 && argv[i][2] != '\0') {
+            if (n_search < 64U) search[n_search++] = argv[i] + 2;
+        } else if ((strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--workspace") == 0) &&
+                   i + 1 < argc) {
+            workspace = argv[++i];
+        } else if (strcmp(argv[i], "--json") == 0) {
+            json_out = true;
+        } else if (argv[i][0] != '-') {
+            if (n_entries < 128U) entries[n_entries++] = argv[i];
+        } else {
+            fprintf(stderr, "fastci deps: unknown option '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+
+    if (n_entries == 0) {
+        fprintf(stderr, "Usage: fastci deps [--lang LANG] [-I DIR]... [-w DIR] [--json] <files...>\n");
+        return 2;
+    }
+
+    fci_dep_scan_result_t res;
+    fci_err_t             err;
+    fci_err_clear(&err);
+    if (fci_dep_scan(lang, workspace, entries, n_entries, search, n_search,
+                     NULL, true, &res, &err) != FCI_OK) {
+        fprintf(stderr, "fastci deps: %s\n", err.msg);
+        return 1;
+    }
+
+    char hex[65];
+    fci_digest_to_hex(&res.combined_digest, hex);
+
+    if (json_out) {
+        JsonArena *ja = json_arena_create(NULL, 32U * 1024U);
+        if (ja == NULL) {
+            fci_dep_scan_result_free(&res);
+            return 1;
+        }
+        JsonValue *root = json_make_object(ja);
+        (void)json_obj_setz(root, ja, "lang", json_make_stringz(ja, fci_lang_name(lang)));
+        (void)json_obj_setz(root, ja, "combined_digest", json_make_stringz(ja, hex));
+        (void)json_obj_setz(root, ja, "files_scanned", json_make_int(ja, (int64_t)res.files_scanned));
+        (void)json_obj_setz(root, ja, "bytes_scanned", json_make_int(ja, (int64_t)res.bytes_scanned));
+        JsonValue *arr = json_make_array(ja);
+        for (size_t i = 0; i < res.resolved_files.count; ++i) {
+            (void)json_arr_push(arr, ja, json_make_stringz(ja, res.resolved_files.paths[i]));
+        }
+        (void)json_obj_setz(root, ja, "files", arr);
+        char *txt = json_stringify(root, true);
+        if (txt != NULL) {
+            printf("%s\n", txt);
+            free(txt);
+        }
+        json_arena_destroy(ja);
+    } else {
+        printf("lang=%s files=%zu bytes=%llu merkle=%s\n",
+               fci_lang_name(lang), res.resolved_files.count,
+               (unsigned long long)res.bytes_scanned, hex);
+        for (size_t i = 0; i < res.resolved_files.count; ++i) {
+            printf("  %s\n", res.resolved_files.paths[i]);
+        }
+    }
+
+    fci_dep_scan_result_free(&res);
+    return 0;
+}
+
+static int cmd_init(int argc, char **argv) {
+    const char *dir      = ".";
+    const char *out_path = "fastci.json";
+    bool        force    = false;
+
+    for (int i = 2; i < argc; ++i) {
+        if ((strcmp(argv[i], "--dir") == 0 || strcmp(argv[i], "-w") == 0) && i + 1 < argc) {
+            dir = argv[++i];
+        } else if ((strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) &&
+                   i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (strcmp(argv[i], "--force") == 0 || strcmp(argv[i], "-f") == 0) {
+            force = true;
+        } else {
+            fprintf(stderr, "fastci init: unknown option '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+
+    fci_stat_t st;
+    if (!force && fci_stat(out_path, &st) == FCI_OK && st.exists) {
+        fprintf(stderr, "fastci init: %s already exists (pass --force to overwrite)\n", out_path);
+        return 1;
+    }
+
+    JsonArena *ja = json_arena_create(NULL, 32U * 1024U);
+    if (ja == NULL) {
+        fprintf(stderr, "fastci init: out of memory\n");
+        return 1;
+    }
+
+    JsonValue *root = json_make_object(ja);
+    (void)json_obj_setz(root, ja, "version", json_make_stringz(ja, "1"));
+    (void)json_obj_setz(root, ja, "name", json_make_stringz(ja, "fastci-pipeline"));
+    (void)json_obj_setz(root, ja, "cache_dir", json_make_stringz(ja, ".fastci/cache"));
+
+    JsonValue *jobs = json_make_array(ja);
+    uint32_t   detected = 0;
+
+    if (has_file_in(dir, "CMakeLists.txt")) {
+        const char *in[]  = {"CMakeLists.txt", "include", "src"};
+        const char *out[] = {"build"};
+        const char *sd[]  = {"include", "src"};
+        init_add_job(ja, jobs, "c-build",
+                     "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel",
+                     NULL, in, 3U, out, 1U, NULL, 0U, "c", sd, 2U);
+        init_add_job(ja, jobs, "c-test",
+                     "ctest --test-dir build --output-on-failure --parallel",
+                     "c-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
+        detected++;
+    }
+    if (has_file_in(dir, "Cargo.toml")) {
+        const char *in[]  = {"Cargo.toml", "src"};
+        const char *out[] = {"target/release"};
+        const char *sd[]  = {"src"};
+        init_add_job(ja, jobs, "rust-build",
+                     "cargo build --release",
+                     NULL, in, 2U, out, 1U, NULL, 0U, "rust", sd, 1U);
+        init_add_job(ja, jobs, "rust-test",
+                     "cargo test --release",
+                     "rust-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
+        detected++;
+    }
+    if (has_file_in(dir, "go.mod")) {
+        const char *in[]  = {"go.mod"};
+        const char *sd[]  = {"."};
+        init_add_job(ja, jobs, "go-build", "go build ./...",
+                     NULL, in, 1U, NULL, 0U, NULL, 0U, "go", sd, 1U);
+        init_add_job(ja, jobs, "go-test", "go test ./...",
+                     "go-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
+        detected++;
+    }
+    if (has_file_in(dir, "build.zig")) {
+        const char *in[]  = {"build.zig", "src"};
+        const char *out[] = {"zig-out"};
+        const char *sd[]  = {"src"};
+        init_add_job(ja, jobs, "zig-build", "zig build -Doptimize=ReleaseFast",
+                     NULL, in, 2U, out, 1U, NULL, 0U, "zig", sd, 1U);
+        init_add_job(ja, jobs, "zig-test", "zig build test",
+                     "zig-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
+        detected++;
+    }
+    if (has_file_in(dir, "pyproject.toml") || has_file_in(dir, "requirements.txt")) {
+        const char *in[] = {has_file_in(dir, "pyproject.toml") ? "pyproject.toml" : "requirements.txt"};
+        const char *sd[] = {"."};
+        init_add_job(ja, jobs, "python-test", "pytest -q",
+                     NULL, in, 1U, NULL, 0U, NULL, 0U, "python", sd, 1U);
+        detected++;
+    }
+    if (has_file_in(dir, "package.json")) {
+        const char *in[] = {"package.json", "src"};
+        const char *sd[] = {"src"};
+        init_add_job(ja, jobs, "js-build", "npm run build",
+                     NULL, in, 2U, NULL, 0U, NULL, 0U, "js", sd, 1U);
+        init_add_job(ja, jobs, "js-test", "npm test",
+                     "js-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
+        detected++;
+    }
+    if (has_file_in(dir, "pom.xml")) {
+        const char *in[] = {"pom.xml", "src"};
+        init_add_job(ja, jobs, "java-build", "mvn -B -T 1C test-compile",
+                     NULL, in, 2U, NULL, 0U, NULL, 0U, "java", NULL, 0U);
+        init_add_job(ja, jobs, "java-test", "mvn -B -T 1C test",
+                     "java-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
+        detected++;
+    } else if (has_file_in(dir, "build.gradle") || has_file_in(dir, "build.gradle.kts")) {
+        const char *in[] = {has_file_in(dir, "build.gradle.kts") ? "build.gradle.kts" : "build.gradle"};
+        init_add_job(ja, jobs, "gradle-test", "gradle test --parallel",
+                     NULL, in, 1U, NULL, 0U, NULL, 0U, "java", NULL, 0U);
+        detected++;
+    }
+    if (has_ext_in(dir, ".sln") || has_ext_in(dir, ".csproj")) {
+        init_add_job(ja, jobs, "dotnet-build", "dotnet build -c Release --nologo",
+                     NULL, NULL, 0U, NULL, 0U, NULL, 0U, "csharp", NULL, 0U);
+        init_add_job(ja, jobs, "dotnet-test", "dotnet test -c Release --no-build --nologo",
+                     "dotnet-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
+        detected++;
+    }
+    if (has_file_in(dir, "Package.swift")) {
+        const char *in[] = {"Package.swift", "Sources"};
+        init_add_job(ja, jobs, "swift-build", "swift build -c release",
+                     NULL, in, 2U, NULL, 0U, NULL, 0U, "swift", NULL, 0U);
+        init_add_job(ja, jobs, "swift-test", "swift test",
+                     "swift-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
+        detected++;
+    }
+    if (detected == 0) {
+        init_add_job(ja, jobs, "hello", "echo FastCi ready",
+                     NULL, NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
+    }
+
+    (void)json_obj_setz(root, ja, "jobs", jobs);
+
+    char *json_text = json_stringify(root, true);
+    json_arena_destroy(ja);
+    if (json_text == NULL) {
+        fprintf(stderr, "fastci init: failed to serialize manifest\n");
+        return 1;
+    }
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_status_t st_w = fci_write_file_atomic(out_path, json_text, strlen(json_text), 0644U, &err);
+    free(json_text);
+    if (st_w != FCI_OK) {
+        fprintf(stderr, "fastci init: %s\n", err.msg);
+        return 1;
+    }
+
+    printf("Generated %s (detected %u ecosystem%s)\n",
+           out_path, detected, (detected == 1U) ? "" : "s");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         print_usage();
@@ -547,13 +873,38 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "validate") == 0) return cmd_validate_or_plan(argc, argv, false);
     if (strcmp(cmd, "plan") == 0)     return cmd_validate_or_plan(argc, argv, true);
     if (strcmp(cmd, "run") == 0)      return cmd_run(argc, argv);
-    if (strcmp(cmd, "cc") == 0)       return cmd_cc(argc, argv);
+    if (strcmp(cmd, "init") == 0)     return cmd_init(argc, argv);
+    if (strcmp(cmd, "cc") == 0 || strcmp(cmd, "wrap") == 0) return cmd_cc(argc, argv);
+    if (strcmp(cmd, "deps") == 0)     return cmd_deps(argc, argv);
     if (strcmp(cmd, "hash") == 0)     return cmd_hash(argc, argv);
     if (strcmp(cmd, "pack") == 0)     return cmd_pack(argc, argv);
     if (strcmp(cmd, "unpack") == 0)   return cmd_unpack(argc, argv);
     if (strcmp(cmd, "cache") == 0)    return cmd_cache(argc, argv);
     if (strcmp(cmd, "emit-gha") == 0) return cmd_emit_gha(argc, argv);
     if (strcmp(cmd, "bench") == 0)    return cmd_bench(argc, argv);
+
+    /* Direct Cargo RUSTC_WRAPPER=fastci support (`fastci /path/to/rustc <args...>`) */
+    {
+        const char *slash  = strrchr(cmd, '/');
+        const char *bslash = strrchr(cmd, '\\');
+        const char *base   = cmd;
+        if (slash != NULL && slash + 1 > base) base = slash + 1;
+        if (bslash != NULL && bslash + 1 > base) base = bslash + 1;
+        if (strcmp(base, "rustc") == 0 || strcmp(base, "rustc.exe") == 0 ||
+            strcmp(base, "RUSTC.EXE") == 0) {
+            fci_ccache_opts_t opts;
+            memset(&opts, 0, sizeof(opts));
+            fci_ccache_stats_t stats;
+            fci_err_t          err;
+            fci_err_clear(&err);
+            if (fci_ccache_exec(&opts, (const char *const *)(argv + 1),
+                                (size_t)(argc - 1), &stats, &err) != FCI_OK) {
+                fprintf(stderr, "fastci rustc-wrapper: %s\n", err.msg);
+                return 1;
+            }
+            return stats.exit_code;
+        }
+    }
 
     fprintf(stderr, "fastci: unknown command '%s'\n", cmd);
     print_usage();

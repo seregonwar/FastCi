@@ -76,30 +76,40 @@ if(FASTCI_SANITIZE AND NOT MSVC AND NOT FASTCI_IS_FILC)
   target_link_options(fastci_sjson PUBLIC -fsanitize=address,undefined)
 endif()
 
-# ---- FastCi Assembly kernels (SaRCAsm-annotated .s for Fil-C AND Native ELF/Mach-O) ----
+# ---- FastCi Assembly kernels (SaRCAsm ELF/Mach-O + Windows x64 MASM64) ----
 set(FASTCI_ASM_SOURCES "")
-if(FASTCI_ASM AND NOT MSVC)
-  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT WIN32 AND NOT APPLE)
-    set(FASTCI_ASM_SOURCES src/asm/x86_64.s)
-  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-    if(APPLE)
-      set(FASTCI_ASM_SOURCES src/asm/aarch64_darwin.s)
-    elseif(NOT WIN32)
-      set(FASTCI_ASM_SOURCES src/asm/aarch64.s)
-    endif()
-  endif()
-
-  if(FASTCI_ASM_SOURCES)
-    enable_language(ASM)
-    message(STATUS "FastCi: Enabling Assembly kernel file: ${FASTCI_ASM_SOURCES}")
-    # On ARM64, enable CRC32 ISA extension when assembling aarch64.s / aarch64_darwin.s
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-      if(NOT FASTCI_IS_FILC AND NOT APPLE)
-        set_source_files_properties(${FASTCI_ASM_SOURCES} PROPERTIES COMPILE_OPTIONS "-march=armv8-a+crc")
-      endif()
+if(FASTCI_ASM)
+  if(MSVC)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 8 AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64|amd64)$")
+      enable_language(ASM_MASM)
+      set(FASTCI_ASM_SOURCES src/asm/x86_64_win64.asm)
+      message(STATUS "FastCi: Enabling Windows x64 MASM64 Assembly kernels: ${FASTCI_ASM_SOURCES}")
+    else()
+      message(STATUS "FastCi: Using portable C11 reference kernels on MSVC/${CMAKE_SYSTEM_PROCESSOR}")
     endif()
   else()
-    message(STATUS "FastCi: Using portable C11 reference kernels on ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT WIN32 AND NOT APPLE)
+      set(FASTCI_ASM_SOURCES src/asm/x86_64.s)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+      if(APPLE)
+        set(FASTCI_ASM_SOURCES src/asm/aarch64_darwin.s)
+      elseif(NOT WIN32)
+        set(FASTCI_ASM_SOURCES src/asm/aarch64.s)
+      endif()
+    endif()
+
+    if(FASTCI_ASM_SOURCES)
+      enable_language(ASM)
+      message(STATUS "FastCi: Enabling Assembly kernel file: ${FASTCI_ASM_SOURCES}")
+      # On ARM64, enable CRC32 ISA extension when assembling aarch64.s / aarch64_darwin.s
+      if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+        if(NOT FASTCI_IS_FILC AND NOT APPLE)
+          set_source_files_properties(${FASTCI_ASM_SOURCES} PROPERTIES COMPILE_OPTIONS "-march=armv8-a+crc")
+        endif()
+      endif()
+    else()
+      message(STATUS "FastCi: Using portable C11 reference kernels on ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
   endif()
 endif()
 
@@ -108,6 +118,7 @@ set(FASTCI_LIB_SOURCES
   src/core/arena.c
   src/core/hash.c
   src/core/os.c
+  src/core/statcache.c
   src/pipeline/manifest.c
   src/pipeline/dep_scan.c
   src/cas/cas.c

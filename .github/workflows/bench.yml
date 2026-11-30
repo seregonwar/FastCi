@@ -1,0 +1,265 @@
+# FastCi - Copyright (c) 2026 Seregon.
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+#
+# Continuous cross-platform benchmarks (modeled after slibz).
+# Measures FastCi on 6 targets in parallel (Linux x86_64/ARM64 Fil-C + SaRCAsm, Linux x86_64/ARM64
+# GCC, macOS ARM64 Clang, Windows x64 MSVC + MASM64), merges the results, writes a GitHub Step
+# Summary with noise-tolerant drift checks, and on main publishes light/dark SVGs, Shields.io JSON
+# endpoint badges, and history.json to the orphan `bench-data` branch (zero bot commits on main).
+name: bench
+
+on:
+  push:
+    branches-ignore: [bench-data]
+    paths-ignore: ['**.md', LICENSE, .gitignore, .github/FUNDING.yml, .github/workflows/ci.yml]
+  pull_request:
+    paths-ignore: ['**.md', LICENSE, .gitignore, .github/FUNDING.yml, .github/workflows/ci.yml]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: bench-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  FILC_VERSION: "0.687"
+
+jobs:
+  bench-filc:
+    name: Bench Fil-C (${{ matrix.arch }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            target: linux-x86_64-filc
+            label: "Linux x64 (Fil-C)"
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: linux-aarch64-filc
+            label: "Linux ARM64 (Fil-C)"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Cache Fil-C ${{ env.FILC_VERSION }} (${{ matrix.arch }})
+        id: cache-filc
+        uses: actions/cache@v4
+        with:
+          path: ~/filc-toolchain
+          key: filc-${{ env.FILC_VERSION }}-linux-${{ matrix.arch }}-v1
+
+      - name: Install Fil-C ${{ env.FILC_VERSION }} (${{ matrix.arch }})
+        if: steps.cache-filc.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/filc-toolchain
+          TARBALL="filc-${FILC_VERSION}-linux-${{ matrix.arch }}.tar.xz"
+          URL="https://github.com/pizlonator/fil-c/releases/download/v${FILC_VERSION}/${TARBALL}"
+          curl -fSL "$URL" -o "/tmp/${TARBALL}"
+          tar -xJf "/tmp/${TARBALL}" -C ~/filc-toolchain
+          rm -f "/tmp/${TARBALL}"
+          cd ~/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}
+          ./setup.sh
+
+      - name: Build & Benchmark (Fil-C + SaRCAsm)
+        run: |
+          set -euo pipefail
+          FILC_CC="$HOME/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}/build/bin/clang"
+          cmake -S . -B build-bench \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$FILC_CC" \
+            -DCMAKE_ASM_COMPILER="$FILC_CC" \
+            -DFASTCI_ASM=ON \
+            -DFASTCI_TESTS=OFF
+          cmake --build build-bench -j "$(nproc)"
+          python3 .github/bench/run.py \
+            --bin ./build-bench/fastci \
+            --target "${{ matrix.target }}" \
+            --label "${{ matrix.label }}" \
+            --toolchain "Fil-C v${FILC_VERSION} + SaRCAsm" \
+            --out "$RUNNER_TEMP/bench-part/${{ matrix.target }}.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-part-${{ matrix.target }}
+          path: ${{ runner.temp }}/bench-part/${{ matrix.target }}.json
+          retention-days: 7
+          overwrite: true
+
+  bench-native-unix:
+    name: Bench Native (${{ matrix.label }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x86_64-gcc
+            label: "Linux x64 (GCC)"
+            cc: gcc
+            toolchain: "GCC Release + ELF ASM"
+          - runner: ubuntu-24.04-arm
+            target: linux-aarch64-gcc
+            label: "Linux ARM64 (GCC)"
+            cc: gcc
+            toolchain: "GCC Release + ARM64 ELF ASM"
+          - runner: macos-latest
+            target: macos-arm64-clang
+            label: "macOS ARM64 (Clang)"
+            cc: clang
+            toolchain: "Apple Clang + Mach-O ASM"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build & Benchmark
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-bench \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="${{ matrix.cc }}" \
+            -DCMAKE_ASM_COMPILER="${{ matrix.cc }}" \
+            -DFASTCI_ASM=ON \
+            -DFASTCI_TESTS=OFF
+          cmake --build build-bench --parallel
+          python3 .github/bench/run.py \
+            --bin ./build-bench/fastci \
+            --target "${{ matrix.target }}" \
+            --label "${{ matrix.label }}" \
+            --toolchain "${{ matrix.toolchain }}" \
+            --out "$RUNNER_TEMP/bench-part/${{ matrix.target }}.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-part-${{ matrix.target }}
+          path: ${{ runner.temp }}/bench-part/${{ matrix.target }}.json
+          retention-days: 7
+          overwrite: true
+
+  bench-windows:
+    name: Bench Windows x64 (MSVC + MASM64)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Optimize Windows runner I/O (exclude workspace & temp from Defender)
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE","$env:RUNNER_TEMP" -ErrorAction SilentlyContinue
+          } catch {}
+
+      - name: Build & Benchmark (MSVC + MASM64)
+        shell: pwsh
+        run: |
+          cmake -S . -B build-bench -DFASTCI_ASM=ON -DFASTCI_TESTS=OFF
+          cmake --build build-bench --config Release --parallel
+          & .\build-bench\Release\fastci.exe version
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\bench-part" | Out-Null
+          python .github/bench/run.py `
+            --bin .\build-bench\Release\fastci.exe `
+            --target windows-x64-msvc `
+            --label "Windows x64 (MSVC+MASM64)" `
+            --toolchain "MSVC Release + MASM64" `
+            --out "$env:RUNNER_TEMP\bench-part\windows-x64-msvc.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-part-windows-x64-msvc
+          path: ${{ runner.temp }}\bench-part\windows-x64-msvc.json
+          retention-days: 7
+          overwrite: true
+
+  report:
+    name: Merge, Compare & Render SVGs
+    needs: [bench-filc, bench-native-unix, bench-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bench-part-*
+          path: ${{ runner.temp }}/bench/parts
+          merge-multiple: true
+
+      - name: Merge results, compare against main & render preview
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/bench/out"
+          mkdir -p "$out"
+          python3 .github/bench/report.py merge "$RUNNER_TEMP/bench/parts" --out "$out/result.json"
+
+          git rev-list --first-parent --max-count=2000 HEAD > "$RUNNER_TEMP/ancestors.txt"
+          if git fetch -q --depth=1 --no-tags origin +refs/heads/bench-data:refs/remotes/origin/bench-data; then
+            git show origin/bench-data:history.json > "$RUNNER_TEMP/history.json" || rm -f "$RUNNER_TEMP/history.json"
+          else
+            echo "No bench-data branch yet: baseline will be established on publish."
+          fi
+
+          python3 .github/bench/report.py stage "$out/result.json" \
+            --out "$out" \
+            --history "$RUNNER_TEMP/history.json" \
+            --ancestors "$RUNNER_TEMP/ancestors.txt"
+          cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+          bash .github/bench/publish.sh "$out/result.json" "$RUNNER_TEMP/bench/site" --dry-run
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/bench/out
+            ${{ runner.temp }}/bench/site
+          retention-days: 30
+          overwrite: true
+
+  publish:
+    name: Publish to bench-data
+    needs: report
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bench-${{ github.sha }}
+          path: ${{ runner.temp }}/bench
+
+      - name: Publish SVGs, badges & history to bench-data
+        run: bash .github/bench/publish.sh "$RUNNER_TEMP/bench/out/result.json" "$RUNNER_TEMP/site"

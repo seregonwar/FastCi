@@ -1,4 +1,4 @@
-/* FastCi - ASM-accelerated C/C++ #include dependency scanner.
+/* FastCi - ASM-accelerated multi-language transitive dependency scanner.
  * Copyright (c) 2026 Seregon.
  * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
  */
@@ -8,20 +8,49 @@
 #include "fastci/err.h"
 #include "fastci/hash.h"
 #include "fastci/os.h"
+#include "fastci/statcache.h"
 #include "fastci/types.h"
 
+typedef enum {
+    FCI_LANG_AUTO = 0,
+    FCI_LANG_C,       /* C, C++, Objective-C, CUDA (#include) */
+    FCI_LANG_ASM,     /* GAS, NASM, MASM (.include / %include / INCLUDE) */
+    FCI_LANG_RUST,    /* Rust (mod, include!, include_str!, include_bytes!) */
+    FCI_LANG_GO,      /* Go (package siblings, local imports, //go:embed) */
+    FCI_LANG_ZIG,     /* Zig (@import, @embedFile) */
+    FCI_LANG_PYTHON,  /* Python (import, from ... import) */
+    FCI_LANG_JS,      /* JS / TS / JSX / TSX (import, export from, require) */
+    FCI_LANG_JAVA,    /* Java / Kotlin (import) */
+    FCI_LANG_CSHARP,  /* C# / .NET (using, project sibling sources) */
+    FCI_LANG_SWIFT    /* Swift (import, module sibling sources) */
+} fci_lang_t;
+
 typedef struct {
-    fci_digest_t combined_digest;  /* deterministic BLAKE3 over sorted file paths + contents */
-    size_t       files_scanned;
-    uint64_t     bytes_scanned;
-    size_t       unresolved_system_includes;
-    fci_str_list_t resolved_files; /* optional sorted list of resolved files (caller frees) */
+    fci_digest_t   combined_digest;  /* deterministic BLAKE3 over sorted paths + contents */
+    size_t         files_scanned;
+    uint64_t       bytes_scanned;
+    size_t         unresolved_system_includes;
+    fci_str_list_t resolved_files;   /* optional sorted list of resolved files (caller frees) */
 } fci_dep_scan_result_t;
 
-/* Scans entry_files[0..entry_count) transitively for #include "..." and #include <...>
- * directives using fci_find_byte() (SSE2 / ARM64 SWAR), resolving headers relative to
- * each source directory and include_dirs[0..include_dir_count).
- * Produces a deterministic combined BLAKE3-256 digest over all reachable files. */
+/* Language helpers */
+fci_lang_t  fci_lang_from_name(const char *name);
+fci_lang_t  fci_lang_detect_ext(const char *path);
+const char *fci_lang_name(fci_lang_t lang);
+
+/* Generalized multi-language transitive dependency scanner using fci_find_byte()
+ * (SSE2 / MASM64 / ARM64 SWAR) and optional persistent statcache.
+ * Produces a deterministic combined BLAKE3-256 digest over all reachable local files. */
+fci_status_t fci_dep_scan(fci_lang_t lang,
+                          const char *workspace_root,
+                          const char *const *entry_files, size_t entry_count,
+                          const char *const *search_dirs, size_t search_dir_count,
+                          fci_statcache_t *statcache,
+                          bool record_paths,
+                          fci_dep_scan_result_t *out,
+                          fci_err_t *err);
+
+/* Backwards-compatible C/C++ #include scanner entry point. */
 fci_status_t fci_dep_scan_c(const char *workspace_root,
                             const char *const *entry_files, size_t entry_count,
                             const char *const *include_dirs, size_t include_dir_count,

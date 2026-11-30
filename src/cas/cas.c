@@ -167,7 +167,7 @@ static fci_status_t ensure_parent(const char *path, fci_err_t *err) {
     return fci_mkdir_p(dir, err);
 }
 
-/* Recursively copy a file or directory tree from src to dst */
+/* Recursively stage a file or directory tree via hardlinks (zero-copy, Defender-friendly) */
 static fci_status_t copy_tree(const char *src, const char *dst, uint64_t *bytes_copied,
                               fci_err_t *err) {
     fci_stat_t st;
@@ -175,7 +175,7 @@ static fci_status_t copy_tree(const char *src, const char *dst, uint64_t *bytes_
         return fci_err_set(err, FCI_ERR_NOTFOUND, "output path missing: %s", src);
     }
     if (!st.is_dir) {
-        fci_status_t rc = fci_copy_file(src, dst, err);
+        fci_status_t rc = fci_link_or_copy_file(src, dst, err);
         if (rc == FCI_OK && bytes_copied != NULL) {
             *bytes_copied += st.size;
         }
@@ -202,7 +202,7 @@ static fci_status_t copy_tree(const char *src, const char *dst, uint64_t *bytes_
         if (rc != FCI_OK) break;
         fci_stat_t fst;
         (void)fci_stat(sfile, &fst);
-        rc = fci_copy_file(sfile, dfile, err);
+        rc = fci_link_or_copy_file(sfile, dfile, err);
         if (rc != FCI_OK) break;
         if (bytes_copied != NULL) {
             *bytes_copied += fst.size;
@@ -570,7 +570,8 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
                         st = fci_path_join(dfile, sizeof(dfile), workspace_root, files.paths[i]);
                     }
                     if (st == FCI_OK) {
-                        st = fci_copy_file(sfile, dfile, err);
+                        /* Move directly out of ephemeral extract dir -> zero-copy restore */
+                        st = fci_move_file(sfile, dfile, err);
                     }
                     if (st != FCI_OK) {
                         break;
@@ -626,6 +627,9 @@ fci_status_t fci_cas_put_blob(const fci_cas_t *cas, const fci_digest_t *key,
     fci_status_t st = cas_blob_path(cas, key, bpath, sizeof(bpath), err);
     if (st != FCI_OK) {
         return st;
+    }
+    if (fci_file_exists(bpath)) {
+        return FCI_OK; /* Content-addressed deduplication: identical blob already stored */
     }
     return fci_copy_file(file_path, bpath, err);
 }

@@ -213,7 +213,7 @@ jobs:
           ctest --test-dir build-mac-san --output-on-failure
 
   native-windows:
-    name: Native Windows x86_64 (MSVC)
+    name: Native Windows x86_64 (MSVC + MASM64)
     runs-on: windows-latest
     steps:
       - name: Checkout repository with submodules
@@ -221,17 +221,29 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Configure & Build (MSVC Release)
+      - name: Optimize Windows runner I/O (exclude workspace from Defender)
         shell: pwsh
         run: |
-          cmake -S . -B build-win -DFASTCI_TESTS=ON
+          try {
+            Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE" -ErrorAction SilentlyContinue
+          } catch {}
+
+      - name: Configure & Build (MSVC Release + MASM64)
+        shell: pwsh
+        run: |
+          cmake -S . -B build-win -DFASTCI_ASM=ON -DFASTCI_TESTS=ON
           cmake --build build-win --config Release --parallel
 
       - name: Test, Benchmark & Dogfood (Windows)
         shell: pwsh
         run: |
           $env:FASTCI_BIN = ".\build-win\Release\fastci.exe"
-          & $env:FASTCI_BIN version
+          $ver = & $env:FASTCI_BIN version
+          $ver
+          if (-not ($ver | Select-String -Pattern "ASM Kernels : enabled" -Quiet)) {
+            Write-Error "Expected Win64 MASM64 ASM kernels to be enabled!"
+            exit 1
+          }
           ctest --test-dir build-win -C Release --output-on-failure
           & $env:FASTCI_BIN bench --size-mb 8
           & $env:FASTCI_BIN run fastci.json --report report-cold.json

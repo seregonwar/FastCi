@@ -815,7 +815,7 @@ fci_asm_blake3_rounds: #! void(ptr, ptr)
 
 # ============================================================================
 # 2. fci_asm_crc32c_hw(uint32_t crc, const uint8_t *buf, size_t len)
-#    SSE4.2 hardware Castagnoli CRC32C (8-byte loop + 1-byte tail).
+#    SSE4.2 hardware Castagnoli CRC32C (4x-unrolled 32-byte + 8-byte + 1-byte).
 #    %edi = crc, %rsi = buf, %rdx = len -> %eax.
 # ============================================================================
 .globl fci_asm_crc32c_hw
@@ -823,6 +823,16 @@ fci_asm_blake3_rounds: #! void(ptr, ptr)
 .p2align 4
 fci_asm_crc32c_hw: #! uint32_t(uint32_t, ptr, size_t)
     movl    %edi, %eax
+.Lcrc_32loop:
+    cmpq    $32, %rdx
+    jb      .Lcrc_qloop
+    crc32q  0(%rsi), %rax
+    crc32q  8(%rsi), %rax
+    crc32q  16(%rsi), %rax
+    crc32q  24(%rsi), %rax
+    addq    $32, %rsi
+    subq    $32, %rdx
+    jmp     .Lcrc_32loop
 .Lcrc_qloop:
     cmpq    $8, %rdx
     jb      .Lcrc_bloop
@@ -843,7 +853,7 @@ fci_asm_crc32c_hw: #! uint32_t(uint32_t, ptr, size_t)
 
 # ============================================================================
 # 3. fci_asm_find_byte(const uint8_t *buf, size_t len, uint32_t needle)
-#    SSE2 16-byte SIMD byte scanner, strictly bounded to buf[0..len).
+#    SSE2 2x-unrolled 32-byte/iter SIMD byte scanner, strictly bounded.
 #    %rdi = buf, %rsi = len, %edx = needle -> %rax.
 # ============================================================================
 .globl fci_asm_find_byte
@@ -858,9 +868,31 @@ fci_asm_find_byte: #! size_t(ptr, size_t, uint32_t)
     imull   $0x01010101, %ecx, %ecx
     movd    %ecx, %xmm0
     pshufd  $0x00, %xmm0, %xmm0
-.Lfb_vec:
+.Lfb_vec32:
     movq    %rsi, %r8
     subq    %rax, %r8
+    cmpq    $32, %r8
+    jb      .Lfb_vec16
+    movdqu  0(%rdi,%rax,1), %xmm1
+    movdqu  16(%rdi,%rax,1), %xmm2
+    pcmpeqb %xmm0, %xmm1
+    pcmpeqb %xmm0, %xmm2
+    movdqa  %xmm1, %xmm3
+    por     %xmm2, %xmm3
+    pmovmskb %xmm3, %ecx
+    testl   %ecx, %ecx
+    jnz     .Lfb_hit32
+    addq    $32, %rax
+    jmp     .Lfb_vec32
+.Lfb_hit32:
+    pmovmskb %xmm1, %ecx
+    testl   %ecx, %ecx
+    jnz     .Lfb_hit
+    pmovmskb %xmm2, %ecx
+    bsfl    %ecx, %ecx
+    leaq    16(%rax,%rcx,1), %rax
+    ret
+.Lfb_vec16:
     cmpq    $16, %r8
     jb      .Lfb_tail
     movdqu  (%rdi,%rax,1), %xmm1
@@ -869,11 +901,6 @@ fci_asm_find_byte: #! size_t(ptr, size_t, uint32_t)
     testl   %ecx, %ecx
     jnz     .Lfb_hit
     addq    $16, %rax
-    jmp     .Lfb_vec
-.Lfb_hit:
-    bsfl    %ecx, %ecx
-    addq    %rcx, %rax
-    ret
 .Lfb_tail:
     cmpq    %rsi, %rax
     jae     .Lfb_done
@@ -882,6 +909,9 @@ fci_asm_find_byte: #! size_t(ptr, size_t, uint32_t)
     je      .Lfb_done
     incq    %rax
     jmp     .Lfb_tail
+.Lfb_hit:
+    bsfl    %ecx, %ecx
+    addq    %rcx, %rax
 .Lfb_done:
     ret
 .size fci_asm_find_byte, .-fci_asm_find_byte

@@ -541,13 +541,27 @@ fci_asm_blake3_rounds: //! void(ptr, ptr)
 
 /* ============================================================================
  * 2. fci_asm_crc32c_hw(uint32_t crc, const uint8_t *buf, size_t len)
- *    ARMv8 hardware Castagnoli CRC32C (8-byte loop + 1-byte tail).
+ *    ARMv8 hardware Castagnoli CRC32C (4x-unrolled 32-byte + 8-byte + tail).
  *    w0 = crc, x1 = buf, x2 = len -> w0.
  * ============================================================================ */
 .globl fci_asm_crc32c_hw
 .type fci_asm_crc32c_hw, %function
 .p2align 4
 fci_asm_crc32c_hw: //! uint32_t(uint32_t, ptr, size_t)
+.Lcrc_32loop:
+    cmp     x2, #32
+    b.lo    .Lcrc_qloop
+    ldr     x3, [x1]
+    ldr     x4, [x1, #8]
+    ldr     x5, [x1, #16]
+    ldr     x6, [x1, #24]
+    crc32cx w0, w0, x3
+    crc32cx w0, w0, x4
+    crc32cx w0, w0, x5
+    crc32cx w0, w0, x6
+    add     x1, x1, #32
+    sub     x2, x2, #32
+    b       .Lcrc_32loop
 .Lcrc_qloop:
     cmp     x2, #8
     b.lo    .Lcrc_bloop
@@ -569,7 +583,7 @@ fci_asm_crc32c_hw: //! uint32_t(uint32_t, ptr, size_t)
 
 /* ============================================================================
  * 3. fci_asm_find_byte(const uint8_t *buf, size_t len, uint32_t needle)
- *    64-bit SWAR byte scanner, strictly bounded to buf[0..len).
+ *    2x-unrolled 16-byte/iter 64-bit SWAR scanner, strictly bounded.
  *    x0 = buf, x1 = len, w2 = needle -> x0.
  * ============================================================================ */
 .globl fci_asm_find_byte
@@ -585,8 +599,34 @@ fci_asm_find_byte: //! size_t(ptr, size_t, uint32_t)
     movk    x4, #0x0101, lsl #48
     lsl     x5, x4, #7
     mul     x6, x2, x4
-.Lfb_swar:
+.Lfb_swar16:
     sub     x7, x1, x3
+    cmp     x7, #16
+    b.lo    .Lfb_swar8
+    add     x8, x0, x3
+    ldr     x9, [x8]
+    ldr     x11, [x8, #8]
+    eor     x9, x9, x6
+    eor     x11, x11, x6
+    sub     x10, x9, x4
+    sub     x12, x11, x4
+    bic     x10, x10, x9
+    bic     x12, x12, x11
+    and     x10, x10, x5
+    and     x12, x12, x5
+    orr     x13, x10, x12
+    cbnz    x13, .Lfb_hit16
+    add     x3, x3, #16
+    b       .Lfb_swar16
+.Lfb_hit16:
+    cbnz    x10, .Lfb_hit
+    rbit    x12, x12
+    clz     x12, x12
+    lsr     x12, x12, #3
+    add     x3, x3, #8
+    add     x0, x3, x12
+    ret
+.Lfb_swar8:
     cmp     x7, #8
     b.lo    .Lfb_tail
     add     x8, x0, x3
@@ -597,13 +637,6 @@ fci_asm_find_byte: //! size_t(ptr, size_t, uint32_t)
     ands    x10, x10, x5
     b.ne    .Lfb_hit
     add     x3, x3, #8
-    b       .Lfb_swar
-.Lfb_hit:
-    rbit    x10, x10
-    clz     x10, x10
-    lsr     x10, x10, #3
-    add     x0, x3, x10
-    ret
 .Lfb_tail:
     cmp     x3, x1
     b.hs    .Lfb_done
@@ -613,6 +646,12 @@ fci_asm_find_byte: //! size_t(ptr, size_t, uint32_t)
     b.eq    .Lfb_done
     add     x3, x3, #1
     b       .Lfb_tail
+.Lfb_hit:
+    rbit    x10, x10
+    clz     x10, x10
+    lsr     x10, x10, #3
+    add     x0, x3, x10
+    ret
 .Lfb_done:
     mov     x0, x3
     ret

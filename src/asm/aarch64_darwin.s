@@ -483,6 +483,20 @@ _fci_asm_blake3_rounds:
 .globl _fci_asm_crc32c_hw
 .p2align 4
 _fci_asm_crc32c_hw:
+Lcrc_32loop:
+    cmp     x2, #32
+    b.lo    Lcrc_qloop
+    ldr     x3, [x1]
+    ldr     x4, [x1, #8]
+    ldr     x5, [x1, #16]
+    ldr     x6, [x1, #24]
+    crc32cx w0, w0, x3
+    crc32cx w0, w0, x4
+    crc32cx w0, w0, x5
+    crc32cx w0, w0, x6
+    add     x1, x1, #32
+    sub     x2, x2, #32
+    b       Lcrc_32loop
 Lcrc_qloop:
     cmp     x2, #8
     b.lo    Lcrc_bloop
@@ -516,8 +530,34 @@ _fci_asm_find_byte:
     movk    x4, #0x0101, lsl #48
     lsl     x5, x4, #7
     mul     x6, x2, x4
-Lfb_swar:
+Lfb_swar16:
     sub     x7, x1, x3
+    cmp     x7, #16
+    b.lo    Lfb_swar8
+    add     x8, x0, x3
+    ldr     x9, [x8]
+    ldr     x11, [x8, #8]
+    eor     x9, x9, x6
+    eor     x11, x11, x6
+    sub     x10, x9, x4
+    sub     x12, x11, x4
+    bic     x10, x10, x9
+    bic     x12, x12, x11
+    and     x10, x10, x5
+    and     x12, x12, x5
+    orr     x13, x10, x12
+    cbnz    x13, Lfb_hit16
+    add     x3, x3, #16
+    b       Lfb_swar16
+Lfb_hit16:
+    cbnz    x10, Lfb_hit
+    rbit    x12, x12
+    clz     x12, x12
+    lsr     x12, x12, #3
+    add     x3, x3, #8
+    add     x0, x3, x12
+    ret
+Lfb_swar8:
     cmp     x7, #8
     b.lo    Lfb_tail
     add     x8, x0, x3
@@ -528,13 +568,6 @@ Lfb_swar:
     ands    x10, x10, x5
     b.ne    Lfb_hit
     add     x3, x3, #8
-    b       Lfb_swar
-Lfb_hit:
-    rbit    x10, x10
-    clz     x10, x10
-    lsr     x10, x10, #3
-    add     x0, x3, x10
-    ret
 Lfb_tail:
     cmp     x3, x1
     b.hs    Lfb_done
@@ -544,6 +577,12 @@ Lfb_tail:
     b.eq    Lfb_done
     add     x3, x3, #1
     b       Lfb_tail
+Lfb_hit:
+    rbit    x10, x10
+    clz     x10, x10
+    lsr     x10, x10, #3
+    add     x0, x3, x10
+    ret
 Lfb_done:
     mov     x0, x3
     ret

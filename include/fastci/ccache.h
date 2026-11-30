@@ -1,4 +1,5 @@
-/* FastCi - Ultra-fast content-addressed C/C++ compiler cache wrapper (`fastci cc`).
+/* FastCi - Ultra-fast content-addressed multi-language compiler cache wrapper
+ * (`fastci cc` / `fastci wrap`, compatible with `RUSTC_WRAPPER`).
  * Copyright (c) 2026 Seregon.
  * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
  */
@@ -22,12 +23,17 @@ typedef struct {
     uint64_t scan_ns;
     uint64_t exec_ns;
     size_t   headers_hashed;
+    char     tool_kind[24];
     char     key_hex[65];
 } fci_ccache_stats_t;
 
-/* Execute compiler command argv[0..argc) transparently through FastCi's CAS.
- * Recognizes single-file compilation (`-c ... -o <obj>`), hashes compiler identity,
- * normalized flags, source file, and full transitive #include graph via ASM dep_scan.
+/* Execute compiler/build command argv[0..argc) transparently through FastCi's CAS.
+ * Supports:
+ *   - C / C++ / ObjC / CUDA / ASM (gcc, clang, cl, clang-cl, zig cc/c++, nasm, ml64)
+ *   - Rust (`rustc`, including Cargo `RUSTC_WRAPPER="fastci wrap"`)
+ *   - Zig (`zig build-obj/build-lib/build-exe` with `-femit-bin=`)
+ *   - Swift (`swiftc` single-target emit)
+ *   - JS/TS bundlers (`esbuild` with `--outfile=`)
  * Falls back transparently to direct execution for link commands or complex invocations. */
 fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
                              const char *const *argv, size_t argc,

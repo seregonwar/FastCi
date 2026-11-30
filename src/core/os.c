@@ -381,12 +381,76 @@ fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_dat
     *out_data = NULL;
     *out_len  = 0;
 
+#if defined(FCI_OS_WINDOWS)
+    /* Direct Win32 sequential read avoids CRT lock contention and reallocs on NTFS */
+    HANDLE h = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "cannot open file: %s", path);
+    }
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0) {
+        CloseHandle(h);
+        return fci_err_set(err, FCI_ERR_IO, "cannot query file size: %s", path);
+    }
+    uint64_t ulen = (uint64_t)fsz.QuadPart;
+    if (max_bytes > 0 && ulen > (uint64_t)max_bytes) {
+        CloseHandle(h);
+        return fci_err_set(err, FCI_ERR_LIMIT, "file exceeds max size (%zu bytes): %s",
+                           max_bytes, path);
+    }
+    if (ulen > (uint64_t)(SIZE_MAX - 1U)) {
+        CloseHandle(h);
+        return fci_err_set(err, FCI_ERR_LIMIT, "file too large: %s", path);
+    }
+    size_t   len = (size_t)ulen;
+    uint8_t *buf = (uint8_t *)malloc(len + 1U);
+    if (buf == NULL) {
+        CloseHandle(h);
+        return fci_err_set(err, FCI_ERR_NOMEM, "out of memory reading %s", path);
+    }
+    size_t off = 0;
+    while (off < len) {
+        size_t rem   = len - off;
+        DWORD  chunk = (rem > (256U * 1024U)) ? (DWORD)(256U * 1024U) : (DWORD)rem;
+        DWORD  got   = 0;
+        if (!ReadFile(h, buf + off, chunk, &got, NULL)) {
+            free(buf);
+            CloseHandle(h);
+            return fci_err_set(err, FCI_ERR_IO, "read error on %s", path);
+        }
+        if (got == 0) {
+            break;
+        }
+        off += (size_t)got;
+    }
+    CloseHandle(h);
+    buf[off]  = '\0';
+    *out_data = buf;
+    *out_len  = off;
+    return FCI_OK;
+#else
     FILE *fp = fopen(path, "rb");
     if (fp == NULL) {
         return fci_err_set(err, FCI_ERR_NOTFOUND, "cannot open file: %s", path);
     }
 
-    size_t   cap  = 4096U;
+    size_t cap = 4096U;
+    struct stat fst;
+    if (fstat(fileno(fp), &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size >= 0) {
+        uint64_t fsz = (uint64_t)fst.st_size;
+        if (max_bytes > 0 && fsz > (uint64_t)max_bytes) {
+            (void)fclose(fp);
+            return fci_err_set(err, FCI_ERR_LIMIT, "file exceeds max size (%zu bytes): %s",
+                               max_bytes, path);
+        }
+        if (fsz > 0 && fsz < (uint64_t)(SIZE_MAX - 1U)) {
+            cap = (size_t)fsz;
+        }
+    }
+
     size_t   len  = 0;
     uint8_t *buf  = (uint8_t *)malloc(cap + 1U);
     if (buf == NULL) {
@@ -397,7 +461,6 @@ fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_dat
     for (;;) {
         if (len == cap) {
             if (max_bytes > 0 && cap >= max_bytes) {
-                /* Check if EOF reached */
                 int ch = fgetc(fp);
                 if (ch == EOF) {
                     break;
@@ -438,6 +501,7 @@ fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_dat
     *out_data = buf;
     *out_len  = len;
     return FCI_OK;
+#endif
 }
 
 #if defined(FCI_OS_WINDOWS)
@@ -489,7 +553,8 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
 
 #if defined(FCI_OS_WINDOWS)
     (void)mode;
-    if (!MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    /* Omit MOVEFILE_WRITE_THROUGH: atomic NTFS rename without synchronous flush stall */
+    if (!MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING)) {
         (void)remove(tmp_path);
         return fci_err_set(err, FCI_ERR_IO, "atomic rename failed: %s -> %s", tmp_path, path);
     }
@@ -507,11 +572,39 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
 }
 
 fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
+    if (src == NULL || dst == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid copy_file arguments");
+    }
     fci_stat_t st;
     fci_status_t rc = fci_stat(src, &st);
     if (rc != FCI_OK || !st.exists || st.is_dir) {
         return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
     }
+    rc = ensure_parent_dir(dst, err);
+    if (rc != FCI_OK) {
+        return rc;
+    }
+#if defined(FCI_OS_WINDOWS)
+    /* Kernel-assisted copy into temp sibling + atomic rename (zero heap copy) */
+    char tmp_path[FCI_MAX_PATH];
+    uint64_t seq = next_tmp_seq();
+    uint64_t ts  = fci_now_ns();
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.cp.%llu.%llu",
+                     dst, (unsigned long long)ts, (unsigned long long)seq);
+    if (n > 0 && (size_t)n < sizeof(tmp_path)) {
+        if (CopyFileA(src, tmp_path, FALSE)) {
+            if (MoveFileExA(tmp_path, dst, MOVEFILE_REPLACE_EXISTING)) {
+                return FCI_OK;
+            }
+            (void)remove(tmp_path);
+        }
+    }
+    if (CopyFileA(src, dst, FALSE)) {
+        return FCI_OK;
+    }
+    return fci_err_set(err, FCI_ERR_IO, "CopyFile failed: %s -> %s (err=%lu)",
+                       src, dst, (unsigned long)GetLastError());
+#else
     uint8_t *data = NULL;
     size_t   len  = 0;
     rc = fci_read_file(src, 0, &data, &len, err);
@@ -520,6 +613,52 @@ fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
     }
     rc = fci_write_file_atomic(dst, data, len, st.mode, err);
     free(data);
+    return rc;
+#endif
+}
+
+fci_status_t fci_link_or_copy_file(const char *src, const char *dst, fci_err_t *err) {
+    if (src == NULL || dst == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid link_or_copy arguments");
+    }
+    fci_status_t rc = ensure_parent_dir(dst, err);
+    if (rc != FCI_OK) {
+        return rc;
+    }
+    (void)fci_remove_file(dst);
+#if defined(FCI_OS_WINDOWS)
+    if (CreateHardLinkA(dst, src, NULL)) {
+        return FCI_OK;
+    }
+#else
+    if (link(src, dst) == 0) {
+        return FCI_OK;
+    }
+#endif
+    return fci_copy_file(src, dst, err);
+}
+
+fci_status_t fci_move_file(const char *src, const char *dst, fci_err_t *err) {
+    if (src == NULL || dst == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid move_file arguments");
+    }
+    fci_status_t rc = ensure_parent_dir(dst, err);
+    if (rc != FCI_OK) {
+        return rc;
+    }
+#if defined(FCI_OS_WINDOWS)
+    if (MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING)) {
+        return FCI_OK;
+    }
+#else
+    if (rename(src, dst) == 0) {
+        return FCI_OK;
+    }
+#endif
+    rc = fci_copy_file(src, dst, err);
+    if (rc == FCI_OK) {
+        (void)fci_remove_file(src);
+    }
     return rc;
 }
 
@@ -1153,7 +1292,8 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         inherit       = TRUE;
     }
 
-    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, inherit, 0, env_block,
+    DWORD create_flags = spec->inherit_stdio ? 0U : CREATE_NO_WINDOW;
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, inherit, create_flags, env_block,
                              (spec->cwd != NULL && spec->cwd[0] != '\0') ? spec->cwd : NULL,
                              &si, &pi);
     free(cmdline);

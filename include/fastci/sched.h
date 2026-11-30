@@ -48,6 +48,7 @@ typedef struct {
     uint32_t    max_workers;   /* 0 = auto (logical CPU count) */
     uint64_t    max_ram_mb;    /* 0 = auto (80% of system RAM) */
     bool        use_cache;     /* default true */
+    bool        no_stat_cache; /* disable persistent mtime+size BLAKE3 statcache */
     bool        fail_fast;     /* default true */
     bool        verbose;
     bool        dry_run;
@@ -63,6 +64,9 @@ typedef struct {
     uint64_t       saved_wall_ns;
     uint64_t       self_peak_rss_kb;
     uint64_t       max_job_rss_kb;
+    uint64_t       statcache_hits;
+    uint64_t       statcache_misses;
+    uint32_t       direct_spawns;
     uint32_t       jobs_passed;
     uint32_t       jobs_cached;
     uint32_t       jobs_failed;
