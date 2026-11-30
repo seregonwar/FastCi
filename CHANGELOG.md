@@ -4,6 +4,14 @@ All notable changes to **FastCi** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Final link cache**: `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.29+) caches executables and shared libraries by hashing compiler identity, linker flags, and every explicit input by content. MinGW `--out-implib` side outputs are restored, and unmodeled side outputs fall back to a direct link. The GitHub Action now exports the linker launchers with `enable-cmake-launcher`.
+
+### Fixed
+- **Linux GCC 11 build**: zero-initialize `fci_stat_t` in `fci_walk_files_ex` before checking `st.exists` (`#17`).
+
 ## [0.1.0] - 2026-03-19
 
 ### Added
