@@ -666,7 +666,7 @@ static bool normalize_search_dir(const char *idir, const char *workspace_root,
         char base_dir[FCI_MAX_PATH];
         if (fci_path_join(base_dir, sizeof(base_dir), relative_base, idir) == FCI_OK &&
             normalize_path_checked(base_dir, out, out_cap) &&
-            fci_path_exists(out)) {
+            fci_is_dir(out)) {
             return true;
         }
     }
