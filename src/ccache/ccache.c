@@ -2802,6 +2802,8 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                      strncmp(a, "/FA", 3U) == 0 || strncmp(a, "-FA", 3U) == 0 ||
                      strncmp(a, "/FR", 3U) == 0 || strncmp(a, "-FR", 3U) == 0 ||
                      strncmp(a, "/Fr", 3U) == 0 || strncmp(a, "-Fr", 3U) == 0 ||
+                     cc_ascii_istarts(a, "/analyze") || cc_ascii_istarts(a, "-analyze") ||
+                     cc_ascii_ieq(a, "/doc") || cc_ascii_ieq(a, "-doc") ||
                      cc_ascii_istarts(a, "/sourceDependencies") ||
                      cc_ascii_istarts(a, "-sourceDependencies")))) {
             /* These flags create side outputs that are not part of the cached

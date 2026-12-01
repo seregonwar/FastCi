@@ -1837,6 +1837,66 @@ static void test_implicit_system_include_not_stale(void) {
 #endif
 }
 
+/* ---- 8r. MSVC /analyze and /doc write side outputs a HIT cannot recreate ---- */
+static void test_msvc_side_output_flags_not_cached(void) {
+#if defined(FCI_OS_WINDOWS)
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    char fo_arg[FCI_MAX_PATH + 8U];
+    (void)snprintf(root, sizeof(root), ".fastci_t_msvcside_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.cpp"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+    (void)snprintf(fo_arg, sizeof(fo_arg), "/Fo%s", obj);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int f(void) { return 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+
+    const char *doc_argv[6] = {"cl", "/nologo", "/doc", "/c", src, fo_arg};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv       = doc_argv;
+    pspec.argc       = 6U;
+    pspec.timeout_ms = 120000U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    bool have_cl = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+    if (!have_cl) {
+        (void)fci_remove_tree(root, NULL);
+        return; /* no MSVC toolchain on PATH */
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    fci_ccache_stats_t st;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, doc_argv, 6U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(strstr(st.reason, "/doc") != NULL);
+
+    const char *an_argv[6] = {"cl", "/nologo", "/analyze", "/c", src, fo_arg};
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv       = an_argv;
+    pspec.argc       = 6U;
+    pspec.timeout_ms = 120000U;
+    memset(&pres, 0, sizeof(pres));
+    bool have_analyze = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+    if (have_analyze) {
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, an_argv, 6U, &st, &err), FCI_OK);
+        EXPECT_EQ_U64(st.exit_code, 0);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+        EXPECT_TRUE(strstr(st.reason, "/analyze") != NULL);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 9. Persistent statcache + zero-copy link/move fast I/O ---- */
 static void test_statcache_and_fast_io(void) {
     char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH], f3[FCI_MAX_PATH];
@@ -5248,13 +5308,17 @@ static void test_forced_includes_import_include_next_and_macro_include(void) {
                    (pres.stdout_len > 0U || pres.stderr_len > 0U));
     fci_proc_result_free(&pres);
     if (has_cl) {
-        char obj[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+        char obj[FCI_MAX_PATH], exe[FCI_MAX_PATH], fi_abs[FCI_MAX_PATH];
         char fo_arg[FCI_MAX_PATH + 8U], fe_arg[FCI_MAX_PATH + 8U], fi_arg[FCI_MAX_PATH + 8U];
+        char cwd[FCI_MAX_PATH];
         EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "fi.obj"), FCI_OK);
         EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "fi.exe"), FCI_OK);
+        /* cl resolves a relative /FI path against the source directory, not cwd. */
+        EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(fi_abs, sizeof(fi_abs), cwd, defs_h), FCI_OK);
         (void)snprintf(fo_arg, sizeof(fo_arg), "/Fo:%s", obj);
         (void)snprintf(fe_arg, sizeof(fe_arg), "/Fe:%s", exe);
-        (void)snprintf(fi_arg, sizeof(fi_arg), "/FI%s",  defs_h);
+        (void)snprintf(fi_arg, sizeof(fi_arg), "/FI%s",  fi_abs);
         const char *cl_argv[6]   = {"cl", "/nologo", "/c", fi_arg, main_fi, fo_arg};
         const char *link_argv[4] = {"cl", "/nologo", obj, fe_arg};
         const char *run_argv[1]  = {exe};
@@ -5329,6 +5393,7 @@ int main(void) {
     RUN_TEST(test_has_include_not_stale);
     RUN_TEST(test_embed_file_not_stale);
     RUN_TEST(test_implicit_system_include_not_stale);
+    RUN_TEST(test_msvc_side_output_flags_not_cached);
     RUN_TEST(test_statcache_and_fast_io);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);
