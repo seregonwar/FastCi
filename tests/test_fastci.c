@@ -1108,6 +1108,69 @@ static void test_link_cache(void) {
 #endif
 }
 
+/* ---- 8f. Link cache must hash libraries resolved by -L plus -l (POSIX) ---- */
+static void test_link_cache_library(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *ar = fci_getenv("AR");
+    if (ar == NULL || ar[0] == '\0') ar = "ar";
+    const char *probe_cc[2] = {cc, "--version"};
+    const char *probe_ar[2] = {ar, "--version"};
+    if (!link_test_run(probe_cc, 2U) || !link_test_run(probe_ar, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], dep_src[FCI_MAX_PATH], dep_obj[FCI_MAX_PATH];
+    char lib[FCI_MAX_PATH], main_src[FCI_MAX_PATH], main_obj[FCI_MAX_PATH], app[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_linklib_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), root, "dep.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_obj, sizeof(dep_obj), root, "dep.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lib, sizeof(lib), root, "libdep.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *dep1 = "int dep(void) { return 1; }\n";
+    const char *main_src_text = "int dep(void); int main(void) { return dep() == 1 ? 0 : 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_src_text, strlen(main_src_text), 0644U, &err), FCI_OK);
+    const char *cc_dep[6] = {cc, "-c", dep_src, "-o", dep_obj};
+    const char *cc_main[6] = {cc, "-c", main_src, "-o", main_obj};
+    const char *ar_argv[5] = {ar, "rcs", lib, dep_obj};
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    EXPECT_TRUE(link_test_run(cc_main, 5U));
+    EXPECT_TRUE(link_test_run(ar_argv, 4U));
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[7] = {cc, main_obj, "-L", root, "-ldep", "-o", app};
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 7U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    const char *run_app[2] = {app, NULL};
+    EXPECT_TRUE(link_test_run(run_app, 1U));
+
+    /* Replace the archive without changing the command line. */
+    const char *dep2 = "int dep(void) { return 2; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep2, strlen(dep2), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    EXPECT_TRUE(link_test_run(ar_argv, 4U));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 7U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(!st2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 9. Persistent statcache + zero-copy link/move fast I/O ---- */
 static void test_statcache_and_fast_io(void) {
     char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH], f3[FCI_MAX_PATH];
@@ -4589,6 +4652,7 @@ int main(void) {
     RUN_TEST(test_ccache_mj_side_output);
     RUN_TEST(test_preprocessed_computed_include_cache);
     RUN_TEST(test_link_cache);
+    RUN_TEST(test_link_cache_library);
     RUN_TEST(test_statcache_and_fast_io);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);

@@ -1037,6 +1037,81 @@ static bool link_wl_unsupported(const char *arg) {
     return false;
 }
 
+/* Resolve `-l<name>` against the command's `-L` directories and hash the actual
+ * library. Libraries not found there (system libraries) stay covered by the
+ * compiler identity. Returns false when no local file exists; sets hash_error
+ * only when an existing candidate could not be hashed. */
+static bool link_library_digest(const char *const *parse_argv, size_t parse_argc,
+                                const char *name, fci_statcache_t *sc,
+                                fci_digest_t *out, bool *hash_error) {
+    if (name == NULL || name[0] == '\0' || strlen(name) >= 200U) {
+        return false;
+    }
+    fci_blake3_t acc;
+    fci_blake3_init(&acc);
+    bool found = false;
+    for (size_t i = 1U; i < parse_argc; ++i) {
+        const char *dir = NULL;
+        const char *a   = parse_argv[i];
+        if (strcmp(a, "-L") == 0) {
+            if (i + 1U >= parse_argc) break;
+            dir = parse_argv[++i];
+        } else if (strncmp(a, "-L", 2U) == 0 && a[2] != '\0') {
+            dir = a + 2;
+        }
+        if (dir == NULL || dir[0] == '\0') continue;
+
+        char candidate[FCI_MAX_PATH];
+        if (name[0] == ':') {
+            if (fci_path_join(candidate, sizeof(candidate), dir, name + 1) != FCI_OK) {
+                continue;
+            }
+            fci_stat_t st;
+            if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
+                fci_digest_t fd;
+                if (fci_statcache_hash_file(sc, candidate, &fd, NULL, NULL, NULL) != FCI_OK) {
+                    *hash_error = true;
+                    return false;
+                }
+                hash_str(&acc, candidate);
+                fci_blake3_update(&acc, fd.bytes, 32U);
+                found = true;
+            }
+            continue;
+        }
+        for (size_t f = 0U; f < 6U; ++f) {
+            char leaf[256];
+            int  n = 0;
+            switch (f) {
+                case 0: n = snprintf(leaf, sizeof(leaf), "lib%s.a", name); break;
+                case 1: n = snprintf(leaf, sizeof(leaf), "lib%s.dll.a", name); break;
+                case 2: n = snprintf(leaf, sizeof(leaf), "lib%s.so", name); break;
+                case 3: n = snprintf(leaf, sizeof(leaf), "lib%s.dylib", name); break;
+                case 4: n = snprintf(leaf, sizeof(leaf), "%s.lib", name); break;
+                default: n = snprintf(leaf, sizeof(leaf), "lib%s.lib", name); break;
+            }
+            if (n <= 0 || (size_t)n >= sizeof(leaf)) continue;
+            if (fci_path_join(candidate, sizeof(candidate), dir, leaf) != FCI_OK) continue;
+            fci_stat_t st;
+            if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
+                fci_digest_t fd;
+                if (fci_statcache_hash_file(sc, candidate, &fd, NULL, NULL, NULL) != FCI_OK) {
+                    *hash_error = true;
+                    return false;
+                }
+                hash_str(&acc, candidate);
+                fci_blake3_update(&acc, fd.bytes, 32U);
+                found = true;
+            }
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    fci_blake3_final(&acc, out);
+    return true;
+}
+
 /* Cache a final link command. Input files are hashed by content and output
  * paths are excluded from the key, so the cache is reusable when Ninja/CMake
  * moves the build directory. Only GCC/Clang-style drivers are handled here. */
@@ -1222,6 +1297,41 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
                 continue;
             }
             hash_str(&lh, a);
+            continue;
+        }
+        if (strcmp(a, "-L") == 0) {
+            hash_str(&lh, a);
+            if (i + 1U < parse_argc) {
+                hash_str(&lh, parse_argv[++i]);
+            }
+            continue;
+        }
+        if (strncmp(a, "-L", 2U) == 0 && a[2] != '\0') {
+            hash_str(&lh, a);
+            continue;
+        }
+        if (strcmp(a, "-l") == 0 || (strncmp(a, "-l", 2U) == 0 && a[2] != '\0')) {
+            const char *libname;
+            if (strcmp(a, "-l") == 0) {
+                if (i + 1U >= parse_argc) {
+                    hash_str(&lh, a);
+                    continue;
+                }
+                libname = parse_argv[++i];
+            } else {
+                libname = a + 2;
+            }
+            hash_str(&lh, "lib");
+            hash_str(&lh, libname);
+            fci_digest_t ld;
+            bool         herr = false;
+            if (link_library_digest(parse_argv, parse_argc, libname, sc, &ld, &herr)) {
+                hash_str(&lh, "resolved-lib");
+                fci_blake3_update(&lh, ld.bytes, 32U);
+            }
+            if (herr) {
+                ok = false;
+            }
             continue;
         }
         if (a[0] == '-') {
