@@ -63,7 +63,13 @@
 #  define FCI_LIKELY(x)  __builtin_expect(!!(x), 1)
 #  define FCI_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define FCI_NODISCARD  __attribute__((warn_unused_result))
-#  define FCI_PRINTF(f, a) __attribute__((format(printf, f, a)))
+#  if defined(__MINGW32__)
+/* MinGW builds use mingw-w64's C99 stdio (__USE_MINGW_ANSI_STDIO, see CMakeLists.txt);
+ * plain `printf` would check against msvcrt's format rules and reject %zu. */
+#    define FCI_PRINTF(f, a) __attribute__((format(gnu_printf, f, a)))
+#  else
+#    define FCI_PRINTF(f, a) __attribute__((format(printf, f, a)))
+#  endif
 #elif defined(FCI_CC_MSVC)
 #  define FCI_INLINE     static __forceinline
 #  define FCI_NOINLINE   __declspec(noinline)

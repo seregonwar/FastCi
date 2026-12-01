@@ -150,6 +150,12 @@ else()
   target_link_libraries(fastci_core PUBLIC ws2_32)
 endif()
 
+# MinGW's default printf family is msvcrt's, which lacks %zu/%llu checks under -Wformat=2:
+# use mingw-w64's C99-conforming stdio (the same output on every Windows runtime).
+if(MINGW)
+  target_compile_definitions(fastci_core PUBLIC __USE_MINGW_ANSI_STDIO=1)
+endif()
+
 # Strict compiler hardening flags on FastCi's own C11 code
 if(MSVC)
   target_compile_options(fastci_core PRIVATE
@@ -199,6 +205,9 @@ if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
   enable_testing()
   add_executable(fastci_tests tests/test_fastci.c)
   target_link_libraries(fastci_tests PRIVATE fastci_core)
+  # The compiler-parity test drives the real launcher binary.
+  add_dependencies(fastci_tests fastci)
+  target_compile_definitions(fastci_tests PRIVATE FASTCI_TEST_BIN="$<TARGET_FILE:fastci>")
   if(MSVC)
     target_compile_options(fastci_tests PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
   else()

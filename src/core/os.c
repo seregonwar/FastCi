@@ -715,6 +715,53 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
     return FCI_OK;
 }
 
+fci_status_t fci_append_file(const char *path, const void *data, size_t len, fci_err_t *err) {
+    if (path == NULL || (data == NULL && len > 0)) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid append_file arguments");
+    }
+    fci_status_t st = ensure_parent_dir(path, err);
+    if (st != FCI_OK) {
+        return st;
+    }
+#if defined(FCI_OS_WINDOWS)
+    /* FILE_APPEND_DATA without FILE_WRITE_DATA: every WriteFile lands atomically at the end. */
+    HANDLE h = CreateFileA(path, FILE_APPEND_DATA,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return fci_err_set(err, FCI_ERR_IO, "cannot open for append: %s", path);
+    }
+    DWORD written = 0;
+    BOOL  ok      = (len == 0U) ? TRUE : WriteFile(h, data, (DWORD)len, &written, NULL);
+    (void)CloseHandle(h);
+    if (!ok || (size_t)written != len) {
+        return fci_err_set(err, FCI_ERR_IO, "append failed: %s", path);
+    }
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        return fci_err_set(err, FCI_ERR_IO, "cannot open for append: %s (%s)", path, strerror(errno));
+    }
+    ssize_t w;
+    do {
+        w = write(fd, data, len);
+    } while (w < 0 && errno == EINTR);
+    (void)close(fd);
+    if (w < 0 || (size_t)w != len) {
+        return fci_err_set(err, FCI_ERR_IO, "append failed: %s", path);
+    }
+#endif
+    return FCI_OK;
+}
+
+bool fci_stderr_is_tty(void) {
+#if defined(FCI_OS_WINDOWS)
+    return _isatty(_fileno(stderr)) != 0;
+#else
+    return isatty(STDERR_FILENO) != 0;
+#endif
+}
+
 #if !defined(FCI_OS_WINDOWS)
 static int copy_fd_to_fd(int in_fd, int out_fd) {
 #  if defined(FCI_OS_LINUX) && !FCI_IS_FILC && \

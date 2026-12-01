@@ -628,6 +628,188 @@ static void test_ccache_wrapper(void) {
 #endif
 }
 
+/* ---- 8b. Compiler parity: the `fastci` launcher must be indistinguishable from the compiler ----
+ * Runs the real binary (FASTCI_TEST_BIN) as a launcher and compares, for a miss and a hit, the
+ * exit code, stdout, stderr, object and depfile with a direct compiler run. POSIX hosts with cc. */
+#if !defined(FCI_OS_WINDOWS) && defined(FASTCI_TEST_BIN)
+typedef struct {
+    int    exit_code;
+    char  *out;
+    size_t out_len;
+    char  *errb;
+    size_t err_len;
+} parity_run_t;
+
+static bool parity_exec(const char *cache_dir, const char *const *argv, size_t argc, parity_run_t *r) {
+    fci_env_kv_t env[2] = {{"FASTCI_CACHE_DIR", cache_dir}, {"LC_ALL", "C"}};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv      = argv;
+    spec.argc      = argc;
+    spec.env       = env;
+    spec.env_count = 2U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    memset(r, 0, sizeof(*r));
+    if (fci_proc_run(&spec, &res, NULL) != FCI_OK) {
+        fci_proc_result_free(&res);
+        return false;
+    }
+    r->exit_code = res.exit_code;
+    r->out       = res.stdout_buf;
+    r->out_len   = res.stdout_len;
+    r->errb      = res.stderr_buf;
+    r->err_len   = res.stderr_len;
+    res.stdout_buf = NULL;
+    res.stderr_buf = NULL;
+    fci_proc_result_free(&res);
+    return true;
+}
+
+static void parity_free(parity_run_t *r) {
+    free(r->out);
+    free(r->errb);
+    memset(r, 0, sizeof(*r));
+}
+
+static bool same_bytes(const char *a, size_t al, const char *b, size_t bl) {
+    return al == bl && (al == 0U || memcmp(a, b, al) == 0);
+}
+
+static bool same_file(const char *a, const char *b) {
+    uint8_t *da = NULL, *db = NULL;
+    size_t   la = 0U, lb = 0U;
+    bool     ok = fci_read_file(a, 64U << 20, &da, &la, NULL) == FCI_OK &&
+                  fci_read_file(b, 64U << 20, &db, &lb, NULL) == FCI_OK &&
+                  la == lb && (la == 0U || memcmp(da, db, la) == 0);
+    free(da);
+    free(db);
+    return ok;
+}
+#endif
+
+static void test_compiler_parity(void) {
+#if !defined(FCI_OS_WINDOWS) && defined(FASTCI_TEST_BIN)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    parity_run_t pr;
+    if (!parity_exec(".", probe, 2U, &pr) || pr.exit_code != 0) {
+        parity_free(&pr);
+        return; /* no system compiler */
+    }
+    parity_free(&pr);
+
+    char root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), "/tmp/.fastci_t_parity_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    char warn_c[FCI_MAX_PATH], bad_c[FCI_MAX_PATH], time_c[FCI_MAX_PATH];
+    char o_direct[FCI_MAX_PATH], o_fc[FCI_MAX_PATH], d_direct[FCI_MAX_PATH], d_fc[FCI_MAX_PATH];
+    char d_miss[FCI_MAX_PATH], o_miss[FCI_MAX_PATH], o_time[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(warn_c, sizeof(warn_c), root, "warn.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(bad_c, sizeof(bad_c), root, "bad.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(time_c, sizeof(time_c), root, "stamp.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(o_direct, sizeof(o_direct), root, "direct/w.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(d_direct, sizeof(d_direct), root, "direct/w.d"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(o_fc, sizeof(o_fc), root, "fc/w.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(d_fc, sizeof(d_fc), root, "fc/w.d"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(o_miss, sizeof(o_miss), root, "fc/w.miss.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(d_miss, sizeof(d_miss), root, "fc/w.miss.d"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(o_time, sizeof(o_time), root, "fc/stamp.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cache, NULL), FCI_OK);
+    char dir_direct[FCI_MAX_PATH], dir_fc[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(dir_direct, sizeof(dir_direct), root, "direct"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dir_fc, sizeof(dir_fc), root, "fc"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(dir_direct, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(dir_fc, NULL), FCI_OK);
+
+    const char *warn_src  = "int f(void) { int unused; return 0; }\n";
+    const char *bad_src   = "int g(void) { return missing_symbol; }\n";
+    const char *stamp_src = "const char *when(void) { return __DATE__ \" \" __TIME__; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(warn_c, warn_src, strlen(warn_src), 0644U, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(bad_c, bad_src, strlen(bad_src), 0644U, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(time_c, stamp_src, strlen(stamp_src), 0644U, NULL), FCI_OK);
+
+    /* 1. Warnings, object and depfile: direct == miss == hit. The depfile names its target,
+     *    so the direct and FastCi runs write to the same names in separate directories. */
+    const char *direct_argv[9] = {cc, "-Wall", "-MD", "-MF", d_direct, "-c", warn_c, "-o", o_direct};
+    const char *fc_argv[10]    = {FASTCI_TEST_BIN, cc, "-Wall", "-MD", "-MF", d_fc, "-c", warn_c, "-o", o_fc};
+    parity_run_t rd, rm, rh;
+    EXPECT_TRUE(parity_exec(cache, direct_argv, 9U, &rd));
+    EXPECT_TRUE(parity_exec(cache, fc_argv, 10U, &rm));
+    EXPECT_EQ_U64(fci_copy_file(o_fc, o_miss, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_copy_file(d_fc, d_miss, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(o_fc), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(d_fc), FCI_OK);
+    EXPECT_TRUE(parity_exec(cache, fc_argv, 10U, &rh));
+    EXPECT_EQ_U64(rd.exit_code, 0);
+    EXPECT_EQ_U64(rm.exit_code, 0);
+    EXPECT_EQ_U64(rh.exit_code, 0);
+    EXPECT_TRUE(rd.err_len > 0U);                                       /* the warning exists */
+    EXPECT_TRUE(same_bytes(rd.errb, rd.err_len, rm.errb, rm.err_len));   /* miss shows it */
+    EXPECT_TRUE(same_bytes(rd.errb, rd.err_len, rh.errb, rh.err_len));   /* hit replays it */
+    EXPECT_TRUE(same_bytes(rd.out, rd.out_len, rh.out, rh.out_len));
+    EXPECT_TRUE(same_file(o_miss, o_fc));                               /* hit == miss object */
+    EXPECT_TRUE(same_file(d_miss, d_fc));                               /* hit == miss depfile */
+    parity_free(&rd);
+    parity_free(&rm);
+    parity_free(&rh);
+
+    /* 2. A failing compile: same exit code and diagnostics, twice (failures are never stored). */
+    const char *bad_direct[5] = {cc, "-c", bad_c, "-o", o_direct};
+    const char *bad_fc[6]     = {FASTCI_TEST_BIN, cc, "-c", bad_c, "-o", o_fc};
+    parity_run_t bd, b1, b2;
+    EXPECT_TRUE(parity_exec(cache, bad_direct, 5U, &bd));
+    EXPECT_TRUE(parity_exec(cache, bad_fc, 6U, &b1));
+    EXPECT_TRUE(parity_exec(cache, bad_fc, 6U, &b2));
+    EXPECT_TRUE(bd.exit_code != 0);
+    EXPECT_EQ_U64(b1.exit_code, bd.exit_code);
+    EXPECT_EQ_U64(b2.exit_code, bd.exit_code);
+    EXPECT_TRUE(same_bytes(bd.errb, bd.err_len, b1.errb, b1.err_len));
+    EXPECT_TRUE(same_bytes(bd.errb, bd.err_len, b2.errb, b2.err_len));
+    parity_free(&bd);
+    parity_free(&b1);
+    parity_free(&b2);
+
+    /* 3. -E output passes through unchanged. */
+    const char *pp_direct[3] = {cc, "-E", warn_c};
+    const char *pp_fc[4]     = {FASTCI_TEST_BIN, cc, "-E", warn_c};
+    parity_run_t pd, pf;
+    EXPECT_TRUE(parity_exec(cache, pp_direct, 3U, &pd));
+    EXPECT_TRUE(parity_exec(cache, pp_fc, 4U, &pf));
+    EXPECT_TRUE(pd.out_len > 0U && same_bytes(pd.out, pd.out_len, pf.out, pf.out_len));
+    parity_free(&pd);
+    parity_free(&pf);
+
+    /* 4. __DATE__/__TIME__ sources are never cached; stats name the reason. */
+    const char *stamp_fc[6] = {FASTCI_TEST_BIN, cc, "-c", time_c, "-o", o_time};
+    parity_run_t s1, s2;
+    EXPECT_TRUE(parity_exec(cache, stamp_fc, 6U, &s1));
+    EXPECT_TRUE(parity_exec(cache, stamp_fc, 6U, &s2));
+    EXPECT_EQ_U64(s2.exit_code, 0);
+    parity_free(&s1);
+    parity_free(&s2);
+
+    fci_ccache_summary_t sum;
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &sum, NULL), FCI_OK);
+    EXPECT_EQ_U64(sum.hits, 1U);    /* only the warning compile's second run */
+    EXPECT_EQ_U64(sum.misses, 1U);
+    EXPECT_EQ_U64(sum.failed, 2U);
+    bool time_reason = false;
+    for (size_t i = 0; i < sum.top_reason_count; ++i) {
+        if (strstr(sum.top_reasons[i], "__DATE__") != NULL && sum.top_reason_counts[i] == 2U) {
+            time_reason = true;
+        }
+    }
+    EXPECT_TRUE(time_reason);
+    EXPECT_EQ_U64(fci_ccache_stats_zero(cache, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &sum, NULL), FCI_OK);
+    EXPECT_EQ_U64(sum.calls, 0U);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8c. Optional preprocessed fallback for computed includes (POSIX) ---- */
 static void test_preprocessed_computed_include_cache(void) {
 #if !defined(FCI_OS_WINDOWS)
@@ -972,14 +1154,15 @@ static void test_direct_spawn_and_statcache_sched(void) {
     EXPECT_EQ_U64(fci_write_file_atomic(rs_main, "mod m;\nfn main() {}\n", 19U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(rs_mod,  "pub fn v() -> u32 { 1 }\n", 24U, 0644U, &err), FCI_OK);
 
-    /* Simple metachar-free `shell` command ("git --version") exercises direct-spawn bypass */
+    /* Simple metachar-free `shell` command ("whoami") exercises direct-spawn bypass.
+     * Use an OS utility instead of git: the MinGW CI image installs only the C toolchain. */
     static const char k_json[] =
         "{"
         "  \"name\": \"direct-spawn-test\","
         "  \"cache_dir\": \".cache\","
         "  \"jobs\": [{"
         "    \"id\": \"probe\","
-        "    \"shell\": \"git --version\","
+        "    \"shell\": \"whoami\","
         "    \"inputs\": [\"src/main.rs\"],"
         "    \"scan_deps\": [\"src/main.rs\"],"
         "    \"lang\": \"rust\","
@@ -2125,11 +2308,20 @@ static void test_os_cas_blob_mem_and_depscan_statcache(void) {
     EXPECT_EQ_U64(scs.verified_hits, 2U);
 
     /* Mutate header in-place preserving exact size & mtime -> SAMPLE MUST detect tamper! */
+    uint64_t misses_before = scs.misses;
     EXPECT_TRUE(test_overwrite_preserve_mtime(c_hdr, 19U, '9', hdr_st_orig.mtime_ns));
+    fci_stat_t hdr_st_after;
+    EXPECT_EQ_U64(fci_stat(c_hdr, &hdr_st_after), FCI_OK);
     EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_C, ws, c_entries, 1U, c_idirs, 1U, sc, false, &dr3, &err), FCI_OK);
     EXPECT_TRUE(!fci_digest_eq(&dr1.combined_digest, &dr3.combined_digest));
     fci_statcache_stats(sc, &scs);
-    EXPECT_TRUE(scs.tamper_detected >= 1U);
+    if (hdr_st_after.mtime_ns == hdr_st_orig.mtime_ns) {
+        EXPECT_TRUE(scs.tamper_detected >= 1U);
+    } else {
+        /* Some filesystems (e.g. WSL's /mnt drives) cannot restore the exact mtime: the edit
+         * is then an ordinary metadata miss, which must still be re-hashed. */
+        EXPECT_TRUE(scs.misses > misses_before);
+    }
 
     /* Switch to FAST mode -> immediate hits on both files */
     fci_statcache_set_verify(sc, FCI_STATCACHE_FAST);
@@ -4252,6 +4444,7 @@ int main(void) {
     RUN_TEST(test_cas_roundtrip_and_gc);
     RUN_TEST(test_e2e_parallel_dag_and_cache);
     RUN_TEST(test_ccache_wrapper);
+    RUN_TEST(test_compiler_parity);
     RUN_TEST(test_ccache_mj_side_output);
     RUN_TEST(test_preprocessed_computed_include_cache);
     RUN_TEST(test_link_cache);

@@ -53,7 +53,8 @@ static void print_usage(void) {
         "  fastci hash         <path...>\n"
         "  fastci pack         <out.slz> <inputs...> [--codec lz4|store|zstd] [-j N]\n"
         "  fastci unpack       <archive> <dest_dir> [-j N]\n"
-        "  fastci cache        <stats|gc|clear> [--cache-dir DIR] [--max-mb N]\n"
+        "  fastci cache        <stats|zero|gc|clear> [--cache-dir DIR] [--max-mb N] [--json]\n"
+        "  fastci stats        (alias for 'fastci cache stats': hits, misses, why uncacheable)\n"
         "  fastci emit-gha     [-f fastci.json] [-o .github/workflows/fastci.yml]\n"
         "                      [--unsafe-win-defender-exclude]\n"
         "  fastci bench        [--iters N] [--json]\n"
@@ -306,16 +307,34 @@ static int cmd_cc(int argc, char **argv) {
         }
     }
 
-    if (cmd_start < 0 || cmd_start >= argc) {
+    /* `fastci cc -c x.c ...` (e.g. CC="fastci cc" in a Makefile, or launching a compiler that
+     * is literally named `cc`): the next argument is a compiler option, not a compiler, so `cc`
+     * itself is the compiler. `fastci wrap` keeps requiring the tool name. */
+    bool cc_is_compiler = cmd_start >= 0 && cmd_start < argc && argv[cmd_start][0] == '-' &&
+                          strcmp(argv[1], "cc") == 0;
+    if ((cmd_start < 0 || cmd_start >= argc) && !cc_is_compiler) {
         fprintf(stderr, "fastci cc: missing compiler command after '--'\n");
         return 2;
+    }
+
+    const char **exec_argv = (const char **)(argv + cmd_start);
+    size_t       exec_argc = (size_t)(argc - cmd_start);
+    const char **owned     = NULL;
+    if (cc_is_compiler) {
+        owned = (const char **)calloc(exec_argc + 2U, sizeof(const char *));
+        if (owned == NULL) return 1;
+        owned[0] = "cc";
+        memcpy(owned + 1, exec_argv, exec_argc * sizeof(const char *));
+        exec_argv = owned;
+        exec_argc += 1U;
     }
 
     fci_ccache_stats_t stats;
     fci_err_t          err;
     fci_err_clear(&err);
-    if (fci_ccache_exec(&opts, (const char *const *)(argv + cmd_start),
-                        (size_t)(argc - cmd_start), &stats, &err) != FCI_OK) {
+    fci_status_t rc = fci_ccache_exec(&opts, (const char *const *)exec_argv, exec_argc, &stats, &err);
+    free(owned);
+    if (rc != FCI_OK) {
         fprintf(stderr, "fastci cc: %s\n", err.msg);
         return 1;
     }
@@ -463,14 +482,88 @@ static int cmd_unpack(int argc, char **argv) {
     return 0;
 }
 
+static double ns_to_s(uint64_t ns) {
+    return (double)ns / 1e9;
+}
+
+static double pct(uint64_t part, uint64_t whole) {
+    return whole == 0U ? 0.0 : 100.0 * (double)part / (double)whole;
+}
+
+/* Compiler-cache counters from <cache_dir>/stats.log (see fci_ccache_summary). */
+static int print_compiler_stats(const char *cdir, bool json) {
+    fci_ccache_summary_t s;
+    fci_err_t            err;
+    fci_err_clear(&err);
+    if (fci_ccache_summary(cdir, &s, &err) != FCI_OK) {
+        fprintf(stderr, "fastci stats: %s\n", err.msg);
+        return 1;
+    }
+    uint64_t cacheable = s.hits + s.remote_hits + s.misses;
+    uint64_t hits      = s.hits + s.remote_hits;
+    /* Saved time: each hit would otherwise have cost an average miss compile. */
+    double avg_miss = s.misses == 0U ? 0.0 : ns_to_s(s.miss_exec_ns) / (double)s.misses;
+    double saved    = avg_miss * (double)hits - ns_to_s(s.hit_total_ns);
+    if (saved < 0.0) saved = 0.0;
+    if (json) {
+        printf("{\"cache_dir\":\"");
+        for (const char *p = cdir; *p != '\0'; ++p) {
+            if (*p == '\\' || *p == '"') putchar('\\');
+            putchar(*p);
+        }
+        printf("\",\"calls\":%llu,\"hits\":%llu,\"remote_hits\":%llu,\"misses\":%llu,"
+               "\"uncacheable\":%llu,\"failed\":%llu,\"hit_rate\":%.4f,"
+               "\"miss_compile_s\":%.3f,\"uncacheable_compile_s\":%.3f,\"estimated_saved_s\":%.3f,"
+               "\"uncacheable_reasons\":{",
+               (unsigned long long)s.calls, (unsigned long long)s.hits,
+               (unsigned long long)s.remote_hits, (unsigned long long)s.misses,
+               (unsigned long long)s.uncacheable, (unsigned long long)s.failed,
+               cacheable == 0U ? 0.0 : (double)hits / (double)cacheable,
+               ns_to_s(s.miss_exec_ns), ns_to_s(s.direct_exec_ns), saved);
+        for (size_t i = 0; i < s.top_reason_count; ++i) {
+            printf("%s\"", i == 0U ? "" : ",");
+            for (const char *p = s.top_reasons[i]; *p != '\0'; ++p) {
+                if (*p == '\\' || *p == '"') putchar('\\');
+                putchar(*p);
+            }
+            printf("\":%llu", (unsigned long long)s.top_reason_counts[i]);
+        }
+        printf("}}\n");
+        return 0;
+    }
+    printf("Compiler cache '%s'\n", cdir);
+    if (s.calls == 0U) {
+        printf("  no calls recorded yet\n");
+        return 0;
+    }
+    printf("  calls              %llu\n", (unsigned long long)s.calls);
+    printf("  hits               %llu (%.1f%% of cacheable)", (unsigned long long)hits, pct(hits, cacheable));
+    if (s.remote_hits != 0U) printf(", %llu remote", (unsigned long long)s.remote_hits);
+    printf("\n");
+    printf("  misses             %llu (compiler time %.1f s)\n", (unsigned long long)s.misses,
+           ns_to_s(s.miss_exec_ns));
+    printf("  uncacheable        %llu (%.1f%% of calls, compiler time %.1f s)\n",
+           (unsigned long long)s.uncacheable, pct(s.uncacheable, s.calls), ns_to_s(s.direct_exec_ns));
+    printf("  failed             %llu (tool exited non-zero, never stored)\n", (unsigned long long)s.failed);
+    printf("  estimated saved    %.1f s (hits x average miss compile, minus hit time)\n", saved);
+    if (s.top_reason_count != 0U) {
+        printf("  why uncacheable:\n");
+        for (size_t i = 0; i < s.top_reason_count; ++i) {
+            printf("    %8llu  %s\n", (unsigned long long)s.top_reason_counts[i], s.top_reasons[i]);
+        }
+    }
+    return 0;
+}
+
 static int cmd_cache(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: fastci cache <stats|gc|clear> [--cache-dir DIR] [--max-mb N]\n");
+        fprintf(stderr, "Usage: fastci cache <stats|zero|gc|clear> [--cache-dir DIR] [--max-mb N] [--json]\n");
         return 2;
     }
     const char *sub    = argv[2];
-    const char *cdir   = ".fastci/cache";
+    const char *cdir   = fci_ccache_default_cache_dir(); /* FASTCI_CACHE_DIR, as the wrapper uses */
     uint64_t    max_mb = 512U;
+    bool        json   = false;
 
     for (int i = 3; i < argc; ++i) {
         if ((strcmp(argv[i], "--cache-dir") == 0 || strcmp(argv[i], "--cache") == 0) &&
@@ -478,7 +571,20 @@ static int cmd_cache(int argc, char **argv) {
             cdir = argv[++i];
         } else if (strcmp(argv[i], "--max-mb") == 0 && i + 1 < argc) {
             max_mb = (uint64_t)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--json") == 0) {
+            json = true;
         }
+    }
+
+    if (strcmp(sub, "zero") == 0) {
+        fci_err_t zerr;
+        fci_err_clear(&zerr);
+        if (fci_ccache_stats_zero(cdir, &zerr) != FCI_OK) {
+            fprintf(stderr, "fastci cache zero: %s\n", zerr.msg);
+            return 1;
+        }
+        printf("Reset compiler-cache statistics: %s\n", cdir);
+        return 0;
     }
 
     fci_err_t err;
@@ -504,12 +610,16 @@ static int cmd_cache(int argc, char **argv) {
             fprintf(stderr, "fastci cache stats: %s\n", err.msg);
             return 1;
         }
+        if (json) {
+            return print_compiler_stats(cdir, true);
+        }
+        int rc = print_compiler_stats(cdir, false);
         printf("CAS '%s': %llu entries | archives=%llu B | meta=%llu B | total=%.2f MiB\n",
                cdir, (unsigned long long)st.entry_count,
                (unsigned long long)st.total_archive_bytes,
                (unsigned long long)st.total_meta_bytes,
                (double)(st.total_archive_bytes + st.total_meta_bytes) / (1024.0 * 1024.0));
-        return 0;
+        return rc;
     }
     if (strcmp(sub, "gc") == 0) {
         if (fci_cas_gc(&cas, max_mb * 1024ULL * 1024ULL, &st, &err) != FCI_OK) {
@@ -1256,6 +1366,18 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "pack") == 0)     return cmd_pack(argc, argv);
     if (strcmp(cmd, "unpack") == 0)   return cmd_unpack(argc, argv);
     if (strcmp(cmd, "cache") == 0)    return cmd_cache(argc, argv);
+    if (strcmp(cmd, "stats") == 0) {
+        /* `fastci stats [opts]` == `fastci cache stats [opts]` */
+        char **cargv = (char **)calloc((size_t)argc + 2U, sizeof(char *));
+        if (cargv == NULL) return 1;
+        cargv[0] = argv[0];
+        cargv[1] = (char *)"cache";
+        cargv[2] = (char *)"stats";
+        for (int i = 2; i < argc; ++i) cargv[i + 1] = argv[i];
+        int rc = cmd_cache(argc + 1, cargv);
+        free(cargv);
+        return rc;
+    }
     if (strcmp(cmd, "emit-gha") == 0)     return cmd_emit_gha(argc, argv);
     if (strcmp(cmd, "remote-serve") == 0) return cmd_remote_serve(argc, argv);
     if (strcmp(cmd, "doctor") == 0)       return cmd_doctor(argc, argv);

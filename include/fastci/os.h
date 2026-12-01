@@ -49,6 +49,11 @@ fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_dat
                            size_t *out_len, fci_err_t *err);
 fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t len,
                                    uint32_t mode, fci_err_t *err);
+/* Appends `data` with one OS write in append mode, so concurrent processes appending
+ * short records (< 4 KiB) never interleave or overwrite each other. Creates the file. */
+fci_status_t fci_append_file(const char *path, const void *data, size_t len, fci_err_t *err);
+/* True when this process's stderr is an interactive terminal (console or pty). */
+bool fci_stderr_is_tty(void);
 fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err);
 fci_status_t fci_restore_file(const char *src, const char *dst, fci_err_t *err);
 fci_status_t fci_link_or_copy_file(const char *src, const char *dst, fci_err_t *err);

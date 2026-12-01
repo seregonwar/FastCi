@@ -32,7 +32,24 @@ typedef struct {
     size_t   headers_hashed;
     char     tool_kind[24];
     char     key_hex[65];
+    char     reason[64];   /* why the call ran uncached ("" when it was cacheable) */
 } fci_ccache_stats_t;
+
+/* Aggregated `fastci stats` counters read from <cache_dir>/stats.log. */
+typedef struct {
+    uint64_t calls;
+    uint64_t hits;
+    uint64_t remote_hits;
+    uint64_t misses;
+    uint64_t uncacheable;
+    uint64_t failed;          /* the tool exited non-zero (never stored) */
+    uint64_t miss_exec_ns;    /* compiler time spent on misses */
+    uint64_t hit_total_ns;    /* wall time of hits (restore included) */
+    uint64_t direct_exec_ns;  /* compiler time spent on uncacheable calls */
+    char     top_reasons[8][64];
+    uint64_t top_reason_counts[8];
+    size_t   top_reason_count;
+} fci_ccache_summary_t;
 
 /* Execute compiler/build command argv[0..argc) transparently through FastCi's CAS.
  * Supports:
@@ -48,5 +65,11 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
                              const char *const *argv, size_t argc,
                              fci_ccache_stats_t *stats_out,
                              fci_err_t *err);
+
+/* Every fci_ccache_exec call appends one record to <cache_dir>/stats.log (unless
+ * FASTCI_STATS=0). These read and reset that log for `fastci stats`. */
+fci_status_t fci_ccache_summary(const char *cache_dir, fci_ccache_summary_t *out, fci_err_t *err);
+fci_status_t fci_ccache_stats_zero(const char *cache_dir, fci_err_t *err);
+const char  *fci_ccache_default_cache_dir(void);
 
 #endif /* FCI_CCACHE_H */
