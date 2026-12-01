@@ -2378,6 +2378,28 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         return st;
     }
 
+    if (dres.has_time_macros) {
+        /* __DATE__/__TIME__ in any included header changes the object on every
+         * compile, so a content-keyed object cache cannot reuse it. */
+        fci_dep_scan_result_free(&dres);
+        cc_dir_vec_free(&scan_dirs);
+        free(iquote_dirs);
+        free(i_dirs);
+        free(isystem_dirs);
+        free(idirafter_dirs);
+        free(ext_i_dirs);
+        free(forced_incs);
+        free(norm_flags);
+        rsp_vec_free(&rsp_expanded);
+        st_local.cacheable = false;
+        (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                       "source or included header uses __DATE__/__TIME__");
+        fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
+        st_local.total_ns = fci_now_ns() - t_total;
+        if (stats_out != NULL) *stats_out = st_local;
+        return st;
+    }
+
     /* A computed include whose macro is defined nowhere (no -D, no #define in any scanned file)
      * cannot take effect in a compile that succeeds, e.g. Lua's
      * `#if defined(LUA_USER_H) / #include LUA_USER_H`: it is cached like any other file. */

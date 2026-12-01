@@ -1177,6 +1177,21 @@ static bool buffer_defines_macro(const uint8_t *buf, size_t len, const char *nam
     return false;
 }
 
+/* Conservative textual check: false positives only disable caching. */
+static bool buffer_has_time_macro(const uint8_t *buf, size_t len) {
+    static const char *const names[] = {"__DATE__", "__TIME__", "__TIMESTAMP__"};
+    for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); ++n) {
+        const char *name = names[n];
+        size_t      nlen = strlen(name);
+        for (size_t i = 0; i + nlen <= len; ++i) {
+            if (memcmp(buf + i, name, nlen) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* Scan a C/C++/ObjC source buffer using SIMD/SWAR fci_find_byte().
  * Supports Translation Phase 2 backslash-newline splicing (LF and CRLF), inline comments,
  * #include, #import, and #include_next, and flags computed/macro includes so callers
@@ -1191,8 +1206,13 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                                   path_queue_t *queue,
                                   size_t *unresolved_sys,
                                   bool *has_computed_include,
+                                  bool *has_time_macros,
                                   fci_str_list_t *computed_macros,
                                   bool *computed_opaque) {
+    if (has_time_macros != NULL && !*has_time_macros &&
+        buffer_has_time_macro(buf, len)) {
+        *has_time_macros = true;
+    }
     const size_t k_max_splice_len = FCI_DEP_MAX_INCLUDE_LEN + 4096U;
     bool         in_block_comment = false;
     size_t       pos              = 0;
@@ -2868,7 +2888,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                                         quote_dirs, quote_dir_count,
                                         eff_search_dirs, eff_search_count,
                                         &q, &out->unresolved_system_includes,
-                                        &out->has_computed_include,
+                                        &out->has_computed_include, &out->has_time_macros,
                                         &out->computed_macros, &out->computed_opaque);
                 break;
             case FCI_LANG_ASM:

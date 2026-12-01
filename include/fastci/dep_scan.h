@@ -31,6 +31,7 @@ typedef struct {
     uint64_t       bytes_scanned;
     size_t         unresolved_system_includes;
     bool           has_computed_include; /* true if #include/#import/#include_next used non-literal operand */
+    bool           has_time_macros;      /* source/header mentions __DATE__, __TIME__ or __TIMESTAMP__ */
     /* Details for computed includes (C family): the macro names used as a bare `#include NAME`
      * operand, whether any operand was something else (opaque), and whether a scanned file
      * #defines one of those names. With no opaque operand and no definition anywhere (callers

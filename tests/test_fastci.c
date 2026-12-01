@@ -848,6 +848,58 @@ static void test_compiler_parity(void) {
 #endif
 }
 
+/* ---- 8d. Time macros in headers must disable the object cache (POSIX) ---- */
+static void test_time_macro_header_not_cached(void) {
+#if !defined(FCI_OS_WINDOWS) && defined(FASTCI_TEST_BIN)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    parity_run_t pr;
+    if (!parity_exec(".", probe, 2U, &pr) || pr.exit_code != 0) {
+        parity_free(&pr);
+        return;
+    }
+    parity_free(&pr);
+
+    char root[FCI_MAX_PATH], cache[FCI_MAX_PATH], hdr[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), "/tmp/.fastci_t_timehdr_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), root, "stamp.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cache, NULL), FCI_OK);
+    const char *h = "#define BUILD_STAMP __DATE__ \" \" __TIME__\n";
+    const char *s = "#include \"stamp.h\"\nconst char *stamp(void) { return BUILD_STAMP; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, h, strlen(h), 0644U, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, s, strlen(s), 0644U, NULL), FCI_OK);
+
+    const char *argv[6] = {FASTCI_TEST_BIN, cc, "-c", src, "-o", obj};
+    parity_run_t r;
+    EXPECT_TRUE(parity_exec(cache, argv, 6U, &r));
+    EXPECT_EQ_U64(r.exit_code, 0);
+    parity_free(&r);
+    EXPECT_TRUE(parity_exec(cache, argv, 6U, &r));
+    EXPECT_EQ_U64(r.exit_code, 0);
+    parity_free(&r);
+
+    fci_ccache_summary_t sum;
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &sum, NULL), FCI_OK);
+    EXPECT_EQ_U64(sum.calls, 2U);
+    EXPECT_EQ_U64(sum.hits, 0U);
+    EXPECT_EQ_U64(sum.uncacheable, 2U);
+    bool reason = false;
+    for (size_t i = 0; i < sum.top_reason_count; ++i) {
+        if (strstr(sum.top_reasons[i], "__DATE__") != NULL &&
+            sum.top_reason_counts[i] == 2U) {
+            reason = true;
+        }
+    }
+    EXPECT_TRUE(reason);
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8c. Optional preprocessed fallback for computed includes (POSIX) ---- */
 static void test_preprocessed_computed_include_cache(void) {
 #if !defined(FCI_OS_WINDOWS)
@@ -4483,6 +4535,7 @@ int main(void) {
     RUN_TEST(test_e2e_parallel_dag_and_cache);
     RUN_TEST(test_ccache_wrapper);
     RUN_TEST(test_compiler_parity);
+    RUN_TEST(test_time_macro_header_not_cached);
     RUN_TEST(test_ccache_mj_side_output);
     RUN_TEST(test_preprocessed_computed_include_cache);
     RUN_TEST(test_link_cache);
