@@ -132,6 +132,24 @@ static bool cc_module_translation(const char *a, bool is_msvc) {
     return false;
 }
 
+/* Include-path options outside -I/-isystem/-idirafter/-iquote: GCC's
+ * -iprefix/-iwithprefix/-iwithsysroot and macOS framework search paths are not
+ * modeled by the dependency scanner, so compile directly. */
+static bool cc_unmodeled_include_flag(const char *a) {
+    if (strcmp(a, "-iprefix") == 0 || strncmp(a, "-iprefix=", 9U) == 0) {
+        return true;
+    }
+    if (strncmp(a, "-iwithprefix", 12U) == 0 ||
+        strcmp(a, "-iwithsysroot") == 0 ||
+        strncmp(a, "-iwithsysroot=", 14U) == 0) {
+        return true;
+    }
+    if (strcmp(a, "-F") == 0 || (a[0] == '-' && a[1] == 'F' && a[2] != '\0')) {
+        return true;
+    }
+    return strncmp(a, "-iframework", 11U) == 0;
+}
+
 /* Clang lets callers smuggle file-reading options past the driver with
  * `-Xclang <flag>`. Treat the known file/plugin flags as unmodeled inputs. */
 static bool cc_xclang_reads_file(const char *flag, const char *next) {
@@ -2958,6 +2976,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                    strcmp(a, "-fprofile-generate") == 0 || strcmp(a, "-fprofile-use") == 0 ||
                    cc_flag_reads_unmodeled_file(a) ||
                    cc_module_translation(a, is_msvc) ||
+                   cc_unmodeled_include_flag(a) ||
                    cc_xclang_reads_file(a, i + 1U < parse_argc ? parse_argv[i + 1U] : NULL) ||
                    cc_wp_passthrough_reads_files(a) ||
                    cc_asm_passthrough_reads_files(a) ||
