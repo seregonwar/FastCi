@@ -38,6 +38,88 @@ static bool cc_ascii_istarts(const char *s, const char *prefix) {
     return true;
 }
 
+/* Compiler options that read extra files whose contents are not part of the
+ * command line: linker specs, compiler plugins, PGO/sample profiles, Clang
+ * config files and sanitizer ignore lists. Any change in those files changes
+ * the output while the key stays the same, so compile directly until the
+ * inputs are modeled. Exact forms and `=` forms are both covered. */
+static bool cc_flag_reads_unmodeled_file(const char *a) {
+    static const char *const k_exact[] = {
+        "-specs", "--specs", "-fplugin", "-fauto-profile",
+        "-fprofile-instr-use", "-fprofile-sample-use",
+        "-fprofile-remapping-file", "-fprofile-list",
+        "-fsanitize-blacklist", "-fsanitize-ignorelist", "--config"
+    };
+    static const char *const k_prefix[] = {
+        "-specs=", "--specs=", "-fplugin=", "-fauto-profile=",
+        "-fprofile-use=", "-fprofile-instr-use=", "-fprofile-sample-use=",
+        "-fprofile-remapping-file=", "-fprofile-list=",
+        "-fsanitize-blacklist=", "-fsanitize-ignorelist=", "--config="
+    };
+    for (size_t i = 0U; i < sizeof(k_exact) / sizeof(k_exact[0]); ++i) {
+        if (strcmp(a, k_exact[i]) == 0) return true;
+    }
+    for (size_t i = 0U; i < sizeof(k_prefix) / sizeof(k_prefix[0]); ++i) {
+        if (strncmp(a, k_prefix[i], strlen(k_prefix[i])) == 0) return true;
+    }
+    return false;
+}
+
+/* Options forwarded verbatim to the preprocessor with -Wp: read extra files or
+ * write side outputs that the cache does not capture. Simple defines/warnings
+ * remain cacheable because the whole argument is part of the key. */
+static bool cc_wp_passthrough_reads_files(const char *a) {
+    if (strncmp(a, "-Wp,", 4U) != 0) {
+        return false;
+    }
+    static const char *const k_bad[] = {
+        "-include", "--include", "-imacros", "--imacros", "-include-pch",
+        "-include-pth", "-MD", "-MMD", "-MF", "-MJ", "-I", "-o", "-E", "-P", "-d"
+    };
+    const char *p = a + 4;
+    while (*p != '\0') {
+        const char *end = strchr(p, ',');
+        size_t      len = end != NULL ? (size_t)(end - p) : strlen(p);
+        for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); ++i) {
+            size_t blen = strlen(k_bad[i]);
+            if (len >= blen && memcmp(p, k_bad[i], blen) == 0) {
+                return true;
+            }
+        }
+        if (end == NULL) {
+            break;
+        }
+        p = end + 1;
+    }
+    return false;
+}
+
+/* Options forwarded to the assembler that add include search paths (or that
+ * bypass our argument parsing entirely). The dependency scanner does not model
+ * those directories, so compile directly rather than risk a stale object. */
+static bool cc_asm_passthrough_reads_files(const char *a) {
+    if (strcmp(a, "-Xassembler") == 0 || strncmp(a, "-Xassembler=", 12U) == 0) {
+        return true;
+    }
+    if (strncmp(a, "-Wa,", 4U) != 0) {
+        return false;
+    }
+    const char *p = a + 4;
+    while (*p != '\0') {
+        const char *end = strchr(p, ',');
+        size_t      len = end != NULL ? (size_t)(end - p) : strlen(p);
+        if ((len >= 2U && p[0] == '-' && p[1] == 'I') ||
+            (len >= 13U && memcmp(p, "--include-dir", 13U) == 0)) {
+            return true;
+        }
+        if (end == NULL) {
+            break;
+        }
+        p = end + 1;
+    }
+    return false;
+}
+
 typedef enum {
     CC_DIALECT_C = 0,
     CC_DIALECT_CPP,
@@ -1037,6 +1119,150 @@ static bool link_wl_unsupported(const char *arg) {
     return false;
 }
 
+typedef struct {
+    char  **items;
+    size_t  count;
+    size_t  cap;
+    bool    tried;
+    bool    ready;
+} link_libdirs_t;
+
+static void link_libdirs_free(link_libdirs_t *d) {
+    for (size_t i = 0U; i < d->count; ++i) {
+        free(d->items[i]);
+    }
+    free(d->items);
+    memset(d, 0, sizeof(*d));
+}
+
+static bool cc_is_abs_path(const char *p) {
+#if defined(FCI_OS_WINDOWS)
+    return p[0] == '/' || p[0] == '\\' ||
+           (isalpha((unsigned char)p[0]) != 0 && p[1] == ':');
+#else
+    return p[0] == '/';
+#endif
+}
+
+static bool cc_contains_bytes(const uint8_t *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0U || hay_len < nlen) {
+        return false;
+    }
+    for (size_t i = 0U; i + nlen <= hay_len; ++i) {
+        if (memcmp(hay + i, needle, nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
+                                fci_blake3_t *acc, bool *hash_error, unsigned depth);
+
+/* GNU ld reads small text scripts such as libc.so, which in turn name the real
+ * shared object and the static helper libraries. Hash those referenced files
+ * too, otherwise a glibc update leaves the link key unchanged. */
+static bool link_hash_ld_script(const char *path, const uint8_t *data, size_t len,
+                                fci_statcache_t *sc, fci_blake3_t *acc,
+                                bool *hash_error, unsigned depth) {
+    if (len < 4U || len > 64U * 1024U) {
+        return true;
+    }
+    if ((data[0] == 0x7fU && data[1] == 'E' && data[2] == 'L' && data[3] == 'F') ||
+        (data[0] == 'M' && data[1] == 'Z') ||
+        (data[0] == 0xcfU && data[1] == 0xfaU && data[2] == 0xedU && data[3] == 0xfeU) ||
+        (data[0] == 0xcaU && data[1] == 0xfeU && data[2] == 0xbaU && data[3] == 0xbeU)) {
+        return true;
+    }
+    if (!cc_contains_bytes(data, len, "GROUP (") &&
+        !cc_contains_bytes(data, len, "INPUT (") &&
+        !cc_contains_bytes(data, len, "GNU ld script")) {
+        return true;
+    }
+
+    char dir[FCI_MAX_PATH];
+    const char *slash = strrchr(path, '/');
+    const char *bslash = strrchr(path, '\\');
+    if (bslash != NULL && (slash == NULL || bslash > slash)) {
+        slash = bslash;
+    }
+    if (slash != NULL && (size_t)(slash - path) < sizeof(dir)) {
+        size_t dlen = (size_t)(slash - path);
+        memcpy(dir, path, dlen);
+        dir[dlen] = '\0';
+    } else {
+        dir[0] = '.';
+        dir[1] = '\0';
+    }
+
+    size_t   i    = 0U;
+    unsigned refs = 0U;
+    while (i < len && refs < 16U) {
+        unsigned char c = data[i];
+        if (isalnum(c) == 0 && strchr("/._-+:\\", (int)c) == NULL) {
+            i++;
+            continue;
+        }
+        size_t start = i;
+        while (i < len && (isalnum(data[i]) != 0 ||
+                           strchr("/._-+:\\", (int)data[i]) != NULL)) {
+            i++;
+        }
+        size_t tlen = i - start;
+        if (tlen < 3U || tlen >= FCI_MAX_PATH || memchr(data + start, '/', tlen) == NULL ||
+            memchr(data + start, '*', tlen) != NULL) {
+            continue;
+        }
+        char ref[FCI_MAX_PATH];
+        memcpy(ref, data + start, tlen);
+        ref[tlen] = '\0';
+        char full[FCI_MAX_PATH];
+        if (cc_is_abs_path(ref)) {
+            memcpy(full, ref, tlen + 1U);
+        } else if (fci_path_join(full, sizeof(full), dir, ref) != FCI_OK) {
+            continue;
+        }
+        fci_stat_t st;
+        if (fci_stat(full, &st) != FCI_OK || !st.exists || st.is_dir) {
+            continue;
+        }
+        if (!link_hash_candidate(full, sc, acc, hash_error, depth + 1U)) {
+            return false;
+        }
+        refs++;
+    }
+    return true;
+}
+
+static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
+                                fci_blake3_t *acc, bool *hash_error, unsigned depth) {
+    fci_digest_t fd;
+    if (fci_statcache_hash_file(sc, path, &fd, NULL, NULL, NULL) != FCI_OK) {
+        *hash_error = true;
+        return false;
+    }
+    hash_str(acc, path);
+    fci_blake3_update(acc, fd.bytes, 32U);
+    if (depth >= 2U) {
+        return true;
+    }
+    fci_stat_t st;
+    if (fci_stat(path, &st) != FCI_OK || !st.exists || st.is_dir ||
+        st.size == 0U || st.size > 64U * 1024U) {
+        return true;
+    }
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    if (fci_read_file(path, 64U * 1024U, &data, &len, NULL) != FCI_OK || data == NULL) {
+        free(data);
+        return true;
+    }
+    bool ok = link_hash_ld_script(path, data, len, sc, acc, hash_error, depth);
+    free(data);
+    return ok;
+}
+
 static bool link_library_dir_digest(const char *dir, const char *name,
                                     fci_statcache_t *sc, fci_blake3_t *acc,
                                     bool *found, bool *hash_error) {
@@ -1047,13 +1273,9 @@ static bool link_library_dir_digest(const char *dir, const char *name,
         }
         fci_stat_t st;
         if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
-            fci_digest_t fd;
-            if (fci_statcache_hash_file(sc, candidate, &fd, NULL, NULL, NULL) != FCI_OK) {
-                *hash_error = true;
+            if (!link_hash_candidate(candidate, sc, acc, hash_error, 0U)) {
                 return false;
             }
-            hash_str(acc, candidate);
-            fci_blake3_update(acc, fd.bytes, 32U);
             *found = true;
         }
         return true;
@@ -1073,24 +1295,152 @@ static bool link_library_dir_digest(const char *dir, const char *name,
         if (fci_path_join(candidate, sizeof(candidate), dir, leaf) != FCI_OK) continue;
         fci_stat_t st;
         if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
-            fci_digest_t fd;
-            if (fci_statcache_hash_file(sc, candidate, &fd, NULL, NULL, NULL) != FCI_OK) {
-                *hash_error = true;
+            if (!link_hash_candidate(candidate, sc, acc, hash_error, 0U)) {
                 return false;
             }
-            hash_str(acc, candidate);
-            fci_blake3_update(acc, fd.bytes, 32U);
             *found = true;
         }
     }
     return true;
 }
 
-/* Resolve `-l<name>` against the command's `-L` directories and LIBRARY_PATH,
- * then hash every matching library candidate. Libraries not found there
- * (system libraries) stay covered by the compiler identity. */
+static bool link_libdirs_push(link_libdirs_t *d, const char *dir, size_t len) {
+    while (len > 0U && (dir[len - 1U] == ' ' || dir[len - 1U] == '\t' ||
+                        dir[len - 1U] == '\r')) {
+        len--;
+    }
+    if (len == 0U || len >= FCI_MAX_PATH || d->count >= 256U) {
+        return true;
+    }
+    char tmp[FCI_MAX_PATH];
+    memcpy(tmp, dir, len);
+    tmp[len] = '\0';
+    if (strcmp(tmp, "=") == 0) {
+        return true;
+    }
+    for (size_t i = 0U; i < d->count; ++i) {
+        if (strcmp(d->items[i], tmp) == 0) {
+            return true;
+        }
+    }
+    if (d->count == d->cap) {
+        size_t ncap = d->cap == 0U ? 32U : d->cap * 2U;
+        char **grown = (char **)realloc(d->items, ncap * sizeof(char *));
+        if (grown == NULL) {
+            return false;
+        }
+        d->items = grown;
+        d->cap   = ncap;
+    }
+    char *copy = (char *)malloc(len + 1U);
+    if (copy == NULL) {
+        return false;
+    }
+    memcpy(copy, tmp, len + 1U);
+    d->items[d->count++] = copy;
+    return true;
+}
+
+/* Parse the `libraries:` line of `<cc> -print-search-dirs`. GCC prefixes the
+ * list with '=' and uses ';' on Windows, ':' elsewhere. */
+static bool link_libdirs_parse(const char *text, size_t len, link_libdirs_t *d) {
+    const char *line = text;
+    const char *end  = text + len;
+    while (line < end) {
+        const char *nl = memchr(line, '\n', (size_t)(end - line));
+        const char *stop = nl != NULL ? nl : end;
+        const char *p = line;
+        while (p < stop && (*p == ' ' || *p == '\t')) p++;
+        if ((size_t)(stop - p) > 10U && memcmp(p, "libraries:", 10U) == 0) {
+            p += 10;
+            while (p < stop && (*p == ' ' || *p == '\t')) p++;
+            if (p < stop && *p == '=') p++;
+#if defined(FCI_OS_WINDOWS)
+            const char sep = ';';
+#else
+            const char sep = ':';
+#endif
+            while (p <= stop) {
+                const char *tok_end = p;
+                while (tok_end < stop && *tok_end != sep) tok_end++;
+                if (!link_libdirs_push(d, p, (size_t)(tok_end - p))) {
+                    return false;
+                }
+                if (tok_end >= stop) break;
+                p = tok_end + 1;
+            }
+            break;
+        }
+        line = nl != NULL ? nl + 1 : end;
+    }
+    return d->count > 0U;
+}
+
+/* Ask the driver for its default library search directories, passing through
+ * the flags that change them (multilib, sysroot, -B, target). Performed only
+ * when a `-l` library was not found in -L or LIBRARY_PATH. */
+static bool link_libdirs_probe(const char *const *parse_argv, size_t parse_argc,
+                               link_libdirs_t *d) {
+    char resolved[FCI_MAX_PATH];
+    if (!resolve_compiler_path(parse_argv[0], resolved, sizeof(resolved))) {
+        return false;
+    }
+    const char **args = (const char **)calloc(parse_argc + 4U, sizeof(const char *));
+    if (args == NULL) {
+        return false;
+    }
+    size_t n = 0U;
+    args[n++] = resolved;
+    for (size_t i = 1U; i < parse_argc; ++i) {
+        const char *a = parse_argv[i];
+        if (strcmp(a, "-B") == 0 || strcmp(a, "--sysroot") == 0 ||
+            strcmp(a, "-isysroot") == 0 || strcmp(a, "-target") == 0 ||
+            strcmp(a, "--target") == 0 || strcmp(a, "--gcc-toolchain") == 0 ||
+            strcmp(a, "-resource-dir") == 0) {
+            args[n++] = a;
+            if (i + 1U < parse_argc) {
+                args[n++] = parse_argv[++i];
+            }
+            continue;
+        }
+        if (strcmp(a, "-m32") == 0 || strcmp(a, "-m64") == 0 ||
+            strcmp(a, "-mx32") == 0 || strcmp(a, "-m16") == 0 ||
+            (strncmp(a, "-B", 2U) == 0 && a[2] != '\0') ||
+            strncmp(a, "--sysroot=", 10U) == 0 ||
+            (strncmp(a, "-isysroot", 9U) == 0 && a[9] != '\0') ||
+            strncmp(a, "--target=", 9U) == 0 ||
+            strncmp(a, "--gcc-toolchain=", 16U) == 0 ||
+            (strncmp(a, "-resource-dir", 13U) == 0 && a[13] != '\0')) {
+            args[n++] = a;
+        }
+    }
+    args[n++] = "-print-search-dirs";
+    args[n]   = NULL;
+
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = args;
+    spec.argc             = n;
+    spec.timeout_ms       = 5000U;
+    spec.max_output_bytes = 256U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ok = false;
+    if (fci_proc_run(&spec, &res, NULL) == FCI_OK && !res.timed_out &&
+        res.exit_code == 0 && res.stdout_buf != NULL && res.stdout_len > 0U) {
+        ok = link_libdirs_parse((const char *)res.stdout_buf, res.stdout_len, d);
+    }
+    fci_proc_result_free(&res);
+    free(args);
+    return ok;
+}
+
+/* Resolve `-l<name>` against the command's `-L` directories, LIBRARY_PATH and
+ * finally the driver's default library directories, then hash every matching
+ * library candidate. */
 static bool link_library_digest(const char *const *parse_argv, size_t parse_argc,
                                 const char *name, fci_statcache_t *sc,
+                                link_libdirs_t *defaults,
                                 fci_digest_t *out, bool *hash_error) {
     if (name == NULL || name[0] == '\0' || strlen(name) >= 200U) {
         return false;
@@ -1131,6 +1481,21 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
             }
         }
         lp = end != NULL ? end + 1 : NULL;
+    }
+
+    if (!found && defaults != NULL) {
+        if (!defaults->tried) {
+            defaults->tried = true;
+            defaults->ready = link_libdirs_probe(parse_argv, parse_argc, defaults);
+        }
+        if (defaults->ready) {
+            for (size_t i = 0U; i < defaults->count; ++i) {
+                if (!link_library_dir_digest(defaults->items[i], name, sc, &acc,
+                                             &found, hash_error)) {
+                    return false;
+                }
+            }
+        }
     }
 
     if (!found) {
@@ -1262,6 +1627,8 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     for (size_t i = 1U; i < out_count; ++i) {
         optional_outputs[i] = !link_shared;
     }
+    link_libdirs_t defdirs;
+    memset(&defdirs, 0, sizeof(defdirs));
 
     const char *cdir = resolve_cache_dir(opts);
     fci_cas_t   cas;
@@ -1353,7 +1720,8 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
             hash_str(&lh, libname);
             fci_digest_t ld;
             bool         herr = false;
-            if (link_library_digest(parse_argv, parse_argc, libname, sc, &ld, &herr)) {
+            if (link_library_digest(parse_argv, parse_argc, libname, sc, &defdirs,
+                                    &ld, &herr)) {
                 hash_str(&lh, "resolved-lib");
                 fci_blake3_update(&lh, ld.bytes, 32U);
             }
@@ -1389,6 +1757,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
         (void)fci_statcache_flush(sc, NULL);
         fci_statcache_close(sc);
     }
+    link_libdirs_free(&defdirs);
     if (!ok) {
         return false;
     }
@@ -2157,6 +2526,9 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                    strcmp(a, "-include-pch") == 0 || strcmp(a, "-include-pth") == 0 ||
                    strcmp(a, "-ftest-coverage") == 0 || strcmp(a, "--coverage") == 0 ||
                    strcmp(a, "-fprofile-generate") == 0 || strcmp(a, "-fprofile-use") == 0 ||
+                   cc_flag_reads_unmodeled_file(a) ||
+                   cc_wp_passthrough_reads_files(a) ||
+                   cc_asm_passthrough_reads_files(a) ||
                    strcmp(a, "/P") == 0 || strcmp(a, "/E") == 0 ||
                    strcmp(a, "/Zi") == 0 || strcmp(a, "/ZI") == 0 ||
                    strcmp(a, "-Zi") == 0 || strcmp(a, "-ZI") == 0 ||
@@ -2528,6 +2900,28 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
         st_local.cacheable = false;
+        fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
+        st_local.total_ns = fci_now_ns() - t_total;
+        if (stats_out != NULL) *stats_out = st_local;
+        return st;
+    }
+
+    if (src_lang == FCI_LANG_ASM && dres.unresolved_system_includes > 0U) {
+        /* The assembler found an .include/.incbin file that our scanner could
+         * not resolve, so the real input is missing from the key. */
+        fci_dep_scan_result_free(&dres);
+        cc_dir_vec_free(&scan_dirs);
+        free(iquote_dirs);
+        free(i_dirs);
+        free(isystem_dirs);
+        free(idirafter_dirs);
+        free(ext_i_dirs);
+        free(forced_incs);
+        free(norm_flags);
+        rsp_vec_free(&rsp_expanded);
+        st_local.cacheable = false;
+        (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                       "unresolved assembly include");
         fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
         st_local.total_ns = fci_now_ns() - t_total;
         if (stats_out != NULL) *stats_out = st_local;

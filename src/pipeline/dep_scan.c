@@ -1487,23 +1487,51 @@ static fci_status_t scan_asm_buffer(const uint8_t *buf, size_t len,
 
                     char resolved[FCI_MAX_PATH];
                     bool path_overflow = false;
-                    bool found = resolve_include_ex(current_file, inc_name, true,
-                                                    workspace_root, relative_base,
-                                                    NULL, 0U,
-                                                    search_dirs, search_dir_count,
-                                                    resolved, sizeof(resolved),
-                                                    &path_overflow);
+                    bool found = false;
+
+                    if (is_abs_path_str(inc_name)) {
+                        found = try_resolve_join_norm(NULL, inc_name, resolved,
+                                                      sizeof(resolved), &path_overflow);
+                    } else {
+                        /* GAS/NASM resolve .include/.incbin against the assembler
+                         * working directory and its -I paths; MASM also searches the
+                         * including file's directory. Hash every existing candidate so
+                         * the chosen convention cannot leave a stale object. */
+                        char asm_cur_dir[FCI_MAX_PATH];
+                        dir_of_path(current_file, asm_cur_dir, sizeof(asm_cur_dir));
+                        for (size_t ci = 0U; ci < search_dir_count + 3U; ++ci) {
+                            const char *base;
+                            if (ci == 0U) {
+                                base = (relative_base != NULL && relative_base[0] != '\0')
+                                       ? relative_base : ".";
+                            } else if (ci == 1U) {
+                                base = asm_cur_dir;
+                            } else if (ci == 2U) {
+                                base = workspace_root;
+                            } else {
+                                base = search_dirs[ci - 3U];
+                            }
+                            if (base == NULL || base[0] == '\0') continue;
+                            if (try_resolve_in_dir(base, inc_name, workspace_root,
+                                                   relative_base, resolved,
+                                                   sizeof(resolved), &path_overflow)) {
+                                if (!pq_push(queue, resolved)) {
+                                    if (inc_name != stack_inc) free(inc_name);
+                                    return FCI_ERR_NOMEM;
+                                }
+                                found = true;
+                            }
+                            if (path_overflow) break;
+                        }
+                    }
                     if (inc_name != stack_inc) {
                         free(inc_name);
                     }
 
-                    if (found) {
-                        if (!pq_push(queue, resolved)) {
-                            return FCI_ERR_NOMEM;
-                        }
-                    } else if (path_overflow) {
+                    if (path_overflow) {
                         return FCI_ERR_LIMIT;
-                    } else {
+                    }
+                    if (!found) {
                         (*unresolved_sys)++;
                     }
                 }
