@@ -686,6 +686,22 @@ static bool argv_defines_any(const char *const *argv, size_t argc, bool is_msvc,
     return false;
 }
 
+/* A -D value such as `-DVAL=__DATE__` expands to a changing literal even though the
+ * source and headers look constant. Stay conservative: any argument mentioning one of
+ * the time macros makes the translation unit uncacheable. */
+static bool argv_uses_time_macros(const char *const *argv, size_t argc) {
+    static const char *const names[] = {"__DATE__", "__TIME__", "__TIMESTAMP__"};
+    for (size_t i = 1U; i < argc; ++i) {
+        if (argv[i] == NULL) continue;
+        for (size_t n = 0U; n < sizeof(names) / sizeof(names[0]); ++n) {
+            if (strstr(argv[i], names[n]) != NULL) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool is_msvc_driver(const char *argv0) {
     char t[64];
     tool_basename(argv0, t, sizeof(t));
@@ -2208,9 +2224,11 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     } else if (wants_dep && dep_file == NULL) {
         (void)snprintf(st_local.reason, sizeof(st_local.reason), "-MD without a depfile path");
         bail = true;
-    } else if (source_uses_time_macros(src_file)) {
+    } else if (source_uses_time_macros(src_file) ||
+               argv_uses_time_macros(parse_argv, parse_argc)) {
         /* The object would embed the compile time: a cached copy is a different object. */
-        (void)snprintf(st_local.reason, sizeof(st_local.reason), "source uses __DATE__/__TIME__");
+        (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                       "source or arguments use __DATE__/__TIME__");
         bail = true;
     }
 
