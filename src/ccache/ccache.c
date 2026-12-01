@@ -132,6 +132,32 @@ static bool cc_module_translation(const char *a, bool is_msvc) {
     return false;
 }
 
+/* Clang lets callers smuggle file-reading options past the driver with
+ * `-Xclang <flag>`. Treat the known file/plugin flags as unmodeled inputs. */
+static bool cc_xclang_reads_file(const char *flag, const char *next) {
+    if (strcmp(flag, "-Xclang") != 0 || next == NULL) {
+        return false;
+    }
+    static const char *const k_exact[] = {
+        "-load", "-plugin", "-add-plugin", "-include", "-imacros",
+        "-include-pch", "-include-pth", "-emit-pch", "-emit-module",
+        "-emit-interface-stubs"
+    };
+    static const char *const k_prefix[] = {
+        "-fmodule-", "-fmodules-", "-fprofile-instr-use=",
+        "-fprofile-sample-use=", "-fprofile-instrument-use-path=",
+        "-fprebuilt-module-path=", "-dependency-file=", "-fplugin=",
+        "-specs="
+    };
+    for (size_t i = 0U; i < sizeof(k_exact) / sizeof(k_exact[0]); ++i) {
+        if (strcmp(next, k_exact[i]) == 0) return true;
+    }
+    for (size_t i = 0U; i < sizeof(k_prefix) / sizeof(k_prefix[0]); ++i) {
+        if (strncmp(next, k_prefix[i], strlen(k_prefix[i])) == 0) return true;
+    }
+    return false;
+}
+
 /* Options forwarded verbatim to the preprocessor with -Wp: read extra files or
  * write side outputs that the cache does not capture. Simple defines/warnings
  * remain cacheable because the whole argument is part of the key. */
@@ -2932,6 +2958,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                    strcmp(a, "-fprofile-generate") == 0 || strcmp(a, "-fprofile-use") == 0 ||
                    cc_flag_reads_unmodeled_file(a) ||
                    cc_module_translation(a, is_msvc) ||
+                   cc_xclang_reads_file(a, i + 1U < parse_argc ? parse_argv[i + 1U] : NULL) ||
                    cc_wp_passthrough_reads_files(a) ||
                    cc_asm_passthrough_reads_files(a) ||
                    strcmp(a, "/P") == 0 || strcmp(a, "/E") == 0 ||
