@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
   "label": "Gradle DAG restore",
-  "message": "0.8 ms (5193x vs cold)",
+  "message": "1.3 ms (3399x vs cold)",
   "color": "brightgreen"
 }
