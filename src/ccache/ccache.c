@@ -2746,6 +2746,12 @@ static void hash_toolchain_overrides(fci_blake3_t *h, const char *const *argv, s
         }
         cp = end != NULL ? end + 1 : NULL;
     }
+    const char *gep = fci_getenv("GCC_EXEC_PREFIX");
+    if (gep != NULL && gep[0] != '\0') {
+        hash_str(h, "GCC_EXEC_PREFIX");
+        hash_str(h, gep);
+        hash_toolchain_prefix(h, gep);
+    }
 }
 
 static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
