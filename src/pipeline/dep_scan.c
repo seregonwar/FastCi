@@ -1130,6 +1130,53 @@ static bool c_prefix_could_be_include_dir(const uint8_t *line, size_t line_len) 
            (dlen == 12U && memcmp(line + d0, "include_next", 12U) == 0);
 }
 
+/* `#include NAME` with a bare identifier operand: remember NAME (once). Any other operand
+ * (function-like macro, token pasting, ...) is opaque. */
+static void record_computed_operand(const uint8_t *line, size_t len, size_t k,
+                                   fci_str_list_t *names, bool *opaque) {
+    size_t s = k;
+    while (k < len && is_ident_char(line[k])) k++;
+    size_t e    = k;
+    bool   unc  = false;
+    skip_c_ws_and_comments(line, len, &k, &unc);
+    bool   bare = e > s && !(line[s] >= '0' && line[s] <= '9') && k >= len && !unc && e - s < 128U;
+    if (!bare || names == NULL) {
+        if (opaque != NULL) *opaque = true;
+        return;
+    }
+    char name[128];
+    memcpy(name, line + s, e - s);
+    name[e - s] = '\0';
+    for (size_t i = 0; i < names->count; ++i) {
+        if (strcmp(names->paths[i], name) == 0) return;
+    }
+    if (fci_str_list_push(names, name) != FCI_OK && opaque != NULL) {
+        *opaque = true;
+    }
+}
+
+/* Does the buffer contain a `#define NAME` directive (object- or function-like)? Textual and
+ * conservative: a match inside a comment or string also counts as a definition. */
+static bool buffer_defines_macro(const uint8_t *buf, size_t len, const char *name) {
+    size_t nlen = strlen(name);
+    for (size_t i = 0; i + nlen <= len; ++i) {
+        if (memcmp(buf + i, name, nlen) != 0) continue;
+        if (i + nlen < len && is_ident_char(buf[i + nlen])) continue;
+        if (i > 0U && is_ident_char(buf[i - 1U])) continue;
+        /* Walk back over whitespace, "define", whitespace, '#', whitespace to the line start. */
+        size_t j = i;
+        while (j > 0U && (buf[j - 1U] == ' ' || buf[j - 1U] == '\t')) j--;
+        if (j < 6U || memcmp(buf + j - 6U, "define", 6U) != 0) continue;
+        j -= 6U;
+        while (j > 0U && (buf[j - 1U] == ' ' || buf[j - 1U] == '\t')) j--;
+        if (j == 0U || buf[j - 1U] != '#') continue;
+        j--;
+        while (j > 0U && (buf[j - 1U] == ' ' || buf[j - 1U] == '\t')) j--;
+        if (j == 0U || buf[j - 1U] == '\n') return true;
+    }
+    return false;
+}
+
 /* Scan a C/C++/ObjC source buffer using SIMD/SWAR fci_find_byte().
  * Supports Translation Phase 2 backslash-newline splicing (LF and CRLF), inline comments,
  * #include, #import, and #include_next, and flags computed/macro includes so callers
@@ -1143,7 +1190,9 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                                   const char *const *include_dirs, size_t include_dir_count,
                                   path_queue_t *queue,
                                   size_t *unresolved_sys,
-                                  bool *has_computed_include) {
+                                  bool *has_computed_include,
+                                  fci_str_list_t *computed_macros,
+                                  bool *computed_opaque) {
     const size_t k_max_splice_len = FCI_DEP_MAX_INCLUDE_LEN + 4096U;
     bool         in_block_comment = false;
     size_t       pos              = 0;
@@ -1262,6 +1311,9 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                         if (has_computed_include != NULL) {
                             *has_computed_include = true;
                         }
+                        if (computed_opaque != NULL) {
+                            *computed_opaque = true;
+                        }
                     } else if (k < logic_len && (logic_line[k] == '"' || logic_line[k] == '<')) {
                         bool    quoted    = (logic_line[k] == '"');
                         uint8_t closer    = quoted ? (uint8_t)'"' : (uint8_t)'>';
@@ -1320,6 +1372,8 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                         if (has_computed_include != NULL) {
                             *has_computed_include = true;
                         }
+                        record_computed_operand(logic_line, logic_len, k, computed_macros,
+                                                computed_opaque);
                     }
                 }
             }
@@ -2814,7 +2868,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                                         quote_dirs, quote_dir_count,
                                         eff_search_dirs, eff_search_count,
                                         &q, &out->unresolved_system_includes,
-                                        &out->has_computed_include);
+                                        &out->has_computed_include,
+                                        &out->computed_macros, &out->computed_opaque);
                 break;
             case FCI_LANG_ASM:
                 scan_st = scan_asm_buffer(data, len, path, workspace_root, relative_base,
@@ -2883,6 +2938,26 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
     pq_free(&q);
     dep_set_free(&visited_dirs);
     dep_dir_vec_free(&eff_dirs);
+
+    /* Computed includes only: is any of their macro names #defined in a scanned file? */
+    if (out->computed_macros.count > 0U && !out->computed_opaque) {
+        for (size_t i = 0; i < seen.cap && !out->computed_macro_defined; ++i) {
+            if (seen.slots[i].path == NULL) continue;
+            uint8_t *fdata = NULL;
+            size_t   flen  = 0U;
+            if (fci_read_file(seen.slots[i].path, FCI_DEP_MAX_FILE_SZ, &fdata, &flen, NULL) != FCI_OK) {
+                out->computed_opaque = true; /* cannot tell: stay conservative */
+                break;
+            }
+            for (size_t m = 0; m < out->computed_macros.count; ++m) {
+                if (buffer_defines_macro(fdata, flen, out->computed_macros.paths[m])) {
+                    out->computed_macro_defined = true;
+                    break;
+                }
+            }
+            free(fdata);
+        }
+    }
 
     /* Sort all discovered nodes for a 100% deterministic combined digest */
     dep_node_t **sorted = NULL;
@@ -2969,5 +3044,6 @@ void fci_dep_scan_result_free(fci_dep_scan_result_t *res) {
         return;
     }
     fci_str_list_free(&res->resolved_files);
+    fci_str_list_free(&res->computed_macros);
     memset(res, 0, sizeof(*res));
 }

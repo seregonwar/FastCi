@@ -31,6 +31,13 @@ typedef struct {
     uint64_t       bytes_scanned;
     size_t         unresolved_system_includes;
     bool           has_computed_include; /* true if #include/#import/#include_next used non-literal operand */
+    /* Details for computed includes (C family): the macro names used as a bare `#include NAME`
+     * operand, whether any operand was something else (opaque), and whether a scanned file
+     * #defines one of those names. With no opaque operand and no definition anywhere (callers
+     * also check -D), such includes cannot take effect in a successful compile. */
+    fci_str_list_t computed_macros;
+    bool           computed_opaque;
+    bool           computed_macro_defined;
     fci_str_list_t resolved_files;   /* optional sorted list of resolved files (caller frees) */
 } fci_dep_scan_result_t;
 
