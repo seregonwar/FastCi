@@ -214,6 +214,20 @@ if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
     target_compile_options(fastci_tests PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
   endif()
   add_test(NAME fastci_unit_and_e2e COMMAND fastci_tests)
+
+  # Randomized differential engine: mutates headers, env, toolchain wrappers,
+  # archives, Cargo metadata, embedded files and side outputs, then verifies
+  # that FastCi and a direct compile agree.
+  add_executable(fastci_mutations tests/test_mutations.c)
+  target_link_libraries(fastci_mutations PRIVATE fastci_core)
+  add_dependencies(fastci_mutations fastci)
+  target_compile_definitions(fastci_mutations PRIVATE FASTCI_TEST_BIN="$<TARGET_FILE:fastci>")
+  if(MSVC)
+    target_compile_options(fastci_mutations PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+  else()
+    target_compile_options(fastci_mutations PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+  endif()
+  add_test(NAME fastci_mutation_engine COMMAND fastci_mutations)
 endif()
 
 # ---- libFuzzer Harnesses (Clang + ASan/UBSan) ----
