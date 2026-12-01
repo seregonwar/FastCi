@@ -2080,6 +2080,150 @@ static void test_asm_listing_not_cached(void) {
 #endif
 }
 
+/* ---- 8v. C++ modules write gcm.cache, which a HIT cannot recreate ---- */
+static void test_cpp_modules_not_cached(void) {
+#if defined(FASTCI_TEST_BIN)
+    const char *cxx = fci_getenv("CXX");
+    if (cxx == NULL || cxx[0] == '\0') cxx = "g++";
+    const char *probe[2] = {cxx, "--version"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe;
+    pspec.argc = 2U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    if (fci_proc_run(&pspec, &pres, NULL) != FCI_OK || pres.exit_code != 0) {
+        fci_proc_result_free(&pres);
+        return;
+    }
+    fci_proc_result_free(&pres);
+
+    char base[FCI_MAX_PATH], root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH], direct[FCI_MAX_PATH], gcm[FCI_MAX_PATH], leaf[96];
+    EXPECT_EQ_U64(fci_getcwd(base, sizeof(base), NULL), FCI_OK);
+    (void)snprintf(leaf, sizeof(leaf), ".fastci_t_modules_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), base, leaf), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "hdr.cpp"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "hdr.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct, sizeof(direct), root, "direct.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(gcm, sizeof(gcm), root, "gcm.cache/fci_test_mod.gcm"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "export module fci_test_mod;\nexport int fci_mod(void) { return 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+
+    /* Compilers without GCC-style modules skip the regression. */
+    const char *probe_cc[7] = {cxx, "-std=c++20", "-fmodules-ts", "-c", src, "-o", direct};
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv       = probe_cc;
+    pspec.argc       = 7U;
+    pspec.cwd        = root;
+    pspec.timeout_ms = 120000U;
+    memset(&pres, 0, sizeof(pres));
+    if (fci_proc_run(&pspec, &pres, NULL) != FCI_OK || pres.exit_code != 0) {
+        fci_proc_result_free(&pres);
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+    fci_proc_result_free(&pres);
+
+    const char *fci_full[12] = {FASTCI_TEST_BIN, "wrap", "--cache-dir", cdir, "--",
+                                cxx, "-std=c++20", "-fmodules-ts", "-c", src, "-o", obj};
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv       = fci_full;
+    pspec.argc       = 12U;
+    pspec.cwd        = root;
+    pspec.timeout_ms = 120000U;
+    memset(&pres, 0, sizeof(pres));
+    EXPECT_TRUE(fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+    EXPECT_TRUE(fci_file_exists(obj));
+    EXPECT_TRUE(fci_file_exists(gcm));
+
+    fci_ccache_summary_t sum;
+    EXPECT_EQ_U64(fci_ccache_summary(cdir, &sum, &err), FCI_OK);
+    EXPECT_EQ_U64(sum.calls, 1U);
+    EXPECT_EQ_U64(sum.uncacheable, 1U);
+    EXPECT_EQ_U64(sum.hits, 0U);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 8w. -B toolchain tools (as/ld/cc1) are real compiler inputs ---- */
+static void test_toolchain_prefix_not_stale(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    if (!link_test_run(probe, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], bindir[FCI_MAX_PATH], wrapper[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], direct1[FCI_MAX_PATH], direct2[FCI_MAX_PATH];
+    char bopt[FCI_MAX_PATH + 8U];
+    (void)snprintf(root, sizeof(root), ".fastci_t_btools_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(bindir, sizeof(bindir), root, "toolbin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(wrapper, sizeof(wrapper), root, "toolbin/as"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.s"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct1, sizeof(direct1), root, "direct1.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct2, sizeof(direct2), root, "direct2.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(bindir, NULL), FCI_OK);
+    (void)snprintf(bopt, sizeof(bopt), "-B%s/", bindir);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *asm_text = ".text\n.globl fci_btool\nfci_btool:\n mov $1, %eax\n ret\n";
+    const char *wrap1 = "#!/bin/sh\nexec as \"$@\" --defsym fciwrap=1\n";
+    const char *wrap2 = "#!/bin/sh\nexec as \"$@\" --defsym fciwrap=2\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, asm_text, strlen(asm_text), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(wrapper, wrap1, strlen(wrap1), 0755U, &err), FCI_OK);
+
+    const char *cc1[6] = {cc, bopt, "-c", src, "-o", direct1};
+    if (!link_test_run(cc1, 6U)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+    EXPECT_EQ_U64(fci_write_file_atomic(wrapper, wrap2, strlen(wrap2), 0755U, &err), FCI_OK);
+    const char *cc2[6] = {cc, bopt, "-c", src, "-o", direct2};
+    EXPECT_TRUE(link_test_run(cc2, 6U));
+    fci_digest_t d1, d2;
+    EXPECT_EQ_U64(fci_blake3_file(direct1, &d1, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_blake3_file(direct2, &d2, NULL, &err), FCI_OK);
+    if (fci_digest_eq(&d1, &d2)) {
+        /* The driver ignored the -B assembler (e.g. integrated as): skip. */
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    EXPECT_EQ_U64(fci_write_file_atomic(wrapper, wrap1, strlen(wrap1), 0755U, &err), FCI_OK);
+    const char *argv[6] = {cc, bopt, "-c", src, "-o", obj};
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+
+    EXPECT_EQ_U64(fci_write_file_atomic(wrapper, wrap2, strlen(wrap2), 0755U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(!st2.cache_hit && fci_file_exists(obj));
+    EXPECT_EQ_U64(fci_blake3_file(obj, &d1, NULL, &err), FCI_OK);
+    EXPECT_TRUE(fci_digest_eq(&d1, &d2));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 9. Persistent statcache + zero-copy link/move fast I/O ---- */
 static void test_statcache_and_fast_io(void) {
     char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH], f3[FCI_MAX_PATH];
@@ -5634,6 +5778,8 @@ int main(void) {
     RUN_TEST(test_source_path_spelling_not_stale);
     RUN_TEST(test_debug_info_cwd_not_stale);
     RUN_TEST(test_asm_listing_not_cached);
+    RUN_TEST(test_cpp_modules_not_cached);
+    RUN_TEST(test_toolchain_prefix_not_stale);
     RUN_TEST(test_statcache_and_fast_io);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);

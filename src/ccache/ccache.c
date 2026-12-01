@@ -88,6 +88,39 @@ static bool cc_debug_info_requested(const char *const *argv, size_t argc, bool i
     return false;
 }
 
+/* C++ module builds read/write compiler-specific side files (gcm.cache, .ifc,
+ * .pcm). The compile cache stores only the object, so a HIT would leave the
+ * module artifact missing and break the next import. Compile directly until
+ * those outputs are modeled. */
+static bool cc_module_translation(const char *a, bool is_msvc) {
+    static const char *const k_gcc_exact[] = {
+        "-fmodules", "-fmodules-ts", "-fcxx-modules", "-fmodule-header",
+        "-fmodule-only", "-fimplicit-module-maps", "-fno-implicit-modules",
+        "-fprebuilt-module-path"
+    };
+    static const char *const k_gcc_prefix[] = {
+        "-fmodule-", "-fmodules-", "-fprebuilt-module-path=",
+        "-fprebuilt-implicit-modules"
+    };
+    for (size_t i = 0U; i < sizeof(k_gcc_exact) / sizeof(k_gcc_exact[0]); ++i) {
+        if (strcmp(a, k_gcc_exact[i]) == 0) return true;
+    }
+    for (size_t i = 0U; i < sizeof(k_gcc_prefix) / sizeof(k_gcc_prefix[0]); ++i) {
+        if (strncmp(a, k_gcc_prefix[i], strlen(k_gcc_prefix[i])) == 0) return true;
+    }
+    if (is_msvc) {
+        static const char *const k_msvc[] = {
+            "/interface", "/internalPartition", "/ifcOutput", "/reference",
+            "/headerUnit", "/exportHeader", "-interface", "-internalPartition",
+            "-ifcOutput", "-reference", "-headerUnit", "-exportHeader"
+        };
+        for (size_t i = 0U; i < sizeof(k_msvc) / sizeof(k_msvc[0]); ++i) {
+            if (cc_ascii_istarts(a, k_msvc[i])) return true;
+        }
+    }
+    return false;
+}
+
 /* Options forwarded verbatim to the preprocessor with -Wp: read extra files or
  * write side outputs that the cache does not capture. Simple defines/warnings
  * remain cacheable because the whole argument is part of the key. */
@@ -1242,6 +1275,8 @@ static bool cc_contains_bytes(const uint8_t *hay, size_t hay_len, const char *ne
 static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
                                 fci_blake3_t *acc, bool *hash_error, unsigned depth);
 
+static void hash_toolchain_overrides(fci_blake3_t *h, const char *const *argv, size_t argc);
+
 /* GNU ld reads small text scripts such as libc.so, which in turn name the real
  * shared object and the static helper libraries. Hash those referenced files
  * too, otherwise a glibc update leaves the link key unchanged. */
@@ -1737,6 +1772,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     hash_str(&lh, FCI_ARCH_NAME);
     hash_str(&lh, fci_os_arch_name());
     hash_compiler_identity(&lh, parse_argv[0], cdir, tname);
+    hash_toolchain_overrides(&lh, parse_argv, parse_argc);
 
     char out_base[256];
     tool_basename(link_out, out_base, sizeof(out_base));
@@ -1967,6 +2003,7 @@ static bool try_exec_preprocessed(const fci_ccache_opts_t *opts,
     hash_str(&h, FCI_ARCH_NAME);
     hash_str(&h, fci_os_arch_name());
     hash_compiler_identity(&h, parse_argv[0], cdir, tname);
+    hash_toolchain_overrides(&h, parse_argv, parse_argc);
     for (size_t i = 0U; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
     }
@@ -2614,6 +2651,72 @@ static bool cc_implicit_incdirs(const char *const *parse_argv, size_t parse_argc
     return ok;
 }
 
+/* ---- Toolchain overrides selected by -B / COMPILER_PATH ----
+ * GCC/Clang look up cc1, as and ld under those prefixes. A binutils or
+ * compiler-internal update can change code generation while the driver binary
+ * (the only tool in the compiler identity) stays the same. Hash the metadata of
+ * the candidates that actually exist, without reading multi-megabyte cc1 files. */
+static void hash_toolchain_prefix(fci_blake3_t *h, const char *prefix) {
+    static const char *const k_tools[] = {"as", "ld", "cc1", "cc1plus", "collect2"};
+    if (prefix == NULL || prefix[0] == '\0') {
+        return;
+    }
+    size_t plen = strlen(prefix);
+    for (size_t i = 0U; i < sizeof(k_tools) / sizeof(k_tools[0]); ++i) {
+        char path[FCI_MAX_PATH];
+        int  n;
+        if (prefix[plen - 1U] == '/' || prefix[plen - 1U] == '\\') {
+            n = snprintf(path, sizeof(path), "%s%s", prefix, k_tools[i]);
+        } else {
+            n = snprintf(path, sizeof(path), "%s/%s", prefix, k_tools[i]);
+        }
+        if (n <= 0 || (size_t)n >= sizeof(path)) {
+            continue;
+        }
+        fci_stat_t st;
+        if (fci_stat(path, &st) != FCI_OK || !st.exists || st.is_dir) {
+            continue;
+        }
+        hash_str(h, "tool");
+        hash_str(h, k_tools[i]);
+        uint8_t meta[16];
+        fci_store_le64(meta, st.size);
+        fci_store_le64(meta + 8U, (uint64_t)st.mtime_ns);
+        fci_blake3_update(h, meta, 16U);
+    }
+}
+
+static void hash_toolchain_overrides(fci_blake3_t *h, const char *const *argv, size_t argc) {
+    for (size_t i = 1U; i < argc; ++i) {
+        const char *a = argv[i];
+        if (strncmp(a, "-B", 2U) != 0) {
+            continue;
+        }
+        if (a[2] != '\0') {
+            hash_toolchain_prefix(h, a + 2);
+        } else if (i + 1U < argc) {
+            hash_toolchain_prefix(h, argv[++i]);
+        }
+    }
+    const char *cp = fci_getenv("COMPILER_PATH");
+#if defined(FCI_OS_WINDOWS)
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    while (cp != NULL && *cp != '\0') {
+        const char *end = strchr(cp, sep);
+        size_t      len = end != NULL ? (size_t)(end - cp) : strlen(cp);
+        if (len > 0U && len < FCI_MAX_PATH) {
+            char dir[FCI_MAX_PATH];
+            memcpy(dir, cp, len);
+            dir[len] = '\0';
+            hash_toolchain_prefix(h, dir);
+        }
+        cp = end != NULL ? end + 1 : NULL;
+    }
+}
+
 static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                              const char *const *argv, size_t argc,
                              fci_ccache_stats_t *stats_out,
@@ -2791,6 +2894,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                    strcmp(a, "-ftest-coverage") == 0 || strcmp(a, "--coverage") == 0 ||
                    strcmp(a, "-fprofile-generate") == 0 || strcmp(a, "-fprofile-use") == 0 ||
                    cc_flag_reads_unmodeled_file(a) ||
+                   cc_module_translation(a, is_msvc) ||
                    cc_wp_passthrough_reads_files(a) ||
                    cc_asm_passthrough_reads_files(a) ||
                    strcmp(a, "/P") == 0 || strcmp(a, "/E") == 0 ||
@@ -3298,6 +3402,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     hash_str(&h, FCI_ARCH_NAME);
     hash_str(&h, fci_os_arch_name());
     hash_compiler_identity(&h, parse_argv[0], cdir, tname);
+    hash_toolchain_overrides(&h, parse_argv, parse_argc);
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
     }
