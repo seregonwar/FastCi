@@ -1841,10 +1841,14 @@ static void test_implicit_system_include_not_stale(void) {
 static void test_msvc_side_output_flags_not_cached(void) {
 #if defined(FCI_OS_WINDOWS)
     char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
-    char fo_arg[FCI_MAX_PATH + 8U];
-    (void)snprintf(root, sizeof(root), ".fastci_t_msvcside_%llu", (unsigned long long)fci_now_ns());
+    char fo_arg[FCI_MAX_PATH + 8U], base[96], leaf[128], xdc[160];
+    uint64_t stamp = (uint64_t)fci_now_ns();
+    (void)snprintf(base, sizeof(base), "fci_msvc_side_%llu", (unsigned long long)stamp);
+    (void)snprintf(leaf, sizeof(leaf), "%s.cpp", base);
+    (void)snprintf(xdc, sizeof(xdc), "%s.xdc", base); /* cl writes it in cwd */
+    (void)snprintf(root, sizeof(root), ".fastci_t_msvcside_%llu", (unsigned long long)stamp);
     EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
-    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.cpp"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, leaf), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
     EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
     (void)snprintf(fo_arg, sizeof(fo_arg), "/Fo%s", obj);
@@ -1865,6 +1869,7 @@ static void test_msvc_side_output_flags_not_cached(void) {
     bool have_cl = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
     fci_proc_result_free(&pres);
     if (!have_cl) {
+        (void)fci_remove_file(xdc);
         (void)fci_remove_tree(root, NULL);
         return; /* no MSVC toolchain on PATH */
     }
@@ -1893,6 +1898,7 @@ static void test_msvc_side_output_flags_not_cached(void) {
         EXPECT_TRUE(strstr(st.reason, "/analyze") != NULL);
     }
 
+    (void)fci_remove_file(xdc);
     (void)fci_remove_tree(root, NULL);
 #endif
 }
