@@ -1731,6 +1731,323 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
 /* Cache a final link command. Input files are hashed by content and output
  * paths are excluded from the key, so the cache is reusable when Ninja/CMake
  * moves the build directory. Only GCC/Clang-style drivers are handled here. */
+/* The driver adds startup files (Scrt1.o, crti.o, crtbeginS.o, crtn.o, ...)
+ * and runtime libraries (-lc, -lgcc, -lSystem, ...) that never appear on the
+ * command line. Updating one of those files in place kept the link key
+ * unchanged, so the cache served a stale executable. Ask the driver to print
+ * the real link line with -### (nothing is executed) and hash every file and
+ * -l library it names. */
+
+/* Split one shell-like token from the -### output. GCC quotes arguments with
+ * single quotes, Clang/Windows use double quotes, and spaces may be escaped. */
+static bool link_implicit_token(const char *text, size_t len, size_t *pos,
+                                char *out, size_t cap, bool *truncated) {
+    size_t i = *pos;
+    while (i < len && (text[i] == ' ' || text[i] == '\t' ||
+                       text[i] == '\r' || text[i] == '\n')) {
+        i++;
+    }
+    *truncated = false;
+    if (i >= len) {
+        *pos = i;
+        return false;
+    }
+    size_t n = 0U;
+    char   quote = '\0';
+    if (text[i] == '\'' || text[i] == '"') {
+        quote = text[i];
+        i++;
+    }
+    while (i < len) {
+        char c = text[i];
+        if (quote != '\0') {
+            if (c == quote) {
+                i++;
+                break;
+            }
+            if (c == '\\' && i + 1U < len &&
+                (text[i + 1U] == quote || text[i + 1U] == '\\')) {
+                c = text[i + 1U];
+                i++;
+            }
+        } else {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                break;
+            }
+            if (c == '\\' && i + 1U < len &&
+                (text[i + 1U] == ' ' || text[i + 1U] == '\t' ||
+                 text[i + 1U] == '\'' || text[i + 1U] == '"')) {
+                c = text[i + 1U];
+                i++;
+            }
+        }
+        if (n + 1U < cap) {
+            out[n++] = c;
+        } else {
+            *truncated = true;
+        }
+        i++;
+    }
+    out[n] = '\0';
+    *pos = i;
+    return true;
+}
+
+static bool link_implicit_is_file(const char *path) {
+    if (has_ext(path, ".o") || has_ext(path, ".obj") || has_ext(path, ".a") ||
+        has_ext(path, ".so") || has_ext(path, ".dylib") ||
+        has_ext(path, ".tbd") || has_ext(path, ".lib")) {
+        return true;
+    }
+    return strstr(path, ".so.") != NULL;
+}
+
+/* Fallback for drivers whose printed line does not include -L directories
+ * (notably Apple ld): ask the driver where lib<name> lives and hash that. */
+static bool link_implicit_driver_lib(const char *const *base_args, size_t base_argc,
+                                     const char *name, fci_statcache_t *sc,
+                                     fci_blake3_t *h, bool *hash_error) {
+    static const char *const k_ext[] = {
+        ".tbd", ".dylib", ".so", ".a", ".lib"
+    };
+    const char **args = (const char **)calloc(base_argc + 2U, sizeof(*args));
+    if (args == NULL) {
+        return false;
+    }
+    for (size_t i = 0U; i + 1U < base_argc; ++i) {
+        args[i] = base_args[i];
+    }
+    size_t n = base_argc - 1U; /* drop "-###" */
+    bool   found = false;
+    for (size_t e = 0U; e < sizeof(k_ext) / sizeof(k_ext[0]) && !found; ++e) {
+        char opt[512];
+        int  on = snprintf(opt, sizeof(opt), "-print-file-name=lib%s%s", name, k_ext[e]);
+        if (on <= 0 || (size_t)on >= sizeof(opt)) {
+            continue;
+        }
+        args[n]     = opt;
+        args[n + 1U] = NULL;
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv             = args;
+        spec.argc             = n + 1U;
+        spec.timeout_ms       = 5000U;
+        spec.max_output_bytes = 8192U;
+        fci_proc_result_t res;
+        memset(&res, 0, sizeof(res));
+        if (fci_proc_run(&spec, &res, NULL) != FCI_OK || res.timed_out ||
+            res.exit_code != 0 || res.stdout_buf == NULL || res.stdout_len == 0U) {
+            fci_proc_result_free(&res);
+            continue;
+        }
+        char   line[FCI_MAX_PATH];
+        size_t llen = 0U;
+        while (llen < res.stdout_len && llen + 1U < sizeof(line) &&
+               res.stdout_buf[llen] != '\n' && res.stdout_buf[llen] != '\r') {
+            line[llen] = res.stdout_buf[llen];
+            llen++;
+        }
+        line[llen] = '\0';
+        fci_proc_result_free(&res);
+        if (llen == 0U || strcmp(line, opt) == 0) {
+            continue;
+        }
+        fci_stat_t st;
+        if (fci_stat(line, &st) != FCI_OK || !st.exists || st.is_dir) {
+            continue;
+        }
+        hash_str(h, "implicit-lib");
+        hash_str(h, name);
+        hash_str(h, k_ext[e]);
+        if (!link_hash_candidate(line, sc, h, hash_error, 0U)) {
+            found = true;
+            break;
+        }
+        found = true;
+    }
+    free(args);
+    return found;
+}
+
+/* Inputs that already appear on the command line are hashed by content in the
+ * main link key loop; hashing their path here would break cross-build-dir
+ * reuse for the same object contents. */
+static bool link_implicit_in_argv(const char *const *argv, size_t argc,
+                                  const char *tok) {
+    for (size_t i = 1U; i < argc; ++i) {
+        if (strcmp(argv[i], tok) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
+                               size_t parse_argc, fci_statcache_t *sc,
+                               cc_pathvec_t *defdirs, bool *ok) {
+    if (parse_argc < 1U) {
+        *ok = false;
+        return;
+    }
+    char resolved[FCI_MAX_PATH];
+    if (!resolve_compiler_path(parse_argv[0], resolved, sizeof(resolved))) {
+        *ok = false;
+        return;
+    }
+    const char **args = (const char **)calloc(parse_argc + 2U, sizeof(*args));
+    if (args == NULL) {
+        *ok = false;
+        return;
+    }
+    size_t n = 0U;
+    args[n++] = resolved;
+    for (size_t i = 1U; i < parse_argc; ++i) {
+        args[n++] = parse_argv[i];
+    }
+    args[n]     = "-###";
+    args[n + 1U] = NULL;
+
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = args;
+    spec.argc             = n + 1U;
+    spec.timeout_ms       = 15000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    if (fci_proc_run(&spec, &res, NULL) != FCI_OK || res.timed_out ||
+        res.exit_code != 0 || res.stderr_buf == NULL || res.stderr_len == 0U) {
+        fci_proc_result_free(&res);
+        free(args);
+        *ok = false;
+        return;
+    }
+    const char *text = res.stderr_buf;
+    size_t      len  = res.stderr_len;
+
+    /* First pass: collect the -L directories named by the real link line. */
+    cc_pathvec_t ldirs;
+    memset(&ldirs, 0, sizeof(ldirs));
+    {
+        size_t pos = 0U;
+        char   tok[FCI_MAX_PATH * 2U];
+        bool   trunc = false;
+        while (link_implicit_token(text, len, &pos, tok, sizeof(tok), &trunc)) {
+            if (trunc) {
+                continue;
+            }
+            const char *dir = NULL;
+            if (strcmp(tok, "-L") == 0) {
+                if (!link_implicit_token(text, len, &pos, tok, sizeof(tok), &trunc) ||
+                    trunc) {
+                    continue;
+                }
+                dir = tok;
+            } else if (strncmp(tok, "-L", 2U) == 0 && tok[2] != '\0') {
+                dir = tok + 2;
+            }
+            if (dir != NULL && dir[0] != '\0') {
+                (void)cc_pathvec_push(&ldirs, dir, strlen(dir));
+            }
+        }
+    }
+
+    const char **synth = (const char **)calloc(parse_argc + 2U * ldirs.count + 2U,
+                                               sizeof(*synth));
+    if (synth == NULL) {
+        cc_pathvec_free(&ldirs);
+        fci_proc_result_free(&res);
+        free(args);
+        *ok = false;
+        return;
+    }
+    size_t sn = 0U;
+    for (size_t i = 0U; i < parse_argc; ++i) {
+        synth[sn++] = parse_argv[i];
+    }
+    for (size_t i = 0U; i < ldirs.count; ++i) {
+        synth[sn++] = "-L";
+        synth[sn++] = ldirs.items[i];
+    }
+    synth[sn] = NULL;
+
+    /* Second pass: hash every input file and -l library of the real link. */
+    size_t pos = 0U;
+    char   tok[FCI_MAX_PATH * 2U];
+    bool   trunc = false;
+    bool   found = false;
+    bool   herr  = false;
+    while (link_implicit_token(text, len, &pos, tok, sizeof(tok), &trunc)) {
+        if (trunc) {
+            continue;
+        }
+        if (strcmp(tok, "-o") == 0) {
+            (void)link_implicit_token(text, len, &pos, tok, sizeof(tok), &trunc);
+            continue;
+        }
+        if (strcmp(tok, "-L") == 0) {
+            (void)link_implicit_token(text, len, &pos, tok, sizeof(tok), &trunc);
+            continue;
+        }
+        if (strncmp(tok, "-L", 2U) == 0 && tok[2] != '\0') {
+            continue;
+        }
+        const char *libname = NULL;
+        if (strcmp(tok, "-l") == 0) {
+            if (!link_implicit_token(text, len, &pos, tok, sizeof(tok), &trunc) ||
+                trunc) {
+                continue;
+            }
+            libname = tok;
+        } else if (strncmp(tok, "-l", 2U) == 0 && tok[2] != '\0') {
+            libname = tok + 2;
+        }
+        if (libname != NULL) {
+            hash_str(h, "implicit-lib");
+            hash_str(h, libname);
+            fci_digest_t ld;
+            bool         lherr = false;
+            if (link_library_digest(synth, sn, libname, sc, defdirs, &ld, &lherr)) {
+                hash_str(h, "resolved");
+                fci_blake3_update(h, ld.bytes, 32U);
+            } else if (libname[0] != ':' && !herr) {
+                bool fherr = false;
+                (void)link_implicit_driver_lib(args, n + 1U, libname, sc, h, &fherr);
+                if (fherr) {
+                    herr = true;
+                }
+            }
+            if (lherr) {
+                herr = true;
+            }
+            found = true;
+            continue;
+        }
+        if (tok[0] == '-' || !link_implicit_is_file(tok)) {
+            continue;
+        }
+        if (link_implicit_in_argv(parse_argv, parse_argc, tok)) {
+            continue;
+        }
+        fci_stat_t st;
+        if (fci_stat(tok, &st) == FCI_OK && st.exists && !st.is_dir) {
+            hash_str(h, "implicit-input");
+            if (!link_hash_candidate(tok, sc, h, &herr, 0U)) {
+                herr = true;
+            }
+            found = true;
+        }
+    }
+
+    cc_pathvec_free(&ldirs);
+    free(synth);
+    fci_proc_result_free(&res);
+    free(args);
+    if (!found || herr) {
+        *ok = false;
+    }
+}
+
 static bool try_exec_link(const fci_ccache_opts_t *opts,
                           const char *const *argv, size_t argc,
                           const char *const *parse_argv, size_t parse_argc,
@@ -1931,6 +2248,13 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     }
 
     bool ok = true;
+    {
+        bool implicit_ok = true;
+        link_implicit_hash(&lh, parse_argv, parse_argc, sc, &defdirs, &implicit_ok);
+        if (!implicit_ok) {
+            ok = false;
+        }
+    }
     for (size_t i = 1U; i < parse_argc && ok; ++i) {
         const char *a = parse_argv[i];
         if (strcmp(a, "-o") == 0) {

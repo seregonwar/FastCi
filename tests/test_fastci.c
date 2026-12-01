@@ -1028,6 +1028,22 @@ static bool link_test_run(const char *const *argv, size_t argc) {
     fci_proc_result_free(&res);
     return ok;
 }
+
+static bool link_test_exit(const char *const *argv, size_t argc, int *code) {
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv;
+    spec.argc = argc;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    fci_status_t st = fci_proc_run(&spec, &res, NULL);
+    bool ok = (st == FCI_OK && !res.timed_out);
+    if (ok && code != NULL) {
+        *code = res.exit_code;
+    }
+    fci_proc_result_free(&res);
+    return ok;
+}
 #endif
 
 static void test_link_cache(void) {
@@ -2722,6 +2738,101 @@ static void test_link_sanitizer_not_cached(void) {
     EXPECT_EQ_U64(st.exit_code, 0);
     EXPECT_TRUE(!st.cacheable && !st.cache_hit);
     EXPECT_TRUE(fci_file_exists(app));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 8ac. Implicit startup files (crt1/Scrt1) are part of the link key ---- */
+static void test_link_implicit_startfile_not_stale(void) {
+#if !defined(FCI_OS_WINDOWS) && (defined(__x86_64__) || defined(__amd64__))
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    if (!link_test_run(probe, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], bdir[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], start[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    char scrt1[FCI_MAX_PATH], crt1[FCI_MAX_PATH];
+    char app[FCI_MAX_PATH], d42[FCI_MAX_PATH], d43[FCI_MAX_PATH];
+    char bopt[FCI_MAX_PATH + 4U];
+    (void)snprintf(root, sizeof(root), ".fastci_t_implsf_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(bdir, sizeof(bdir), root, "b"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(start, sizeof(start), root, "start.s"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(scrt1, sizeof(scrt1), root, "b/Scrt1.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(crt1, sizeof(crt1), root, "b/crt1.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(d42, sizeof(d42), root, "direct42"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(d43, sizeof(d43), root, "direct43"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(bdir, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *unit = "int main(void) { return 0; }\n";
+    const char *start42 =
+        ".text\n.globl _start\n_start:\n mov $60, %eax\n mov $42, %edi\n syscall\n";
+    const char *start43 =
+        ".text\n.globl _start\n_start:\n mov $60, %eax\n mov $43, %edi\n syscall\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, unit, strlen(unit), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(start, start42, strlen(start42), 0644U, &err),
+                  FCI_OK);
+
+    const char *cc_unit[5] = {cc, "-c", src, "-o", obj};
+    EXPECT_TRUE(link_test_run(cc_unit, 5U));
+    const char *cc_start[5] = {cc, "-c", start, "-o", scrt1};
+    EXPECT_TRUE(link_test_run(cc_start, 5U));
+    EXPECT_EQ_U64(fci_copy_file(scrt1, crt1, &err), FCI_OK);
+    int bwn = snprintf(bopt, sizeof(bopt), "-B%s/", bdir);
+    EXPECT_TRUE(bwn > 0 && (size_t)bwn < sizeof(bopt));
+
+    const char *direct42[5] = {cc, bopt, obj, "-o", d42};
+    EXPECT_TRUE(link_test_run(direct42, 5U));
+    int dcode = 0;
+    const char *run_direct[1] = {d42};
+    if (!link_test_exit(run_direct, 1U, &dcode) || dcode != 42) {
+        (void)fci_remove_tree(root, NULL); /* toolchain ignores -B startfiles */
+        return;
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[5] = {cc, bopt, obj, "-o", app};
+    fci_ccache_stats_t st1, st2, st3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    const char *run_app[1] = {app};
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &dcode) && dcode == 42);
+
+    EXPECT_EQ_U64(fci_write_file_atomic(start, start43, strlen(start43), 0644U, &err),
+                  FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_start, 5U));
+    EXPECT_EQ_U64(fci_copy_file(scrt1, crt1, &err), FCI_OK);
+    const char *direct43[5] = {cc, bopt, obj, "-o", d43};
+    EXPECT_TRUE(link_test_run(direct43, 5U));
+    const char *run_d43[1] = {d43};
+    EXPECT_TRUE(link_test_exit(run_d43, 1U, &dcode) && dcode == 43);
+
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(!st2.cache_hit);
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &dcode) && dcode == 43);
+
+    /* Identical relink is still a hit: the implicit hash is stable. */
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cache_hit);
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &dcode) && dcode == 43);
 
     (void)fci_remove_tree(root, NULL);
 #endif
@@ -6611,6 +6722,7 @@ int main(void) {
     RUN_TEST(test_link_filelist_not_cached);
     RUN_TEST(test_link_sanitizer_not_cached);
     RUN_TEST(test_link_script_attached_not_cached);
+    RUN_TEST(test_link_implicit_startfile_not_stale);
     RUN_TEST(test_framework_include_resolution);
     RUN_TEST(test_framework_include_cache);
     RUN_TEST(test_specs_file_change_not_cached);

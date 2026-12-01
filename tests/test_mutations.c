@@ -1085,6 +1085,97 @@ done:
 #endif
 }
 
+static mut_result_t cat_link_startfile(mut_ctx_t *c) {
+#if defined(FCI_OS_WINDOWS) || !(defined(__x86_64__) || defined(__amd64__))
+    (void)c;
+    return MUT_SKIP;
+#else
+    if (!c->has_cc) return MUT_SKIP;
+    unsigned base = mut_value(c);
+    unsigned mut  = mut_other(c, base);
+    char bindir[FCI_MAX_PATH], start[FCI_MAX_PATH], scrt1[FCI_MAX_PATH];
+    char crt1[FCI_MAX_PATH], src[FCI_MAX_PATH], text[256], bopt[FCI_MAX_PATH + 4U];
+    char app[64], d1[64], d2[64];
+    if (!mut_work_path(c, bindir, sizeof(bindir), "sf") ||
+        !mut_work_path(c, start, sizeof(start), "start.s") ||
+        !mut_work_path(c, scrt1, sizeof(scrt1), "sf/Scrt1.o") ||
+        !mut_work_path(c, crt1, sizeof(crt1), "sf/crt1.o") ||
+        !mut_work_path(c, src, sizeof(src), "main.c")) return MUT_FAIL;
+    if (fci_mkdir_p(bindir, NULL) != FCI_OK) return MUT_FAIL;
+    if (!mut_write_text(src, "int main(void) { return 0; }\n", 0644U)) return MUT_FAIL;
+
+    (void)snprintf(text, sizeof(text),
+                   ".text\n.globl _start\n_start:\n mov $60, %%eax\n"
+                   " mov $%u, %%edi\n syscall\n", base);
+    if (!mut_write_text(start, text, 0644U)) return MUT_FAIL;
+    int code = 0;
+    if (!mut_compile(c, c->work, false, c->cc, NULL, 0U, "start.s", "sf/Scrt1.o", &code) ||
+        code != 0) {
+        return MUT_SKIP;
+    }
+    if (fci_copy_file(scrt1, crt1, NULL) != FCI_OK) return MUT_FAIL;
+
+    int bn = snprintf(bopt, sizeof(bopt), "-B%s/", bindir);
+    if (bn <= 0 || (size_t)bn >= sizeof(bopt)) return MUT_FAIL;
+    const char *extra[1] = {bopt};
+    mut_leaf(app, sizeof(app), "app", MUT_EXE_EXT);
+    mut_leaf(d1, sizeof(d1), "d1", MUT_EXE_EXT);
+    mut_leaf(d2, sizeof(d2), "d2", MUT_EXE_EXT);
+    char appp[FCI_MAX_PATH], d1p[FCI_MAX_PATH], d2p[FCI_MAX_PATH];
+    if (!mut_work_path(c, appp, sizeof(appp), app) ||
+        !mut_work_path(c, d1p, sizeof(d1p), d1) ||
+        !mut_work_path(c, d2p, sizeof(d2p), d2)) return MUT_FAIL;
+
+    if (!mut_compile(c, c->work, false, c->cc, NULL, 0U, "main.c", "main.o", &code) ||
+        code != 0) {
+        return MUT_FAIL;
+    }
+    if (!mut_link(c, c->work, false, c->cc, extra, 1U, "main.o", d1, &code) ||
+        code != 0) {
+        return MUT_SKIP;
+    }
+    const char *run_d1[1] = {d1p};
+    if (!mut_run_proc(c->work, run_d1, 1U, &code, NULL, 0U) || code != (int)base) {
+        return MUT_SKIP;
+    }
+    if (!mut_link(c, c->work, true, c->cc, extra, 1U, "main.o", app, &code) ||
+        code != 0) {
+        return MUT_FAIL;
+    }
+    const char *run_app[1] = {appp};
+    if (!mut_run_proc(c->work, run_app, 1U, &code, NULL, 0U) || code != (int)base) {
+        return MUT_FAIL;
+    }
+
+    (void)snprintf(text, sizeof(text),
+                   ".text\n.globl _start\n_start:\n mov $60, %%eax\n"
+                   " mov $%u, %%edi\n syscall\n", mut);
+    if (!mut_write_text(start, text, 0644U)) return MUT_FAIL;
+    if (!mut_compile(c, c->work, false, c->cc, NULL, 0U, "start.s", "sf/Scrt1.o", &code) ||
+        code != 0) {
+        return MUT_SKIP;
+    }
+    if (fci_copy_file(scrt1, crt1, NULL) != FCI_OK) return MUT_FAIL;
+    if (!mut_link(c, c->work, false, c->cc, extra, 1U, "main.o", d2, &code) ||
+        code != 0) {
+        return MUT_SKIP;
+    }
+    const char *run_d2[1] = {d2p};
+    if (!mut_run_proc(c->work, run_d2, 1U, &code, NULL, 0U) || code != (int)mut) {
+        return MUT_SKIP;
+    }
+    if (fci_remove_file(app) != FCI_OK) return MUT_FAIL;
+    if (!mut_link(c, c->work, true, c->cc, extra, 1U, "main.o", app, &code) ||
+        code != 0) {
+        return MUT_FAIL;
+    }
+    if (!mut_run_proc(c->work, run_app, 1U, &code, NULL, 0U) || code != (int)mut) {
+        return MUT_FAIL;
+    }
+    return MUT_PASS;
+#endif
+}
+
 static mut_result_t cat_msvc_cl(mut_ctx_t *c) {
 #if defined(FCI_OS_WINDOWS)
     if (!c->has_cl) return MUT_SKIP;
@@ -1175,6 +1266,7 @@ static const mut_category_t k_categories[] = {
     {"toolchain_cc1", cat_toolchain_cc1},
     {"toolchain_default", cat_toolchain_default},
     {"link_archive",  cat_link_archive},
+    {"link_startfile", cat_link_startfile},
     {"rust_cargo",    cat_rust_cargo},
     {"embed",         cat_embed},
     {"wp_include",    cat_wp_include},
