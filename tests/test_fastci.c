@@ -549,13 +549,17 @@ static void test_e2e_parallel_dag_and_cache(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
-/* ---- 8. Compiler cache wrapper (`fastci cc`) end-to-end test (POSIX hosts with cc) ---- */
+/* ---- 8. Compiler cache wrapper (`fastci cc`) end-to-end test (GCC-compatible hosts) ---- */
 static void test_ccache_wrapper(void) {
-#if !defined(FCI_OS_WINDOWS)
+#if defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "gcc";
+#else
     const char *cc = fci_getenv("CC");
     if (cc == NULL || cc[0] == '\0') {
         cc = "cc";
     }
+#endif
     /* Probe compiler availability before running test */
     const char *probe_argv[2] = {cc, "--version"};
     fci_proc_spec_t pspec;
@@ -625,7 +629,6 @@ static void test_ccache_wrapper(void) {
     EXPECT_TRUE(!sv1.cacheable && !sv2.cacheable && !sv2.cache_hit);
 
     (void)fci_remove_tree(root, NULL);
-#endif
 }
 
 /* ---- 8b. Compiler parity: the `fastci` launcher must be indistinguishable from the compiler ----
