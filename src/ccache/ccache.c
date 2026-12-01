@@ -1037,10 +1037,58 @@ static bool link_wl_unsupported(const char *arg) {
     return false;
 }
 
-/* Resolve `-l<name>` against the command's `-L` directories and hash the actual
- * library. Libraries not found there (system libraries) stay covered by the
- * compiler identity. Returns false when no local file exists; sets hash_error
- * only when an existing candidate could not be hashed. */
+static bool link_library_dir_digest(const char *dir, const char *name,
+                                    fci_statcache_t *sc, fci_blake3_t *acc,
+                                    bool *found, bool *hash_error) {
+    char candidate[FCI_MAX_PATH];
+    if (name[0] == ':') {
+        if (fci_path_join(candidate, sizeof(candidate), dir, name + 1) != FCI_OK) {
+            return true;
+        }
+        fci_stat_t st;
+        if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
+            fci_digest_t fd;
+            if (fci_statcache_hash_file(sc, candidate, &fd, NULL, NULL, NULL) != FCI_OK) {
+                *hash_error = true;
+                return false;
+            }
+            hash_str(acc, candidate);
+            fci_blake3_update(acc, fd.bytes, 32U);
+            *found = true;
+        }
+        return true;
+    }
+    for (size_t f = 0U; f < 6U; ++f) {
+        char leaf[256];
+        int  n = 0;
+        switch (f) {
+            case 0: n = snprintf(leaf, sizeof(leaf), "lib%s.a", name); break;
+            case 1: n = snprintf(leaf, sizeof(leaf), "lib%s.dll.a", name); break;
+            case 2: n = snprintf(leaf, sizeof(leaf), "lib%s.so", name); break;
+            case 3: n = snprintf(leaf, sizeof(leaf), "lib%s.dylib", name); break;
+            case 4: n = snprintf(leaf, sizeof(leaf), "%s.lib", name); break;
+            default: n = snprintf(leaf, sizeof(leaf), "lib%s.lib", name); break;
+        }
+        if (n <= 0 || (size_t)n >= sizeof(leaf)) continue;
+        if (fci_path_join(candidate, sizeof(candidate), dir, leaf) != FCI_OK) continue;
+        fci_stat_t st;
+        if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
+            fci_digest_t fd;
+            if (fci_statcache_hash_file(sc, candidate, &fd, NULL, NULL, NULL) != FCI_OK) {
+                *hash_error = true;
+                return false;
+            }
+            hash_str(acc, candidate);
+            fci_blake3_update(acc, fd.bytes, 32U);
+            *found = true;
+        }
+    }
+    return true;
+}
+
+/* Resolve `-l<name>` against the command's `-L` directories and LIBRARY_PATH,
+ * then hash every matching library candidate. Libraries not found there
+ * (system libraries) stay covered by the compiler identity. */
 static bool link_library_digest(const char *const *parse_argv, size_t parse_argc,
                                 const char *name, fci_statcache_t *sc,
                                 fci_digest_t *out, bool *hash_error) {
@@ -1060,51 +1108,31 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
             dir = a + 2;
         }
         if (dir == NULL || dir[0] == '\0') continue;
-
-        char candidate[FCI_MAX_PATH];
-        if (name[0] == ':') {
-            if (fci_path_join(candidate, sizeof(candidate), dir, name + 1) != FCI_OK) {
-                continue;
-            }
-            fci_stat_t st;
-            if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
-                fci_digest_t fd;
-                if (fci_statcache_hash_file(sc, candidate, &fd, NULL, NULL, NULL) != FCI_OK) {
-                    *hash_error = true;
-                    return false;
-                }
-                hash_str(&acc, candidate);
-                fci_blake3_update(&acc, fd.bytes, 32U);
-                found = true;
-            }
-            continue;
-        }
-        for (size_t f = 0U; f < 6U; ++f) {
-            char leaf[256];
-            int  n = 0;
-            switch (f) {
-                case 0: n = snprintf(leaf, sizeof(leaf), "lib%s.a", name); break;
-                case 1: n = snprintf(leaf, sizeof(leaf), "lib%s.dll.a", name); break;
-                case 2: n = snprintf(leaf, sizeof(leaf), "lib%s.so", name); break;
-                case 3: n = snprintf(leaf, sizeof(leaf), "lib%s.dylib", name); break;
-                case 4: n = snprintf(leaf, sizeof(leaf), "%s.lib", name); break;
-                default: n = snprintf(leaf, sizeof(leaf), "lib%s.lib", name); break;
-            }
-            if (n <= 0 || (size_t)n >= sizeof(leaf)) continue;
-            if (fci_path_join(candidate, sizeof(candidate), dir, leaf) != FCI_OK) continue;
-            fci_stat_t st;
-            if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
-                fci_digest_t fd;
-                if (fci_statcache_hash_file(sc, candidate, &fd, NULL, NULL, NULL) != FCI_OK) {
-                    *hash_error = true;
-                    return false;
-                }
-                hash_str(&acc, candidate);
-                fci_blake3_update(&acc, fd.bytes, 32U);
-                found = true;
-            }
+        if (!link_library_dir_digest(dir, name, sc, &acc, &found, hash_error)) {
+            return false;
         }
     }
+
+    const char *lp = fci_getenv("LIBRARY_PATH");
+#if defined(FCI_OS_WINDOWS)
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    while (lp != NULL && *lp != '\0') {
+        const char *end = strchr(lp, sep);
+        size_t      len = end != NULL ? (size_t)(end - lp) : strlen(lp);
+        if (len > 0U && len < FCI_MAX_PATH) {
+            char dir[FCI_MAX_PATH];
+            memcpy(dir, lp, len);
+            dir[len] = '\0';
+            if (!link_library_dir_digest(dir, name, sc, &acc, &found, hash_error)) {
+                return false;
+            }
+        }
+        lp = end != NULL ? end + 1 : NULL;
+    }
+
     if (!found) {
         return false;
     }

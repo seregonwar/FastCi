@@ -1126,6 +1126,7 @@ static void test_link_cache_library(void) {
 
     char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], dep_src[FCI_MAX_PATH], dep_obj[FCI_MAX_PATH];
     char lib[FCI_MAX_PATH], main_src[FCI_MAX_PATH], main_obj[FCI_MAX_PATH], app[FCI_MAX_PATH];
+    char libdir[FCI_MAX_PATH], lib_env[FCI_MAX_PATH], app_env[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_linklib_%llu", (unsigned long long)fci_now_ns());
     EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), root, "dep.c"), FCI_OK);
@@ -1134,6 +1135,10 @@ static void test_link_cache_library(void) {
     EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), root, "main.c"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.o"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(libdir, sizeof(libdir), root, "libpath"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lib_env, sizeof(lib_env), root, "libpath/libdep.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app_env, sizeof(app_env), root, "app_env"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(libdir, NULL), FCI_OK);
 
     fci_err_t err;
     fci_err_clear(&err);
@@ -1141,8 +1146,8 @@ static void test_link_cache_library(void) {
     const char *main_src_text = "int dep(void); int main(void) { return dep() == 1 ? 0 : 1; }\n";
     EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_src_text, strlen(main_src_text), 0644U, &err), FCI_OK);
-    const char *cc_dep[6] = {cc, "-c", dep_src, "-o", dep_obj};
-    const char *cc_main[6] = {cc, "-c", main_src, "-o", main_obj};
+    const char *cc_dep[5] = {cc, "-c", dep_src, "-o", dep_obj};
+    const char *cc_main[5] = {cc, "-c", main_src, "-o", main_obj};
     const char *ar_argv[5] = {ar, "rcs", lib, dep_obj};
     EXPECT_TRUE(link_test_run(cc_dep, 5U));
     EXPECT_TRUE(link_test_run(cc_main, 5U));
@@ -1169,6 +1174,28 @@ static void test_link_cache_library(void) {
     EXPECT_EQ_U64(st2.exit_code, 0);
     EXPECT_TRUE(!st2.cache_hit);
     EXPECT_TRUE(fci_file_exists(app));
+
+    /* The same archive found through LIBRARY_PATH (no -L) must be hashed too. */
+    EXPECT_EQ_U64(setenv("LIBRARY_PATH", libdir, 1), 0);
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    const char *ar_env_argv[5] = {ar, "rcs", lib_env, dep_obj};
+    EXPECT_TRUE(link_test_run(ar_env_argv, 4U));
+    const char *link_env_argv[5] = {cc, main_obj, "-ldep", "-o", app_env};
+    fci_ccache_stats_t st3, st4;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_env_argv, 5U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && !st3.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app_env));
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep2, strlen(dep2), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    EXPECT_TRUE(link_test_run(ar_env_argv, 4U));
+    EXPECT_EQ_U64(fci_remove_file(app_env), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_env_argv, 5U, &st4, &err), FCI_OK);
+    EXPECT_EQ_U64(st4.exit_code, 0);
+    EXPECT_TRUE(!st4.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app_env));
+    EXPECT_EQ_U64(unsetenv("LIBRARY_PATH"), 0);
 
     (void)fci_remove_tree(root, NULL);
 #endif
