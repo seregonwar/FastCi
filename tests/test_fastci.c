@@ -615,6 +615,15 @@ static void test_ccache_wrapper(void) {
     EXPECT_EQ_U64(st3.exit_code, 0);
     EXPECT_TRUE(!st3.cache_hit);
 
+    /* -v output names the compiler's install paths (CMake parses it for the implicit include
+     * directories): it is never cached, so a repeat still runs the compiler. */
+    const char *v_argv[9] = {cc, "-v", "-O2", "-I", inc, "-c", src, "-o", obj};
+    fci_ccache_stats_t sv1, sv2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, v_argv, 9U, &sv1, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, v_argv, 9U, &sv2, &err), FCI_OK);
+    EXPECT_EQ_U64(sv2.exit_code, 0);
+    EXPECT_TRUE(!sv1.cacheable && !sv2.cacheable && !sv2.cache_hit);
+
     (void)fci_remove_tree(root, NULL);
 #endif
 }

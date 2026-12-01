@@ -1278,7 +1278,7 @@ static bool try_exec_preprocessed(const fci_ccache_opts_t *opts,
 
     st_local->cacheable = true;
     *rc_out = exec_with_blob_cache(opts, argv, argc, "cc", src_file,
-                                   outs, out_count, NULL, false, false, &key,
+                                   outs, out_count, NULL, false, true, &key,
                                    cas, t_total, st_local, err);
     return true;
 }
@@ -1876,6 +1876,10 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
         } else if (strcmp(a, "-E") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "-MM") == 0 ||
                    strcmp(a, "-S") == 0 || strcmp(a, "-x") == 0 || strcmp(a, "-") == 0 ||
                    strcmp(a, "-I-") == 0 ||
+                   /* Verbose driver output names the compiler's own install paths (build
+                    * systems such as CMake parse it for the implicit include directories),
+                    * so it must come from this compiler, never from a cached run. */
+                   strcmp(a, "-v") == 0 || strcmp(a, "-###") == 0 || strcmp(a, "--verbose") == 0 ||
                    strcmp(a, "-march=native") == 0 || strcmp(a, "-mcpu=native") == 0 ||
                    strcmp(a, "-mtune=native") == 0 ||
                    strcmp(a, "-include-pch") == 0 || strcmp(a, "-include-pth") == 0 ||
@@ -2348,7 +2352,7 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
 
     fci_status_t st = exec_with_blob_cache(opts, argv, argc, "cc", src_file,
                                            cc_outs, cc_out_count, NULL,
-                                           show_includes, false, &obj_key,
+                                           show_includes, true, &obj_key,
                                            &cas, t_total, &st_local, err);
     rsp_vec_free(&rsp_expanded);
     if (stats_out != NULL) *stats_out = st_local;

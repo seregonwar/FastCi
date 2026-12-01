@@ -6,11 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-01
+
 ### Added
 - **Final link cache**: `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.29+) caches executables and shared libraries by hashing compiler identity, linker flags, and every explicit input by content. MinGW `--out-implib` side outputs are restored, and unmodeled side outputs fall back to a direct link. The GitHub Action now exports the linker launchers with `enable-cmake-launcher`.
 - **Opt-in preprocessed fallback (`FASTCI_PP_CACHE=1`)**: files with computed includes are hashed through the compiler's `-E -P` output instead of bypassing the object cache. Optimal for persistent warm caches; disabled by default to keep first-build overhead low.
 
 ### Fixed
+- **Compiler diagnostics on cache hits**: GCC/Clang compiles now capture stderr and replay it on a hit, so warnings no longer disappear from cached builds. Entries stored without it are recompiled once.
+- **`-v` / `-###` / `--verbose` are no longer cached**: their output names the compiler's install paths. A replayed (or, before the fix above, empty) copy made CMake detect no implicit include directories, so imported targets such as `SDL2::SDL2` added `-isystem <prefix>/include` and libstdc++'s `#include_next <stdlib.h>` failed.
 - **Linux GCC 11 build**: zero-initialize `fci_stat_t` in `fci_walk_files_ex` before checking `st.exists` (`#17`).
 
 ## [0.1.0] - 2026-03-19
