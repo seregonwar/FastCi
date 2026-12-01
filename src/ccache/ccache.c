@@ -1139,6 +1139,150 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     return true;
 }
 
+/* Cache a compile whose includes cannot be resolved statically (for example
+ * `#include LUA_USER_H` behind a disabled `#if`). The compiler's `-E -P`
+ * output is the exact input the compiler would see, so hashing it is safe and
+ * lets the file hit the object cache instead of bypassing FastCi entirely. */
+static bool try_exec_preprocessed(const fci_ccache_opts_t *opts,
+                                  const char *const *argv, size_t argc,
+                                  const char *const *parse_argv, size_t parse_argc,
+                                  const char *tname, bool is_msvc,
+                                  const char *const *norm_flags, size_t flag_count,
+                                  const char *src_file, const char *obj_file,
+                                  const char *dep_file, const char *mj_file,
+                                  fci_cas_t *cas, const char *cdir,
+                                  uint64_t t_total,
+                                  fci_ccache_stats_t *st_local,
+                                  fci_status_t *rc_out,
+                                  fci_err_t *err) {
+    if (is_msvc || tname == NULL || strcmp(tname, "zig") == 0 ||
+        obj_file == NULL || src_file == NULL) {
+        return false;
+    }
+
+    const char **pp_argv = (const char **)calloc(parse_argc + 4U, sizeof(const char *));
+    if (pp_argv == NULL) {
+        return false;
+    }
+    size_t pp_count = 0U;
+    size_t pp_chars = 0U;
+    pp_argv[pp_count++] = parse_argv[0];
+    pp_chars += strlen(parse_argv[0]) + 1U;
+
+    bool ok = true;
+    for (size_t i = 1U; i < parse_argc && ok; ++i) {
+        const char *a = parse_argv[i];
+        if (strcmp(a, "-c") == 0 || strcmp(a, "/c") == 0) {
+            continue;
+        }
+        if (strcmp(a, "-o") == 0) {
+            if (i + 1U >= parse_argc) {
+                ok = false;
+                break;
+            }
+            ++i;
+            continue;
+        }
+        if (strncmp(a, "-o", 2U) == 0 && a[2] != '\0') {
+            continue;
+        }
+        if (strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0) {
+            continue;
+        }
+        if (strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0 ||
+            strcmp(a, "-MQ") == 0 || strcmp(a, "-MJ") == 0) {
+            if (i + 1U >= parse_argc) {
+                ok = false;
+                break;
+            }
+            ++i;
+            continue;
+        }
+        if ((strncmp(a, "-MF", 3U) == 0 || strncmp(a, "-MT", 3U) == 0 ||
+             strncmp(a, "-MQ", 3U) == 0 || strncmp(a, "-MJ", 3U) == 0) &&
+            a[3] != '\0') {
+            continue;
+        }
+        pp_argv[pp_count++] = a;
+        pp_chars += strlen(a) + 1U;
+        if (pp_chars > 30000U) {
+            ok = false;
+        }
+    }
+    if (ok) {
+        pp_argv[pp_count++] = "-E";
+        pp_argv[pp_count++] = "-P";
+    }
+    pp_argv[pp_count] = NULL;
+
+    uint8_t *pp_out = NULL;
+    size_t   pp_len = 0U;
+    if (ok) {
+        fci_proc_spec_t pspec;
+        memset(&pspec, 0, sizeof(pspec));
+        pspec.argv             = pp_argv;
+        pspec.argc             = pp_count;
+        pspec.max_output_bytes = 64U * 1024U * 1024U;
+        fci_proc_result_t pres;
+        memset(&pres, 0, sizeof(pres));
+        fci_status_t pst = fci_proc_run(&pspec, &pres, NULL);
+        if (pst == FCI_OK && pres.exit_code == 0 && !pres.output_truncated &&
+            pres.stdout_buf != NULL && pres.stdout_len > 0U) {
+            pp_out = (uint8_t *)pres.stdout_buf;
+            pp_len = pres.stdout_len;
+            pres.stdout_buf = NULL;
+            pres.stdout_len = 0U;
+        }
+        fci_proc_result_free(&pres);
+    }
+    free(pp_argv);
+    if (!ok || pp_out == NULL || pp_len == 0U) {
+        free(pp_out);
+        return false;
+    }
+
+    fci_blake3_t h;
+    fci_blake3_init(&h);
+    hash_str(&h, "fastci-pp-v1");
+    hash_str(&h, fci_os_host_name());
+    hash_str(&h, FCI_ARCH_NAME);
+    hash_str(&h, fci_os_arch_name());
+    hash_compiler_identity(&h, parse_argv[0], cdir, tname);
+    for (size_t i = 0U; i < flag_count; ++i) {
+        hash_str(&h, norm_flags[i]);
+    }
+    hash_str(&h, src_file);
+    if (dep_file != NULL) {
+        hash_str(&h, "dep");
+        hash_str(&h, dep_file);
+    }
+    if (mj_file != NULL) {
+        hash_str(&h, "mj");
+        hash_str(&h, mj_file);
+    }
+    fci_blake3_update(&h, pp_out, pp_len);
+    free(pp_out);
+
+    fci_digest_t key;
+    fci_blake3_final(&h, &key);
+
+    const char *outs[3];
+    size_t      out_count = 0U;
+    outs[out_count++] = obj_file;
+    if (dep_file != NULL) {
+        outs[out_count++] = dep_file;
+    }
+    if (mj_file != NULL) {
+        outs[out_count++] = mj_file;
+    }
+
+    st_local->cacheable = true;
+    *rc_out = exec_with_blob_cache(opts, argv, argc, "cc", src_file,
+                                   outs, out_count, NULL, false, false, &key,
+                                   cas, t_total, st_local, err);
+    return true;
+}
+
 /* ---- Rust (`rustc` / Cargo `RUSTC_WRAPPER`) caching ---- */
 static bool try_exec_rustc(const fci_ccache_opts_t *opts,
                            const char *const *argv, size_t argc,
@@ -2071,7 +2215,51 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     st_local.scan_ns        = fci_now_ns() - t_scan;
     st_local.headers_hashed = dres.files_scanned;
 
-    if (dst != FCI_OK || dres.has_computed_include) {
+    if (dst != FCI_OK) {
+        fci_dep_scan_result_free(&dres);
+        cc_dir_vec_free(&scan_dirs);
+        free(iquote_dirs);
+        free(i_dirs);
+        free(isystem_dirs);
+        free(idirafter_dirs);
+        free(ext_i_dirs);
+        free(forced_incs);
+        free(norm_flags);
+        rsp_vec_free(&rsp_expanded);
+        st_local.cacheable = false;
+        fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
+        st_local.total_ns = fci_now_ns() - t_total;
+        if (stats_out != NULL) *stats_out = st_local;
+        return st;
+    }
+
+    if (dres.has_computed_include) {
+        const char *pp_env = fci_getenv("FASTCI_PP_CACHE");
+        bool pp_enabled = (pp_env != NULL &&
+                           (strcmp(pp_env, "1") == 0 || cc_ascii_ieq(pp_env, "true")));
+        fci_status_t pp_rc = FCI_OK;
+        bool         pp_ok = false;
+        if (pp_enabled) {
+            pp_ok = try_exec_preprocessed(opts, argv, argc, parse_argv, parse_argc,
+                                          tname, is_msvc, norm_flags, flag_count,
+                                          src_file, obj_file, dep_file, mj_file,
+                                          &cas, cdir, t_total, &st_local, &pp_rc, err);
+        }
+        if (pp_ok) {
+            fci_dep_scan_result_free(&dres);
+            cc_dir_vec_free(&scan_dirs);
+            free(iquote_dirs);
+            free(i_dirs);
+            free(isystem_dirs);
+            free(idirafter_dirs);
+            free(ext_i_dirs);
+            free(forced_incs);
+            free(norm_flags);
+            rsp_vec_free(&rsp_expanded);
+            if (stats_out != NULL) *stats_out = st_local;
+            return pp_rc;
+        }
+        /* Preprocessing was not possible: fall back to a direct compile. */
         fci_dep_scan_result_free(&dres);
         cc_dir_vec_free(&scan_dirs);
         free(iquote_dirs);

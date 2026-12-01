@@ -619,6 +619,68 @@ static void test_ccache_wrapper(void) {
 #endif
 }
 
+/* ---- 8c. Optional preprocessed fallback for computed includes (POSIX) ---- */
+static void test_preprocessed_computed_include_cache(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') {
+        cc = "cc";
+    }
+    const char *probe_argv[2] = {cc, "--version"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe_argv;
+    pspec.argc = 2U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    if (fci_proc_run(&pspec, &pres, NULL) != FCI_OK || pres.exit_code != 0) {
+        fci_proc_result_free(&pres);
+        return;
+    }
+    fci_proc_result_free(&pres);
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], hdr[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_pp_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), root, "v.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *h1 = "#define VAL 7\n";
+    const char *s1 = "#define HDR \"v.h\"\n#include HDR\nint fci_pp(void) { return VAL; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, h1, strlen(h1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, s1, strlen(s1), 0644U, &err), FCI_OK);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+
+    EXPECT_EQ_U64(setenv("FASTCI_PP_CACHE", "1", 1), 0);
+    const char *argv[7] = {cc, "-I", root, "-c", src, "-o", obj};
+    fci_ccache_stats_t st1, st2, st3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj));
+
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cache_hit && fci_file_exists(obj));
+
+    const char *h2 = "#define VAL 8\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, h2, strlen(h2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(!st3.cache_hit);
+    EXPECT_EQ_U64(unsetenv("FASTCI_PP_CACHE"), 0);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8b. Link cache (`CMAKE_<LANG>_LINKER_LAUNCHER`) end-to-end (POSIX) ---- */
 #if !defined(FCI_OS_WINDOWS)
 static bool link_test_run(const char *const *argv, size_t argc) {
@@ -4182,6 +4244,7 @@ int main(void) {
     RUN_TEST(test_e2e_parallel_dag_and_cache);
     RUN_TEST(test_ccache_wrapper);
     RUN_TEST(test_ccache_mj_side_output);
+    RUN_TEST(test_preprocessed_computed_include_cache);
     RUN_TEST(test_link_cache);
     RUN_TEST(test_statcache_and_fast_io);
     RUN_TEST(test_multilang_dep_scanner);

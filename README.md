@@ -172,6 +172,7 @@ Additional correctness guarantees:
 - **Shim-resilient compiler fingerprinting**: Caches real compiler identity (`rustc -vV`, `zig version`, MSVC `cl` banner, `--version`) rather than hashing proxy wrappers like `rustup` or `xcrun`.
 - **Response-file expansion (`@file.rsp`)**: Bounded recursive parsing in `fastci wrap` for cache keying while passing original unexpanded `argv` to the compiler (respecting Windows' 32 KiB command-line limit).
 - **Final link cache**: Set `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.29+) to reuse executables/shared libraries. Link keys hash every object/library by content and ignore build-directory paths; MinGW `--out-implib` side outputs are restored too.
+- **Optional preprocessed fallback (`FASTCI_PP_CACHE=1`)**: files with computed includes (e.g. Lua's conditional `#include LUA_USER_H`) are hashed through the compiler's `-E -P` output instead of bypassing the cache. This trades one extra preprocessor pass per run for full object-cache coverage; it is opt-in so first builds keep their lower overhead.
 
 ### Shared Remote CAS for Ephemeral CI Runners
 
