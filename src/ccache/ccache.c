@@ -45,7 +45,7 @@ static bool cc_ascii_istarts(const char *s, const char *prefix) {
  * inputs are modeled. Exact forms and `=` forms are both covered. */
 static bool cc_flag_reads_unmodeled_file(const char *a) {
     static const char *const k_exact[] = {
-        "-specs", "--specs", "-fplugin", "-fauto-profile",
+        "-specs", "--specs", "-fplugin", "-fauto-profile", "-wrapper",
         "-fprofile-instr-use", "-fprofile-sample-use",
         "-fprofile-remapping-file", "-fprofile-list",
         "-fsanitize-blacklist", "-fsanitize-ignorelist", "--config"

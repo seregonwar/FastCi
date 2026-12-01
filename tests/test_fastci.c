@@ -1312,6 +1312,41 @@ static void test_profile_use_flag_not_cached(void) {
 #endif
 }
 
+/* ---- 8i2. GCC -wrapper delegates codegen to an unmodeled program ---- */
+static void test_wrapper_flag_not_cached(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    if (!link_test_run(probe, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_wrapper_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int fci_wrapper(void) { return 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *argv[7] = {cc, "-wrapper", "/bin/false,", "-c", src, "-o", obj};
+    fci_ccache_stats_t st;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st, &err), FCI_OK);
+    EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(strstr(st.reason, "-wrapper") != NULL);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8j. GAS resolves .include against cwd, not the source directory ---- */
 static void test_asm_relative_include_not_stale(void) {
 #if !defined(FCI_OS_WINDOWS)
@@ -5979,6 +6014,7 @@ int main(void) {
     RUN_TEST(test_link_cache_library);
     RUN_TEST(test_specs_file_change_not_cached);
     RUN_TEST(test_profile_use_flag_not_cached);
+    RUN_TEST(test_wrapper_flag_not_cached);
     RUN_TEST(test_asm_relative_include_not_stale);
     RUN_TEST(test_link_cache_default_library_dir);
     RUN_TEST(test_wp_include_not_cached);

@@ -901,6 +901,78 @@ static mut_result_t cat_sysroot(mut_ctx_t *c) {
     return MUT_PASS;
 }
 
+#if !defined(FCI_OS_WINDOWS)
+static bool mut_write_cc1_wrapper(const char *path, const char *cc1, unsigned val) {
+    size_t cap = strlen(cc1) + 64U;
+    char  *s   = (char *)malloc(cap);
+    if (s == NULL) return false;
+    (void)snprintf(s, cap, "#!/bin/sh\nexec %s \"$@\" -DVAL=%u\n", cc1, val);
+    bool ok = mut_write_text(path, s, 0755U);
+    free(s);
+    return ok;
+}
+#endif
+
+static mut_result_t cat_toolchain_cc1(mut_ctx_t *c) {
+#if defined(FCI_OS_WINDOWS)
+    (void)c;
+    return MUT_SKIP;
+#else
+    if (!c->has_cc) return MUT_SKIP;
+    char cc1[FCI_MAX_PATH];
+    int code = 0;
+    const char *probe_argv[2] = {c->cc, "-print-prog-name=cc1"};
+    if (!mut_run_proc(NULL, probe_argv, 2U, &code, cc1, sizeof(cc1)) || code != 0) {
+        return MUT_SKIP;
+    }
+    size_t n = strlen(cc1);
+    while (n > 0U && (cc1[n - 1U] == '\n' || cc1[n - 1U] == '\r')) {
+        cc1[--n] = '\0';
+    }
+    if (n == 0U || !fci_file_exists(cc1)) return MUT_SKIP;
+
+    unsigned base = mut_value(c);
+    unsigned mut  = mut_other(c, base);
+    char bindir[FCI_MAX_PATH], wrapper[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    if (!mut_work_path(c, bindir, sizeof(bindir), "cctool") ||
+        !mut_work_path(c, wrapper, sizeof(wrapper), "cctool/cc1") ||
+        !mut_work_path(c, src, sizeof(src), "main.c")) return MUT_FAIL;
+    if (fci_mkdir_p(bindir, NULL) != FCI_OK) return MUT_FAIL;
+    if (!mut_write_text(src, "int main(void) { return VAL; }\n", 0644U)) return MUT_FAIL;
+
+    size_t blen = strlen(bindir);
+    char  *bopt = (char *)malloc(blen + 4U);
+    if (bopt == NULL) return MUT_FAIL;
+    (void)snprintf(bopt, blen + 4U, "-B%s/", bindir);
+    const char *extra[1] = {bopt};
+
+    if (!mut_write_cc1_wrapper(wrapper, cc1, base)) { free(bopt); return MUT_FAIL; }
+    if (!mut_build_run(c, c->work, false, c->cc, extra, 1U, "main.c", "p1", &code) ||
+        code != (int)base) {
+        free(bopt);
+        return MUT_SKIP;
+    }
+    if (!mut_build_run(c, c->work, true, c->cc, extra, 1U, "main.c", "f1", &code) ||
+        code != (int)base) {
+        free(bopt);
+        return MUT_FAIL;
+    }
+    if (!mut_write_cc1_wrapper(wrapper, cc1, mut)) { free(bopt); return MUT_FAIL; }
+    if (!mut_build_run(c, c->work, false, c->cc, extra, 1U, "main.c", "d1", &code) ||
+        code != (int)mut) {
+        free(bopt);
+        return MUT_SKIP;
+    }
+    if (!mut_build_run(c, c->work, true, c->cc, extra, 1U, "main.c", "f2", &code) ||
+        code != (int)mut) {
+        free(bopt);
+        return MUT_FAIL;
+    }
+    free(bopt);
+    return MUT_PASS;
+#endif
+}
+
 static mut_result_t cat_msvc_cl(mut_ctx_t *c) {
 #if defined(FCI_OS_WINDOWS)
     if (!c->has_cl) return MUT_SKIP;
@@ -988,6 +1060,7 @@ static const mut_category_t k_categories[] = {
     {"source_path",   cat_source_path},
     {"debug_cwd",     cat_debug_cwd},
     {"toolchain_B",   cat_toolchain_b},
+    {"toolchain_cc1", cat_toolchain_cc1},
     {"link_archive",  cat_link_archive},
     {"rust_cargo",    cat_rust_cargo},
     {"embed",         cat_embed},
