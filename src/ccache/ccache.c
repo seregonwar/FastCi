@@ -671,9 +671,9 @@ static bool argv_defines_any(const char *const *argv, size_t argc, bool is_msvc,
         const char *a = argv[i];
         const char *d = NULL;
         if (a[0] == '-' && a[1] == 'D') {
-            d = a[2] != ' ' ? a + 2 : (i + 1U < argc ? argv[i + 1U] : NULL);
+            d = a[2] != '\0' ? a + 2 : (i + 1U < argc ? argv[i + 1U] : NULL);
         } else if (is_msvc && a[0] == '/' && a[1] == 'D') {
-            d = a[2] != ' ' ? a + 2 : (i + 1U < argc ? argv[i + 1U] : NULL);
+            d = a[2] != '\0' ? a + 2 : (i + 1U < argc ? argv[i + 1U] : NULL);
         }
         if (d == NULL) continue;
         size_t dl = strcspn(d, "=(");

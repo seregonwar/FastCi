@@ -806,6 +806,44 @@ static void test_compiler_parity(void) {
     EXPECT_EQ_U64(fci_ccache_summary(cache, &sum, NULL), FCI_OK);
     EXPECT_EQ_U64(sum.calls, 0U);
 
+    /* 5. Computed includes (Lua's `#if defined(LUA_USER_H) / #include LUA_USER_H`):
+     *    cached while the macro is defined nowhere; uncached once -D or a #define sets it. */
+    char lib_h[FCI_MAX_PATH], extra_h[FCI_MAX_PATH], user_c[FCI_MAX_PATH], def_c[FCI_MAX_PATH];
+    char o_user[FCI_MAX_PATH], o_def[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(lib_h, sizeof(lib_h), root, "lib.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(extra_h, sizeof(extra_h), root, "extra.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(user_c, sizeof(user_c), root, "user.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(def_c, sizeof(def_c), root, "def.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(o_user, sizeof(o_user), root, "fc/user.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(o_def, sizeof(o_def), root, "fc/def.o"), FCI_OK);
+    const char *lib_src   = "#if defined(LIB_USER_H)\n#include LIB_USER_H\n#endif\nint lib_x;\n";
+    const char *extra_src = "int extra_y;\n";
+    const char *user_src  = "#include \"lib.h\"\nint user(void) { return 1; }\n";
+    const char *def_src   = "#define LIB_USER_H \"extra.h\"\n#include \"lib.h\"\nint def(void) { return extra_y; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(lib_h, lib_src, strlen(lib_src), 0644U, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(extra_h, extra_src, strlen(extra_src), 0644U, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(user_c, user_src, strlen(user_src), 0644U, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(def_c, def_src, strlen(def_src), 0644U, NULL), FCI_OK);
+    const char *inert_fc[6]   = {FASTCI_TEST_BIN, cc, "-c", user_c, "-o", o_user};
+    const char *dflag_fc[7]   = {FASTCI_TEST_BIN, cc, "-DLIB_USER_H=\"extra.h\"", "-c", user_c, "-o", o_user};
+    const char *defined_fc[6] = {FASTCI_TEST_BIN, cc, "-c", def_c, "-o", o_def};
+    parity_run_t c1;
+    for (int pass = 0; pass < 2; ++pass) {
+        EXPECT_TRUE(parity_exec(cache, inert_fc, 6U, &c1));
+        EXPECT_EQ_U64(c1.exit_code, 0);
+        parity_free(&c1);
+        EXPECT_TRUE(parity_exec(cache, dflag_fc, 7U, &c1));
+        EXPECT_EQ_U64(c1.exit_code, 0);
+        parity_free(&c1);
+        EXPECT_TRUE(parity_exec(cache, defined_fc, 6U, &c1));
+        EXPECT_EQ_U64(c1.exit_code, 0);
+        parity_free(&c1);
+    }
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &sum, NULL), FCI_OK);
+    EXPECT_EQ_U64(sum.misses, 1U);       /* inert include: first run */
+    EXPECT_EQ_U64(sum.hits, 1U);         /* ... second run */
+    EXPECT_EQ_U64(sum.uncacheable, 4U);  /* -D and #define variants, twice each */
+
     (void)fci_remove_tree(root, NULL);
 #endif
 }
