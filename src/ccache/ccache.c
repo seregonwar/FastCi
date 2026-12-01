@@ -144,6 +144,9 @@ static bool cc_unmodeled_include_flag(const char *a) {
         strncmp(a, "-iwithsysroot=", 14U) == 0) {
         return true;
     }
+    if (strncmp(a, "-cxx-isystem", 12U) == 0) {
+        return true;
+    }
     if (strcmp(a, "-F") == 0 || (a[0] == '-' && a[1] == 'F' && a[2] != '\0')) {
         return true;
     }
@@ -159,7 +162,7 @@ static bool cc_xclang_reads_file(const char *flag, const char *next) {
     static const char *const k_exact[] = {
         "-load", "-plugin", "-add-plugin", "-include", "-imacros",
         "-include-pch", "-include-pth", "-emit-pch", "-emit-module",
-        "-emit-interface-stubs"
+        "-emit-interface-stubs", "-internal-isystem", "-internal-externc-isystem"
     };
     static const char *const k_prefix[] = {
         "-fmodule-", "-fmodules-", "-fprofile-instr-use=",

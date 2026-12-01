@@ -1434,6 +1434,65 @@ static void test_prefix_include_flags_not_cached(void) {
 #endif
 }
 
+/* ---- 8i5. Clang -cxx-isystem include dirs are unmodeled ---- */
+static void test_cxx_isystem_not_cached(void) {
+    const char *cxx = fci_getenv("CXX");
+    if (cxx == NULL || cxx[0] == '\0') cxx = "clang++";
+    const char *probe[2] = {cxx, "--version"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe;
+    pspec.argc = 2U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    if (fci_proc_run(&pspec, &pres, NULL) != FCI_OK || pres.exit_code != 0) {
+        fci_proc_result_free(&pres);
+        return;
+    }
+    fci_proc_result_free(&pres);
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], incdir[FCI_MAX_PATH], hdr[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_cxxisys_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(incdir, sizeof(incdir), root, "inc"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), root, "inc/gen.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.cpp"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(incdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *hdr_text = "#define GEN 11\n";
+    const char *src_text = "#include <gen.h>\nint main(void) { return GEN; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, hdr_text, strlen(hdr_text), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_text, strlen(src_text), 0644U, &err), FCI_OK);
+
+    const char *argv[7] = {cxx, "-cxx-isystem", incdir, "-c", src, "-o", obj};
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = argv;
+    pspec.argc = 7U;
+    memset(&pres, 0, sizeof(pres));
+    bool probe_ok = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+    if (!probe_ok) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    fci_ccache_stats_t st;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(strstr(st.reason, "-cxx-isystem") != NULL);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 8j. GAS resolves .include against cwd, not the source directory ---- */
 static void test_asm_relative_include_not_stale(void) {
 #if !defined(FCI_OS_WINDOWS)
@@ -6185,6 +6244,7 @@ int main(void) {
     RUN_TEST(test_wrapper_flag_not_cached);
     RUN_TEST(test_xclang_file_flag_not_cached);
     RUN_TEST(test_prefix_include_flags_not_cached);
+    RUN_TEST(test_cxx_isystem_not_cached);
     RUN_TEST(test_asm_relative_include_not_stale);
     RUN_TEST(test_link_cache_default_library_dir);
     RUN_TEST(test_wp_include_not_cached);
