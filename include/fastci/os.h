@@ -72,7 +72,9 @@ void         fci_str_list_free(fci_str_list_t *list);
 fci_status_t fci_str_list_push(fci_str_list_t *list, const char *s);
 void         fci_str_list_sort(fci_str_list_t *list);
 
-/* Collects regular files under root (skipping symlinks and .git/.fastci directories). */
+/* Collects regular files under root. With skip_vcs, symlinks and well-known
+ * build/cache directories (.git, .fastci, target, node_modules, ...) are skipped;
+ * set FASTCI_WALK_CACHE_DIRS=1 to include them again. */
 fci_status_t fci_walk_files(const char *root, bool skip_vcs, fci_str_list_t *out, fci_err_t *err);
 
 /* Extended directory walker. When follow_links is true, follows symlinks and

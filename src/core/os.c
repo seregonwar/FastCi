@@ -1202,6 +1202,33 @@ static bool walk_get_dir_id(const char *path, walk_dir_id_t *out) {
 #endif
 }
 
+/* Well-known build/cache directories never contain hand-written inputs. Walking
+ * them is expensive, and Rust's target directory (especially its incremental
+ * subfolder) changes on every build, which would also make DAG input keys
+ * unstable. Explicitly walking such a directory as the scan root still works;
+ * only children of a walked tree are skipped. FASTCI_WALK_CACHE_DIRS=1 opts the
+ * old behavior back in. */
+static bool walk_skip_build_dir(const char *name) {
+    if (strcmp(name, ".git") == 0 || strcmp(name, ".fastci") == 0) {
+        return true;
+    }
+    const char *include = fci_getenv("FASTCI_WALK_CACHE_DIRS");
+    if (include != NULL && strcmp(include, "1") == 0) {
+        return false;
+    }
+    static const char *const k_cache_dirs[] = {
+        "target", "node_modules", "__pycache__", ".venv", ".tox",
+        ".pytest_cache", ".mypy_cache", ".ruff_cache", ".gradle",
+        ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".cache"
+    };
+    for (size_t i = 0U; i < sizeof(k_cache_dirs) / sizeof(k_cache_dirs[0]); ++i) {
+        if (strcmp(name, k_cache_dirs[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                              bool follow_links, uint32_t depth,
                              walk_dir_id_t *ancestors,
@@ -1232,7 +1259,7 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
             continue;
         }
-        if (skip_vcs && (strcmp(name, ".git") == 0 || strcmp(name, ".fastci") == 0)) {
+        if (skip_vcs && walk_skip_build_dir(name)) {
             continue;
         }
         bool is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
@@ -1318,7 +1345,7 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
             continue;
         }
-        if (skip_vcs && (strcmp(name, ".git") == 0 || strcmp(name, ".fastci") == 0)) {
+        if (skip_vcs && walk_skip_build_dir(name)) {
             continue;
         }
         char next_rel[FCI_MAX_PATH];

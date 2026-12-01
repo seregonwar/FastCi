@@ -65,6 +65,29 @@ static bool cc_flag_reads_unmodeled_file(const char *a) {
     return false;
 }
 
+/* Compiler options that make debug info embed the working directory
+ * (DW_AT_comp_dir) and therefore belong in the compile key alongside cwd. */
+static bool cc_debug_info_requested(const char *const *argv, size_t argc, bool is_msvc) {
+    for (size_t i = 1U; i < argc; ++i) {
+        const char *a = argv[i];
+        if (is_msvc) {
+            if (cc_ascii_ieq(a, "/Z7") || cc_ascii_ieq(a, "-Z7") ||
+                cc_ascii_ieq(a, "/Zi") || cc_ascii_ieq(a, "-Zi") ||
+                cc_ascii_ieq(a, "/ZI") || cc_ascii_ieq(a, "-ZI")) {
+                return true;
+            }
+        } else {
+            if (strcmp(a, "-g0") == 0) {
+                continue;
+            }
+            if (strncmp(a, "-g", 2U) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* Options forwarded verbatim to the preprocessor with -Wp: read extra files or
  * write side outputs that the cache does not capture. Simple defines/warnings
  * remain cacheable because the whole argument is part of the key. */
@@ -94,9 +117,10 @@ static bool cc_wp_passthrough_reads_files(const char *a) {
     return false;
 }
 
-/* Options forwarded to the assembler that add include search paths (or that
- * bypass our argument parsing entirely). The dependency scanner does not model
- * those directories, so compile directly rather than risk a stale object. */
+/* Options forwarded to the assembler that add include search paths, create
+ * listing files, or bypass our argument parsing entirely. The dependency
+ * scanner does not model those inputs/outputs, so compile directly rather
+ * than risk a stale object or a missing side output. */
 static bool cc_asm_passthrough_reads_files(const char *a) {
     if (strcmp(a, "-Xassembler") == 0 || strncmp(a, "-Xassembler=", 12U) == 0) {
         return true;
@@ -108,8 +132,9 @@ static bool cc_asm_passthrough_reads_files(const char *a) {
     while (*p != '\0') {
         const char *end = strchr(p, ',');
         size_t      len = end != NULL ? (size_t)(end - p) : strlen(p);
-        if ((len >= 2U && p[0] == '-' && p[1] == 'I') ||
-            (len >= 13U && memcmp(p, "--include-dir", 13U) == 0)) {
+        if ((len >= 2U && p[0] == '-' && (p[1] == 'I' || p[1] == 'a')) ||
+            (len >= 13U && memcmp(p, "--include-dir", 13U) == 0) ||
+            (len >= 9U && memcmp(p, "--listing", 9U) == 0)) {
             return true;
         }
         if (end == NULL) {
@@ -3275,6 +3300,15 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     hash_compiler_identity(&h, parse_argv[0], cdir, tname);
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
+    }
+    /* The main source path is used verbatim by __FILE__, so keep its spelling:
+     * `unit.c` and `./unit.c` produce different objects. */
+    hash_str(&h, "source");
+    hash_str(&h, src_file != NULL ? src_file : "");
+    if (cc_debug_info_requested(parse_argv, parse_argc, is_msvc)) {
+        /* Debug info embeds the working directory (DW_AT_comp_dir). */
+        hash_str(&h, "debug_cwd");
+        hash_str(&h, cwd);
     }
     /* Hash compiler environment include-path inputs (distinguishing unset vs set) */
     static const char *const k_inc_env[] = {
