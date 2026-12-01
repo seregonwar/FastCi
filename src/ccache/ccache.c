@@ -1125,14 +1125,71 @@ typedef struct {
     size_t  cap;
     bool    tried;
     bool    ready;
-} link_libdirs_t;
+} cc_pathvec_t;
 
-static void link_libdirs_free(link_libdirs_t *d) {
+static void cc_pathvec_free(cc_pathvec_t *d) {
     for (size_t i = 0U; i < d->count; ++i) {
         free(d->items[i]);
     }
     free(d->items);
     memset(d, 0, sizeof(*d));
+}
+
+/* NUL-separated directory list used for the default include search path. */
+static bool cc_pathvec_push(cc_pathvec_t *d, const char *dir, size_t len);
+
+static bool cc_pathvec_save(const char *path, const cc_pathvec_t *v) {
+    size_t total = 0U;
+    for (size_t i = 0U; i < v->count; ++i) {
+        size_t n = strlen(v->items[i]) + 1U;
+        if (total > 256U * 1024U - n) {
+            return false;
+        }
+        total += n;
+    }
+    if (total == 0U) {
+        return fci_write_file_atomic(path, "\0", 1U, 0644U, NULL) == FCI_OK;
+    }
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (buf == NULL) {
+        return false;
+    }
+    size_t off = 0U;
+    for (size_t i = 0U; i < v->count; ++i) {
+        size_t n = strlen(v->items[i]) + 1U;
+        memcpy(buf + off, v->items[i], n);
+        off += n;
+    }
+    bool ok = fci_write_file_atomic(path, buf, total, 0644U, NULL) == FCI_OK;
+    free(buf);
+    return ok;
+}
+
+/* Returns true when the file was read, even if it holds no directories (the
+ * probe may legitimately report an empty list). */
+static bool cc_pathvec_load(const char *path, cc_pathvec_t *v) {
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    if (fci_read_file(path, 256U * 1024U, &data, &len, NULL) != FCI_OK) {
+        free(data);
+        return false;
+    }
+    size_t pos = 0U;
+    bool   ok  = true;
+    while (pos < len) {
+        size_t end = pos;
+        while (end < len && data[end] != '\0') {
+            end++;
+        }
+        if (end > pos &&
+            !cc_pathvec_push(v, (const char *)data + pos, end - pos)) {
+            ok = false;
+            break;
+        }
+        pos = end + 1U;
+    }
+    free(data);
+    return ok;
 }
 
 static bool cc_is_abs_path(const char *p) {
@@ -1304,7 +1361,7 @@ static bool link_library_dir_digest(const char *dir, const char *name,
     return true;
 }
 
-static bool link_libdirs_push(link_libdirs_t *d, const char *dir, size_t len) {
+static bool cc_pathvec_push(cc_pathvec_t *d, const char *dir, size_t len) {
     while (len > 0U && (dir[len - 1U] == ' ' || dir[len - 1U] == '\t' ||
                         dir[len - 1U] == '\r')) {
         len--;
@@ -1343,7 +1400,7 @@ static bool link_libdirs_push(link_libdirs_t *d, const char *dir, size_t len) {
 
 /* Parse the `libraries:` line of `<cc> -print-search-dirs`. GCC prefixes the
  * list with '=' and uses ';' on Windows, ':' elsewhere. */
-static bool link_libdirs_parse(const char *text, size_t len, link_libdirs_t *d) {
+static bool link_libdirs_parse(const char *text, size_t len, cc_pathvec_t *d) {
     const char *line = text;
     const char *end  = text + len;
     while (line < end) {
@@ -1363,7 +1420,7 @@ static bool link_libdirs_parse(const char *text, size_t len, link_libdirs_t *d) 
             while (p <= stop) {
                 const char *tok_end = p;
                 while (tok_end < stop && *tok_end != sep) tok_end++;
-                if (!link_libdirs_push(d, p, (size_t)(tok_end - p))) {
+                if (!cc_pathvec_push(d, p, (size_t)(tok_end - p))) {
                     return false;
                 }
                 if (tok_end >= stop) break;
@@ -1380,7 +1437,7 @@ static bool link_libdirs_parse(const char *text, size_t len, link_libdirs_t *d) 
  * the flags that change them (multilib, sysroot, -B, target). Performed only
  * when a `-l` library was not found in -L or LIBRARY_PATH. */
 static bool link_libdirs_probe(const char *const *parse_argv, size_t parse_argc,
-                               link_libdirs_t *d) {
+                               cc_pathvec_t *d) {
     char resolved[FCI_MAX_PATH];
     if (!resolve_compiler_path(parse_argv[0], resolved, sizeof(resolved))) {
         return false;
@@ -1440,7 +1497,7 @@ static bool link_libdirs_probe(const char *const *parse_argv, size_t parse_argc,
  * library candidate. */
 static bool link_library_digest(const char *const *parse_argv, size_t parse_argc,
                                 const char *name, fci_statcache_t *sc,
-                                link_libdirs_t *defaults,
+                                cc_pathvec_t *defaults,
                                 fci_digest_t *out, bool *hash_error) {
     if (name == NULL || name[0] == '\0' || strlen(name) >= 200U) {
         return false;
@@ -1627,7 +1684,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     for (size_t i = 1U; i < out_count; ++i) {
         optional_outputs[i] = !link_shared;
     }
-    link_libdirs_t defdirs;
+    cc_pathvec_t defdirs;
     memset(&defdirs, 0, sizeof(defdirs));
 
     const char *cdir = resolve_cache_dir(opts);
@@ -1757,7 +1814,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
         (void)fci_statcache_flush(sc, NULL);
         fci_statcache_close(sc);
     }
-    link_libdirs_free(&defdirs);
+    cc_pathvec_free(&defdirs);
     if (!ok) {
         return false;
     }
@@ -2350,6 +2407,188 @@ static bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
     return true;
 }
 
+/* ---- Default compiler include directories ----
+ * The dependency scanner only knows explicit -I/-isystem/env paths. Headers in
+ * the driver's own default list (sysroot, libstdc++, SDK) were invisible, so
+ * editing one of them could restore a stale object. Ask the driver once per
+ * toolchain/dialect/search flags and cache the list under <cache>/incdirs. */
+
+static void cc_incdirs_collect_args(const char *const *parse_argv, size_t parse_argc,
+                                    const char **args, size_t *count) {
+    size_t n = *count;
+    for (size_t i = 1U; i < parse_argc; ++i) {
+        const char *a = parse_argv[i];
+        if (strcmp(a, "-B") == 0 || strcmp(a, "--sysroot") == 0 ||
+            strcmp(a, "-isysroot") == 0 || strcmp(a, "-target") == 0 ||
+            strcmp(a, "--target") == 0 || strcmp(a, "--gcc-toolchain") == 0 ||
+            strcmp(a, "-resource-dir") == 0 || strcmp(a, "-arch") == 0 ||
+            strcmp(a, "-stdlib") == 0) {
+            args[n++] = a;
+            if (i + 1U < parse_argc) {
+                args[n++] = parse_argv[++i];
+            }
+            continue;
+        }
+        if (strcmp(a, "-m32") == 0 || strcmp(a, "-m64") == 0 ||
+            strcmp(a, "-mx32") == 0 || strcmp(a, "-m16") == 0 ||
+            strcmp(a, "-nostdinc") == 0 || strcmp(a, "-nostdinc++") == 0 ||
+            (strncmp(a, "-B", 2U) == 0 && a[2] != '\0') ||
+            strncmp(a, "--sysroot=", 10U) == 0 ||
+            (strncmp(a, "-isysroot", 9U) == 0 && a[9] != '\0') ||
+            strncmp(a, "--target=", 9U) == 0 ||
+            strncmp(a, "--gcc-toolchain=", 16U) == 0 ||
+            (strncmp(a, "-resource-dir", 13U) == 0 && a[13] != '\0') ||
+            strncmp(a, "-stdlib=", 8U) == 0) {
+            args[n++] = a;
+        }
+    }
+    *count = n;
+}
+
+static bool cc_incdirs_parse(const char *text, size_t len, cc_pathvec_t *out) {
+    const char *p   = text;
+    const char *end = text + len;
+    bool        in_list = false;
+    static const char begin_marker[] = "#include <...> search starts here:";
+    static const char end_marker[]   = "End of search list.";
+    static const char fw_suffix[]    = " (framework directory)";
+    while (p < end) {
+        const char *nl   = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *stop = nl != NULL ? nl : end;
+        const char *s    = p;
+        while (s < stop && (*s == ' ' || *s == '\t')) s++;
+        const char *e = stop;
+        while (e > s && (e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t')) e--;
+        if (!in_list) {
+            size_t blen = sizeof(begin_marker) - 1U;
+            if ((size_t)(e - s) >= blen && memcmp(s, begin_marker, blen) == 0) {
+                in_list = true;
+            }
+        } else {
+            size_t elen = sizeof(end_marker) - 1U;
+            if ((size_t)(e - s) >= elen && memcmp(s, end_marker, elen) == 0) {
+                break;
+            }
+            size_t flen = sizeof(fw_suffix) - 1U;
+            if ((size_t)(e - s) > flen && memcmp(e - flen, fw_suffix, flen) == 0) {
+                e -= flen;
+            }
+            if (e > s && !cc_pathvec_push(out, s, (size_t)(e - s))) {
+                return false;
+            }
+        }
+        p = nl != NULL ? nl + 1 : end;
+    }
+    return out->count > 0U;
+}
+
+static bool cc_implicit_incdirs(const char *const *parse_argv, size_t parse_argc,
+                                const char *src_file, bool cpp_driver,
+                                const char *cdir, cc_pathvec_t *out) {
+    if (cdir == NULL || cdir[0] == '\0' || parse_argc < 2U) {
+        return false;
+    }
+    char resolved[FCI_MAX_PATH];
+    if (!resolve_compiler_path(parse_argv[0], resolved, sizeof(resolved))) {
+        return false;
+    }
+
+    cc_dialect_t dialect = cc_detect_dialect(src_file, cpp_driver);
+    const char  *xlang   = dialect == CC_DIALECT_CPP    ? "c++"
+                           : dialect == CC_DIALECT_OBJC ? "objective-c"
+                           : dialect == CC_DIALECT_OBJCPP ? "objective-c++"
+                                                          : "c";
+
+    const char **args = (const char **)calloc(parse_argc + 8U, sizeof(const char *));
+    if (args == NULL) {
+        return false;
+    }
+    size_t n = 0U;
+    args[n++] = resolved;
+    cc_incdirs_collect_args(parse_argv, parse_argc, args, &n);
+
+    fci_blake3_t kh;
+    fci_blake3_init(&kh);
+    hash_str(&kh, "fastci-incdirs-v1");
+    hash_str(&kh, resolved);
+    fci_stat_t cst;
+    if (fci_stat(resolved, &cst) == FCI_OK && cst.exists) {
+        uint8_t meta[16];
+        fci_store_le64(meta, cst.size);
+        fci_store_le64(meta + 8U, (uint64_t)cst.mtime_ns);
+        fci_blake3_update(&kh, meta, 16U);
+    }
+    hash_str(&kh, xlang);
+    for (size_t i = 1U; i < n; ++i) {
+        hash_str(&kh, args[i]);
+    }
+    static const char *const k_env[] = {
+        "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH",
+        "OBJCPLUS_INCLUDE_PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH", "SDKROOT",
+        "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET"
+    };
+    for (size_t i = 0U; i < sizeof(k_env) / sizeof(k_env[0]); ++i) {
+        const char *ev = fci_getenv(k_env[i]);
+        hash_str(&kh, k_env[i]);
+        hash_str(&kh, ev != NULL ? ev : "");
+    }
+    fci_digest_t kdig;
+    fci_blake3_final(&kh, &kdig);
+    char khex[65];
+    fci_digest_to_hex(&kdig, khex);
+
+    char idir[FCI_MAX_PATH];
+    char ipath[FCI_MAX_PATH + 96U];
+    bool have_path = false;
+    if (fci_path_join(idir, sizeof(idir), cdir, "incdirs") == FCI_OK) {
+        int pn = snprintf(ipath, sizeof(ipath), "%s/%s", idir, khex);
+        have_path = (pn > 0 && (size_t)pn < sizeof(ipath));
+    }
+    if (have_path && fci_file_exists(ipath) && cc_pathvec_load(ipath, out)) {
+        free(args);
+        return true;
+    }
+
+    char empty[FCI_MAX_PATH];
+    if (fci_path_join(empty, sizeof(empty), cdir, "probe-empty.c") != FCI_OK) {
+        free(args);
+        return false;
+    }
+    (void)fci_mkdir_p(cdir, NULL);
+    if (!fci_file_exists(empty)) {
+        (void)fci_write_file_atomic(empty, "\n", 1U, 0644U, NULL);
+    }
+
+    args[n++] = "-E";
+    args[n++] = "-v";
+    args[n++] = "-x";
+    args[n++] = xlang;
+    args[n++] = empty;
+    args[n]   = NULL;
+
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = args;
+    spec.argc             = n;
+    spec.timeout_ms       = 5000U;
+    spec.max_output_bytes = 256U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool probed = false;
+    bool ok     = false;
+    if (fci_proc_run(&spec, &res, NULL) == FCI_OK && !res.timed_out &&
+        res.exit_code == 0 && res.stderr_buf != NULL && res.stderr_len > 0U) {
+        probed = true;
+        ok     = cc_incdirs_parse(res.stderr_buf, res.stderr_len, out);
+    }
+    if (probed && ok && have_path) {
+        (void)cc_pathvec_save(ipath, out);
+    }
+    fci_proc_result_free(&res);
+    free(args);
+    return ok;
+}
+
 static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                              const char *const *argv, size_t argc,
                              fci_ccache_stats_t *stats_out,
@@ -2778,7 +3017,8 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     }
 
     /* Assemble compiler-ordered include search directories including env vars:
-     *   GCC/Clang: -I -> CPATH -> -isystem -> lang C*_INCLUDE_PATH (unless -nostdinc) -> -idirafter
+     *   GCC/Clang: -I -> CPATH -> -isystem -> lang C*_INCLUDE_PATH -> compiler
+     *              defaults -> -idirafter
      *   MSVC:      /I -> INCLUDE (unless /X) -> /external:I -> EXTERNAL_INCLUDE (unless /X) */
     cc_dir_vec_t scan_dirs;
     memset(&scan_dirs, 0, sizeof(scan_dirs));
@@ -2819,6 +3059,18 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             } else if (dialect == CC_DIALECT_OBJCPP && !no_std_inc_pp) {
                 dirs_ok = cc_dir_vec_append_env(&scan_dirs, "OBJCPLUS_INCLUDE_PATH", posix_sep, true, false);
             }
+        }
+        if (dirs_ok && !no_std_inc) {
+            cc_pathvec_t implicit_dirs;
+            memset(&implicit_dirs, 0, sizeof(implicit_dirs));
+            if (cc_implicit_incdirs(parse_argv, parse_argc, src_file, cpp_driver,
+                                    cdir, &implicit_dirs)) {
+                for (size_t i = 0U; i < implicit_dirs.count && dirs_ok; ++i) {
+                    dirs_ok = cc_dir_vec_push_copy(&scan_dirs, implicit_dirs.items[i],
+                                                   strlen(implicit_dirs.items[i]));
+                }
+            }
+            cc_pathvec_free(&implicit_dirs);
         }
         for (size_t i = 0; i < idirafter_count && dirs_ok; ++i) {
             dirs_ok = cc_dir_vec_push_ref(&scan_dirs, idirafter_dirs[i]);
@@ -2906,9 +3158,17 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         return st;
     }
 
-    if (src_lang == FCI_LANG_ASM && dres.unresolved_system_includes > 0U) {
+    const char *asm_bail_reason = NULL;
+    if (src_lang == FCI_LANG_ASM && dres.unresolved_asm_include) {
         /* The assembler found an .include/.incbin file that our scanner could
          * not resolve, so the real input is missing from the key. */
+        asm_bail_reason = "unresolved assembly include";
+    } else if (dres.has_asm_file_directive) {
+        /* Inline asm can embed or include files (.incbin/.include) whose bytes
+         * the C scanner does not model. */
+        asm_bail_reason = "inline assembly reads files";
+    }
+    if (asm_bail_reason != NULL) {
         fci_dep_scan_result_free(&dres);
         cc_dir_vec_free(&scan_dirs);
         free(iquote_dirs);
@@ -2920,8 +3180,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
         st_local.cacheable = false;
-        (void)snprintf(st_local.reason, sizeof(st_local.reason),
-                       "unresolved assembly include");
+        (void)snprintf(st_local.reason, sizeof(st_local.reason), "%s", asm_bail_reason);
         fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
         st_local.total_ns = fci_now_ns() - t_total;
         if (stats_out != NULL) *stats_out = st_local;

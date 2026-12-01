@@ -141,6 +141,22 @@ fci_lang_t fci_lang_detect_ext(const char *path) {
     return FCI_LANG_AUTO;
 }
 
+/* GCC/Clang run the C preprocessor over `.S` and `.sx` assembly files. The
+ * match is case-sensitive even on Windows: `.s` is assembled directly. */
+static bool dep_is_preprocessed_asm(const char *path) {
+    if (path == NULL) {
+        return false;
+    }
+    size_t n = strlen(path);
+    if (n >= 2U && path[n - 2U] == '.' && path[n - 1U] == 'S') {
+        return true;
+    }
+    if (n >= 3U && path[n - 3U] == '.' && path[n - 2U] == 's' && path[n - 1U] == 'x') {
+        return true;
+    }
+    return false;
+}
+
 const char *fci_lang_name(fci_lang_t lang) {
     switch (lang) {
         case FCI_LANG_C:      return "c";
@@ -1192,6 +1208,172 @@ static bool buffer_has_time_macro(const uint8_t *buf, size_t len) {
     return false;
 }
 
+/* Inline assembly such as __asm__(".incbin \"blob.bin\"") reads files that the
+ * C scanner does not model. Any occurrence makes the translation unit unsafe
+ * to reuse, because the embedded bytes are not part of the key. */
+static bool buffer_has_asm_file_directive(const uint8_t *buf, size_t len) {
+    static const char *const names[] = {".incbin", ".include"};
+    for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); ++n) {
+        const char *name = names[n];
+        size_t      nlen = strlen(name);
+        for (size_t i = 0; i + nlen < len; ++i) {
+            if (memcmp(buf + i, name, nlen) != 0) {
+                continue;
+            }
+            size_t j = i + nlen;
+            while (j < len && (buf[j] == ' ' || buf[j] == '\t')) {
+                j++;
+            }
+            if (j < len && buf[j] == '"') {
+                return true;
+            }
+            if (j + 1U < len && buf[j] == '\\' && buf[j + 1U] == '"') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* C23 __has_include / __has_embed (and the _next variant) reprobe the file
+ * system during preprocessing. Hash literal operands exactly like an include;
+ * for macro operands reuse the computed-include safety net. A newly created
+ * file changes the next scan's digest, so absence needs no separate marker. */
+static fci_status_t scan_has_include_ops(
+    const uint8_t *line, size_t len, size_t start,
+    const char *current_file, const char *workspace_root, const char *relative_base,
+    const char *const *quote_dirs, size_t quote_dir_count,
+    const char *const *include_dirs, size_t include_dir_count,
+    path_queue_t *queue, size_t *unresolved_sys,
+    bool *has_computed_include, fci_str_list_t *computed_macros, bool *computed_opaque) {
+    static const char *const names[] = {
+        "__has_include_next", "__has_include", "__has_embed"
+    };
+    size_t i = start;
+    while (i < len) {
+        const char *match = NULL;
+        size_t      mlen  = 0U;
+        for (size_t n = 0U; n < sizeof(names) / sizeof(names[0]); ++n) {
+            size_t nlen = strlen(names[n]);
+            if (i + nlen <= len && memcmp(line + i, names[n], nlen) == 0 &&
+                (i == 0U || !is_ident_char(line[i - 1U])) &&
+                (i + nlen >= len || !is_ident_char(line[i + nlen]))) {
+                match = names[n];
+                mlen  = nlen;
+                break;
+            }
+        }
+        if (match == NULL) {
+            i++;
+            continue;
+        }
+        i += mlen;
+
+        bool unclosed = false;
+        skip_c_ws_and_comments(line, len, &i, &unclosed);
+        if (unclosed) {
+            if (has_computed_include != NULL) *has_computed_include = true;
+            if (computed_opaque != NULL) *computed_opaque = true;
+            continue;
+        }
+        if (i >= len || line[i] != '(') {
+            continue;
+        }
+        i++;
+        skip_c_ws_and_comments(line, len, &i, &unclosed);
+        if (unclosed) {
+            if (has_computed_include != NULL) *has_computed_include = true;
+            if (computed_opaque != NULL) *computed_opaque = true;
+            continue;
+        }
+        if (i < len && (line[i] == '"' || line[i] == '<')) {
+            bool    quoted    = (line[i] == '"');
+            uint8_t closer    = quoted ? (uint8_t)'"' : (uint8_t)'>';
+            i++;
+            size_t close_off = fci_find_byte(line + i, len - i, closer);
+            if (close_off == 0U || close_off >= (len - i)) {
+                continue;
+            }
+            if (close_off >= FCI_DEP_MAX_INCLUDE_LEN) {
+                return FCI_ERR_LIMIT;
+            }
+            char  stack_inc[512];
+            char *inc_name = (close_off < sizeof(stack_inc))
+                             ? stack_inc
+                             : (char *)malloc(close_off + 1U);
+            if (inc_name == NULL) {
+                return FCI_ERR_NOMEM;
+            }
+            memcpy(inc_name, line + i, close_off);
+            inc_name[close_off] = '\0';
+
+            char resolved[FCI_MAX_PATH];
+            bool path_overflow = false;
+            bool found         = false;
+            if (strcmp(match, "__has_include_next") == 0) {
+                found = resolve_include_next_ex(current_file, inc_name, quoted,
+                                                workspace_root, relative_base,
+                                                quote_dirs, quote_dir_count,
+                                                include_dirs, include_dir_count,
+                                                resolved, sizeof(resolved),
+                                                &path_overflow);
+            } else {
+                found = resolve_include_ex(current_file, inc_name, quoted,
+                                           workspace_root, relative_base,
+                                           quote_dirs, quote_dir_count,
+                                           include_dirs, include_dir_count,
+                                           resolved, sizeof(resolved),
+                                           &path_overflow);
+            }
+            if (inc_name != stack_inc) {
+                free(inc_name);
+            }
+            if (found) {
+                if (!pq_push(queue, resolved)) {
+                    return FCI_ERR_NOMEM;
+                }
+            } else if (path_overflow) {
+                return FCI_ERR_LIMIT;
+            } else if (!quoted && unresolved_sys != NULL) {
+                (*unresolved_sys)++;
+            }
+            i += close_off + 1U;
+        } else {
+            if (has_computed_include != NULL) *has_computed_include = true;
+            size_t s = i;
+            while (i < len && is_ident_char(line[i])) {
+                i++;
+            }
+            size_t e     = i;
+            size_t j     = i;
+            bool   unc2  = false;
+            skip_c_ws_and_comments(line, len, &j, &unc2);
+            if (e > s && e - s < 128U && !unc2 && j < len && line[j] == ')') {
+                char name[128];
+                memcpy(name, line + s, e - s);
+                name[e - s] = '\0';
+                if (computed_macros != NULL) {
+                    bool seen = false;
+                    for (size_t n = 0U; n < computed_macros->count; ++n) {
+                        if (strcmp(computed_macros->paths[n], name) == 0) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen && fci_str_list_push(computed_macros, name) != FCI_OK &&
+                        computed_opaque != NULL) {
+                        *computed_opaque = true;
+                    }
+                }
+                i = j + 1U;
+            } else if (computed_opaque != NULL) {
+                *computed_opaque = true;
+            }
+        }
+    }
+    return FCI_OK;
+}
+
 /* Scan a C/C++/ObjC source buffer using SIMD/SWAR fci_find_byte().
  * Supports Translation Phase 2 backslash-newline splicing (LF and CRLF), inline comments,
  * #include, #import, and #include_next, and flags computed/macro includes so callers
@@ -1208,10 +1390,16 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                                   bool *has_computed_include,
                                   bool *has_time_macros,
                                   fci_str_list_t *computed_macros,
-                                  bool *computed_opaque) {
+                                  bool *computed_opaque,
+                                  bool *has_asm_file_directive) {
     if (has_time_macros != NULL && !*has_time_macros &&
         buffer_has_time_macro(buf, len)) {
         *has_time_macros = true;
+    }
+    if (has_asm_file_directive != NULL && !*has_asm_file_directive &&
+        !dep_is_preprocessed_asm(current_file) &&
+        buffer_has_asm_file_directive(buf, len)) {
+        *has_asm_file_directive = true;
     }
     const size_t k_max_splice_len = FCI_DEP_MAX_INCLUDE_LEN + 4096U;
     bool         in_block_comment = false;
@@ -1323,6 +1511,9 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                 } else if (dlen == 12U && memcmp(logic_line + d0, "include_next", 12U) == 0) {
                     is_inc  = true;
                     is_next = true;
+                } else if (dlen == 5U && memcmp(logic_line + d0, "embed", 5U) == 0) {
+                    /* C23 #embed reads a file whose bytes become the initializer. */
+                    is_inc = true;
                 }
 
                 if (is_inc) {
@@ -1394,6 +1585,18 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                         }
                         record_computed_operand(logic_line, logic_len, k, computed_macros,
                                                 computed_opaque);
+                    }
+                } else {
+                    /* __has_include / __has_embed may appear in #if, #elif and
+                     * macro definitions; their literal operands are real inputs. */
+                    fci_status_t has_st = scan_has_include_ops(
+                        logic_line, logic_len, k, current_file, workspace_root, relative_base,
+                        quote_dirs, quote_dir_count, include_dirs, include_dir_count,
+                        queue, unresolved_sys, has_computed_include,
+                        computed_macros, computed_opaque);
+                    if (has_st != FCI_OK) {
+                        status = has_st;
+                        break;
                     }
                 }
             }
@@ -2917,13 +3120,30 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                                         eff_search_dirs, eff_search_count,
                                         &q, &out->unresolved_system_includes,
                                         &out->has_computed_include, &out->has_time_macros,
-                                        &out->computed_macros, &out->computed_opaque);
+                                        &out->computed_macros, &out->computed_opaque,
+                                        &out->has_asm_file_directive);
                 break;
-            case FCI_LANG_ASM:
+            case FCI_LANG_ASM: {
+                size_t unresolved_before = out->unresolved_system_includes;
                 scan_st = scan_asm_buffer(data, len, path, workspace_root, relative_base,
                                           eff_search_dirs, eff_search_count,
                                           &q, &out->unresolved_system_includes);
+                if (out->unresolved_system_includes > unresolved_before) {
+                    out->unresolved_asm_include = true;
+                }
+                if (scan_st == FCI_OK && dep_is_preprocessed_asm(path)) {
+                    /* .S/.sx go through cpp before the assembler: scan #include,
+                     * #embed and __has_include as well as the assembler directives. */
+                    scan_st = scan_c_buffer(data, len, path, workspace_root, relative_base,
+                                            quote_dirs, quote_dir_count,
+                                            eff_search_dirs, eff_search_count,
+                                            &q, &out->unresolved_system_includes,
+                                            &out->has_computed_include, &out->has_time_macros,
+                                            &out->computed_macros, &out->computed_opaque,
+                                            &out->has_asm_file_directive);
+                }
                 break;
+            }
             case FCI_LANG_RUST:
                 scan_rust_buffer(data, len, path, workspace_root,
                                  search_dirs, search_dir_count,
