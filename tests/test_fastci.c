@@ -2346,6 +2346,86 @@ static void test_toolchain_prefix_not_stale(void) {
 #endif
 }
 
+/* ---- 8x. macOS linker -filelist embeds objects outside the key ---- */
+static void test_link_filelist_not_cached(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    if (!link_test_run(probe, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], dep_src[FCI_MAX_PATH], dep_obj[FCI_MAX_PATH];
+    char main_src[FCI_MAX_PATH], main_obj[FCI_MAX_PATH], list[FCI_MAX_PATH];
+    char app[FCI_MAX_PATH], direct_app[FCI_MAX_PATH], wl[FCI_MAX_PATH + 24U], text[256];
+    (void)snprintf(root, sizeof(root), ".fastci_t_filelist_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), root, "dep.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_obj, sizeof(dep_obj), root, "dep.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(list, sizeof(list), root, "objects.list"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct_app, sizeof(direct_app), root, "dapp"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+    (void)snprintf(wl, sizeof(wl), "-Wl,-filelist,%.4000s", list);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *dep_text = "int fci_dep(void) { return 41; }\n";
+    const char *main_text = "int fci_dep(void);\nint main(void) { return fci_dep(); }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep_text, strlen(dep_text), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_text, strlen(main_text), 0644U, &err), FCI_OK);
+    const char *cc_dep[5] = {cc, "-c", dep_src, "-o", dep_obj};
+    const char *cc_main[5] = {cc, "-c", main_src, "-o", main_obj};
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    EXPECT_TRUE(link_test_run(cc_main, 5U));
+    int ln = snprintf(text, sizeof(text), "%s\n", dep_obj);
+    EXPECT_TRUE(ln > 0 && (size_t)ln < sizeof(text));
+    EXPECT_EQ_U64(fci_write_file_atomic(list, text, strlen(text), 0644U, &err), FCI_OK);
+
+    /* GNU ld does not know -filelist; only ld64 (macOS) exercises this. */
+    const char *probe_link[5] = {cc, main_obj, wl, "-o", direct_app};
+    if (!link_test_run(probe_link, 5U)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[5] = {cc, main_obj, wl, "-o", app};
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(!st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app));
+
+    const char *dep_two = "int fci_dep(void) { return 51; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep_two, strlen(dep_two), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(!st2.cacheable && !st2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app));
+
+    const char *run_argv[1] = {app};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = run_argv;
+    spec.argc = 1U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_TRUE(fci_proc_run(&spec, &res, NULL) == FCI_OK);
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 51U);
+    fci_proc_result_free(&res);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 9. Persistent statcache + zero-copy link/move fast I/O ---- */
 static void test_statcache_and_fast_io(void) {
     char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH], f3[FCI_MAX_PATH];
@@ -6099,6 +6179,7 @@ int main(void) {
     RUN_TEST(test_preprocessed_computed_include_cache);
     RUN_TEST(test_link_cache);
     RUN_TEST(test_link_cache_library);
+    RUN_TEST(test_link_filelist_not_cached);
     RUN_TEST(test_specs_file_change_not_cached);
     RUN_TEST(test_profile_use_flag_not_cached);
     RUN_TEST(test_wrapper_flag_not_cached);

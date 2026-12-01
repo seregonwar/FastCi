@@ -1221,7 +1221,12 @@ static bool link_wl_unsupported(const char *arg) {
     static const char *const k_bad[] = {
         "-T,", "--script", "--version-script", "--dynamic-list",
         "--retain-symbols-file", "--just-symbols", "-exported_symbols_list",
-        "-order_file", "-Map", "-map", "--dependency-file", "--output-def",
+        "-unexported_symbols_list", "-reexported_symbols_list",
+        "-order_file", "-filelist", "-sectcreate", "-sectorder", "-alias_list",
+        "-force_load", "-reexport_library", "-needed_library",
+        "-lazy_library", "-weak_library", "-upward_library", "-bundle_loader",
+        "-dylib_file", "-dependency_info",
+        "-Map", "-map", "--dependency-file", "--output-def",
         "--output-exp", "--object_path_lto", "--pdb"
     };
     for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); ++i) {
@@ -1731,6 +1736,13 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
                 continue;
             }
             if (link_wl_unsupported(a)) {
+                bad = true;
+                break;
+            }
+            continue;
+        }
+        if (strcmp(a, "-Xlinker") == 0) {
+            if (i + 1U < parse_argc && link_wl_unsupported(parse_argv[i + 1U])) {
                 bad = true;
                 break;
             }
