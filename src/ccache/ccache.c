@@ -1222,8 +1222,9 @@ static int link_wl_output(const char *arg, const char *opt, char *out, size_t ou
  * paths/contents are build-directory specific. Direct-link those commands. */
 static bool link_wl_unsupported(const char *arg) {
     static const char *const k_bad[] = {
-        "-T,", "--script", "--version-script", "--dynamic-list",
-        "--retain-symbols-file", "--just-symbols", "-exported_symbols_list",
+        "-T,", "--script", "--default-script", "--version-script", "--dynamic-list",
+        "--export-dynamic-symbol-list", "--retain-symbols-file", "--just-symbols",
+        "-exported_symbols_list",
         "-unexported_symbols_list", "-reexported_symbols_list",
         "-order_file", "-filelist", "-sectcreate", "-sectorder", "-alias_list",
         "-force_load", "-reexport_library", "-needed_library",
