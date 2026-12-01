@@ -65,6 +65,17 @@ static bool cc_flag_reads_unmodeled_file(const char *a) {
     return false;
 }
 
+static bool cc_env_nonempty(const char *name) {
+    const char *v = fci_getenv(name);
+    return v != NULL && v[0] != '\0';
+}
+
+/* cl.exe also reads options from CL and _CL_; they can add defines, include
+ * paths, forced includes and side outputs outside our parsing. */
+static bool cc_msvc_cl_env(void) {
+    return cc_env_nonempty("CL") || cc_env_nonempty("_CL_");
+}
+
 /* Compiler options that make debug info embed the working directory
  * (DW_AT_comp_dir) and therefore belong in the compile key alongside cwd. */
 static bool cc_debug_info_requested(const char *const *argv, size_t argc, bool is_msvc) {
@@ -2306,14 +2317,34 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
     }
-    /* Hash relevant Cargo package metadata env vars */
+    if (has_debuginfo) {
+        hash_str(&h, "debug_cwd");
+        hash_str(&h, cwd);
+    }
+    /* The cached dep-info and metadata embed the requested output paths. */
+    hash_str(&h, "rust_out");
+    hash_str(&h, out_file != NULL ? out_file : "");
+    hash_str(&h, out_dir != NULL ? out_dir : "");
+    for (size_t i = 0U; i < out_count; ++i) {
+        hash_str(&h, out_ptrs[i]);
+    }
+    /* Hash relevant Cargo package metadata env vars (excluding volatile
+     * CARGO_MAKEFLAGS / CARGO_HOME style values). */
     static const char *const k_cargo_env[] = {
-        "CARGO_PKG_VERSION", "CARGO_PKG_NAME", "CARGO_CRATE_NAME", "RUSTFLAGS"
+        "CARGO_MANIFEST_DIR", "CARGO_BIN_NAME", "CARGO_PRIMARY_PACKAGE",
+        "CARGO_PKG_VERSION", "CARGO_PKG_VERSION_MAJOR", "CARGO_PKG_VERSION_MINOR",
+        "CARGO_PKG_VERSION_PATCH", "CARGO_PKG_VERSION_PRE", "CARGO_PKG_NAME",
+        "CARGO_PKG_AUTHORS", "CARGO_PKG_DESCRIPTION", "CARGO_PKG_HOMEPAGE",
+        "CARGO_PKG_REPOSITORY", "CARGO_PKG_LICENSE", "CARGO_PKG_LICENSE_FILE",
+        "CARGO_PKG_RUST_VERSION", "CARGO_CRATE_NAME", "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTFLAGS"
     };
     for (size_t i = 0; i < sizeof(k_cargo_env) / sizeof(k_cargo_env[0]); ++i) {
-        const char *ev = fci_getenv(k_cargo_env[i]);
+        const char *ev      = fci_getenv(k_cargo_env[i]);
+        uint8_t     present = (ev != NULL) ? 1U : 0U;
+        hash_str(&h, k_cargo_env[i]);
+        fci_blake3_update(&h, &present, 1U);
         if (ev != NULL) {
-            hash_str(&h, k_cargo_env[i]);
             hash_str(&h, ev);
         }
     }
@@ -3103,6 +3134,15 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         bail = true;
     } else if (wants_dep && dep_file == NULL) {
         (void)snprintf(st_local.reason, sizeof(st_local.reason), "-MD without a depfile path");
+        bail = true;
+    } else if (is_msvc && cc_msvc_cl_env()) {
+        (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                       "MSVC CL/_CL_ environment options");
+        bail = true;
+    } else if (!is_msvc && (cc_env_nonempty("DEPENDENCIES_OUTPUT") ||
+                            cc_env_nonempty("SUNPRO_DEPENDENCIES"))) {
+        (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                       "DEPENDENCIES_OUTPUT side dep file");
         bail = true;
     } else if (source_uses_time_macros(src_file) ||
                argv_uses_time_macros(parse_argv, parse_argc)) {

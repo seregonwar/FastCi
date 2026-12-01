@@ -3951,6 +3951,219 @@ static void test_env_restore_all(test_env_slot_t *slots, size_t n) {
     }
 }
 
+/* ---- 22b. DEPENDENCIES_OUTPUT / SUNPRO_DEPENDENCIES write dep files ---- */
+static void test_dependencies_output_not_cached(void) {
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe;
+    pspec.argc = 2U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    if (fci_proc_run(&pspec, &pres, NULL) != FCI_OK || pres.exit_code != 0) {
+        fci_proc_result_free(&pres);
+        return;
+    }
+    fci_proc_result_free(&pres);
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH], dep[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_depenv_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep, sizeof(dep), root, "unit.d"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int fci_depenv(void) { return 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+
+    test_env_slot_t saved[1] = {{"DEPENDENCIES_OUTPUT", false, NULL}};
+    test_env_save_all(saved, 1U);
+    test_env_set_var("DEPENDENCIES_OUTPUT", dep);
+
+    const char *argv[5] = {cc, "-c", src, "-o", obj};
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = argv;
+    pspec.argc = 5U;
+    memset(&pres, 0, sizeof(pres));
+    bool probe_ok = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0 &&
+                     fci_file_exists(dep));
+    fci_proc_result_free(&pres);
+    if (!probe_ok) {
+        test_env_restore_all(saved, 1U);
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    fci_ccache_stats_t st;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(strstr(st.reason, "DEPENDENCIES_OUTPUT") != NULL);
+    EXPECT_TRUE(fci_file_exists(dep));
+
+    test_env_restore_all(saved, 1U);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 22c. cl.exe reads CL/_CL_ environment options ---- */
+static void test_msvc_cl_env_not_cached(void) {
+#if defined(FCI_OS_WINDOWS)
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    char fo_arg[FCI_MAX_PATH + 8U];
+    (void)snprintf(root, sizeof(root), ".fastci_t_clenv_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+    (void)snprintf(fo_arg, sizeof(fo_arg), "/Fo%s", obj);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int f(void) { return VAL; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+
+    test_env_slot_t saved[2] = {{"CL", false, NULL}, {"_CL_", false, NULL}};
+    test_env_save_all(saved, 2U);
+    test_env_set_var("CL", "/DVAL=9");
+
+    const char *argv[5] = {"cl", "/nologo", "/c", src, fo_arg};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = argv;
+    pspec.argc = 5U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    bool probe_ok = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+    if (!probe_ok) {
+        test_env_restore_all(saved, 2U);
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    fci_ccache_stats_t st;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(strstr(st.reason, "CL") != NULL);
+
+    test_env_restore_all(saved, 2U);
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 22d. Cargo package metadata env vars are rustc inputs ---- */
+static void test_rust_cargo_env_not_stale(void) {
+#if defined(FASTCI_TEST_BIN)
+    const char *rustc = fci_getenv("RUSTC");
+    if (rustc == NULL || rustc[0] == '\0') rustc = "rustc";
+    const char *probe[2] = {rustc, "--version"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe;
+    pspec.argc = 2U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    if (fci_proc_run(&pspec, &pres, NULL) != FCI_OK || pres.exit_code != 0) {
+        fci_proc_result_free(&pres);
+        return;
+    }
+    fci_proc_result_free(&pres);
+
+    char base[FCI_MAX_PATH], root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], outdir[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], exe[FCI_MAX_PATH], leaf[96];
+    (void)fci_getcwd(base, sizeof(base), NULL);
+    (void)snprintf(leaf, sizeof(leaf), ".fastci_t_rustenv_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), base, leaf), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(outdir, sizeof(outdir), root, "out"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "main.rs"), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), outdir, "fci_rust_env.exe"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), outdir, "fci_rust_env"), FCI_OK);
+#endif
+    EXPECT_EQ_U64(fci_mkdir_p(outdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "fn main() { println!(\"{}\", env!(\"CARGO_PKG_DESCRIPTION\")); }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+
+    test_env_slot_t saved[1] = {{"CARGO_PKG_DESCRIPTION", false, NULL}};
+    test_env_save_all(saved, 1U);
+
+    const char *argv[17] = {FASTCI_TEST_BIN, "wrap", "--cache-dir", cdir, "--",
+                            rustc, "--crate-name", "fci_rust_env", "--crate-type", "bin",
+                            "--edition", "2021", "-C", "debuginfo=0", "--out-dir", outdir, src};
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv       = argv;
+    pspec.argc       = 17U;
+    pspec.cwd        = root;
+    pspec.timeout_ms = 120000U;
+    test_env_set_var("CARGO_PKG_DESCRIPTION", "one");
+    memset(&pres, 0, sizeof(pres));
+    bool first_ok = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+    if (!first_ok) {
+        test_env_restore_all(saved, 1U);
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    const char *run_argv[1] = {exe};
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = run_argv;
+    pspec.argc = 1U;
+    pspec.cwd  = root;
+    memset(&pres, 0, sizeof(pres));
+    bool ran1 = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0 &&
+                 pres.stdout_buf != NULL && strstr(pres.stdout_buf, "one") != NULL);
+    fci_proc_result_free(&pres);
+    EXPECT_TRUE(ran1);
+
+    test_env_set_var("CARGO_PKG_DESCRIPTION", "two");
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv       = argv;
+    pspec.argc       = 17U;
+    pspec.cwd        = root;
+    pspec.timeout_ms = 120000U;
+    memset(&pres, 0, sizeof(pres));
+    bool second_ok = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+    EXPECT_TRUE(second_ok);
+
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = run_argv;
+    pspec.argc = 1U;
+    pspec.cwd  = root;
+    memset(&pres, 0, sizeof(pres));
+    bool ran2 = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0 &&
+                 pres.stdout_buf != NULL && strstr(pres.stdout_buf, "two") != NULL);
+    fci_proc_result_free(&pres);
+    EXPECT_TRUE(ran2);
+
+    fci_ccache_summary_t sum;
+    EXPECT_EQ_U64(fci_ccache_summary(cdir, &sum, &err), FCI_OK);
+    EXPECT_EQ_U64(sum.hits, 0U);
+
+    test_env_restore_all(saved, 1U);
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 static void test_env_include_paths_depscan_and_ccache(void) {
     test_env_slot_t saved[7] = {
         {"CPATH",                 false, NULL},
@@ -5799,6 +6012,9 @@ int main(void) {
     RUN_TEST(test_os_cas_blob_mem_and_depscan_statcache);
     RUN_TEST(test_remote_cas_http_framing_security);
     RUN_TEST(test_env_include_paths_depscan_and_ccache);
+    RUN_TEST(test_dependencies_output_not_cached);
+    RUN_TEST(test_msvc_cl_env_not_cached);
+    RUN_TEST(test_rust_cargo_env_not_stale);
     RUN_TEST(test_long_include_paths_depscan_and_ccache);
     RUN_TEST(test_line_continued_include_depscan_and_ccache);
     RUN_TEST(test_deep_path_normalization_over_256_components);
