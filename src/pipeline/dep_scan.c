@@ -546,6 +546,62 @@ static bool try_resolve_join_norm(const char *base_dir, const char *rel_path,
     return false;
 }
 
+static bool try_resolve_base(const char *base, const char *inc_name,
+                             char *resolved_out, size_t out_cap,
+                             bool *path_overflow);
+
+/* Apple frameworks are directories named Foo.framework. An include such as
+ * <Foo/Foo.h> resolves to <search-dir>/Foo.framework/Headers/Foo.h (or the
+ * private/versioned variants), not to <search-dir>/Foo/Foo.h. */
+static bool try_resolve_framework(const char *base, const char *inc_name,
+                                  char *resolved_out, size_t out_cap,
+                                  bool *path_overflow) {
+    const char *slash = strchr(inc_name, '/');
+    if (slash == NULL || slash == inc_name || slash[1] == '\0') {
+        return false;
+    }
+    size_t flen = (size_t)(slash - inc_name);
+    if (flen >= 128U) {
+        return false;
+    }
+    const char *rest = slash + 1U;
+    static const char *const k_suffix[] = {
+        ".framework/Headers/",
+        ".framework/PrivateHeaders/",
+        ".framework/Versions/Current/Headers/",
+        ".framework/Versions/Current/PrivateHeaders/"
+    };
+    char rel[FCI_MAX_PATH];
+    for (size_t i = 0U; i < sizeof(k_suffix) / sizeof(k_suffix[0]); ++i) {
+        size_t need = flen + strlen(k_suffix[i]) + strlen(rest) + 1U;
+        if (need > sizeof(rel)) {
+            if (path_overflow != NULL) *path_overflow = true;
+            continue;
+        }
+        char *p = rel;
+        memcpy(p, inc_name, flen);
+        p += flen;
+        size_t slen = strlen(k_suffix[i]);
+        memcpy(p, k_suffix[i], slen);
+        p += slen;
+        size_t rlen = strlen(rest);
+        memcpy(p, rest, rlen + 1U);
+        if (try_resolve_join_norm(base, rel, resolved_out, out_cap, path_overflow)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool try_resolve_base(const char *base, const char *inc_name,
+                             char *resolved_out, size_t out_cap,
+                             bool *path_overflow) {
+    if (try_resolve_join_norm(base, inc_name, resolved_out, out_cap, path_overflow)) {
+        return true;
+    }
+    return try_resolve_framework(base, inc_name, resolved_out, out_cap, path_overflow);
+}
+
 static bool try_resolve_in_dir(const char *idir, const char *inc_name,
                                const char *workspace_root, const char *relative_base,
                                char *resolved_out, size_t out_cap,
@@ -555,7 +611,7 @@ static bool try_resolve_in_dir(const char *idir, const char *inc_name,
     }
 
     if (is_abs_path_str(idir)) {
-        return try_resolve_join_norm(idir, inc_name, resolved_out, out_cap, path_overflow);
+        return try_resolve_base(idir, inc_name, resolved_out, out_cap, path_overflow);
     }
 
     /* Relative dir: try the compiler's working directory first (job cwd / ccache cwd),
@@ -563,7 +619,7 @@ static bool try_resolve_in_dir(const char *idir, const char *inc_name,
     if (relative_base != NULL && relative_base[0] != '\0') {
         char base_dir[FCI_MAX_PATH];
         if (fci_path_join(base_dir, sizeof(base_dir), relative_base, idir) == FCI_OK) {
-            if (try_resolve_join_norm(base_dir, inc_name, resolved_out, out_cap, path_overflow)) {
+            if (try_resolve_base(base_dir, inc_name, resolved_out, out_cap, path_overflow)) {
                 return true;
             }
         } else if (path_overflow != NULL) {
@@ -573,14 +629,14 @@ static bool try_resolve_in_dir(const char *idir, const char *inc_name,
     if (workspace_root != NULL && workspace_root[0] != '\0') {
         char base_dir[FCI_MAX_PATH];
         if (fci_path_join(base_dir, sizeof(base_dir), workspace_root, idir) == FCI_OK) {
-            if (try_resolve_join_norm(base_dir, inc_name, resolved_out, out_cap, path_overflow)) {
+            if (try_resolve_base(base_dir, inc_name, resolved_out, out_cap, path_overflow)) {
                 return true;
             }
         } else if (path_overflow != NULL) {
             *path_overflow = true;
         }
     }
-    return try_resolve_join_norm(idir, inc_name, resolved_out, out_cap, path_overflow);
+    return try_resolve_base(idir, inc_name, resolved_out, out_cap, path_overflow);
 }
 
 static bool resolve_include_ex(const char *current_file, const char *inc_name, bool quoted,

@@ -502,6 +502,47 @@ static mut_result_t cat_debug_cwd(mut_ctx_t *c) {
 #endif
 }
 
+static mut_result_t cat_framework(mut_ctx_t *c) {
+    if (!c->has_cc) return MUT_SKIP;
+    unsigned base = mut_value(c);
+    unsigned mut  = mut_other(c, base);
+    char fwroot[FCI_MAX_PATH], fwhdr[FCI_MAX_PATH], src[FCI_MAX_PATH], text[256];
+    if (!mut_work_path(c, fwroot, sizeof(fwroot), "Frameworks") ||
+        !mut_work_path(c, fwhdr, sizeof(fwhdr), "Frameworks/Foo.framework/Headers/Foo.h") ||
+        !mut_work_path(c, src, sizeof(src), "main.c")) return MUT_FAIL;
+    char fwhdr_dir[FCI_MAX_PATH];
+    if (!mut_work_path(c, fwhdr_dir, sizeof(fwhdr_dir), "Frameworks/Foo.framework/Headers")) {
+        return MUT_FAIL;
+    }
+    if (fci_mkdir_p(fwhdr_dir, NULL) != FCI_OK) return MUT_FAIL;
+    (void)snprintf(text, sizeof(text), "#define GEN %u\n", base);
+    if (!mut_write_text(fwhdr, text, 0644U)) return MUT_FAIL;
+    const char *source = "#include <Foo/Foo.h>\nint main(void) { return GEN; }\n";
+    if (!mut_write_text(src, source, 0644U)) return MUT_FAIL;
+
+    const char *extra[2] = {"-F", fwroot};
+    int code = 0;
+    if (!mut_build_run(c, c->work, false, c->cc, extra, 2U, "main.c", "p1", &code) ||
+        code != (int)base) {
+        return MUT_SKIP;
+    }
+    if (!mut_build_run(c, c->work, true, c->cc, extra, 2U, "main.c", "f1", &code) ||
+        code != (int)base) {
+        return MUT_FAIL;
+    }
+    (void)snprintf(text, sizeof(text), "#define GEN %u\n", mut);
+    if (!mut_write_text(fwhdr, text, 0644U)) return MUT_FAIL;
+    if (!mut_build_run(c, c->work, false, c->cc, extra, 2U, "main.c", "d1", &code) ||
+        code != (int)mut) {
+        return MUT_SKIP;
+    }
+    if (!mut_build_run(c, c->work, true, c->cc, extra, 2U, "main.c", "f2", &code) ||
+        code != (int)mut) {
+        return MUT_FAIL;
+    }
+    return MUT_PASS;
+}
+
 static mut_result_t cat_toolchain_b(mut_ctx_t *c) {
 #if defined(FCI_OS_WINDOWS)
     (void)c;
@@ -1067,6 +1108,7 @@ static const mut_category_t k_categories[] = {
     {"wp_include",    cat_wp_include},
     {"listing",       cat_listing},
     {"msvc_cl",       cat_msvc_cl},
+    {"framework",     cat_framework},
     {"sysroot",       cat_sysroot}
 };
 

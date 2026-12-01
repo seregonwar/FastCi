@@ -2485,6 +2485,134 @@ static void test_link_filelist_not_cached(void) {
 #endif
 }
 
+/* ---- 8y. Apple framework include layouts resolve in the dep scanner ---- */
+static void test_framework_include_resolution(void) {
+    char root[FCI_MAX_PATH], fwdir[FCI_MAX_PATH], hdr[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_fw_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(fwdir, sizeof(fwdir), root,
+                               "Frameworks/Foo.framework/Headers"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), fwdir, "Foo.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(fwdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *h1 = "#define FW 1\n";
+    const char *h2 = "#define FW 2\n";
+    const char *src_text = "#include <Foo/Foo.h>\nint main(void) { return FW; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, h1, strlen(h1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_text, strlen(src_text), 0644U, &err), FCI_OK);
+
+    const char *ent[1] = {"main.c"};
+    const char *inc[1] = {"Frameworks"};
+    fci_dep_scan_result_t r1, r2;
+    memset(&r1, 0, sizeof(r1));
+    memset(&r2, 0, sizeof(r2));
+    EXPECT_EQ_U64(fci_dep_scan_c(root, ent, 1U, inc, 1U, false, &r1, &err), FCI_OK);
+    EXPECT_EQ_U64(r1.files_scanned, 2U);
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, h2, strlen(h2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan_c(root, ent, 1U, inc, 1U, false, &r2, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+    fci_dep_scan_result_free(&r1);
+    fci_dep_scan_result_free(&r2);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 8z. FastCi caches -F framework headers and invalidates them ---- */
+static void test_framework_include_cache(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    char root[FCI_MAX_PATH], fwdir[FCI_MAX_PATH], hdr[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH], exe[FCI_MAX_PATH], direct[FCI_MAX_PATH], direct2[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_fwc_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(fwdir, sizeof(fwdir), root,
+                               "Frameworks/Foo.framework/Headers"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), fwdir, "Foo.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "unit"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct, sizeof(direct), root, "direct.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct2, sizeof(direct2), root, "direct2.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(fwdir, NULL), FCI_OK);
+
+    char fwopt[FCI_MAX_PATH * 2U];
+    (void)snprintf(fwopt, sizeof(fwopt), "-F%s/Frameworks", root);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *h1 = "#define FW 1\n";
+    const char *h2 = "#define FW 2\n";
+    const char *src_text = "#include <Foo/Foo.h>\nint main(void) { return FW; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, h1, strlen(h1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_text, strlen(src_text), 0644U, &err), FCI_OK);
+
+    const char *probe[6] = {cc, fwopt, "-c", src, "-o", direct};
+    if (!link_test_run(probe, 6U)) {
+        if (strcmp(cc, "clang") == 0) {
+            (void)fci_remove_tree(root, NULL);
+            return;
+        }
+        cc = "clang";
+        const char *probe_clang[6] = {cc, fwopt, "-c", src, "-o", direct};
+        if (!link_test_run(probe_clang, 6U)) {
+            (void)fci_remove_tree(root, NULL);
+            return;
+        }
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    /* cache dir under the sandbox */
+    char cdir[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    copts.cache_dir = cdir;
+
+    const char *argv[6] = {cc, fwopt, "-c", src, "-o", obj};
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+
+    const char *link_argv[4] = {cc, obj, "-o", exe};
+    EXPECT_TRUE(link_test_run(link_argv, 4U));
+    {
+        const char *run_argv[1] = {exe};
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv = run_argv;
+        spec.argc = 1U;
+        fci_proc_result_t res;
+        memset(&res, 0, sizeof(res));
+        EXPECT_TRUE(fci_proc_run(&spec, &res, NULL) == FCI_OK && res.exit_code == 1);
+        fci_proc_result_free(&res);
+    }
+
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, h2, strlen(h2), 0644U, &err), FCI_OK);
+    const char *probe2[6] = {cc, fwopt, "-c", src, "-o", direct2};
+    EXPECT_TRUE(link_test_run(probe2, 6U));
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(!st2.cache_hit && fci_file_exists(obj));
+    EXPECT_TRUE(link_test_run(link_argv, 4U));
+    {
+        const char *run_argv[1] = {exe};
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv = run_argv;
+        spec.argc = 1U;
+        fci_proc_result_t res;
+        memset(&res, 0, sizeof(res));
+        EXPECT_TRUE(fci_proc_run(&spec, &res, NULL) == FCI_OK && res.exit_code == 2);
+        fci_proc_result_free(&res);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 9. Persistent statcache + zero-copy link/move fast I/O ---- */
 static void test_statcache_and_fast_io(void) {
     char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH], f3[FCI_MAX_PATH];
@@ -6239,6 +6367,8 @@ int main(void) {
     RUN_TEST(test_link_cache);
     RUN_TEST(test_link_cache_library);
     RUN_TEST(test_link_filelist_not_cached);
+    RUN_TEST(test_framework_include_resolution);
+    RUN_TEST(test_framework_include_cache);
     RUN_TEST(test_specs_file_change_not_cached);
     RUN_TEST(test_profile_use_flag_not_cached);
     RUN_TEST(test_wrapper_flag_not_cached);

@@ -147,10 +147,10 @@ static bool cc_unmodeled_include_flag(const char *a) {
     if (strncmp(a, "-cxx-isystem", 12U) == 0) {
         return true;
     }
-    if (strcmp(a, "-F") == 0 || (a[0] == '-' && a[1] == 'F' && a[2] != '\0')) {
+    if (strncmp(a, "-iframeworkwithsysroot", 22U) == 0) {
         return true;
     }
-    return strncmp(a, "-iframework", 11U) == 0;
+    return false;
 }
 
 /* Clang lets callers smuggle file-reading options past the driver with
@@ -2396,7 +2396,7 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
         "CARGO_PKG_AUTHORS", "CARGO_PKG_DESCRIPTION", "CARGO_PKG_HOMEPAGE",
         "CARGO_PKG_REPOSITORY", "CARGO_PKG_LICENSE", "CARGO_PKG_LICENSE_FILE",
         "CARGO_PKG_RUST_VERSION", "CARGO_CRATE_NAME", "CARGO_ENCODED_RUSTFLAGS",
-        "RUSTFLAGS"
+        "RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"
     };
     for (size_t i = 0; i < sizeof(k_cargo_env) / sizeof(k_cargo_env[0]); ++i) {
         const char *ev      = fci_getenv(k_cargo_env[i]);
@@ -3098,6 +3098,18 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             norm_flags[flag_count++] = a;
         } else if (strncmp(a, "/I", 2U) == 0 && a[2] != '\0') {
             i_dirs[i_count++]        = a + 2;
+            norm_flags[flag_count++] = a;
+        } else if (strcmp(a, "-F") == 0 || strcmp(a, "-iframework") == 0) {
+            if (i + 1U >= parse_argc) { bail = true; break; }
+            const char *dir          = parse_argv[++i];
+            i_dirs[i_count++]        = dir;
+            norm_flags[flag_count++] = a;
+            norm_flags[flag_count++] = dir;
+        } else if (strncmp(a, "-F", 2U) == 0 && a[2] != '\0') {
+            i_dirs[i_count++]        = a + 2;
+            norm_flags[flag_count++] = a;
+        } else if (strncmp(a, "-iframework=", 12U) == 0 && a[12] != '\0') {
+            i_dirs[i_count++]        = a + 12;
             norm_flags[flag_count++] = a;
         } else if (strcmp(a, "-iquote") == 0) {
             if (i + 1U >= parse_argc) { bail = true; break; }
