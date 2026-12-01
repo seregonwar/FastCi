@@ -161,6 +161,12 @@ jobs:
           ctest --test-dir build-native --output-on-failure
           ./build-native/fastci bench --size-mb 8
 
+      - name: Randomized cache mutation fuzz
+        if: matrix.cc == 'gcc' && matrix.arch == 'x86_64' && matrix.sanitize == 'OFF'
+        run: |
+          set -euo pipefail
+          ./build-native/fastci_mutations --seed random
+
       - name: Run Clang libFuzzer smoke suite (4 targets x 2s)
         if: matrix.cc == 'clang' && matrix.arch == 'x86_64'
         run: |
