@@ -2485,6 +2485,54 @@ static void test_link_filelist_not_cached(void) {
 #endif
 }
 
+/* ---- 8aa. Sanitizer links pull implicit runtimes and are not cached ---- */
+static void test_link_sanitizer_not_cached(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    if (!link_test_run(probe, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    char app[FCI_MAX_PATH], dapp[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_asanlink_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dapp, sizeof(dapp), root, "dapp"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int main(void) { return 0; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    const char *cc_src[5] = {cc, "-c", src, "-o", obj};
+    EXPECT_TRUE(link_test_run(cc_src, 5U));
+
+    /* No sanitizer runtime on this toolchain: skip. */
+    const char *probe_link[5] = {cc, obj, "-fsanitize=address", "-o", dapp};
+    if (!link_test_run(probe_link, 5U)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[5] = {cc, obj, "-fsanitize=address", "-o", app};
+    fci_ccache_stats_t st;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8y. Apple framework include layouts resolve in the dep scanner ---- */
 static void test_framework_include_resolution(void) {
     char root[FCI_MAX_PATH], fwdir[FCI_MAX_PATH], hdr[FCI_MAX_PATH], src[FCI_MAX_PATH];
@@ -6367,6 +6415,7 @@ int main(void) {
     RUN_TEST(test_link_cache);
     RUN_TEST(test_link_cache_library);
     RUN_TEST(test_link_filelist_not_cached);
+    RUN_TEST(test_link_sanitizer_not_cached);
     RUN_TEST(test_framework_include_resolution);
     RUN_TEST(test_framework_include_cache);
     RUN_TEST(test_specs_file_change_not_cached);

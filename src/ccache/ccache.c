@@ -1751,6 +1751,23 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
             }
             continue;
         }
+        /* These flags pull implicit runtime libraries (libasan, libgomp,
+         * libgcov, ...) that are not part of the link command line. */
+        if (strncmp(a, "-fsanitize", 10U) == 0 ||
+            strcmp(a, "-fopenmp") == 0 || strncmp(a, "-fopenmp=", 9U) == 0 ||
+            strcmp(a, "-fopenacc") == 0 ||
+            strcmp(a, "-fprofile-generate") == 0 ||
+            strncmp(a, "-fprofile-generate=", 19U) == 0 ||
+            strncmp(a, "-fprofile-use", 13U) == 0 ||
+            strcmp(a, "-fprofile-arcs") == 0 ||
+            strcmp(a, "--coverage") == 0 || strcmp(a, "-ftest-coverage") == 0 ||
+            strcmp(a, "-pg") == 0 || strcmp(a, "-p") == 0 ||
+            strncmp(a, "-static-lib", 11U) == 0 ||
+            strncmp(a, "-shared-lib", 11U) == 0 ||
+            strncmp(a, "-rtlib=", 7U) == 0) {
+            bad = true;
+            break;
+        }
         if (strcmp(a, "-save-temps") == 0 ||
             strncmp(a, "-save-temps=", 12U) == 0) {
             bad = true;
