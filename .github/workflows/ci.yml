@@ -277,25 +277,42 @@ jobs:
           if (-not (Select-String -Path report-warm.json -Pattern '"jobs_cached"\s*:\s*5' -Quiet)) { exit 1 }
 
   native-mingw:
-    name: Native Windows x86_64 (MinGW-w64 GCC)
+    name: Native Windows x86_64 (${{ matrix.name }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: MinGW-w64 GCC (MSVCRT)
+            msystem: MINGW64
+            compiler: gcc
+            packages: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+          - name: MinGW-w64 GCC (UCRT)
+            msystem: UCRT64
+            compiler: gcc
+            packages: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
+          - name: MinGW-w64 Clang (UCRT)
+            msystem: CLANG64
+            compiler: clang
+            packages: mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-cmake mingw-w64-clang-x86_64-ninja
     steps:
       - name: Checkout repository with submodules
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: MSYS2 MinGW64 toolchain
+      - name: MSYS2 toolchain
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
-          install: mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja
+          msystem: ${{ matrix.msystem }}
+          install: ${{ matrix.packages }}
 
       - name: Configure, build and test (-Werror)
         shell: msys2 {0}
         run: |
           set -euo pipefail
-          cmake -S . -B build-mingw -G Ninja -DCMAKE_BUILD_TYPE=Release -DFASTCI_TESTS=ON
+          cmake -S . -B build-mingw -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=${{ matrix.compiler }} -DFASTCI_TESTS=ON
           cmake --build build-mingw --parallel
           ctest --test-dir build-mingw --output-on-failure
           ./build-mingw/fastci.exe version
