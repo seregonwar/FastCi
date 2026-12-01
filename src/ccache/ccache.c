@@ -1232,6 +1232,31 @@ static bool link_wl_unsupported(const char *arg) {
         "-Map", "-map", "--dependency-file", "--output-def",
         "--output-exp", "--object_path_lto", "--pdb"
     };
+    if (strcmp(arg, "-T") == 0) {
+        return true;
+    }
+    const char *tp = NULL;
+    if (strncmp(arg, "-Wl,-T", 6U) == 0) {
+        tp = arg + 6U;
+    } else if (strncmp(arg, "-T", 2U) == 0) {
+        tp = arg + 2U;
+    }
+    if (tp != NULL) {
+        static const char *const k_addr[] = {
+            "text=", "data=", "bss=", "text-segment=", "section-start="
+        };
+        bool is_address = false;
+        for (size_t i = 0U; i < sizeof(k_addr) / sizeof(k_addr[0]); ++i) {
+            size_t n = strlen(k_addr[i]);
+            if (strncmp(tp, k_addr[i], n) == 0) {
+                is_address = true;
+                break;
+            }
+        }
+        if (!is_address) {
+            return true; /* -T<script> */
+        }
+    }
     for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); ++i) {
         if (strstr(arg, k_bad[i]) != NULL) {
             return true;

@@ -2485,6 +2485,77 @@ static void test_link_filelist_not_cached(void) {
 #endif
 }
 
+/* ---- 8ab. Attached -T<script> is a linker input, not a flag ---- */
+static void test_link_script_attached_not_cached(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    if (!link_test_run(probe, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    char script[FCI_MAX_PATH], app[FCI_MAX_PATH], dapp1[FCI_MAX_PATH], dapp2[FCI_MAX_PATH];
+    char wl[FCI_MAX_PATH * 2U];
+    (void)snprintf(root, sizeof(root), ".fastci_t_lscript_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(script, sizeof(script), root, "layout.ld"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dapp1, sizeof(dapp1), root, "dapp1"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dapp2, sizeof(dapp2), root, "dapp2"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+    (void)snprintf(wl, sizeof(wl), "-Wl,-T%s", script);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *src_text = "void _start(void) { }\n";
+    const char *script1 =
+        "ENTRY(_start)\n"
+        "SECTIONS { . = 0x400000; .text : { *(.text) } .data : { *(.data) } .bss : { *(.bss) } }\n";
+    const char *script2 =
+        "ENTRY(_start)\n"
+        "SECTIONS { . = 0x500000; .text : { *(.text) } .data : { *(.data) } .bss : { *(.bss) } }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_text, strlen(src_text), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(script, script1, strlen(script1), 0644U, &err), FCI_OK);
+    const char *cc_src[6] = {cc, "-fno-stack-protector", "-c", src, "-o", obj};
+    EXPECT_TRUE(link_test_run(cc_src, 6U));
+
+    const char *probe_link[6] = {cc, "-nostdlib", obj, wl, "-o", dapp1};
+    if (!link_test_run(probe_link, 6U)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[6] = {cc, "-nostdlib", obj, wl, "-o", app};
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 6U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(!st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app));
+
+    EXPECT_EQ_U64(fci_write_file_atomic(script, script2, strlen(script2), 0644U, &err), FCI_OK);
+    const char *probe2[6] = {cc, "-nostdlib", obj, wl, "-o", dapp2};
+    EXPECT_TRUE(link_test_run(probe2, 6U));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 6U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(!st2.cacheable && !st2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app));
+    fci_digest_t d1, d2;
+    EXPECT_EQ_U64(fci_blake3_file(app, &d1, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_blake3_file(dapp2, &d2, NULL, &err), FCI_OK);
+    EXPECT_TRUE(fci_digest_eq(&d1, &d2));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8aa. Sanitizer links pull implicit runtimes and are not cached ---- */
 static void test_link_sanitizer_not_cached(void) {
 #if !defined(FCI_OS_WINDOWS)
@@ -6416,6 +6487,7 @@ int main(void) {
     RUN_TEST(test_link_cache_library);
     RUN_TEST(test_link_filelist_not_cached);
     RUN_TEST(test_link_sanitizer_not_cached);
+    RUN_TEST(test_link_script_attached_not_cached);
     RUN_TEST(test_framework_include_resolution);
     RUN_TEST(test_framework_include_cache);
     RUN_TEST(test_specs_file_change_not_cached);
