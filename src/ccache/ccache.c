@@ -1364,6 +1364,23 @@ static bool cc_contains_bytes(const uint8_t *hay, size_t hay_len, const char *ne
 static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
                                 fci_blake3_t *acc, bool *hash_error, unsigned depth);
 
+typedef struct {
+    char     path[FCI_MAX_PATH];
+    uint64_t size;
+    int64_t  mtime_ns;
+    bool     valid;
+} cc_tool_entry_t;
+
+enum { CC_TOOL_COUNT = 7 };
+
+typedef struct {
+    cc_tool_entry_t tools[CC_TOOL_COUNT];
+} cc_toolset_t;
+
+static bool cc_toolset_get(const char *const *parse_argv, size_t parse_argc,
+                           const char *cdir, cc_toolset_t *out);
+static void cc_toolset_hash(fci_blake3_t *h, const cc_toolset_t *ts);
+
 static void hash_toolchain_overrides(fci_blake3_t *h, const char *const *argv, size_t argc);
 
 /* GNU ld reads small text scripts such as libc.so, which in turn name the real
@@ -1886,6 +1903,13 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     hash_str(&lh, fci_os_arch_name());
     hash_compiler_identity(&lh, parse_argv[0], cdir, tname);
     hash_toolchain_overrides(&lh, parse_argv, parse_argc);
+    {
+        cc_toolset_t ts;
+        memset(&ts, 0, sizeof(ts));
+        if (cc_toolset_get(parse_argv, parse_argc, cdir, &ts)) {
+            cc_toolset_hash(&lh, &ts);
+        }
+    }
 
     char out_base[256];
     tool_basename(link_out, out_base, sizeof(out_base));
@@ -2117,6 +2141,13 @@ static bool try_exec_preprocessed(const fci_ccache_opts_t *opts,
     hash_str(&h, fci_os_arch_name());
     hash_compiler_identity(&h, parse_argv[0], cdir, tname);
     hash_toolchain_overrides(&h, parse_argv, parse_argc);
+    {
+        cc_toolset_t ts;
+        memset(&ts, 0, sizeof(ts));
+        if (cc_toolset_get(parse_argv, parse_argc, cdir, &ts)) {
+            cc_toolset_hash(&h, &ts);
+        }
+    }
     for (size_t i = 0U; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
     }
@@ -2856,6 +2887,233 @@ static void hash_toolchain_overrides(fci_blake3_t *h, const char *const *argv, s
     }
 }
 
+/* ---- Default compiler tools (cc1/as/ld/liblto_plugin) ----
+ * The compiler identity hashes the driver only, but GCC resolves cc1/as/ld and
+ * the LTO plugin from its install/exec prefixes. Resolve them once per
+ * compiler/search-flags and cache the paths under <cache>/toolchains, then stat
+ * the tools on every compile/link so in-place binutils or cc1 updates change
+ * the key. */
+
+static const char *const k_cc_tool_names[CC_TOOL_COUNT] = {
+    "cc1", "cc1plus", "as", "ld", "collect2", "lto1", "liblto_plugin"
+};
+
+static bool cc_tool_resolve(const char *raw, char *out, size_t out_cap) {
+    size_t len = strlen(raw);
+    while (len > 0U) {
+        char c = raw[len - 1U];
+        if (c != '\n' && c != '\r' && c != ' ' && c != '\t') break;
+        len--;
+    }
+    if (len == 0U || len >= out_cap) {
+        return false;
+    }
+    char tmp[FCI_MAX_PATH];
+    memcpy(tmp, raw, len);
+    tmp[len] = '\0';
+    if (strchr(tmp, '/') != NULL || strchr(tmp, '\\') != NULL ||
+        (len >= 2U && tmp[1] == ':')) {
+        memcpy(out, tmp, len + 1U);
+        return true;
+    }
+    const char *path = fci_getenv("PATH");
+#if defined(FCI_OS_WINDOWS)
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    while (path != NULL && *path != '\0') {
+        const char *end = strchr(path, sep);
+        size_t      dlen = end != NULL ? (size_t)(end - path) : strlen(path);
+        if (dlen > 0U && dlen < FCI_MAX_PATH) {
+            char dir[FCI_MAX_PATH];
+            memcpy(dir, path, dlen);
+            dir[dlen] = '\0';
+            char candidate[FCI_MAX_PATH];
+            if (fci_path_join(candidate, sizeof(candidate), dir, tmp) == FCI_OK) {
+                fci_stat_t st;
+                if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
+                    memcpy(out, candidate, strlen(candidate) + 1U);
+                    return true;
+                }
+            }
+#if defined(FCI_OS_WINDOWS)
+            if (strchr(tmp, '.') == NULL) {
+                char exe[FCI_MAX_PATH];
+                int en = snprintf(exe, sizeof(exe), "%s.exe", tmp);
+                if (en > 0 && (size_t)en < sizeof(exe) &&
+                    fci_path_join(candidate, sizeof(candidate), dir, exe) == FCI_OK) {
+                    fci_stat_t st;
+                    if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
+                        memcpy(out, candidate, strlen(candidate) + 1U);
+                        return true;
+                    }
+                }
+            }
+#endif
+        }
+        path = end != NULL ? end + 1 : NULL;
+    }
+    return false;
+}
+
+static bool cc_toolset_get(const char *const *parse_argv, size_t parse_argc,
+                           const char *cdir, cc_toolset_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (cdir == NULL || cdir[0] == '\0' || parse_argc < 1U) {
+        return false;
+    }
+    char resolved[FCI_MAX_PATH];
+    if (!resolve_compiler_path(parse_argv[0], resolved, sizeof(resolved))) {
+        return false;
+    }
+    const char **args = (const char **)calloc(parse_argc + 8U, sizeof(const char *));
+    if (args == NULL) {
+        return false;
+    }
+    size_t n = 0U;
+    args[n++] = resolved;
+    cc_incdirs_collect_args(parse_argv, parse_argc, args, &n);
+
+    fci_blake3_t kh;
+    fci_blake3_init(&kh);
+    hash_str(&kh, "fastci-tools-v2");
+    hash_str(&kh, resolved);
+    fci_stat_t cst;
+    if (fci_stat(resolved, &cst) == FCI_OK && cst.exists) {
+        uint8_t meta[16];
+        fci_store_le64(meta, cst.size);
+        fci_store_le64(meta + 8U, (uint64_t)cst.mtime_ns);
+        fci_blake3_update(&kh, meta, 16U);
+    }
+    for (size_t i = 1U; i < n; ++i) {
+        hash_str(&kh, args[i]);
+    }
+    static const char *const k_env[] = {"COMPILER_PATH", "GCC_EXEC_PREFIX"};
+    for (size_t i = 0U; i < sizeof(k_env) / sizeof(k_env[0]); ++i) {
+        const char *ev = fci_getenv(k_env[i]);
+        hash_str(&kh, k_env[i]);
+        hash_str(&kh, ev != NULL ? ev : "");
+    }
+    fci_digest_t kdig;
+    fci_blake3_final(&kh, &kdig);
+    char khex[65];
+    fci_digest_to_hex(&kdig, khex);
+
+    char tdir[FCI_MAX_PATH];
+    char tpath[FCI_MAX_PATH + 96U];
+    bool have_path = false;
+    if (fci_path_join(tdir, sizeof(tdir), cdir, "toolchains") == FCI_OK) {
+        int pn = snprintf(tpath, sizeof(tpath), "%s/%s.tools", tdir, khex);
+        have_path = (pn > 0 && (size_t)pn < sizeof(tpath));
+    }
+    char paths[CC_TOOL_COUNT][FCI_MAX_PATH];
+    memset(paths, 0, sizeof(paths));
+    bool loaded = false;
+    if (have_path && fci_file_exists(tpath)) {
+        uint8_t *data = NULL;
+        size_t   len  = 0U;
+        if (fci_read_file(tpath, CC_TOOL_COUNT * FCI_MAX_PATH, &data, &len, NULL) == FCI_OK &&
+            data != NULL) {
+            size_t pos = 0U;
+            loaded = true;
+            for (size_t i = 0U; i < CC_TOOL_COUNT; ++i) {
+                size_t end = pos;
+                while (end < len && data[end] != '\0') end++;
+                if (end >= len) { loaded = false; break; }
+                size_t plen = end - pos;
+                if (plen >= FCI_MAX_PATH) { loaded = false; break; }
+                memcpy(paths[i], data + pos, plen);
+                paths[i][plen] = '\0';
+                pos = end + 1U;
+            }
+            if (loaded && pos != len) {
+                loaded = false;
+            }
+        }
+        free(data);
+    }
+    if (!loaded) {
+        static const char *const k_options[CC_TOOL_COUNT] = {
+            "-print-prog-name=cc1",
+            "-print-prog-name=cc1plus",
+            "-print-prog-name=as",
+            "-print-prog-name=ld",
+            "-print-prog-name=collect2",
+            "-print-prog-name=lto1",
+            "-print-file-name=liblto_plugin.so"
+        };
+        (void)fci_mkdir_p(tdir, NULL);
+        for (size_t i = 0U; i < CC_TOOL_COUNT; ++i) {
+            args[n]     = k_options[i];
+            args[n + 1U] = NULL;
+            fci_proc_spec_t spec;
+            memset(&spec, 0, sizeof(spec));
+            spec.argv             = args;
+            spec.argc             = n + 1U;
+            spec.timeout_ms       = 5000U;
+            spec.max_output_bytes = 8192U;
+            fci_proc_result_t res;
+            memset(&res, 0, sizeof(res));
+            if (fci_proc_run(&spec, &res, NULL) == FCI_OK && !res.timed_out &&
+                res.exit_code == 0 && res.stdout_buf != NULL && res.stdout_len > 0U) {
+                char line[FCI_MAX_PATH];
+                size_t llen = 0U;
+                while (llen < res.stdout_len && llen + 1U < sizeof(line) &&
+                       res.stdout_buf[llen] != '\n' && res.stdout_buf[llen] != '\r') {
+                    line[llen] = res.stdout_buf[llen];
+                    llen++;
+                }
+                line[llen] = '\0';
+                (void)cc_tool_resolve(line, paths[i], sizeof(paths[i]));
+            }
+            fci_proc_result_free(&res);
+        }
+        if (have_path) {
+            char  *blob = (char *)calloc(1U, CC_TOOL_COUNT * FCI_MAX_PATH);
+            if (blob != NULL) {
+                size_t off = 0U;
+                for (size_t i = 0U; i < CC_TOOL_COUNT; ++i) {
+                    size_t plen = strlen(paths[i]);
+                    memcpy(blob + off, paths[i], plen + 1U);
+                    off += plen + 1U;
+                }
+                (void)fci_write_file_atomic(tpath, blob, off, 0644U, NULL);
+                free(blob);
+            }
+        }
+    }
+
+    for (size_t i = 0U; i < CC_TOOL_COUNT; ++i) {
+        if (paths[i][0] == '\0') continue;
+        fci_stat_t st;
+        if (fci_stat(paths[i], &st) == FCI_OK && st.exists && !st.is_dir) {
+            memcpy(out->tools[i].path, paths[i], strlen(paths[i]) + 1U);
+            out->tools[i].size     = st.size;
+            out->tools[i].mtime_ns = st.mtime_ns;
+            out->tools[i].valid    = true;
+        }
+    }
+    free(args);
+    return true;
+}
+
+static void cc_toolset_hash(fci_blake3_t *h, const cc_toolset_t *ts) {
+    hash_str(h, "toolset");
+    for (size_t i = 0U; i < CC_TOOL_COUNT; ++i) {
+        hash_str(h, k_cc_tool_names[i]);
+        if (!ts->tools[i].valid) {
+            hash_str(h, "absent");
+            continue;
+        }
+        hash_str(h, ts->tools[i].path);
+        uint8_t meta[16];
+        fci_store_le64(meta, ts->tools[i].size);
+        fci_store_le64(meta + 8U, (uint64_t)ts->tools[i].mtime_ns);
+        fci_blake3_update(h, meta, 16U);
+    }
+}
+
 static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                              const char *const *argv, size_t argc,
                              fci_ccache_stats_t *stats_out,
@@ -3565,6 +3823,13 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     hash_str(&h, fci_os_arch_name());
     hash_compiler_identity(&h, parse_argv[0], cdir, tname);
     hash_toolchain_overrides(&h, parse_argv, parse_argc);
+    if (!is_msvc && strcmp(tname, "zig") != 0) {
+        cc_toolset_t ts;
+        memset(&ts, 0, sizeof(ts));
+        if (cc_toolset_get(parse_argv, parse_argc, cdir, &ts)) {
+            cc_toolset_hash(&h, &ts);
+        }
+    }
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
     }

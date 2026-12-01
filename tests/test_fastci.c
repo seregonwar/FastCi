@@ -1347,6 +1347,129 @@ static void test_wrapper_flag_not_cached(void) {
 #endif
 }
 
+/* ---- 8i2b. Default cc1 identity is hashed even without -B ---- */
+static void test_default_cc1_identity_not_stale(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    if (!link_test_run(probe, 2U)) {
+        return;
+    }
+
+    char real_cc1[FCI_MAX_PATH];
+    const char *cc1_probe[2] = {cc, "-print-prog-name=cc1"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = cc1_probe;
+    pspec.argc = 2U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    if (fci_proc_run(&pspec, &pres, NULL) != FCI_OK || pres.exit_code != 0 ||
+        pres.stdout_len == 0U || pres.stdout_buf == NULL) {
+        fci_proc_result_free(&pres);
+        return;
+    }
+    size_t rlen = 0U;
+    while (rlen < pres.stdout_len && rlen + 1U < sizeof(real_cc1) &&
+           pres.stdout_buf[rlen] != '\n' && pres.stdout_buf[rlen] != '\r') {
+        real_cc1[rlen] = pres.stdout_buf[rlen];
+        rlen++;
+    }
+    real_cc1[rlen] = '\0';
+    fci_proc_result_free(&pres);
+    if (rlen == 0U || !fci_file_exists(real_cc1)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], fakedir[FCI_MAX_PATH], fakecc1[FCI_MAX_PATH], wrapper[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], exe[FCI_MAX_PATH], direct[FCI_MAX_PATH];
+    char text[FCI_MAX_PATH + 128U];
+    (void)snprintf(root, sizeof(root), ".fastci_t_cc1id_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(fakedir, sizeof(fakedir), root, "fake"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fakecc1, sizeof(fakecc1), root, "fake/cc1"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(wrapper, sizeof(wrapper), root, "fakecc"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct, sizeof(direct), root, "direct.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(fakedir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *src_text = "int main(void) { return VAL; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_text, strlen(src_text), 0644U, &err), FCI_OK);
+
+    int  wn = snprintf(text, sizeof(text),
+                       "#!/bin/sh\n"
+                       "if [ \"$1\" = \"-print-prog-name=cc1\" ]; then printf '%%s\\n' \"$FAKE_CC1\"; exit 0; fi\n"
+                       "exec cc -B\"$FAKE_DIR\"/ \"$@\"\n");
+    EXPECT_TRUE(wn > 0 && (size_t)wn < sizeof(text));
+    EXPECT_EQ_U64(fci_write_file_atomic(wrapper, text, strlen(text), 0755U, &err), FCI_OK);
+
+    int fn = snprintf(text, sizeof(text),
+                      "#!/bin/sh\nexec %s \"$@\" -DVAL=1\n", real_cc1);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(text));
+    EXPECT_EQ_U64(fci_write_file_atomic(fakecc1, text, strlen(text), 0755U, &err), FCI_OK);
+
+    EXPECT_EQ_U64(setenv("FAKE_CC1", fakecc1, 1), 0);
+    EXPECT_EQ_U64(setenv("FAKE_DIR", fakedir, 1), 0);
+
+    const char *probe_cc[5] = {wrapper, "-c", src, "-o", direct};
+    if (!link_test_run(probe_cc, 5U)) {
+        (void)unsetenv("FAKE_CC1");
+        (void)unsetenv("FAKE_DIR");
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    char cdir[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    copts.cache_dir = cdir;
+    const char *argv[5] = {wrapper, "-c", src, "-o", obj};
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable);
+
+    const char *link_argv[4] = {cc, obj, "-o", exe};
+    EXPECT_TRUE(link_test_run(link_argv, 4U));
+    {
+        const char *run_argv[1] = {exe};
+        memset(&pspec, 0, sizeof(pspec));
+        pspec.argv = run_argv;
+        pspec.argc = 1U;
+        memset(&pres, 0, sizeof(pres));
+        EXPECT_TRUE(fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 1);
+        fci_proc_result_free(&pres);
+    }
+
+    (void)snprintf(text, sizeof(text),
+                   "#!/bin/sh\nexec %s \"$@\" -DVAL=2\n", real_cc1);
+    EXPECT_EQ_U64(fci_write_file_atomic(fakecc1, text, strlen(text), 0755U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(!st2.cache_hit && fci_file_exists(obj));
+    EXPECT_TRUE(link_test_run(link_argv, 4U));
+    {
+        const char *run_argv[1] = {exe};
+        memset(&pspec, 0, sizeof(pspec));
+        pspec.argv = run_argv;
+        pspec.argc = 1U;
+        memset(&pres, 0, sizeof(pres));
+        EXPECT_TRUE(fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 2);
+        fci_proc_result_free(&pres);
+    }
+
+    (void)unsetenv("FAKE_CC1");
+    (void)unsetenv("FAKE_DIR");
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8i3. -Xclang file/plugin flags are unmodeled inputs ---- */
 static void test_xclang_file_flag_not_cached(void) {
 #if !defined(FCI_OS_WINDOWS)
@@ -6493,6 +6616,7 @@ int main(void) {
     RUN_TEST(test_specs_file_change_not_cached);
     RUN_TEST(test_profile_use_flag_not_cached);
     RUN_TEST(test_wrapper_flag_not_cached);
+    RUN_TEST(test_default_cc1_identity_not_stale);
     RUN_TEST(test_xclang_file_flag_not_cached);
     RUN_TEST(test_prefix_include_flags_not_cached);
     RUN_TEST(test_cxx_isystem_not_cached);
