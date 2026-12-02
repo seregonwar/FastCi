@@ -324,6 +324,7 @@ Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds 
 | [`docs/remote-cache.md`](docs/remote-cache.md) | `fastci remote-serve`, Keep-Alive HTTP/1.1, Caddy/Nginx TLS setup, metrics & PR isolation |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Continuous benchmark methodology, comparative build results & local reproduction |
 | [`docs/cache-safety.md`](docs/cache-safety.md) | Cache-key invariants, statcache/remote-CAS trust model and the PR checklist for cache changes |
+| [`docs/verification.md`](docs/verification.md) | Hardening matrix: sanitizers, Fil-C, CodeQL, cppcheck, TSan, Safe C adoption rules and release gates |
 | [`SECURITY.md`](SECURITY.md) | Memory safety, path-traversal defense, cache integrity, Defender policy & reporting |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history and feature changelog |
 | [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) | Commercial licensing terms for proprietary embedding and redistribution |
