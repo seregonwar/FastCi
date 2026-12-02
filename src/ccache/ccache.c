@@ -4124,6 +4124,40 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         }
     }
 
+    /* cl accepts /Fo<directory>\ and writes <directory>\<source>.obj. MSBuild's
+     * ObjectFileName is commonly $(IntDir), i.e. a trailing-backslash
+     * directory, so deriving the real object keeps Visual Studio projects
+     * cacheable instead of treating the directory as an output artifact. */
+    if (is_msvc && !bail && obj_file != NULL && obj_file[0] != '\0' &&
+        src_file != NULL) {
+        size_t olen = strlen(obj_file);
+        if (olen > 0U && (obj_file[olen - 1U] == '\\' || obj_file[olen - 1U] == '/')) {
+            const char *base = src_file;
+            for (const char *p = src_file; *p != '\0'; ++p) {
+                if (*p == '/' || *p == '\\') {
+                    base = p + 1;
+                }
+            }
+            size_t blen = strlen(base);
+            size_t stem = 0U;
+            for (size_t k = blen; k > 0U; --k) {
+                if (base[k - 1U] == '.') {
+                    stem = k - 1U;
+                    break;
+                }
+            }
+            if (stem == 0U) {
+                stem = blen;
+            }
+            if (olen + 1U + stem + 5U <= sizeof(implicit_obj)) {
+                memcpy(implicit_obj, obj_file, olen);
+                memcpy(implicit_obj + olen, base, stem);
+                memcpy(implicit_obj + olen + stem, ".obj", 5U);
+                obj_file = implicit_obj;
+            }
+        }
+    }
+
     /* Both gcc/clang and cl write the object into the current directory using
      * the source basename when -o is omitted. Derive it so the common
      * "cc -c foo.c" invocation is cacheable instead of falling back to

@@ -4949,6 +4949,66 @@ static void test_msvc_fd_without_zi_cached(void) {
 
     (void)fci_remove_tree(root, NULL);
 }
+
+/* MSBuild/Visual Studio commonly pass /Fo$(IntDir)\ (a directory with a
+ * trailing backslash). cl writes <dir>\<source>.obj; derive that output so
+ * such projects are cacheable instead of treating the directory as a blob. */
+static void test_msvc_fo_directory_cached(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    char out_dir[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_msvcfo_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dir, sizeof(out_dir), root, "obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), out_dir, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(out_dir, NULL), FCI_OK);
+
+    const char *cl_bin = FASTCI_TEST_CC;
+    if (!fci_file_exists(cl_bin)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int fci_fo_dir(int x) { return x + 5; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s\\", out_dir);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[6] = {cl_bin, "/nologo", "/O2", "/c", src, fo};
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    fci_ccache_stats_t st;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(st.cacheable);
+    EXPECT_TRUE(!st.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj));
+
+    uint8_t *obj1 = NULL;
+    size_t   obj1_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(obj, 16U * 1024U * 1024U, &obj1, &obj1_len, &err), FCI_OK);
+    EXPECT_TRUE(obj1 != NULL && obj1_len > 0U);
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(st.cacheable && st.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj));
+    uint8_t *obj2 = NULL;
+    size_t   obj2_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(obj, 16U * 1024U * 1024U, &obj2, &obj2_len, &err), FCI_OK);
+    EXPECT_EQ_U64(obj2_len, obj1_len);
+    EXPECT_TRUE(obj1 != NULL && obj2 != NULL && memcmp(obj1, obj2, obj1_len) == 0);
+    free(obj1);
+    free(obj2);
+
+    (void)fci_remove_tree(root, NULL);
+}
 #endif
 
 static void test_msvc_link_passthrough_not_cached(void) {
@@ -11226,6 +11286,7 @@ int main(int argc, char **argv) {
 #if defined(_MSC_VER)
     RUN_TEST(test_msvc_pdb_side_output_passthrough);
     RUN_TEST(test_msvc_fd_without_zi_cached);
+    RUN_TEST(test_msvc_fo_directory_cached);
 #endif
     RUN_TEST(test_scheduler_statcache_mtime_preserved);
     RUN_TEST(test_action_store_error_does_not_fail_job);
