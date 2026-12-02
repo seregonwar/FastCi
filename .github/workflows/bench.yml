@@ -211,6 +211,21 @@ jobs:
           if (-not (Get-Command sccache -ErrorAction SilentlyContinue)) {
             choco install -y --no-progress sccache 2>$null
           }
+          if (-not (Get-Command sccache -ErrorAction SilentlyContinue)) {
+            $scVer = "0.20.1"
+            $scZip = Join-Path $env:RUNNER_TEMP "sccache.zip"
+            $scDir = Join-Path $env:RUNNER_TEMP "sccache-bin"
+            New-Item -ItemType Directory -Force -Path $scDir | Out-Null
+            try {
+              Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/mozilla/sccache/releases/download/v$scVer/sccache-v$scVer-x86_64-pc-windows-msvc.zip" -OutFile $scZip
+              Expand-Archive -Path $scZip -DestinationPath $scDir -Force
+              $scExe = Get-ChildItem -Path $scDir -Filter sccache.exe -Recurse | Select-Object -First 1
+              if ($scExe) {
+                Copy-Item $scExe.FullName (Join-Path $scDir "sccache.exe") -Force
+                $scDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              }
+            } catch {}
+          }
           $origPaths = @($env:PATH -split ';' | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\').ToLowerInvariant() })
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           if (Test-Path $vswhere) {
