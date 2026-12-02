@@ -1082,13 +1082,28 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
     /* Cache miss: execute compiler directly (capturing stdio if replay is requested) */
     fci_status_t st = FCI_OK;
     if (replay_stdout || replay_stderr) {
-        /* The colour flag is appended for this execution only; it is not part of the key. */
+        /* The colour flag is inserted for this execution only; it is not part of
+         * the key. Insert it before "--" when present so it is never treated as a
+         * positional filename. */
         const char **color_argv = NULL;
         if (want_colors) {
             color_argv = (const char **)calloc(argc + 2U, sizeof(const char *));
             if (color_argv != NULL) {
-                memcpy(color_argv, argv, argc * sizeof(const char *));
-                color_argv[argc] = "-fdiagnostics-color=always";
+                size_t ins = argc;
+                for (size_t i = 1U; i < argc; ++i) {
+                    if (strcmp(argv[i], "--") == 0) {
+                        ins = i;
+                        break;
+                    }
+                }
+                if (ins > 0U) {
+                    memcpy(color_argv, argv, ins * sizeof(const char *));
+                }
+                color_argv[ins] = "-fdiagnostics-color=always";
+                if (ins < argc) {
+                    memcpy(color_argv + ins + 1U, argv + ins,
+                           (argc - ins) * sizeof(const char *));
+                }
             }
         }
         fci_proc_spec_t spec;
@@ -1110,7 +1125,7 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
             (void)fwrite(res.stderr_buf, 1U, res.stderr_len, stderr);
             (void)fflush(stderr);
         }
-        if (st == FCI_OK && res.exit_code == 0) {
+        if (st == FCI_OK && res.exit_code == 0 && !res.output_truncated) {
             bool all_exist = true;
             for (size_t i = 0; i < out_count; ++i) {
                 bool optional = (optional_outputs != NULL && optional_outputs[i]);
@@ -2126,23 +2141,24 @@ static bool fuse_ld_try_dir(const char *dir, const char *const *leafs, size_t le
 
 static bool fuse_ld_resolve(const char *const *argv, size_t argc,
                             char *out, size_t cap, fci_stat_t *st) {
-    const char *value = NULL;
+    const char *value   = NULL;
     bool        ld_path = false;
+    /* Last-wins semantics match GCC/Clang when multiple -fuse-ld/--ld-path
+     * options appear on the same command line. */
     for (size_t i = 1U; i < argc; ++i) {
         const char *a = argv[i];
         if (strcmp(a, "-fuse-ld") == 0 && i + 1U < argc) {
-            value = argv[++i];
+            value   = argv[++i];
+            ld_path = false;
         } else if (strncmp(a, "-fuse-ld=", 9U) == 0) {
-            value = a + 9U;
+            value   = a + 9U;
+            ld_path = false;
         } else if (strcmp(a, "--ld-path") == 0 && i + 1U < argc) {
-            value = argv[++i];
+            value   = argv[++i];
             ld_path = true;
         } else if (strncmp(a, "--ld-path=", 10U) == 0) {
-            value = a + 10U;
+            value   = a + 10U;
             ld_path = true;
-        }
-        if (value != NULL) {
-            break;
         }
     }
     if (value == NULL || value[0] == '\0') {
@@ -2312,11 +2328,31 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
             continue;
         }
         if (strcmp(a, "-Xlinker") == 0) {
-            if (i + 1U < parse_argc && link_wl_unsupported(parse_argv[i + 1U])) {
+            if (i + 1U >= parse_argc) {
+                bad = true;
+                break;
+            }
+            const char *xarg = parse_argv[++i];
+            if (link_wl_unsupported(xarg) || strstr(xarg, "--out-implib") != NULL) {
                 bad = true;
                 break;
             }
             continue;
+        }
+        /* Standalone driver linker-script/list/map options that read unhashed
+         * files or write side outputs without going through -Wl,. */
+        if (strcmp(a, "-T") == 0 ||
+            (strncmp(a, "-T", 2U) == 0 && link_wl_unsupported(a)) ||
+            strcmp(a, "--script") == 0 || strncmp(a, "--script=", 9U) == 0 ||
+            strcmp(a, "--default-script") == 0 || strncmp(a, "--default-script=", 17U) == 0 ||
+            strcmp(a, "--version-script") == 0 || strncmp(a, "--version-script=", 17U) == 0 ||
+            strcmp(a, "--dynamic-list") == 0 || strncmp(a, "--dynamic-list=", 15U) == 0 ||
+            strcmp(a, "-Map") == 0 || strncmp(a, "-Map=", 5U) == 0 ||
+            strcmp(a, "-exported_symbols_list") == 0 ||
+            strcmp(a, "-filelist") == 0 || strcmp(a, "-order_file") == 0 ||
+            strcmp(a, "-force_load") == 0 || strcmp(a, "-bundle_loader") == 0) {
+            bad = true;
+            break;
         }
         /* These flags pull implicit runtime libraries (libasan, libgomp,
          * libgcov, ...) that are not part of the link command line. */
@@ -2345,6 +2381,12 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
         }
         if (a[0] == '/' && !fci_file_exists(a)) {
             continue;
+        }
+        /* Reject mixed compile+link invocations (e.g. "cc main.c helper.o -o app"):
+         * source files depend on headers that the link cache does not scan. */
+        if (has_c_source_ext(a)) {
+            bad = true;
+            break;
         }
         fci_stat_t fst;
         if (fci_stat(a, &fst) == FCI_OK && fst.exists && !fst.is_dir) {
@@ -2574,6 +2616,7 @@ static bool try_exec_preprocessed(const fci_ccache_opts_t *opts,
                                   const char *const *norm_flags, size_t flag_count,
                                   const char *src_file, const char *obj_file,
                                   const char *dep_file, const char *mj_file,
+                                  const char *cwd,
                                   fci_cas_t *cas, const char *cdir,
                                   uint64_t t_total,
                                   fci_ccache_stats_t *st_local,
@@ -2634,8 +2677,10 @@ static bool try_exec_preprocessed(const fci_ccache_opts_t *opts,
         }
     }
     if (ok) {
+        /* Omit -P so #line directives and included header paths stay in the
+         * preprocessed stream: line numbers affect -g/diagnostics, and empty
+         * or macro-only headers affect -MD/-MMD depfiles. */
         pp_argv[pp_count++] = "-E";
-        pp_argv[pp_count++] = "-P";
     }
     pp_argv[pp_count] = NULL;
 
@@ -2667,7 +2712,7 @@ static bool try_exec_preprocessed(const fci_ccache_opts_t *opts,
 
     fci_blake3_t h;
     fci_blake3_init(&h);
-    hash_str(&h, "fastci-pp-v1");
+    hash_str(&h, "fastci-pp-v2");
     hash_str(&h, fci_os_host_name());
     hash_str(&h, FCI_ARCH_NAME);
     hash_str(&h, fci_os_arch_name());
@@ -2684,13 +2729,20 @@ static bool try_exec_preprocessed(const fci_ccache_opts_t *opts,
         hash_str(&h, norm_flags[i]);
     }
     hash_str(&h, src_file);
+    if (cc_debug_info_requested(parse_argv, parse_argc, is_msvc)) {
+        hash_str(&h, "debug_cwd");
+        hash_str(&h, cwd != NULL ? cwd : "");
+    }
     if (dep_file != NULL) {
         hash_str(&h, "dep");
+        hash_str(&h, obj_file);
         hash_str(&h, dep_file);
     }
     if (mj_file != NULL) {
         hash_str(&h, "mj");
+        hash_str(&h, obj_file);
         hash_str(&h, mj_file);
+        hash_str(&h, cwd != NULL ? cwd : "");
     }
     fci_blake3_update(&h, pp_out, pp_len);
     free(pp_out);
@@ -4216,8 +4268,9 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     }
 
     /* Link steps reach this wrapper through CMAKE_<LANG>_LINKER_LAUNCHER.
-     * Cache them before the compile-only gate below falls back to run_direct. */
-    if (!compile_only && !bail && obj_file != NULL) {
+     * Cache them before the compile-only gate below falls back to run_direct.
+     * Exclude mixed compile+link commands (src_file != NULL). */
+    if (!compile_only && !bail && obj_file != NULL && src_file == NULL) {
         fci_status_t link_rc = FCI_OK;
         if (try_exec_link(opts, argv, argc, parse_argv, parse_argc, tname, is_msvc,
                           t_total, &st_local, &link_rc, err)) {
@@ -4528,7 +4581,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             pp_ok = try_exec_preprocessed(opts, argv, argc, parse_argv, parse_argc,
                                           tname, is_msvc, norm_flags, flag_count,
                                           src_file, obj_file, dep_file, mj_file,
-                                          &cas, cdir, t_total, &st_local, &pp_rc, err);
+                                          cwd, &cas, cdir, t_total, &st_local, &pp_rc, err);
         }
         if (pp_ok) {
             fci_dep_scan_result_free(&dres);

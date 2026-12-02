@@ -115,7 +115,9 @@ static bool sc_sample_file_crc32c(const char *path, uint64_t file_size, uint32_t
     size_t  total_read = 0U;
 
 #if defined(FCI_OS_WINDOWS)
-    HANDLE h = CreateFileA(path, GENERIC_READ,
+    char        wbuf[FCI_MAX_PATH + 16U];
+    const char *wpath = fci_path_long(path, wbuf, sizeof(wbuf));
+    HANDLE h = CreateFileA(wpath, GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
@@ -473,7 +475,8 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                 fci_mutex_unlock(sc->mu);
 
                 uint32_t got_crc = 0U;
-                if (sc_sample_file_crc32c(file_path, fst.size, &got_crc) && got_crc == exp_crc) {
+                bool     sampled = sc_sample_file_crc32c(file_path, fst.size, &got_crc);
+                if (sampled && got_crc == exp_crc) {
                     fci_mutex_lock(sc->mu);
                     sc->hits++;
                     sc->verified_hits++;
@@ -483,13 +486,18 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                     if (hit_out != NULL)   *hit_out   = true;
                     return FCI_OK;
                 }
-                /* Sample mismatch on matching mtime+size! Re-hash fully and count tamper. */
+                /* Sample mismatch (or transient sample failure) on matching mtime+size.
+                 * Only count tamper and cache got_crc when sampling succeeded. */
                 fci_mutex_lock(sc->mu);
                 sc->misses++;
-                sc->tamper_detected++;
+                if (sampled) {
+                    sc->tamper_detected++;
+                }
                 fci_mutex_unlock(sc->mu);
-                sample_crc   = got_crc;
-                sample_flags = SC_FLAG_HAS_CRC;
+                if (sampled) {
+                    sample_crc   = got_crc;
+                    sample_flags = SC_FLAG_HAS_CRC;
+                }
                 goto do_rehash;
             }
             if (meta_same_mt && !meta_ok) {
@@ -603,7 +611,6 @@ void fci_statcache_hash_buffer_ex(fci_statcache_t *sc,
 
     fci_mutex_lock(sc->mu);
     verify = sc->default_verify;
-    fci_mutex_unlock(sc->mu);
 #if defined(FCI_OS_WINDOWS)
     if (verify == FCI_STATCACHE_FAST) {
         verify = FCI_STATCACHE_SAMPLE;
@@ -870,6 +877,11 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
     fci_mutex_unlock(sc->mu);
 
     fci_status_t st = fci_write_file_atomic(sc->file_path, buf, off, 0644U, err);
+    if (st != FCI_OK) {
+        fci_mutex_lock(sc->mu);
+        sc->dirty = true;
+        fci_mutex_unlock(sc->mu);
+    }
     sc_file_lock_release(file_lock);
     free(buf);
     return st;

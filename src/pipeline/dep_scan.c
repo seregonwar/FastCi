@@ -300,8 +300,11 @@ static bool normalize_path_checked(const char *in, char *out, size_t out_cap) {
     size_t       parts_cap = 256U;
     size_t       nparts    = 0;
     bool         ok        = true;
-    bool         absolute  = (tmp[0] == '/');
     bool         has_drive = (ilen >= 2U && tmp[1] == ':');
+    bool         is_unc    = (!has_drive && ilen >= 3U &&
+                              tmp[0] == '/' && tmp[1] == '/' && tmp[2] != '/');
+    bool         absolute  = (!has_drive && tmp[0] == '/');
+    size_t       min_parts = is_unc ? 2U : 0U;
     size_t       pos       = 0;
 
     if (has_drive) {
@@ -309,6 +312,8 @@ static bool normalize_path_checked(const char *in, char *out, size_t out_cap) {
         if (tmp[pos] == '/') {
             pos++;
         }
+    } else if (is_unc) {
+        pos = 2U;
     } else if (absolute) {
         pos = 1U;
     }
@@ -329,9 +334,9 @@ static bool normalize_path_checked(const char *in, char *out, size_t out_cap) {
             continue;
         }
         if (len == 2U && tmp[start] == '.' && tmp[start + 1U] == '.') {
-            if (nparts > 0 && !(plens[nparts - 1U] == 2U &&
-                                parts[nparts - 1U][0] == '.' &&
-                                parts[nparts - 1U][1] == '.')) {
+            if (nparts > min_parts && !(plens[nparts - 1U] == 2U &&
+                                        parts[nparts - 1U][0] == '.' &&
+                                        parts[nparts - 1U][1] == '.')) {
                 nparts--;
                 continue;
             }
@@ -379,6 +384,13 @@ static bool normalize_path_checked(const char *in, char *out, size_t out_cap) {
             } else {
                 out[w++] = tmp[0];
                 out[w++] = ':';
+                out[w++] = '/';
+            }
+        } else if (is_unc) {
+            if (w + 2U >= out_cap) {
+                ok = false;
+            } else {
+                out[w++] = '/';
                 out[w++] = '/';
             }
         } else if (absolute) {
@@ -3184,6 +3196,14 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
         }
     }
 
+    bool in_preprocessed_asm = false;
+    for (size_t i = 0; i < entry_count; ++i) {
+        if (dep_is_preprocessed_asm(entry_files[i])) {
+            in_preprocessed_asm = true;
+            break;
+        }
+    }
+
     while (q.head < q.tail) {
         char    *path = q.items[q.head++];
         uint64_t ph   = fci_mix64(path, strlen(path), 0x9E3779B97F4A7C15ULL);
@@ -3242,16 +3262,26 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             return gch_st;
         }
 
+        if (dep_is_preprocessed_asm(path)) {
+            in_preprocessed_asm = true;
+        }
+
         /* Auto-detect per-file language unless caller forced a specific scanner;
-         * non-code embedded assets (e.g. .bin/.png/.json) are hashed without parsing imports. */
+         * non-code embedded assets (e.g. .bin/.png/.json) are hashed without parsing imports.
+         * Headers included from preprocessed assembly (.S/.sx) go through cpp as well. */
         fci_lang_t file_lang = fci_lang_detect_ext(path);
-        fci_lang_t eff_lang  = (lang == FCI_LANG_AUTO)
-                               ? file_lang
-                               : ((lang == FCI_LANG_C)
-                                  ? FCI_LANG_C
-                                  : ((file_lang == FCI_LANG_AUTO && seen.count > 1U)
-                                     ? FCI_LANG_AUTO
-                                     : lang));
+        fci_lang_t eff_lang;
+        if (lang == FCI_LANG_AUTO) {
+            eff_lang = file_lang;
+        } else if (lang == FCI_LANG_C) {
+            eff_lang = FCI_LANG_C;
+        } else if (lang == FCI_LANG_ASM && in_preprocessed_asm && file_lang == FCI_LANG_C) {
+            eff_lang = FCI_LANG_C;
+        } else if (file_lang == FCI_LANG_AUTO && seen.count > 1U) {
+            eff_lang = FCI_LANG_AUTO;
+        } else {
+            eff_lang = lang;
+        }
 
         fci_status_t scan_st = FCI_OK;
         switch (eff_lang) {
@@ -3274,9 +3304,9 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                 if (out->unresolved_system_includes > unresolved_before) {
                     out->unresolved_asm_include = true;
                 }
-                if (scan_st == FCI_OK && dep_is_preprocessed_asm(path)) {
-                    /* .S/.sx go through cpp before the assembler: scan #include,
-                     * #embed and __has_include as well as the assembler directives. */
+                if (scan_st == FCI_OK && (dep_is_preprocessed_asm(path) || in_preprocessed_asm)) {
+                    /* .S/.sx and included asm fragments go through cpp before the assembler:
+                     * scan #include, #embed and __has_include as well as assembler directives. */
                     scan_st = scan_c_buffer(data, len, path, workspace_root, relative_base,
                                             quote_dirs, quote_dir_count,
                                             eff_search_dirs, eff_search_count,

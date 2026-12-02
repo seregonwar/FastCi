@@ -92,15 +92,20 @@ static unsigned long rc_pid(void) {
 }
 #endif
 
+#if defined(FCI_OS_WINDOWS)
+static BOOL CALLBACK rc_wsa_init_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    WSADATA wd;
+    return (WSAStartup(MAKEWORD(2, 2), &wd) == 0) ? TRUE : FALSE;
+}
+#endif
+
 static void net_init_once(void) {
 #if defined(FCI_OS_WINDOWS)
-    static bool s_wsa_init = false;
-    if (!s_wsa_init) {
-        WSADATA wd;
-        if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) {
-            s_wsa_init = true;
-        }
-    }
+    static INIT_ONCE s_wsa_once = INIT_ONCE_STATIC_INIT;
+    (void)InitOnceExecuteOnce(&s_wsa_once, rc_wsa_init_once_cb, NULL, NULL);
 #endif
 }
 
@@ -418,9 +423,25 @@ fci_remote_cas_t *fci_remote_cas_open(const fci_remote_cas_opts_t *opts, fci_err
     }
     if (tok != NULL && tok[0] != '\0') {
         size_t tlen = strlen(tok);
-        if (tlen < sizeof(rc->bearer_token)) {
-            memcpy(rc->bearer_token, tok, tlen + 1U);
+        if (tlen >= sizeof(rc->bearer_token)) {
+            fci_mutex_destroy(rc->mu);
+            fci_mutex_destroy(rc->net_mu);
+            free(rc);
+            (void)fci_err_set(err, FCI_ERR_INVAL, "remote CAS bearer token too long");
+            return NULL;
         }
+        for (size_t i = 0U; i < tlen; ++i) {
+            unsigned char ch = (unsigned char)tok[i];
+            if (ch < 0x20U || ch == 0x7FU) {
+                fci_mutex_destroy(rc->mu);
+                fci_mutex_destroy(rc->net_mu);
+                free(rc);
+                (void)fci_err_set(err, FCI_ERR_INVAL,
+                                  "remote CAS bearer token contains control character");
+                return NULL;
+            }
+        }
+        memcpy(rc->bearer_token, tok, tlen + 1U);
     }
     rc->timeout_ms = (opts->timeout_ms > 0U) ? opts->timeout_ms : RC_DEFAULT_TO_MS;
     rc->read_only  = opts->read_only;
@@ -880,15 +901,38 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
     char cfg_path[FCI_MAX_PATH + 128U];
     cfg_path[0] = '\0';
     if (rc->bearer_token[0] != '\0') {
-        static uint64_t s_cseq = 0;
-        (void)snprintf(cfg_path, sizeof(cfg_path), "%s/rc_cfg_%llu_%llu.txt",
-                       tmp_dir, (unsigned long long)fci_now_ns(),
-                       (unsigned long long)(++s_cseq));
-        char cfg_body[640];
-        int  clen = snprintf(cfg_body, sizeof(cfg_body), "header = \"Authorization: Bearer %s\"\n",
-                             rc->bearer_token);
-        if (clen <= 0 || (size_t)clen >= sizeof(cfg_body) ||
-            fci_write_file_atomic(cfg_path, cfg_body, (size_t)clen, 0600U, NULL) != FCI_OK) {
+        uint64_t cseq = rc_next_seq();
+        int pn = snprintf(cfg_path, sizeof(cfg_path), "%s/rc_cfg_%lu_%llu_%llu.txt",
+                          tmp_dir, rc_pid(), (unsigned long long)fci_now_ns(),
+                          (unsigned long long)cseq);
+        if (pn <= 0 || (size_t)pn >= sizeof(cfg_path)) {
+            return false;
+        }
+        char   cfg_body[1152];
+        size_t pos = 0U;
+        const char *pfx = "header = \"Authorization: Bearer ";
+        size_t pfx_len  = strlen(pfx);
+        memcpy(cfg_body, pfx, pfx_len);
+        pos = pfx_len;
+        for (const char *p = rc->bearer_token; *p != '\0'; ++p) {
+            unsigned char ch = (unsigned char)*p;
+            if (ch < 0x20U || ch == 0x7FU) {
+                return false;
+            }
+            if (ch == '\\' || ch == '"') {
+                if (pos + 2U >= sizeof(cfg_body) - 3U) {
+                    return false;
+                }
+                cfg_body[pos++] = '\\';
+            } else if (pos + 1U >= sizeof(cfg_body) - 3U) {
+                return false;
+            }
+            cfg_body[pos++] = (char)ch;
+        }
+        cfg_body[pos++] = '"';
+        cfg_body[pos++] = '\n';
+        cfg_body[pos]   = '\0';
+        if (fci_write_file_atomic(cfg_path, cfg_body, pos, 0600U, NULL) != FCI_OK) {
             return false;
         }
     }
@@ -1430,12 +1474,31 @@ fci_status_t fci_remote_cas_ping(fci_remote_cas_t *rc, uint64_t *rtt_ns_out,
             return FCI_ERR_IO;
         }
         uint8_t rbuf[2048];
-        int64_t rn = sock_recv_some(s, rbuf, sizeof(rbuf) - 1U);
+        size_t  rpos    = 0U;
+        size_t  hdr_end = 0U;
+        while (rpos < sizeof(rbuf) - 1U) {
+            int64_t rn = sock_recv_some(s, rbuf + rpos, sizeof(rbuf) - 1U - rpos);
+            if (rn <= 0) {
+                break;
+            }
+            rpos += (size_t)rn;
+            for (size_t i = 0U; i + 4U <= rpos; ++i) {
+                if (rbuf[i] == '\r' && rbuf[i + 1U] == '\n' &&
+                    rbuf[i + 2U] == '\r' && rbuf[i + 3U] == '\n') {
+                    hdr_end = i + 4U;
+                    break;
+                }
+            }
+            if (hdr_end > 0U) {
+                break;
+            }
+        }
         sock_close(s);
-        if (rn <= 0) return FCI_ERR_IO;
-        rbuf[rn] = '\0';
+        if (rpos == 0U) return FCI_ERR_IO;
+        rbuf[rpos] = '\0';
+        size_t hdr_len = (hdr_end >= 4U) ? (hdr_end - 4U) : rpos;
         http_resp_info_t info;
-        if (!http_parse_headers((const char *)rbuf, (size_t)rn, &info)) {
+        if (!http_parse_headers((const char *)rbuf, hdr_len, &info)) {
             return FCI_ERR_IO;
         }
         if (rtt_ns_out != NULL) *rtt_ns_out = fci_now_ns() - t0;
@@ -2521,12 +2584,14 @@ fci_status_t fci_remote_cas_serve(const fci_remote_serve_opts_t *opts, fci_err_t
     }
 
     uint32_t spawned = 0;
+    fci_mutex_lock(ctx.mu);
     for (uint32_t i = 0; i < workers; ++i) {
         threads[i] = fci_thread_create(srv_worker_main, &ctx);
         if (threads[i] == NULL) break;
         spawned++;
     }
     ctx.workers = spawned;
+    fci_mutex_unlock(ctx.mu);
 
     uint16_t bound_port = opts->port;
     struct sockaddr_in bound_addr;

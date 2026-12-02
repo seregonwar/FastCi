@@ -490,6 +490,30 @@ static double pct(uint64_t part, uint64_t whole) {
     return whole == 0U ? 0.0 : 100.0 * (double)part / (double)whole;
 }
 
+static void print_json_escaped(const char *s) {
+    if (s == NULL) {
+        return;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        switch (*p) {
+            case '\\': fputs("\\\\", stdout); break;
+            case '"':  fputs("\\\"", stdout); break;
+            case '\b': fputs("\\b", stdout);  break;
+            case '\f': fputs("\\f", stdout);  break;
+            case '\n': fputs("\\n", stdout);  break;
+            case '\r': fputs("\\r", stdout);  break;
+            case '\t': fputs("\\t", stdout);  break;
+            default:
+                if (*p < 0x20U) {
+                    printf("\\u%04x", (unsigned)*p);
+                } else {
+                    putchar((int)*p);
+                }
+                break;
+        }
+    }
+}
+
 /* Compiler-cache counters from <cache_dir>/stats.log (see fci_ccache_summary). */
 static int print_compiler_stats(const char *cdir, bool json) {
     fci_ccache_summary_t s;
@@ -507,10 +531,7 @@ static int print_compiler_stats(const char *cdir, bool json) {
     if (saved < 0.0) saved = 0.0;
     if (json) {
         printf("{\"cache_dir\":\"");
-        for (const char *p = cdir; *p != '\0'; ++p) {
-            if (*p == '\\' || *p == '"') putchar('\\');
-            putchar(*p);
-        }
+        print_json_escaped(cdir);
         printf("\",\"calls\":%llu,\"hits\":%llu,\"remote_hits\":%llu,\"misses\":%llu,"
                "\"uncacheable\":%llu,\"failed\":%llu,\"hit_rate\":%.4f,"
                "\"miss_compile_s\":%.3f,\"uncacheable_compile_s\":%.3f,\"estimated_saved_s\":%.3f,"
@@ -522,10 +543,7 @@ static int print_compiler_stats(const char *cdir, bool json) {
                ns_to_s(s.miss_exec_ns), ns_to_s(s.direct_exec_ns), saved);
         for (size_t i = 0; i < s.top_reason_count; ++i) {
             printf("%s\"", i == 0U ? "" : ",");
-            for (const char *p = s.top_reasons[i]; *p != '\0'; ++p) {
-                if (*p == '\\' || *p == '"') putchar('\\');
-                putchar(*p);
-            }
+            print_json_escaped(s.top_reasons[i]);
             printf("\":%llu", (unsigned long long)s.top_reason_counts[i]);
         }
         printf("}}\n");
@@ -622,7 +640,10 @@ static int cmd_cache(int argc, char **argv) {
         return rc;
     }
     if (strcmp(sub, "gc") == 0) {
-        if (fci_cas_gc(&cas, max_mb * 1024ULL * 1024ULL, &st, &err) != FCI_OK) {
+        uint64_t max_bytes = (max_mb > UINT64_MAX / (1024ULL * 1024ULL))
+                             ? UINT64_MAX
+                             : (max_mb * 1024ULL * 1024ULL);
+        if (fci_cas_gc(&cas, max_bytes, &st, &err) != FCI_OK) {
             fprintf(stderr, "fastci cache gc: %s\n", err.msg);
             return 1;
         }
