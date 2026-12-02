@@ -1259,7 +1259,7 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
-    if (_rmdir(path) != 0) {
+    if (!RemoveDirectoryA(path)) {
         return fci_err_set(err, FCI_ERR_IO, "rmdir failed: %s", path);
     }
 #else

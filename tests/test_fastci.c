@@ -3515,7 +3515,11 @@ static void test_windows_long_cache_path(void) {
 #else
     const char *argv[5] = {"cc", "-c", src, "-o", obj};
 #endif
-    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st1, &err), FCI_OK);
+    fci_status_t ccrc = fci_ccache_exec(&copts, argv, 5U, &st1, &err);
+    if (ccrc != FCI_OK) {
+        fprintf(stderr, "long cache compile failed: rc=%d msg=%s\n", (int)ccrc, err.msg);
+    }
+    EXPECT_EQ_U64(ccrc, FCI_OK);
     EXPECT_EQ_U64(st1.exit_code, 0);
     EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
     EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st2, &err), FCI_OK);
@@ -3523,8 +3527,10 @@ static void test_windows_long_cache_path(void) {
     EXPECT_TRUE(st2.cache_hit);
     EXPECT_TRUE(fci_file_exists(obj));
 
-    (void)fci_remove_tree(root, NULL);
-    (void)fci_remove_tree(srcroot, NULL);
+    fci_err_t rm_err;
+    fci_err_clear(&rm_err);
+    EXPECT_EQ_U64(fci_remove_tree(root, &rm_err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_tree(srcroot, &rm_err), FCI_OK);
 #endif
 }
 
