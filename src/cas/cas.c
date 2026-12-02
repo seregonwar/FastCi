@@ -838,6 +838,37 @@ fci_status_t fci_cas_stats(const fci_cas_t *cas, fci_cas_stats_t *out, fci_err_t
     return st;
 }
 
+/* Crashed or interrupted stages leave rc_*.part / st_* / ex_* entries under
+ * <cas>/tmp forever: the LRU scan only looks at meta/ and blobs/. Clean files
+ * older than a day so an active parallel build is never touched. */
+static void cas_cleanup_stale_tmp(const fci_cas_t *cas, fci_cas_stats_t *out) {
+    char tmp[FCI_MAX_PATH];
+    if (fci_path_join(tmp, sizeof(tmp), cas->root_dir, "tmp") != FCI_OK) {
+        return;
+    }
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files(tmp, true, &files, NULL) != FCI_OK) {
+        return;
+    }
+    const int64_t max_age_ms = 24LL * 60LL * 60LL * 1000LL;
+    int64_t       cutoff     = fci_wall_time_ms() - max_age_ms;
+    for (size_t i = 0; i < files.count; ++i) {
+        char full[FCI_MAX_PATH];
+        if (fci_path_join(full, sizeof(full), tmp, files.paths[i]) != FCI_OK) {
+            continue;
+        }
+        fci_stat_t st;
+        if (fci_stat(full, &st) != FCI_OK || !st.exists || st.is_dir) {
+            continue;
+        }
+        if (st.mtime_ns / 1000000LL < cutoff && fci_remove_file(full) == FCI_OK) {
+            out->reclaimed_bytes += st.size;
+        }
+    }
+    fci_str_list_free(&files);
+}
+
 fci_status_t fci_cas_gc(const fci_cas_t *cas, uint64_t max_bytes,
                         fci_cas_stats_t *out, fci_err_t *err) {
     if (cas == NULL || out == NULL) {
@@ -849,6 +880,8 @@ fci_status_t fci_cas_gc(const fci_cas_t *cas, uint64_t max_bytes,
     if (st != FCI_OK) {
         return st;
     }
+
+    cas_cleanup_stale_tmp(cas, out);
 
     uint64_t total = out->total_archive_bytes + out->total_meta_bytes;
     if (total > max_bytes && count > 0) {

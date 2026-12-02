@@ -361,6 +361,9 @@ static void test_dep_scanner(void) {
 }
 
 /* ---- 6. slibz CAS round-trip, tamper rejection & LRU GC ---- */
+static bool test_overwrite_preserve_mtime(const char *path, size_t offset, uint8_t new_byte,
+                                          int64_t orig_mtime_ns);
+
 static void test_cas_roundtrip_and_gc(void) {
     char root[FCI_MAX_PATH], ws[FCI_MAX_PATH], cdir[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_cas_%llu", (unsigned long long)fci_now_ns());
@@ -428,11 +431,22 @@ static void test_cas_roundtrip_and_gc(void) {
     EXPECT_TRUE(!rest.hit);
     fci_cas_restore_free(&rest);
 
-    /* LRU GC with 0 byte budget evicts everything */
+    /* LRU GC with 0 byte budget evicts everything. Stale tmp staging files are
+     * also reclaimed; fresh in-flight temp files are preserved. */
+    char tmp_stale[FCI_MAX_PATH], tmp_fresh[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(tmp_stale, sizeof(tmp_stale), cdir, "tmp/stale.part"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(tmp_fresh, sizeof(tmp_fresh), cdir, "tmp/fresh.part"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(tmp_stale, "XXXX", 4U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(tmp_fresh, "YYYY", 4U, 0644U, &err), FCI_OK);
+    int64_t old_mtime_ms = fci_wall_time_ms() - 48LL * 60LL * 60LL * 1000LL;
+    EXPECT_TRUE(test_overwrite_preserve_mtime(tmp_stale, 0U, (uint8_t)'X',
+                                              old_mtime_ms * 1000000LL));
     fci_cas_stats_t gs;
     EXPECT_EQ_U64(fci_cas_gc(&cas, 0ULL, &gs, &err), FCI_OK);
     EXPECT_EQ_U64(gs.evicted_entries, 1U);
     EXPECT_EQ_U64(gs.entry_count, 0U);
+    EXPECT_TRUE(!fci_file_exists(tmp_stale));
+    EXPECT_TRUE(fci_file_exists(tmp_fresh));
 
     (void)fci_remove_tree(root, NULL);
 }
