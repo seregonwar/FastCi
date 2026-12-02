@@ -2370,21 +2370,44 @@ static void resolve_python_module(const char *cur_dir, size_t leading_dots,
         return;
     }
 
-    if (try_resolve_py_mod(cur_dir, slash_mod, queue)) {
-        return;
-    }
+    bool found = false;
+    if (try_resolve_py_mod(cur_dir, slash_mod, queue)) found = true;
     for (size_t i = 0; i < search_dir_count; ++i) {
         char base[FCI_MAX_PATH];
         if (resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base)) &&
             try_resolve_py_mod(base, slash_mod, queue)) {
-            return;
+            found = true;
         }
     }
     if (workspace_root != NULL && workspace_root[0] != '\0' &&
         try_resolve_py_mod(workspace_root, slash_mod, queue)) {
-        return;
+        found = true;
     }
-    (*unresolved_sys)++;
+
+    /* `from pkg import name` may import a submodule pkg/name.py even when
+     * pkg/__init__.py exists. Resolve both candidates (over-approximation). */
+    if (imported_sym != NULL && imported_sym[0] != '\0') {
+        char combined[1024];
+        int  n = snprintf(combined, sizeof(combined), "%s/%s", slash_mod, imported_sym);
+        if (n > 0 && (size_t)n < sizeof(combined)) {
+            if (try_resolve_py_mod(cur_dir, combined, queue)) found = true;
+            for (size_t i = 0; i < search_dir_count; ++i) {
+                char base[FCI_MAX_PATH];
+                if (resolve_search_base(search_dirs[i], workspace_root, base,
+                                        sizeof(base)) &&
+                    try_resolve_py_mod(base, combined, queue)) {
+                    found = true;
+                }
+            }
+            if (workspace_root != NULL && workspace_root[0] != '\0' &&
+                try_resolve_py_mod(workspace_root, combined, queue)) {
+                found = true;
+            }
+        }
+    }
+    if (!found) {
+        (*unresolved_sys)++;
+    }
 }
 
 /* Scan Python sources: `import a.b` and `from .pkg import sym` */
