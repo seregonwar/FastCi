@@ -20,6 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(FCI_OS_WINDOWS)
+#  include <ctype.h>
+#endif
 
 #if defined(FCI_OS_WINDOWS)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -317,6 +320,50 @@ fci_status_t fci_path_join(char *out, size_t out_cap, const char *base, const ch
     return (written >= 0 && (size_t)written < out_cap) ? FCI_OK : FCI_ERR_LIMIT;
 }
 
+const char *fci_path_long(const char *path, char *buf, size_t cap) {
+#if defined(FCI_OS_WINDOWS)
+    if (path == NULL || buf == NULL || cap == 0U || path[0] == '\0') {
+        return path;
+    }
+    size_t plen = strlen(path);
+    if (plen + 1U > cap) {
+        return path;
+    }
+    /* The \\?\ prefix disables Win32 path normalization, so use backslashes
+     * inside the prefixed path. Relative paths are left to the caller. */
+    memcpy(buf, path, plen + 1U);
+    for (size_t i = 0U; i < plen; ++i) {
+        if (buf[i] == '/') {
+            buf[i] = '\\';
+        }
+    }
+    if (strncmp(buf, "\\\\?\\", 4U) == 0 || strncmp(buf, "\\\\.\\", 4U) == 0) {
+        return buf;
+    }
+    bool drive = (isalpha((unsigned char)buf[0]) != 0 && buf[1] == ':');
+    bool unc   = (buf[0] == '\\' && buf[1] == '\\');
+    if (!drive && !unc) {
+        return path; /* relative paths are not prefixed */
+    }
+    char tmp[FCI_MAX_PATH];
+    if (plen + 1U > sizeof(tmp)) {
+        return path;
+    }
+    memcpy(tmp, buf, plen + 1U);
+    int n = 0;
+    if (unc) {
+        n = snprintf(buf, cap, "\\\\?\\UNC\\%s", tmp + 2U);
+    } else {
+        n = snprintf(buf, cap, "\\\\?\\%s", tmp);
+    }
+    return (n > 0 && (size_t)n < cap) ? buf : path;
+#else
+    (void)buf;
+    (void)cap;
+    return path;
+#endif
+}
+
 fci_status_t fci_getcwd(char *out, size_t out_cap, fci_err_t *err) {
     if (out == NULL || out_cap == 0) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid cwd buffer");
@@ -353,6 +400,8 @@ fci_status_t fci_stat(const char *path, fci_stat_t *out) {
     }
     memset(out, 0, sizeof(*out));
 #if defined(FCI_OS_WINDOWS)
+    char wbuf[FCI_MAX_PATH + 8U];
+    path = fci_path_long(path, wbuf, sizeof(wbuf));
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) {
         return FCI_OK; /* exists = false */
@@ -441,6 +490,8 @@ fci_status_t fci_stat_exact(const char *path, fci_stat_t *out) {
     if (path == NULL || out == NULL) {
         return FCI_ERR_INVAL;
     }
+    char wbuf[FCI_MAX_PATH + 8U];
+    path = fci_path_long(path, wbuf, sizeof(wbuf));
     fci_status_t st = fci_stat(path, out);
     if (st != FCI_OK || !out->exists) {
         return st;
@@ -507,7 +558,7 @@ bool fci_is_regular_file(const char *path) {
 
 static int mkdir_single(const char *p) {
 #if defined(FCI_OS_WINDOWS)
-    if (_mkdir(p) == 0 || errno == EEXIST) {
+    if (CreateDirectoryA(p, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) {
         return 0;
     }
     return fci_is_dir(p) ? 0 : -1;
@@ -523,6 +574,12 @@ fci_status_t fci_mkdir_p(const char *path, fci_err_t *err) {
     if (path == NULL || path[0] == '\0') {
         return fci_err_set(err, FCI_ERR_INVAL, "empty directory path");
     }
+#if defined(FCI_OS_WINDOWS)
+    char long_buf[FCI_MAX_PATH + 8U];
+    if (strlen(path) >= 240U) {
+        path = fci_path_long(path, long_buf, sizeof(long_buf));
+    }
+#endif
     if (fci_is_dir(path)) {
         return FCI_OK;
     }
@@ -534,6 +591,16 @@ fci_status_t fci_mkdir_p(const char *path, fci_err_t *err) {
     memcpy(buf, path, len + 1U);
 
     size_t start = 0;
+#if defined(FCI_OS_WINDOWS)
+    if (strncmp(buf, "\\\\?\\UNC\\", 8U) == 0) {
+        const char *p  = buf + 8U;
+        const char *s1 = strchr(p, '\\');
+        const char *s2 = (s1 != NULL) ? strchr(s1 + 1, '\\') : NULL;
+        start = (s2 != NULL) ? (size_t)(s2 - buf) + 1U : len;
+    } else if (strncmp(buf, "\\\\?\\", 4U) == 0) {
+        start = (len >= 7U && buf[5] == ':' && (buf[6] == '\\' || buf[6] == '/')) ? 7U : 4U;
+    } else
+#endif
     if (buf[0] == '/' || buf[0] == '\\') {
         start = 1;
     } else if (len >= 2U && buf[1] == ':') {
@@ -583,6 +650,8 @@ fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_dat
 
 #if defined(FCI_OS_WINDOWS)
     /* Direct Win32 sequential read avoids CRT lock contention and reallocs on NTFS */
+    char wbuf[FCI_MAX_PATH + 8U];
+    path = fci_path_long(path, wbuf, sizeof(wbuf));
     HANDLE h = CreateFileA(path, GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING,
@@ -748,12 +817,18 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
     if (st != FCI_OK) {
         return st;
     }
+#if defined(FCI_OS_WINDOWS)
+    char wbuf[FCI_MAX_PATH + 8U];
+    const char *wpath = fci_path_long(path, wbuf, sizeof(wbuf));
+#else
+    const char *wpath = path;
+#endif
 
     char tmp_path[FCI_MAX_PATH];
     uint64_t seq = next_tmp_seq();
     uint64_t ts  = fci_now_ns();
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%lu.%llu.%llu",
-                     path, tmp_pid(), (unsigned long long)ts,
+                     wpath, tmp_pid(), (unsigned long long)ts,
                      (unsigned long long)seq);
     if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
         return fci_err_set(err, FCI_ERR_LIMIT, "atomic temp path too long");
@@ -766,20 +841,20 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
 
     if (len > 0 && fwrite(data, 1, len, fp) != len) {
         (void)fclose(fp);
-        (void)remove(tmp_path);
+        (void)fci_remove_file(tmp_path);
         return fci_err_set(err, FCI_ERR_IO, "write failed: %s", tmp_path);
     }
 
     if (fclose(fp) != 0) {
-        (void)remove(tmp_path);
+        (void)fci_remove_file(tmp_path);
         return fci_err_set(err, FCI_ERR_IO, "close failed: %s", tmp_path);
     }
 
 #if defined(FCI_OS_WINDOWS)
     (void)mode;
     /* Omit MOVEFILE_WRITE_THROUGH: atomic NTFS rename without synchronous flush stall */
-    if (!win_move_replace_retry(tmp_path, path)) {
-        (void)remove(tmp_path);
+    if (!win_move_replace_retry(tmp_path, wpath)) {
+        (void)fci_remove_file(tmp_path);
         return fci_err_set(err, FCI_ERR_IO, "atomic rename failed: %s -> %s", tmp_path, path);
     }
 #else
@@ -805,6 +880,8 @@ fci_status_t fci_append_file(const char *path, const void *data, size_t len, fci
     }
 #if defined(FCI_OS_WINDOWS)
     /* FILE_APPEND_DATA without FILE_WRITE_DATA: every WriteFile lands atomically at the end. */
+    char wbuf[FCI_MAX_PATH + 8U];
+    path = fci_path_long(path, wbuf, sizeof(wbuf));
     HANDLE h = CreateFileA(path, FILE_APPEND_DATA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -908,21 +985,25 @@ fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
     }
 #if defined(FCI_OS_WINDOWS)
     /* Kernel-assisted copy into temp sibling + atomic rename (zero heap copy) */
+    char   wsrc_buf[FCI_MAX_PATH + 8U];
+    char   wdst_buf[FCI_MAX_PATH + 8U];
+    const char *wsrc = fci_path_long(src, wsrc_buf, sizeof(wsrc_buf));
+    const char *wdst = fci_path_long(dst, wdst_buf, sizeof(wdst_buf));
     char tmp_path[FCI_MAX_PATH];
     uint64_t seq = next_tmp_seq();
     uint64_t ts  = fci_now_ns();
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.cp.%lu.%llu.%llu",
-                     dst, tmp_pid(), (unsigned long long)ts,
+                     wdst, tmp_pid(), (unsigned long long)ts,
                      (unsigned long long)seq);
     if (n > 0 && (size_t)n < sizeof(tmp_path)) {
-        if (CopyFileA(src, tmp_path, FALSE)) {
-            if (win_move_replace_retry(tmp_path, dst)) {
+        if (CopyFileA(wsrc, tmp_path, FALSE)) {
+            if (win_move_replace_retry(tmp_path, wdst)) {
                 return FCI_OK;
             }
-            (void)remove(tmp_path);
+            (void)fci_remove_file(tmp_path);
         }
     }
-    if (CopyFileA(src, dst, FALSE)) {
+    if (CopyFileA(wsrc, wdst, FALSE)) {
         return FCI_OK;
     }
     return fci_err_set(err, FCI_ERR_IO, "CopyFile failed: %s -> %s (err=%lu)",
@@ -985,7 +1066,11 @@ fci_status_t fci_restore_file(const char *src, const char *dst, fci_err_t *err) 
         return rc;
     }
 #if defined(FCI_OS_WINDOWS)
-    if (CopyFileA(src, dst, FALSE)) {
+    char wsrc_buf[FCI_MAX_PATH + 8U];
+    char wdst_buf[FCI_MAX_PATH + 8U];
+    const char *wsrc = fci_path_long(src, wsrc_buf, sizeof(wsrc_buf));
+    const char *wdst = fci_path_long(dst, wdst_buf, sizeof(wdst_buf));
+    if (CopyFileA(wsrc, wdst, FALSE)) {
         return FCI_OK;
     }
     return fci_err_set(err, FCI_ERR_IO, "CopyFile restore failed: %s -> %s (err=%lu)",
@@ -1035,7 +1120,11 @@ fci_status_t fci_link_or_copy_file(const char *src, const char *dst, fci_err_t *
     }
     (void)fci_remove_file(dst);
 #if defined(FCI_OS_WINDOWS)
-    if (CreateHardLinkA(dst, src, NULL)) {
+    char wsrc_buf[FCI_MAX_PATH + 8U];
+    char wdst_buf[FCI_MAX_PATH + 8U];
+    const char *wsrc = fci_path_long(src, wsrc_buf, sizeof(wsrc_buf));
+    const char *wdst = fci_path_long(dst, wdst_buf, sizeof(wdst_buf));
+    if (CreateHardLinkA(wdst, wsrc, NULL)) {
         return FCI_OK;
     }
 #else
@@ -1055,7 +1144,11 @@ fci_status_t fci_move_file(const char *src, const char *dst, fci_err_t *err) {
         return rc;
     }
 #if defined(FCI_OS_WINDOWS)
-    if (win_move_replace_retry(src, dst)) {
+    char wsrc_buf[FCI_MAX_PATH + 8U];
+    char wdst_buf[FCI_MAX_PATH + 8U];
+    const char *wsrc = fci_path_long(src, wsrc_buf, sizeof(wsrc_buf));
+    const char *wdst = fci_path_long(dst, wdst_buf, sizeof(wdst_buf));
+    if (win_move_replace_retry(wsrc, wdst)) {
         return FCI_OK;
     }
 #else
@@ -1074,10 +1167,23 @@ fci_status_t fci_remove_file(const char *path) {
     if (path == NULL) {
         return FCI_ERR_INVAL;
     }
+#if defined(FCI_OS_WINDOWS)
+    char wbuf[FCI_MAX_PATH + 8U];
+    path = fci_path_long(path, wbuf, sizeof(wbuf));
+    if (DeleteFileA(path)) {
+        return FCI_OK;
+    }
+    DWORD e = GetLastError();
+    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
+        return FCI_OK;
+    }
+    return FCI_ERR_IO;
+#else
     if (remove(path) == 0 || errno == ENOENT) {
         return FCI_OK;
     }
     return FCI_ERR_IO;
+#endif
 }
 
 fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
@@ -1086,6 +1192,8 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
     }
 
 #if defined(FCI_OS_WINDOWS)
+    char wbuf[FCI_MAX_PATH + 8U];
+    path = fci_path_long(path, wbuf, sizeof(wbuf));
     DWORD attrs = GetFileAttributesA(path);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         return FCI_OK;
@@ -1103,7 +1211,7 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
         return FCI_OK;
     }
     if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        if (remove(path) != 0) {
+        if (!DeleteFileA(path)) {
             return fci_err_set(err, FCI_ERR_IO, "remove failed: %s", path);
         }
         return FCI_OK;
@@ -1504,6 +1612,10 @@ fci_status_t fci_walk_files_ex(const char *root, bool skip_vcs, bool follow_link
     if (root == NULL || out == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid walk_files arguments");
     }
+#if defined(FCI_OS_WINDOWS)
+    char wbuf[FCI_MAX_PATH + 8U];
+    root = fci_path_long(root, wbuf, sizeof(wbuf));
+#endif
     fci_stat_t st;
     memset(&st, 0, sizeof(st));
     (void)fci_stat(root, &st);

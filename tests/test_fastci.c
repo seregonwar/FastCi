@@ -3461,6 +3461,73 @@ static void test_atomic_write_cross_process(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- 9c. Windows cache root longer than MAX_PATH ---- */
+static void test_windows_long_cache_path(void) {
+#if defined(FCI_OS_WINDOWS)
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], srcroot[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], probe[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_lp_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    size_t off = strlen(root);
+    EXPECT_TRUE(off > 0 && off < sizeof(root));
+    for (unsigned k = 0U; k < 3U; ++k) {
+        char part[81];
+        memset(part, (int)('a' + k), 80U);
+        part[80] = '\0';
+        int n = snprintf(root + off, sizeof(root) - off, "/%s", part);
+        EXPECT_TRUE(n > 0 && ((size_t)n + off) < sizeof(root));
+        off += (size_t)n;
+    }
+    EXPECT_TRUE(off > 260U);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+    EXPECT_TRUE(fci_is_dir(root));
+
+    EXPECT_EQ_U64(fci_path_join(probe, sizeof(probe), root, "probe.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(probe, "hello", 5U, 0644U, &err), FCI_OK);
+    uint8_t *rd = NULL;
+    size_t   rl = 0U;
+    EXPECT_EQ_U64(fci_read_file(probe, 16U, &rd, &rl, &err), FCI_OK);
+    EXPECT_EQ_U64(rl, 5U);
+    EXPECT_TRUE(rd != NULL && memcmp(rd, "hello", 5U) == 0);
+    free(rd);
+
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_lps_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srcroot, sizeof(srcroot), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(srcroot, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), srcroot, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), srcroot, "unit.obj"), FCI_OK);
+    const char *unit = "int main(void) { return 0; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, unit, strlen(unit), 0644U, &err), FCI_OK);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = root;
+    fci_ccache_stats_t st1, st2;
+#if defined(_MSC_VER)
+    char fo[FCI_MAX_PATH + 8U];
+    (void)snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    const char *argv[5] = {"cl", "/nologo", "/c", src, fo};
+#else
+    const char *argv[5] = {"cc", "-c", src, "-o", obj};
+#endif
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj));
+
+    (void)fci_remove_tree(root, NULL);
+    (void)fci_remove_tree(srcroot, NULL);
+#endif
+}
+
 /* ---- 10. Multi-language SIMD dependency scanner (all 10 language families) ---- */
 static void test_multilang_dep_scanner(void) {
     EXPECT_EQ_U64(fci_lang_from_name("rust"), FCI_LANG_RUST);
@@ -7671,6 +7738,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_cpp_modules_not_cached);
     RUN_TEST(test_toolchain_prefix_not_stale);
     RUN_TEST(test_statcache_and_fast_io);
+    RUN_TEST(test_windows_long_cache_path);
     RUN_TEST(test_atomic_write_cross_process);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);

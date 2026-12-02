@@ -99,7 +99,7 @@ Removing an entry from this list requires capturing/hashing the hidden input and
 
 ## Platform prerequisites
 
-- **Windows long paths**: FastCi uses Win32 ANSI APIs with `FCI_MAX_PATH = 4096`. Paths longer than `MAX_PATH` are only usable when the OS has `LongPathsEnabled=1` **and** FastCi and the compiler both carry a `longPathAware` manifest. The toolchain often does not, so keep build roots under `MAX_PATH` or use a short `subst` drive. This is a compatibility limit, not a cache-correctness rule.
+- **Windows long paths**: FastCi prefixes absolute paths with `\\?\` (and normalizes separators) inside the core OS primitives, so the compiler cache, statcache and CAS can live under a cache directory longer than `MAX_PATH`. Test: `test_windows_long_cache_path` creates a >260-character cache root, compiles a short-path source through `fastci cc` (MISS then HIT) and removes the tree. The compiler/toolchain still has to open its own source/output paths; keep those under `MAX_PATH` unless the toolchain is long-path aware. Relative cache paths are resolved normally, so prefer an absolute long cache root.
 - **POSIX**: paths are limited by `FCI_MAX_PATH` (4096); filesystem and compiler limits apply as usual.
 - **NFS/SMB**: keep `sample` or `strict` verification; metadata caching can be stale across clients.
 

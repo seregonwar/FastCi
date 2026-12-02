@@ -24,6 +24,9 @@ bool         fci_path_is_safe_rel(const char *rel);
 bool         fci_glob_match(const char *pattern, const char *path);
 fci_status_t fci_path_join(char *out, size_t out_cap, const char *base, const char *rel);
 fci_status_t fci_getcwd(char *out, size_t out_cap, fci_err_t *err);
+/* Windows: return a \\?\ prefixed absolute path in buf for long-path aware
+ * Win32A/CRT calls. Relative paths and non-Windows are returned unchanged. */
+const char  *fci_path_long(const char *path, char *buf, size_t cap);
 const char  *fci_getenv(const char *name);
 
 /* File & directory metadata */
