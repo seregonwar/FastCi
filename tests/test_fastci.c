@@ -4743,6 +4743,84 @@ static void test_scheduler_statcache_mtime_preserved(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* stats.log is append-only and bounded by FCI_STATS_MAX_BYTES; the summary
+ * reads at most that many bytes. Once the file grows past the cap, appends keep
+ * growing it and the newest lines are never read. A rollover must reset it
+ * before appending. FASTCI_STATS_MAX_BYTES makes the cap testable. */
+static void test_stats_log_rollover(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], scpath[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_stl_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(scpath, sizeof(scpath), cache, "stats.log"), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+#endif
+    EXPECT_EQ_U64(fci_mkdir_p(cache, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int main(void) { return 0; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+
+    uint8_t *old = (uint8_t *)malloc(4096U);
+    EXPECT_TRUE(old != NULL);
+    if (old == NULL) return;
+    memset(old, 'x', 4096U);
+    EXPECT_EQ_U64(fci_write_file_atomic(scpath, old, 4096U, 0644U, &err), FCI_OK);
+    free(old);
+
+    fci_env_kv_t env[2] = {{"FASTCI_CACHE_DIR", cache},
+                           {"FASTCI_STATS_MAX_BYTES", "1024"}};
+#if defined(_MSC_VER)
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[10] = {FASTCI_TEST_BIN, "wrap", "--cache-dir", cache, "--",
+                            FASTCI_TEST_CC, "/nologo", "/c", src, fo};
+    size_t argc = 10U;
+#else
+    const char *argv[10] = {FASTCI_TEST_BIN, "wrap", "--cache-dir", cache, "--",
+                            FASTCI_TEST_CC, "-c", src, "-o", obj};
+    size_t argc = 10U;
+#endif
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = argc;
+    spec.env              = env;
+    spec.env_count        = 2U;
+    spec.timeout_ms       = 120000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ran = fci_proc_run(&spec, &res, &err) == FCI_OK && !res.timed_out && res.exit_code == 0;
+    if (!ran) {
+        cc_stress_dump_failure("stats rollover compile", &res);
+    }
+    fci_proc_result_free(&res);
+    EXPECT_TRUE(ran);
+
+    fci_stat_t sst;
+    EXPECT_EQ_U64(fci_stat(scpath, &sst), FCI_OK);
+    EXPECT_TRUE(sst.exists);
+    EXPECT_TRUE(sst.size > 0U);
+    EXPECT_TRUE(sst.size < 1024ULL);
+
+    fci_ccache_summary_t sum;
+    memset(&sum, 0, sizeof(sum));
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &sum, &err), FCI_OK);
+    EXPECT_TRUE(sum.calls >= 1U);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 10. Multi-language SIMD dependency scanner (all 10 language families) ---- */
 static void test_multilang_dep_scanner(void) {
     EXPECT_EQ_U64(fci_lang_from_name("rust"), FCI_LANG_RUST);
@@ -8979,6 +9057,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_link_cache_cross_process_gc);
     RUN_TEST(test_link_cache_missing_blob);
     RUN_TEST(test_scheduler_statcache_mtime_preserved);
+    RUN_TEST(test_stats_log_rollover);
     RUN_TEST(test_atomic_write_cross_process);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);

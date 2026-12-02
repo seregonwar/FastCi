@@ -4566,6 +4566,20 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
 #define FCI_STATS_FILE "stats.log"
 #define FCI_STATS_MAX_BYTES (256U * 1024U * 1024U)
 
+/* The cap is overridable for tests/operators; values outside [1 KiB, 256 MiB]
+ * fall back to the default so a typo cannot disable the bound. */
+static uint64_t stats_max_bytes(void) {
+    const char *ev = fci_getenv("FASTCI_STATS_MAX_BYTES");
+    if (ev != NULL && ev[0] != '\0') {
+        char *end = NULL;
+        unsigned long long v = strtoull(ev, &end, 10);
+        if (end != ev && *end == '\0' && v >= 1024ULL && v <= FCI_STATS_MAX_BYTES) {
+            return (uint64_t)v;
+        }
+    }
+    return FCI_STATS_MAX_BYTES;
+}
+
 const char *fci_ccache_default_cache_dir(void) {
     return resolve_cache_dir(NULL);
 }
@@ -4596,6 +4610,13 @@ static void stats_record(const fci_ccache_opts_t *opts, const fci_ccache_stats_t
     char path[FCI_MAX_PATH];
     if (fci_path_join(path, sizeof(path), resolve_cache_dir(opts), FCI_STATS_FILE) != FCI_OK) {
         return;
+    }
+    /* Never let the append-only log grow past the cap: the summary reads at
+     * most stats_max_bytes() from the start, so older entries would also hide
+     * every new call. Resetting loses diagnostics, never build correctness. */
+    fci_stat_t sst;
+    if (fci_stat(path, &sst) == FCI_OK && sst.exists && sst.size >= stats_max_bytes()) {
+        (void)fci_remove_file(path);
     }
     fci_err_t e;
     fci_err_clear(&e);
@@ -4661,7 +4682,7 @@ fci_status_t fci_ccache_summary(const char *cache_dir, fci_ccache_summary_t *out
     }
     uint8_t *data = NULL;
     size_t   len  = 0;
-    st = fci_read_file(path, FCI_STATS_MAX_BYTES, &data, &len, err);
+    st = fci_read_file(path, (size_t)stats_max_bytes(), &data, &len, err);
     if (st != FCI_OK) {
         return st;
     }
