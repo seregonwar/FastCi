@@ -11767,8 +11767,8 @@ static void test_dep_scan_asm_transitive_headers(void) {
     EXPECT_EQ_U64(fci_write_file_atomic(frag, f_txt, strlen(f_txt), 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(ch, c_txt, strlen(c_txt), 0644U, &err), FCI_OK);
 
-    const char *entries[1] = {asm_s};
-    const char *incs[1]    = {root};
+    const char *entries[1] = {"unit.S"};
+    const char *incs[1]    = {"."};
     fci_dep_scan_result_t dres;
     memset(&dres, 0, sizeof(dres));
     EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_ASM, root, entries, 1U, incs, 1U,
