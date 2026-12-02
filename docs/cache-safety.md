@@ -83,6 +83,26 @@ ctest --test-dir build --output-on-failure
 
 On Windows the same commands work from a Developer Prompt; MinGW/MSYS2 builds are exercised by CI (`build-mingw`, `build-clang64`, `build-ucrt64`).
 
+## Known conservative bails
+
+These currently run the compiler directly instead of caching. They are deliberate until the hidden inputs or side outputs are modeled:
+
+- MSVC `#import` (generates `.tlh`/`.tli` next to the object).
+- Sanitizer/OpenMP/PGO/coverage links and `-static-lib*`/`-rtlib=` (implicit runtimes).
+- `-fsanitize-*` ignore lists, `-specs`, `-fplugin`, `-wrapper`, `-Xclang` file/plugin flags.
+- `-save-temps`, `-gsplit-dwarf`, `-ftime-trace`, `-fstack-usage`, `-fdump-*`, optimization records, MSVC `/Zi`/`/Fd` and `/sourceDependencies`.
+- Linker options that read extra files (scripts, version/dynamic lists, `-filelist`, `-force_load`, ...).
+- A requested `-fuse-ld`/`--ld-path` linker that cannot be resolved to a file.
+- Unresolved assembly `.include`/`.incbin` and inline assembly file directives.
+
+Removing an entry from this list requires capturing/hashing the hidden input and a negative test that fails without it.
+
+## Platform prerequisites
+
+- **Windows long paths**: FastCi uses Win32 ANSI APIs with `FCI_MAX_PATH = 4096`. Paths longer than `MAX_PATH` are only usable when the OS has `LongPathsEnabled=1` **and** FastCi and the compiler both carry a `longPathAware` manifest. The toolchain often does not, so keep build roots under `MAX_PATH` or use a short `subst` drive. This is a compatibility limit, not a cache-correctness rule.
+- **POSIX**: paths are limited by `FCI_MAX_PATH` (4096); filesystem and compiler limits apply as usual.
+- **NFS/SMB**: keep `sample` or `strict` verification; metadata caching can be stale across clients.
+
 ## Pull-request checklist
 
 - [ ] New flag/option: hashed, or forces direct execution.
