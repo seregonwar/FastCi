@@ -3,10 +3,51 @@
  * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
  */
 #include "fastci/dist_sched.h"
+#include "fastci/hash.h"
 #include "fastci/os.h"
 
 #include <stdlib.h>
 #include <string.h>
+
+static bool dist_is_hex64(const char *s);
+static bool dist_caps_valid(const fci_dist_caps_t *c);
+
+void fci_dist_request_key(const fci_dist_caps_t *caps, const char *input_key,
+                          const char *const *args, size_t argc,
+                          char out[FCI_DIST_KEY_CAP]) {
+    if (out == NULL) return;
+    out[0] = '\0';
+    if (caps == NULL || input_key == NULL || !dist_caps_valid(caps) ||
+        !dist_is_hex64(input_key)) {
+        return;
+    }
+    fci_blake3_t h;
+    fci_blake3_init(&h);
+    const char *tag = "fastci-dist-request-v1";
+    fci_blake3_update(&h, tag, strlen(tag));
+    const char *parts[4] = {caps->os, caps->arch, caps->compiler_id, input_key};
+    for (size_t i = 0U; i < 4U; ++i) {
+        uint64_t len = (uint64_t)strlen(parts[i]);
+        uint8_t  le[8];
+        fci_store_le64(le, len);
+        fci_blake3_update(&h, le, 8U);
+        fci_blake3_update(&h, parts[i], (size_t)len);
+    }
+    uint64_t nargs = (uint64_t)argc;
+    uint8_t  le[8];
+    fci_store_le64(le, nargs);
+    fci_blake3_update(&h, le, 8U);
+    for (size_t i = 0U; i < argc; ++i) {
+        const char *a = args[i] != NULL ? args[i] : "";
+        uint64_t len = (uint64_t)strlen(a);
+        fci_store_le64(le, len);
+        fci_blake3_update(&h, le, 8U);
+        fci_blake3_update(&h, a, (size_t)len);
+    }
+    fci_digest_t dig;
+    fci_blake3_final(&h, &dig);
+    fci_digest_to_hex(&dig, out);
+}
 
 typedef struct {
     char     id[FCI_DIST_WORKER_ID_CAP];

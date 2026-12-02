@@ -63,6 +63,13 @@ typedef struct {
 
 typedef struct fci_dist_sched fci_dist_sched_t;
 
+/* Compute the idempotency key for a compile request. It binds capabilities,
+ * preprocessed input and every forwarded argument so a retry cannot collide
+ * with a different job. Lowercase hex BLAKE3-256. */
+void fci_dist_request_key(const fci_dist_caps_t *caps, const char *input_key,
+                          const char *const *args, size_t argc,
+                          char out[FCI_DIST_KEY_CAP]);
+
 /* max_jobs/max_workers 0 = defaults; job_ttl_ms/worker_ttl_ms 0 = defaults. */
 fci_status_t fci_dist_sched_create(uint32_t max_jobs, uint32_t max_workers,
                                    uint64_t job_ttl_ms, uint64_t worker_ttl_ms,

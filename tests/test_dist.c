@@ -395,6 +395,35 @@ static void test_randomized_state_machine(void) {
     fci_dist_sched_destroy(s);
 }
 
+static void test_request_key(void) {
+    fci_dist_caps_t caps;
+    make_caps(&caps, "linux", "x86_64", "4444444444444444444444444444444444444444444444444444444444444444");
+    char in[FCI_DIST_KEY_CAP];
+    make_key(in, '5');
+    const char *args1[3] = {"-O2", "-fPIC", "-c"};
+    const char *args2[3] = {"-O2", "-fPIC", "-c"};
+    const char *args3[3] = {"-O3", "-fPIC", "-c"};
+    char k1[FCI_DIST_KEY_CAP], k2[FCI_DIST_KEY_CAP], k3[FCI_DIST_KEY_CAP];
+    fci_dist_request_key(&caps, in, args1, 3U, k1);
+    fci_dist_request_key(&caps, in, args2, 3U, k2);
+    fci_dist_request_key(&caps, in, args3, 3U, k3);
+    EXPECT_TRUE(strlen(k1) == 64U);
+    EXPECT_TRUE(strcmp(k1, k2) == 0);
+    EXPECT_TRUE(strcmp(k1, k3) != 0);
+
+    char other_in[FCI_DIST_KEY_CAP];
+    make_key(other_in, '6');
+    char k4[FCI_DIST_KEY_CAP];
+    fci_dist_request_key(&caps, other_in, args1, 3U, k4);
+    EXPECT_TRUE(strcmp(k1, k4) != 0);
+
+    fci_dist_caps_t bad = caps;
+    bad.os[0] = '\0';
+    char k5[FCI_DIST_KEY_CAP];
+    fci_dist_request_key(&bad, in, args1, 3U, k5);
+    EXPECT_TRUE(k5[0] == '\0');
+}
+
 static void test_result_for_wrong_worker(void) {    fci_dist_sched_t *s = make_sched(4U, 2U, 0U, 0U);
     EXPECT_TRUE(s != NULL);
     if (s == NULL) return;
@@ -425,6 +454,7 @@ int main(void) {
     test_worker_loss();
     test_concurrent_submit_and_workers();
     test_randomized_state_machine();
+    test_request_key();
     test_result_for_wrong_worker();
     if (g_failures != 0) {
         fprintf(stderr, "dist scheduler tests: %d failure(s)\n", g_failures);
