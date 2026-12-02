@@ -25,6 +25,7 @@ A compile may only be cached when all of the following are true:
 - Side outputs (`-MD`, `/showIncludes`, depfiles, listing files, MSVC PDBs, import libraries) are restored together with the primary output, or the compile is not cached.
 - MSVC `/Zi`/`/Fd` sidecar PDBs are intentionally **not cached**: the wrapper bails and runs `cl` directly because the PDB path/content is build-directory specific. `test_msvc_pdb_side_output_passthrough` compiles with `/Zi /Fd`, deletes the object and PDB, recompiles, and asserts no hit plus a freshly created PDB.
 - Rust: `test_rust_cache_cross_process_gc` runs three `fastci wrap -- rustc` workers against one shared cache while GC loops, changing the source between phases and running every binary (exit code catches stale/partial hits); `test_rust_cache_missing_blob` deletes the cached binary and requires a recompile. Both tests return early when rustc is absent. Negative: reporting a missing blob as a hit leaves the executable absent (verified by temporarily changing `fci_cas_get_blob`).
+- Cargo: `test_cargo_wrapper_cache_hits` runs real `cargo build --release --offline` with `RUSTC_WRAPPER=fastci`; touching `src/main.rs` without changing content must hit the wrapper cache, while a content change must miss and produce the new exit code. Skips when cargo/rustc are absent.
 
 ## Link cache
 

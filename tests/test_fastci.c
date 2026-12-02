@@ -8609,6 +8609,136 @@ static void test_rust_cache_missing_blob(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+static const char *cargo_test_toolchain(void) {
+    const char *cargo = fci_getenv("CARGO");
+    if (cargo == NULL || cargo[0] == '\0') {
+        cargo = "cargo";
+    }
+    const char *probe[2] = {cargo, "--version"};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = probe;
+    spec.argc             = 2U;
+    spec.timeout_ms       = 30000U;
+    spec.max_output_bytes = 64U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ok = fci_proc_run(&spec, &res, NULL) == FCI_OK && !res.timed_out &&
+              res.exit_code == 0;
+    fci_proc_result_free(&res);
+    return ok ? cargo : NULL;
+}
+
+static bool cargo_build(const char *cargo, const char *crate_dir, const char *manifest,
+                        const fci_env_kv_t *env, size_t env_n, fci_err_t *err) {
+    const char *argv[6] = {cargo, "build", "--release", "--offline", "--manifest-path",
+                           manifest};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 6U;
+    spec.cwd              = crate_dir;
+    spec.env              = env;
+    spec.env_count        = env_n;
+    spec.timeout_ms       = 180000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ok = fci_proc_run(&spec, &res, err) == FCI_OK && !res.timed_out &&
+              res.exit_code == 0;
+    if (!ok && res.stderr_len > 0U && res.stderr_buf != NULL) {
+        fprintf(stderr, "cargo build failed: %.*s\n", (int)res.stderr_len, res.stderr_buf);
+    }
+    fci_proc_result_free(&res);
+    return ok;
+}
+
+static bool cargo_run_exe(const char *exe, int expect) {
+    const char *argv[1] = {exe};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv       = argv;
+    spec.argc       = 1U;
+    spec.timeout_ms = 60000U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ok = fci_proc_run(&spec, &res, NULL) == FCI_OK && !res.timed_out &&
+              res.exit_code == expect;
+    if (!ok) {
+        fprintf(stderr, "cargo probe exe returned %d, expected %d\n", res.exit_code, expect);
+    }
+    fci_proc_result_free(&res);
+    return ok;
+}
+
+/* Cargo invokes rustc with its own flag set. RUSTC_WRAPPER=fastci must cache
+ * that invocation; a touch (same content) must hit, a content change must miss
+ * and produce the new exit code. */
+static void test_cargo_wrapper_cache_hits(void) {
+    const char *rustc = rust_test_toolchain();
+    const char *cargo = cargo_test_toolchain();
+    if (rustc == NULL || cargo == NULL) {
+        return;
+    }
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], crate_dir[FCI_MAX_PATH];
+    char manifest[FCI_MAX_PATH], src[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char target[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_cargo_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(crate_dir, sizeof(crate_dir), root, "crate"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(manifest, sizeof(manifest), crate_dir, "Cargo.toml"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), crate_dir, "src/main.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(target, sizeof(target), root, "target"), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), target, "release/fci_cargo_probe.exe"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), target, "release/fci_cargo_probe"), FCI_OK);
+#endif
+    EXPECT_EQ_U64(fci_mkdir_p(crate_dir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *toml =
+        "[package]\nname = \"fci_cargo_probe\"\nversion = \"0.0.0\"\nedition = \"2021\"\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(manifest, toml, strlen(toml), 0644U, &err), FCI_OK);
+    const char *text42 = "fn main() { std::process::exit(42); }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text42, strlen(text42), 0644U, &err), FCI_OK);
+
+    fci_env_kv_t env[5] = {
+        {"RUSTC", rustc},
+        {"RUSTC_WRAPPER", FASTCI_TEST_BIN},
+        {"FASTCI_CACHE_DIR", cache},
+        {"CARGO_TARGET_DIR", target},
+        {"CARGO_NET_OFFLINE", "true"}
+    };
+    EXPECT_TRUE(cargo_build(cargo, crate_dir, manifest, env, 5U, &err));
+    EXPECT_TRUE(fci_file_exists(exe));
+    EXPECT_TRUE(cargo_run_exe(exe, 42));
+
+    /* Same content, new mtime: cargo reruns rustc, the content key hits. */
+    fci_ccache_summary_t before;
+    memset(&before, 0, sizeof(before));
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &before, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text42, strlen(text42), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(cargo_build(cargo, crate_dir, manifest, env, 5U, &err));
+    EXPECT_TRUE(cargo_run_exe(exe, 42));
+    fci_ccache_summary_t after;
+    memset(&after, 0, sizeof(after));
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &after, &err), FCI_OK);
+    EXPECT_TRUE(after.hits > before.hits);
+
+    /* Content change: must miss and produce the new exit code. */
+    const char *text43 = "fn main() { std::process::exit(43); }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text43, strlen(text43), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(cargo_build(cargo, crate_dir, manifest, env, 5U, &err));
+    EXPECT_TRUE(cargo_run_exe(exe, 43));
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 static void test_rust_cargo_env_not_stale(void) {
 #if defined(FASTCI_TEST_BIN)
     const char *rustc = fci_getenv("RUSTC");
@@ -10754,6 +10884,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_rust_cargo_env_not_stale);
     RUN_TEST(test_rust_cache_cross_process_gc);
     RUN_TEST(test_rust_cache_missing_blob);
+    RUN_TEST(test_cargo_wrapper_cache_hits);
     RUN_TEST(test_long_include_paths_depscan_and_ccache);
     RUN_TEST(test_line_continued_include_depscan_and_ccache);
     RUN_TEST(test_deep_path_normalization_over_256_components);
