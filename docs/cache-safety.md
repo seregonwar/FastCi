@@ -23,7 +23,7 @@ A compile may only be cached when all of the following are true:
 - Time-dependent macros (`__DATE__`, `__TIME__`, `__TIMESTAMP__`, `SOURCE_DATE_EPOCH`) are not cached unless the resolved value is in the key.
 - Environment variables that affect compilation are hashed. `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CL`, `DEPENDENCIES_OUTPUT` and the ccache plumbing variables are never silently inherited into a key without a presence bit.
 - Side outputs (`-MD`, `/showIncludes`, depfiles, listing files, MSVC PDBs, import libraries) are restored together with the primary output, or the compile is not cached.
-- MSVC `/Zi`/`/Fd` sidecar PDBs are intentionally **not cached**: the wrapper bails and runs `cl` directly because the PDB path/content is build-directory specific. `test_msvc_pdb_side_output_passthrough` compiles with `/Zi /Fd`, deletes the object and PDB, recompiles, and asserts no hit plus a freshly created PDB.
+- MSVC `/Zi`/`/ZI` sidecar PDBs are intentionally **not cached**: the wrapper bails and runs `cl` directly because the PDB content is build-directory specific. `/Fd` alone (which CMake's Ninja generator passes even in Release) does not create a PDB without `/Zi`, so it is cacheable; `test_msvc_fd_without_zi_cached` requires a miss then a byte-identical hit. `test_msvc_pdb_side_output_passthrough` compiles with `/Zi /Fd`, deletes the object and PDB, recompiles, and asserts no hit plus a freshly created PDB.
 - Rust: `test_rust_cache_cross_process_gc` runs three `fastci wrap -- rustc` workers against one shared cache while GC loops, changing the source between phases and running every binary (exit code catches stale/partial hits); `test_rust_cache_missing_blob` deletes the cached binary and requires a recompile. Both tests return early when rustc is absent. Negative: reporting a missing blob as a hit leaves the executable absent (verified by temporarily changing `fci_cas_get_blob`).
 - Cargo: `test_cargo_wrapper_cache_hits` runs real `cargo build --release --offline` with `RUSTC_WRAPPER=fastci`; touching `src/main.rs` without changing content must hit the wrapper cache, while a content change must miss and produce the new exit code. Skips when cargo/rustc are absent.
 
@@ -107,7 +107,7 @@ These currently run the compiler directly instead of caching. They are deliberat
 - MSVC `#import` (generates `.tlh`/`.tli` next to the object).
 - Sanitizer/OpenMP/PGO/coverage links and `-static-lib*`/`-rtlib=` (implicit runtimes).
 - `-fsanitize-*` ignore lists, `-specs`, `-fplugin`, `-wrapper`, `-Xclang` file/plugin flags.
-- `-save-temps`, `-gsplit-dwarf`, `-ftime-trace`, `-fstack-usage`, `-fdump-*`, optimization records, MSVC `/Zi`/`/Fd` and `/sourceDependencies`.
+- `-save-temps`, `-gsplit-dwarf`, `-ftime-trace`, `-fstack-usage`, `-fdump-*`, optimization records, MSVC `/Zi`/`/ZI` and `/sourceDependencies`.
 - `-E`/`-M`/`-MM`/`-S`/`-x`/`-fsyntax-only` (and MSVC `/Zs`): no object at the modeled output path; `-o` default derivation does not apply.
 - Linker options that read extra files (scripts, version/dynamic lists, `-filelist`, `-force_load`, ...).
 - A requested `-fuse-ld`/`--ld-path` linker that cannot be resolved to a file.

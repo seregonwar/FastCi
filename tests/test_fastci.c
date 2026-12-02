@@ -4739,17 +4739,8 @@ static void test_msvc_pdb_side_output_passthrough(void) {
     EXPECT_EQ_U64(fci_path_join(pdb, sizeof(pdb), root, "unit.pdb"), FCI_OK);
     EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
 
-    const char *probe[3] = {"cl", "/nologo", "/Bv"};
-    fci_proc_spec_t pspec;
-    memset(&pspec, 0, sizeof(pspec));
-    pspec.argv             = probe;
-    pspec.argc             = 3U;
-    pspec.timeout_ms       = 60000U;
-    pspec.max_output_bytes = 256U * 1024U;
-    fci_proc_result_t pres;
-    memset(&pres, 0, sizeof(pres));
-    bool have_cl = fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0;
-    fci_proc_result_free(&pres);
+    const char *cl_bin = FASTCI_TEST_CC;
+    bool have_cl = fci_file_exists(cl_bin);
     if (!have_cl) {
         (void)fci_remove_tree(root, NULL);
         return;
@@ -4765,7 +4756,7 @@ static void test_msvc_pdb_side_output_passthrough(void) {
     EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
     fn = snprintf(fd, sizeof(fd), "/Fd%s", pdb);
     EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fd));
-    const char *argv[7] = {"cl", "/nologo", "/Zi", fd, "/c", src, fo};
+    const char *argv[7] = {cl_bin, "/nologo", "/Zi", fd, "/c", src, fo};
 
     fci_ccache_opts_t copts;
     memset(&copts, 0, sizeof(copts));
@@ -4789,6 +4780,69 @@ static void test_msvc_pdb_side_output_passthrough(void) {
     EXPECT_TRUE(!st.cache_hit);
     EXPECT_TRUE(fci_file_exists(obj));
     EXPECT_TRUE(fci_file_exists(pdb));
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* CMake's Ninja generator passes /Fd<target>.pdb to every cl compile, even in
+ * Release where /Zi is absent and cl produces no PDB. /Fd alone must not
+ * disable caching (it made every CMake+MSVC build a pass-through). */
+static void test_msvc_fd_without_zi_cached(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH], pdb[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_msvcfd_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(pdb, sizeof(pdb), root, "unit.pdb"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+
+    const char *cl_bin = FASTCI_TEST_CC;
+    bool have_cl = fci_file_exists(cl_bin);
+    if (!have_cl) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int fci_fd_only(int x) { return x + 3; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    char fo[FCI_MAX_PATH + 8U];
+    char fd[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    fn = snprintf(fd, sizeof(fd), "/Fd%s", pdb);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fd));
+    const char *argv[7] = {cl_bin, "/nologo", "/O2", fd, "/c", src, fo};
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    fci_ccache_stats_t st;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(st.cacheable);
+    EXPECT_TRUE(!st.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj));
+    EXPECT_TRUE(!fci_file_exists(pdb));
+
+    uint8_t *obj1 = NULL;
+    size_t   obj1_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(obj, 16U * 1024U * 1024U, &obj1, &obj1_len, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(st.cacheable && st.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj));
+    uint8_t *obj2 = NULL;
+    size_t   obj2_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(obj, 16U * 1024U * 1024U, &obj2, &obj2_len, &err), FCI_OK);
+    EXPECT_EQ_U64(obj2_len, obj1_len);
+    EXPECT_TRUE(obj1 != NULL && obj2 != NULL && memcmp(obj1, obj2, obj1_len) == 0);
+    free(obj1);
+    free(obj2);
 
     (void)fci_remove_tree(root, NULL);
 }
@@ -11067,6 +11121,7 @@ int main(int argc, char **argv) {
 #endif
 #if defined(_MSC_VER)
     RUN_TEST(test_msvc_pdb_side_output_passthrough);
+    RUN_TEST(test_msvc_fd_without_zi_cached);
 #endif
     RUN_TEST(test_scheduler_statcache_mtime_preserved);
     RUN_TEST(test_action_store_error_does_not_fail_job);

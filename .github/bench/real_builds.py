@@ -68,6 +68,10 @@ def write_old(path, text, age_sec=10.0):
 
 
 def clean_dir(path):
+    if os.environ.get("FASTCI_BENCH_KEEP"):
+        if os.path.exists(path):
+            sys.stderr.write(f"[real_builds] keeping {path}\n")
+        return
     if os.path.exists(path):
         shutil.rmtree(path, ignore_errors=True)
 
@@ -193,6 +197,10 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None):
             tu0_orig = f.read()
 
         def configure(bdir, launcher=None, env=None):
+            if os.environ.get("FASTCI_BENCH_KEEP") and os.path.isdir(bdir):
+                # Keep mode preserves the cache for inspection, but a reused
+                # build dir would not exercise the clean-restore phase.
+                shutil.rmtree(bdir, ignore_errors=True)
             cmd = [
                 cmake, "-S", src_dir, "-B", bdir,
                 "-G", "Ninja",
@@ -202,7 +210,18 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None):
                 cmd.append(f"-DCMAKE_C_COMPILER={c_compiler}")
             if launcher:
                 cmd.append(f"-DCMAKE_C_COMPILER_LAUNCHER={launcher}")
+            if os.environ.get("FASTCI_BENCH_DEBUG"):
+                sys.stderr.write("[real_builds] configure: " + " ".join(cmd) + "\n")
             _, _, cfg_ms, _ = run_cmd(cmd, env=env)
+            if os.environ.get("FASTCI_BENCH_DEBUG"):
+                cache_txt = os.path.join(bdir, "CMakeCache.txt")
+                try:
+                    with open(cache_txt, "r", encoding="utf-8") as f:
+                        for line in f:
+                            if line.startswith("CMAKE_BUILD_TYPE"):
+                                sys.stderr.write("[real_builds] cache: " + line)
+                except OSError:
+                    pass
             return cfg_ms
 
         def build(bdir, env=None):

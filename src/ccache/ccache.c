@@ -3973,8 +3973,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                    strncmp(a, "-foptimization-record-file=", 27U) == 0 ||
                    strncmp(a, "-fdump-", 7U) == 0 ||
                    (is_msvc &&
-                    (strncmp(a, "/Fd", 3U) == 0 || strncmp(a, "-Fd", 3U) == 0 ||
-                     strncmp(a, "/Fa", 3U) == 0 || strncmp(a, "-Fa", 3U) == 0 ||
+                     (strncmp(a, "/Fa", 3U) == 0 || strncmp(a, "-Fa", 3U) == 0 ||
                      strncmp(a, "/FA", 3U) == 0 || strncmp(a, "-FA", 3U) == 0 ||
                      strncmp(a, "/FR", 3U) == 0 || strncmp(a, "-FR", 3U) == 0 ||
                      strncmp(a, "/Fr", 3U) == 0 || strncmp(a, "-Fr", 3U) == 0 ||
