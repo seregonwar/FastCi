@@ -207,7 +207,9 @@ if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
   target_link_libraries(fastci_tests PRIVATE fastci_core)
   # The compiler-parity test drives the real launcher binary.
   add_dependencies(fastci_tests fastci)
-  target_compile_definitions(fastci_tests PRIVATE FASTCI_TEST_BIN="$<TARGET_FILE:fastci>")
+  target_compile_definitions(fastci_tests PRIVATE
+    FASTCI_TEST_BIN="$<TARGET_FILE:fastci>"
+    FASTCI_TEST_CC="${CMAKE_C_COMPILER}")
   if(MSVC)
     target_compile_options(fastci_tests PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
   else()

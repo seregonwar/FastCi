@@ -49,6 +49,14 @@
 #  include <unistd.h>
 #endif
 
+#ifndef FASTCI_TEST_CC
+#  if defined(_MSC_VER)
+#    define FASTCI_TEST_CC "cl"
+#  else
+#    define FASTCI_TEST_CC "cc"
+#  endif
+#endif
+
 static int g_passed = 0;
 static int g_failed = 0;
 
@@ -3511,9 +3519,9 @@ static void test_windows_long_cache_path(void) {
 #if defined(_MSC_VER)
     char fo[FCI_MAX_PATH + 8U];
     (void)snprintf(fo, sizeof(fo), "/Fo%s", obj);
-    const char *argv[5] = {"cl", "/nologo", "/c", src, fo};
+    const char *argv[5] = {FASTCI_TEST_CC, "/nologo", "/c", src, fo};
 #else
-    const char *argv[5] = {"cc", "-c", src, "-o", obj};
+    const char *argv[5] = {FASTCI_TEST_CC, "-c", src, "-o", obj};
 #endif
     fci_status_t ccrc = fci_ccache_exec(&copts, argv, 5U, &st1, &err);
     if (ccrc != FCI_OK) {
