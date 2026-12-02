@@ -1,0 +1,94 @@
+# Cache Safety Invariants
+
+A cache bug is silent: a wrong hit returns bytes that look valid but were produced from different inputs. Everything in this document exists so a future change cannot introduce that failure mode without a test failing.
+
+## The one rule
+
+**Every input that can change the produced bytes must be part of the key, or the operation must not be cached.**
+
+"That input" includes things that never appear on the command line: implicit headers, response files, linker startup objects, runtime libraries, the assembler/cc1/ld binaries, environment variables, the working directory when debug info is emitted, and the output path when it is embedded in the artifact.
+
+When in doubt: run the compiler/linker directly and add a test that proves the cache observes the change.
+
+## Compiler cache (`fastci wrap` / `fastci cc`)
+
+A compile may only be cached when all of the following are true:
+
+- The input source, every included header, forced includes, `#embed`/`include_str!` files and computed includes are hashed by content.
+- Every flag that affects code generation is in the key, in normalized form. Unknown flags that read files or invoke plugins (`-specs`, `-Xclang`, `-Wp,`, `-Wa,`, `-wrapper`, `@file`, `-B`, PGO, modules, `CL`, `DEPENDENCIES_OUTPUT`, ...) either force a direct compile or have their inputs hashed.
+- The compiler identity includes the driver file and the resolved default tools (`cc1`, `cc1plus`, `as`, `ld`, `collect2`, `lto1`, `liblto_plugin`). Updating binutils in place without touching the driver must change the key.
+- Tool overrides selected through `-B`, `COMPILER_PATH` and `GCC_EXEC_PREFIX` are part of the key.
+- The path spelling of the source file and the working directory are hashed whenever the compiler can embed them (`__FILE__`, debug info, `-fdebug-prefix-map` inputs).
+- Time-dependent macros (`__DATE__`, `__TIME__`, `__TIMESTAMP__`, `SOURCE_DATE_EPOCH`) are not cached unless the resolved value is in the key.
+- Environment variables that affect compilation are hashed. `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CL`, `DEPENDENCIES_OUTPUT` and the ccache plumbing variables are never silently inherited into a key without a presence bit.
+- Side outputs (`-MD`, `/showIncludes`, depfiles, listing files, MSVC PDBs, import libraries) are restored together with the primary output, or the compile is not cached.
+
+## Link cache
+
+A link may only be cached when:
+
+- Every object, archive, shared library and linker script on the command line is hashed by content, and linker scripts are followed to the files they reference.
+- The real link line is inspected (`cc -###` or equivalent) and every implicit startup object and `-l` library it names is hashed, including SDK stubs on macOS and MinGW runtime libraries. Inputs already present on the command line are skipped by path so identical objects from another build directory still hit.
+- Options that read extra files (`-T`, `--script`, `--version-script`, `--dynamic-list`, `-filelist`, `-force_load`, `-sectcreate`, `-Map`, `--emit-relocs` companions, ...) either have those files hashed or force a direct link.
+- Flags that pull implicit runtimes (`-fsanitize=*`, `-fopenmp`, PGO/coverage, `-pg`, `-static-lib*`, `-rtlib=`) force a direct link until the resolved runtimes are hashed.
+- The output basename, target OS/arch and the compiler identity/toolset are in the key; build-directory paths are not, so the cache is reusable after moving the build tree.
+
+## Statcache (`statcache.bin`, format v4)
+
+`statcache.bin` is only an accelerator; its job is to decide whether the cached BLAKE3 digest of a file is still valid.
+
+- Entries store `(size, mtime_ns, ctime_ns, inode_id, change_id)`. A hit requires exact identity plus the `EXACT_META` flag.
+- POSIX: `ctime_ns` changes on every write and cannot be set by user code.
+- Windows: the NTFS **USN** (`FSCTL_READ_FILE_USN_DATA`) is stored in `change_id`. It is monotonic per file and is not limited by the ~15.6 ms system clock tick that affects `ChangeTime`. Without a USN (FAT, some network shares), `identity_exact` is false and no metadata-only hit is trusted.
+- `fast` trusts this identity. On Windows it is upgraded to `sample` because some filesystems expose no reliable monotonic file id. `sample` additionally compares a 12 KiB head/mid/tail CRC32C sample. `strict` re-hashes the whole file with BLAKE3. The default is `sample`; NFS/SMB users should keep it or use `strict`.
+- `critical_inputs` in a manifest always use `strict`, independent of the global mode.
+- Any change to the record layout or semantics bumps `SC_VERSION`; old entries are discarded rather than reinterpreted.
+
+## Remote CAS
+
+- Blobs are content-addressed. A downloaded blob is always re-hashed and compared with the requested key, even when a `.b3` sidecar or `X-FastCi-Blake3` header is present. Never trust the sidecar over the key.
+- Action archives are verified against `archive_blake3` from the metadata before extraction. The metadata is written by the same client that produced the outputs, so a shared remote is trusted storage: use authentication/TLS, per-project namespaces, and read-only tokens for untrusted pull requests.
+- Staging names include the PID and an atomic process-wide counter; a timestamp alone is not unique across parallel jobs. Replacement on Windows retries transient sharing violations.
+- The built-in server's PUT path validates the route (`/ac|/cas|/blobs/<64 hex>`), verifies an optional `X-FastCi-Blake3` header, and commits with an atomic rename.
+
+## Concurrency
+
+- Writes to cache metadata, statcache files, stats logs and CAS entries go through atomic temp-file + rename. Never write a final cache path in place.
+- Temp names must be unique across threads **and processes** (PID + atomic counter), because several `fastci` processes share one cache directory.
+- Readers may observe a miss while another process commits; they must never observe a partial file. A miss is a performance event, not an error.
+
+## Versioning
+
+Any change to a persisted format (statcache, CAS metadata, remote layout) bumps its version. Do not silently reinterpret old records, especially on Windows where the old identity fields meant something else.
+
+## Required evidence for a key change
+
+Every fix or feature that touches a cache key needs all of the following:
+
+1. A positive test that the operation is cached (`cacheable`/hit expected).
+2. A negative test that changes the hidden input and proves a miss and correct output. For a key component, temporarily remove it and verify the test fails.
+3. A mutation-engine category (see `tests/test_mutations.c`) when the behavior can be randomized. Categories run in CI with `--seed random`.
+4. Green CI on Linux x86_64/aarch64, Windows MSVC/MinGW and macOS, including the sanitizer job.
+
+Run locally:
+
+```sh
+cmake -S . -B build -DFASTCI_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/fastci_tests
+./build/fastci_mutations --seed random
+ctest --test-dir build --output-on-failure
+```
+
+On Windows the same commands work from a Developer Prompt; MinGW/MSYS2 builds are exercised by CI (`build-mingw`, `build-clang64`, `build-ucrt64`).
+
+## Pull-request checklist
+
+- [ ] New flag/option: hashed, or forces direct execution.
+- [ ] New implicit file: hashed by content, including files referenced by linker scripts.
+- [ ] New environment variable: hashed with a presence bit, or documented as non-semantic.
+- [ ] New side output: restored with the primary output.
+- [ ] New persisted field: format version bumped.
+- [ ] New concurrent path: atomic temp + PID/counter, retry on Windows sharing errors.
+- [ ] Regression test fails when the new key component is removed.
+- [ ] README/docs updated when user-visible behavior changes.

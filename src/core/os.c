@@ -477,8 +477,10 @@ fci_status_t fci_stat_exact(const char *path, fci_stat_t *out) {
             usn_bytes >= 32U) {
             uint64_t usn = 0U;
             memcpy(&usn, usn_buf + 24U, 8U);
-            out->change_id      = usn;
-            out->identity_exact = true;
+            if (usn != 0U) {
+                out->change_id      = usn;
+                out->identity_exact = true;
+            }
         }
     }
     CloseHandle(h);

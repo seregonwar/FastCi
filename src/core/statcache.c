@@ -372,7 +372,7 @@ fci_statcache_t *fci_statcache_open(const char *file_path) {
         free(sc);
         return NULL;
     }
-    sc->default_verify = FCI_STATCACHE_FAST;
+    sc->default_verify = FCI_STATCACHE_SAMPLE;
     if (file_path != NULL && file_path[0] != '\0') {
         size_t len = strlen(file_path);
         if (len < sizeof(sc->file_path)) {
@@ -405,6 +405,14 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
     if (file_path == NULL || out == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid statcache_hash_file arguments");
     }
+#if defined(FCI_OS_WINDOWS)
+    /* Some Windows filesystems expose no reliable monotonic file id (USN can
+     * be constant or unavailable). Never do a metadata-only hit there: sample
+     * content as well. POSIX keeps the cheaper exact-ctime fast path. */
+    if (verify == FCI_STATCACHE_FAST) {
+        verify = FCI_STATCACHE_SAMPLE;
+    }
+#endif
     if (sc == NULL) {
         return fci_blake3_file(file_path, out, bytes_out, err);
     }
@@ -582,6 +590,12 @@ void fci_statcache_hash_buffer(fci_statcache_t *sc,
 
     fci_mutex_lock(sc->mu);
     verify = sc->default_verify;
+    fci_mutex_unlock(sc->mu);
+#if defined(FCI_OS_WINDOWS)
+    if (verify == FCI_STATCACHE_FAST) {
+        verify = FCI_STATCACHE_SAMPLE;
+    }
+#endif
     sc_slot_t *slot = sc_find_slot(sc, file_path, plen, h);
     if (slot != NULL) {
         have_prev    = true;

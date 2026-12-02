@@ -156,14 +156,14 @@ Built under `-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion` (MSVC `/W4 
 
 **Hardware kernels**: 7-round **BLAKE3** SIMD (`SSE2`/`NEON`), 4x unrolled hardware **CRC32C** (`32 B/iter`), 2x unrolled SIMD/SWAR **`find_byte`**, and 128-bit **`mix64`**.
 
-### Cache Correctness (Statcache v2 `FCS2`)
+### Cache Correctness (Statcache v4 `FCS2`)
 
-FastCi never blindly trusts `(mtime, size)` alone. `statcache.bin` v2 records `(size, mtime_ns, ctime_ns, inode_id)` alongside a hardware **CRC32C 12 KiB head/mid/tail content sample** to detect in-place edits that preserve both file size and timestamp:
+FastCi never blindly trusts `(mtime, size)` alone. `statcache.bin` v4 records `(size, mtime_ns, ctime_ns, inode_id, change_id)` alongside a hardware **CRC32C 12 KiB head/mid/tail content sample** to detect in-place edits that preserve both file size and timestamp. `change_id` is the NTFS USN on Windows (monotonic per write, immune to the ~15.6 ms clock-tick granularity of the change time) and 0 on POSIX, where `ctime_ns` already changes on every write.
 
 | Mode (`--verify-inputs` / `FASTCI_VERIFY_INPUTS`) | Behavior | Best For |
 | --- | --- | --- |
-| `fast` | `(size, mtime_ns, ctime_ns, inode_id)` metadata check | Trusted local iterative loops |
-| `sample` *(default)* | Metadata + hardware CRC32C 12 KiB head/mid/tail sampling | Everyday CI & developer builds |
+| `fast` | Exact file identity: `(size, mtime_ns, ctime_ns, inode_id, change_id)`; on Windows upgraded to `sample` because some filesystems expose no reliable monotonic file id | Trusted local filesystems (NTFS, ext4, APFS) |
+| `sample` *(default)* | Identity + hardware CRC32C 12 KiB head/mid/tail sampling | Everyday CI, NFS/SMB shares & developer builds |
 | `strict` | Full **BLAKE3-256** re-hash of every input | Release builds & high-assurance pipelines |
 
 Additional correctness guarantees:
@@ -187,7 +187,7 @@ Share build outputs and compiler-cache entries across ephemeral GitHub Actions, 
 | Windows CI Bottleneck | FastCi Solution |
 | --- | --- |
 | No inline ASM on MSVC x64 | Dedicated **MASM64** kernels (`src/asm/x86_64_win64.asm`, SEH `PROC FRAME`) |
-| Repeated full-file hashing on NTFS | Persistent **`statcache.bin` v2** with hardware CRC32C sampling |
+| Repeated full-file hashing on NTFS | Persistent **`statcache.bin` v4** with NTFS USN identity + hardware CRC32C sampling |
 | Heavy NTFS copy & AV I/O churn | Zero-copy **`CreateHardLinkA`** staging + **`MoveFileExA`** restore + `FILE_FLAG_SEQUENTIAL_SCAN` |
 | `cmd.exe /d /c` process spawn tax | **Direct-spawn** `CreateProcessA` (`CREATE_NO_WINDOW`) for metachar-free commands, with automatic `.cmd`/`.bat` fallback |
 | Windows Defender exclusions | **Off by default** — opt-in via `fastci emit-gha --unsafe-win-defender-exclude`, always gated by `github.event_name != 'pull_request'` |
@@ -319,6 +319,7 @@ Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds 
 | [`docs/github-actions.md`](docs/github-actions.md) | `seregonwar/FastCi@v0.1.1` Action inputs/outputs and CMake, Cargo, Gradle & DAG recipes |
 | [`docs/remote-cache.md`](docs/remote-cache.md) | `fastci remote-serve`, Keep-Alive HTTP/1.1, Caddy/Nginx TLS setup, metrics & PR isolation |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Continuous benchmark methodology, comparative build results & local reproduction |
+| [`docs/cache-safety.md`](docs/cache-safety.md) | Cache-key invariants, statcache/remote-CAS trust model and the PR checklist for cache changes |
 | [`SECURITY.md`](SECURITY.md) | Memory safety, path-traversal defense, cache integrity, Defender policy & reporting |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history and feature changelog |
 | [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) | Commercial licensing terms for proprietary embedding and redistribution |

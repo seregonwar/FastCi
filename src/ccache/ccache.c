@@ -753,7 +753,7 @@ static fci_statcache_verify_t resolve_verify_mode(const fci_ccache_opts_t *opts)
         return opts->verify_inputs;
     }
     const char *ev = fci_getenv("FASTCI_VERIFY_INPUTS");
-    fci_statcache_verify_t mode = FCI_STATCACHE_FAST;
+    fci_statcache_verify_t mode = FCI_STATCACHE_SAMPLE;
     if (ev != NULL && ev[0] != '\0') {
         (void)fci_statcache_verify_from_name(ev, &mode);
     }

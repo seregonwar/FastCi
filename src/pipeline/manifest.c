@@ -1067,7 +1067,7 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
         out->cache_dir = fci_arena_strdup(&out->arena, ".fastci/cache");
     }
 
-    out->verify_inputs = FCI_STATCACHE_FAST;
+    out->verify_inputs = FCI_STATCACHE_SAMPLE;
     if (json_obj_get(root, "verify_inputs", &v) == JSON_OK) {
         if (!json_is_string(v)) {
             json_arena_destroy(ja);
