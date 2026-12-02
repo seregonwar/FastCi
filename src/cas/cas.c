@@ -2,6 +2,12 @@
  * Copyright (c) 2026 Seregon.
  * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
  */
+#if !defined(_WIN32) && !defined(_WIN64)
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
+
 #include "fastci/cas.h"
 #include "fastci/os.h"
 
@@ -21,14 +27,34 @@ static uint64_t cas_next_seq(void) {
 static unsigned long cas_pid(void) {
     return (unsigned long)GetCurrentProcessId();
 }
+static void cas_touch_mtime(const char *path) {
+    if (path == NULL || path[0] == '\0') return;
+    char lbuf[FCI_MAX_PATH + 8U];
+    const char *p = fci_path_long(path, lbuf, sizeof(lbuf));
+    HANDLE h = CreateFileA(p, FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        (void)SetFileTime(h, NULL, NULL, &ft);
+        CloseHandle(h);
+    }
+}
 #else
+#  include <dirent.h>
 #  include <unistd.h>
+#  include <utime.h>
 static uint64_t g_cas_seq = 1;
 static uint64_t cas_next_seq(void) {
     return __atomic_fetch_add(&g_cas_seq, 1ULL, __ATOMIC_RELAXED);
 }
 static unsigned long cas_pid(void) {
     return (unsigned long)getpid();
+}
+static void cas_touch_mtime(const char *path) {
+    if (path == NULL || path[0] == '\0') return;
+    (void)utime(path, NULL);
 }
 #endif
 
@@ -224,10 +250,12 @@ fci_status_t fci_cas_open(fci_cas_t *cas, const char *root_dir, uint32_t threads
         return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_open arguments");
     }
 #if defined(FCI_OS_WINDOWS)
-    /* '?' and '*' cannot appear in a Windows path. Seeing them at this point
-     * normally means the CRT converted a non-ACP Unicode path to '?'; reject
-     * before creating a literal "??" directory. */
-    if (strpbrk(root_dir, "?*") != NULL) {
+    /* '?' and '*' cannot appear in a Windows path outside the leading "\\?\"
+     * extended-length prefix. Seeing them elsewhere normally means the CRT
+     * converted a non-ACP Unicode path to '?'; reject before creating a
+     * literal "??" directory. */
+    const char *chk = (strncmp(root_dir, "\\\\?\\", 4U) == 0) ? (root_dir + 4U) : root_dir;
+    if (strpbrk(chk, "?*") != NULL) {
         return fci_err_set(err, FCI_ERR_INVAL,
                            "invalid character in CAS root (non-ACP cache path?)");
     }
@@ -387,8 +415,8 @@ fci_status_t fci_cas_put(const fci_cas_t *cas,
         uint64_t ts  = fci_now_ns();
         char     stage_root[FCI_MAX_PATH];
         char     payload_dir[FCI_MAX_PATH];
-        int n = snprintf(stage_root, sizeof(stage_root), "%s/tmp/st_%llu_%llu",
-                         cas->root_dir, (unsigned long long)ts, (unsigned long long)seq);
+        int n = snprintf(stage_root, sizeof(stage_root), "%s/tmp/st_%lu_%llu_%llu",
+                         cas->root_dir, cas_pid(), (unsigned long long)ts, (unsigned long long)seq);
         if (n < 0 || (size_t)n >= sizeof(stage_root)) {
             return fci_err_set(err, FCI_ERR_LIMIT, "staging path too long");
         }
@@ -588,8 +616,8 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
         uint64_t ts  = fci_now_ns();
         char     ext_root[FCI_MAX_PATH];
         char     payload_dir[FCI_MAX_PATH];
-        int n = snprintf(ext_root, sizeof(ext_root), "%s/tmp/ex_%llu_%llu",
-                         cas->root_dir, (unsigned long long)ts, (unsigned long long)seq);
+        int n = snprintf(ext_root, sizeof(ext_root), "%s/tmp/ex_%lu_%llu_%llu",
+                         cas->root_dir, cas_pid(), (unsigned long long)ts, (unsigned long long)seq);
         if (n < 0 || (size_t)n >= sizeof(ext_root)) {
             json_arena_destroy(ja);
             return fci_err_set(err, FCI_ERR_LIMIT, "extract temp path too long");
@@ -606,7 +634,14 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
         }
 
         st = fci_path_join(payload_dir, sizeof(payload_dir), ext_root, "payload");
-        if (st == FCI_OK && fci_is_dir(payload_dir)) {
+        if (st != FCI_OK || !fci_is_dir(payload_dir)) {
+            /* Archive lacked expected payload/ root -> corrupted entry, treat as miss */
+            (void)fci_remove_tree(ext_root, NULL);
+            json_arena_destroy(ja);
+            out->hit = false;
+            return FCI_OK;
+        }
+        {
             fci_str_list_t files;
             memset(&files, 0, sizeof(files));
             st = fci_walk_files(payload_dir, false, &files, err);
@@ -640,6 +675,12 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
             json_arena_destroy(ja);
             return st;
         }
+    }
+
+    /* Refresh mtime on cache hit so GC evicts by LRU rather than creation time */
+    cas_touch_mtime(meta_path);
+    if (has_arch) {
+        cas_touch_mtime(obj_path);
     }
 
     /* Decode cached stdout/stderr */
@@ -688,6 +729,17 @@ fci_status_t fci_cas_put_blob(const fci_cas_t *cas, const fci_digest_t *key,
     return fci_copy_file(file_path, bpath, err);
 }
 
+bool fci_cas_has_blob(const fci_cas_t *cas, const fci_digest_t *key) {
+    if (cas == NULL || key == NULL) {
+        return false;
+    }
+    char bpath[FCI_MAX_PATH];
+    if (cas_blob_path(cas, key, bpath, sizeof(bpath), NULL) != FCI_OK) {
+        return false;
+    }
+    return fci_is_regular_file(bpath);
+}
+
 fci_status_t fci_cas_get_blob(const fci_cas_t *cas, const fci_digest_t *key,
                               const char *dest_path, bool *hit_out, fci_err_t *err) {
     if (cas == NULL || key == NULL || dest_path == NULL || hit_out == NULL) {
@@ -703,6 +755,7 @@ fci_status_t fci_cas_get_blob(const fci_cas_t *cas, const fci_digest_t *key,
     fci_err_clear(&rerr);
     st = fci_restore_file(bpath, dest_path, &rerr);
     if (st == FCI_OK) {
+        cas_touch_mtime(bpath);
         *hit_out = true;
         return FCI_OK;
     }
@@ -749,6 +802,7 @@ fci_status_t fci_cas_read_blob(const fci_cas_t *cas, const fci_digest_t *key,
     fci_err_clear(&rerr);
     st = fci_read_file(bpath, max_bytes, out_data, out_len, &rerr);
     if (st == FCI_OK) {
+        cas_touch_mtime(bpath);
         *hit_out = true;
         return FCI_OK;
     }
@@ -765,7 +819,8 @@ typedef struct {
     char     meta_path[FCI_MAX_PATH];
     char     obj_path[FCI_MAX_PATH];
     int64_t  mtime_ns;
-    uint64_t bytes;
+    uint64_t meta_bytes;
+    uint64_t obj_bytes;
     bool     has_obj;
 } gc_item_t;
 
@@ -775,6 +830,20 @@ static int cmp_gc_oldest(const void *a, const void *b) {
     if (x->mtime_ns < y->mtime_ns) return -1;
     if (x->mtime_ns > y->mtime_ns) return 1;
     return 0;
+}
+
+static bool cas_is_stale_stage_name(const char *rel) {
+    const char *base = rel;
+    for (const char *p = rel; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    if (strstr(base, ".tmp.") != NULL || strstr(base, ".cp.") != NULL) {
+        return true;
+    }
+    size_t n = strlen(base);
+    return n >= 5U && strcmp(base + n - 5U, ".part") == 0;
 }
 
 static fci_status_t scan_cas_entries(const fci_cas_t *cas,
@@ -821,6 +890,9 @@ static fci_status_t scan_cas_entries(const fci_cas_t *cas,
 
     size_t idx = 0;
     for (size_t i = 0; i < mfiles.count; ++i) {
+        if (cas_is_stale_stage_name(mfiles.paths[i])) {
+            continue;
+        }
         gc_item_t *it = &items[idx];
         if (fci_path_join(it->meta_path, sizeof(it->meta_path), meta_root, mfiles.paths[i]) != FCI_OK) {
             continue;
@@ -829,8 +901,10 @@ static fci_status_t scan_cas_entries(const fci_cas_t *cas,
         if (fci_stat(it->meta_path, &mst) != FCI_OK || !mst.exists) {
             continue;
         }
-        it->mtime_ns = mst.mtime_ns;
-        it->bytes    = mst.size;
+        it->mtime_ns   = mst.mtime_ns;
+        it->meta_bytes = mst.size;
+        it->obj_bytes  = 0ULL;
+        it->has_obj    = false;
         stats->total_meta_bytes += mst.size;
 
         /* Derive matching .slz object path if name ends with .json */
@@ -845,8 +919,8 @@ static fci_status_t scan_cas_entries(const fci_cas_t *cas,
                     fci_path_join(it->obj_path, sizeof(it->obj_path), obj_root, rel_slz) == FCI_OK) {
                     fci_stat_t ost;
                     if (fci_stat(it->obj_path, &ost) == FCI_OK && ost.exists) {
-                        it->has_obj = true;
-                        it->bytes  += ost.size;
+                        it->has_obj   = true;
+                        it->obj_bytes = ost.size;
                         stats->total_archive_bytes += ost.size;
                     }
                 }
@@ -857,6 +931,9 @@ static fci_status_t scan_cas_entries(const fci_cas_t *cas,
     }
 
     for (size_t i = 0; i < bfiles.count; ++i) {
+        if (cas_is_stale_stage_name(bfiles.paths[i])) {
+            continue;
+        }
         gc_item_t *it = &items[idx];
         if (fci_path_join(it->meta_path, sizeof(it->meta_path), blobs_root, bfiles.paths[i]) != FCI_OK) {
             continue;
@@ -865,9 +942,10 @@ static fci_status_t scan_cas_entries(const fci_cas_t *cas,
         if (fci_stat(it->meta_path, &bst) != FCI_OK || !bst.exists) {
             continue;
         }
-        it->mtime_ns = bst.mtime_ns;
-        it->bytes    = bst.size;
-        it->has_obj  = false;
+        it->mtime_ns   = bst.mtime_ns;
+        it->meta_bytes = bst.size;
+        it->obj_bytes  = 0ULL;
+        it->has_obj    = false;
         stats->total_archive_bytes += bst.size;
         stats->entry_count++;
         idx++;
@@ -890,20 +968,6 @@ fci_status_t fci_cas_stats(const fci_cas_t *cas, fci_cas_stats_t *out, fci_err_t
     fci_status_t st = scan_cas_entries(cas, &items, &count, out, err);
     free(items);
     return st;
-}
-
-static bool cas_is_stale_stage_name(const char *rel) {
-    const char *base = rel;
-    for (const char *p = rel; *p != '\0'; ++p) {
-        if (*p == '/' || *p == '\\') {
-            base = p + 1;
-        }
-    }
-    if (strstr(base, ".tmp.") != NULL) {
-        return true;
-    }
-    size_t n = strlen(base);
-    return n >= 5U && strcmp(base + n - 5U, ".part") == 0;
 }
 
 static void cas_cleanup_tree(const char *root, bool stage_only, fci_cas_stats_t *out) {
@@ -1000,6 +1064,82 @@ static void cas_cleanup_orphan_objects(const fci_cas_t *cas, fci_cas_stats_t *ou
  * staging files (*.tmp.<pid>.<seq>, *.part) can be orphaned directly in
  * objects/ by a killed put, and atomic metadata/blob temps can be orphaned in
  * meta/ and blobs/, so sweep those too. */
+/* Remove stale st_* / ex_* staging/extract directories under <cas>/tmp once
+ * the directory itself and every file inside it are older than max_age_ms. */
+static void cas_cleanup_stale_tmp_dirs(const char *tmp_root, fci_cas_stats_t *out) {
+    if (!fci_is_dir(tmp_root)) return;
+    const int64_t max_age_ms = 24LL * 60LL * 60LL * 1000LL;
+    int64_t       cutoff     = fci_wall_time_ms() - max_age_ms;
+
+    fci_str_list_t dirs;
+    memset(&dirs, 0, sizeof(dirs));
+#if defined(FCI_OS_WINDOWS)
+    char pattern[FCI_MAX_PATH + 8U];
+    if (fci_path_join(pattern, sizeof(pattern), tmp_root, "*") != FCI_OK) return;
+    char lpat[FCI_MAX_PATH + 8U];
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(fci_path_long(pattern, lpat, sizeof(lpat)), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            const char *name = fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                (strncmp(name, "st_", 3U) == 0 || strncmp(name, "ex_", 3U) == 0)) {
+                (void)fci_str_list_push(&dirs, name);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *dp = opendir(tmp_root);
+    if (dp != NULL) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            const char *name = de->d_name;
+            if (strncmp(name, "st_", 3U) == 0 || strncmp(name, "ex_", 3U) == 0) {
+                (void)fci_str_list_push(&dirs, name);
+            }
+        }
+        closedir(dp);
+    }
+#endif
+
+    for (size_t i = 0U; i < dirs.count; ++i) {
+        char dpath[FCI_MAX_PATH];
+        if (fci_path_join(dpath, sizeof(dpath), tmp_root, dirs.paths[i]) != FCI_OK) {
+            continue;
+        }
+        fci_stat_t dst;
+        if (fci_stat(dpath, &dst) != FCI_OK || !dst.exists || !dst.is_dir) {
+            continue;
+        }
+        if (dst.mtime_ns / 1000000LL >= cutoff) {
+            continue;
+        }
+        fci_str_list_t inner;
+        memset(&inner, 0, sizeof(inner));
+        bool     all_stale = true;
+        uint64_t bytes     = 0ULL;
+        if (fci_walk_files(dpath, true, &inner, NULL) == FCI_OK) {
+            for (size_t k = 0U; k < inner.count; ++k) {
+                char fpath[FCI_MAX_PATH];
+                fci_stat_t fst;
+                if (fci_path_join(fpath, sizeof(fpath), dpath, inner.paths[k]) != FCI_OK ||
+                    fci_stat(fpath, &fst) != FCI_OK || !fst.exists ||
+                    fst.mtime_ns / 1000000LL >= cutoff) {
+                    all_stale = false;
+                    break;
+                }
+                bytes += fst.size;
+            }
+        }
+        fci_str_list_free(&inner);
+        if (all_stale && fci_remove_tree(dpath, NULL) == FCI_OK) {
+            out->reclaimed_bytes += bytes;
+        }
+    }
+    fci_str_list_free(&dirs);
+}
+
 static void cas_cleanup_stale_tmp(const fci_cas_t *cas, fci_cas_stats_t *out) {
     static const struct {
         const char *name;
@@ -1013,6 +1153,9 @@ static void cas_cleanup_stale_tmp(const fci_cas_t *cas, fci_cas_stats_t *out) {
     char sub[FCI_MAX_PATH];
     for (size_t i = 0U; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
         if (fci_path_join(sub, sizeof(sub), cas->root_dir, dirs[i].name) == FCI_OK) {
+            if (i == 0U) {
+                cas_cleanup_stale_tmp_dirs(sub, out);
+            }
             cas_cleanup_tree(sub, dirs[i].stage_only, out);
         }
     }
@@ -1037,15 +1180,25 @@ fci_status_t fci_cas_gc(const fci_cas_t *cas, uint64_t max_bytes,
     if (total > max_bytes && count > 0) {
         qsort(items, count, sizeof(gc_item_t), cmp_gc_oldest);
         for (size_t i = 0; i < count && total > max_bytes; ++i) {
-            (void)fci_remove_file(items[i].meta_path);
-            if (items[i].has_obj) {
-                (void)fci_remove_file(items[i].obj_path);
+            uint64_t freed = 0ULL;
+            bool     removed_meta = (fci_remove_file(items[i].meta_path) == FCI_OK);
+            if (removed_meta) {
+                freed += items[i].meta_bytes;
             }
-            total = (total > items[i].bytes) ? (total - items[i].bytes) : 0ULL;
-            out->evicted_entries++;
-            out->reclaimed_bytes += items[i].bytes;
-            if (out->entry_count > 0) {
-                out->entry_count--;
+            bool removed_obj = false;
+            if (items[i].has_obj && fci_remove_file(items[i].obj_path) == FCI_OK) {
+                removed_obj = true;
+                freed += items[i].obj_bytes;
+            }
+            if (freed > 0ULL) {
+                total = (total > freed) ? (total - freed) : 0ULL;
+                out->reclaimed_bytes += freed;
+            }
+            if (removed_meta || removed_obj) {
+                out->evicted_entries++;
+                if (out->entry_count > 0) {
+                    out->entry_count--;
+                }
             }
         }
     }

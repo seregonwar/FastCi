@@ -92,15 +92,20 @@ static unsigned long rc_pid(void) {
 }
 #endif
 
+#if defined(FCI_OS_WINDOWS)
+static BOOL CALLBACK rc_wsa_init_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    WSADATA wd;
+    return (WSAStartup(MAKEWORD(2, 2), &wd) == 0) ? TRUE : FALSE;
+}
+#endif
+
 static void net_init_once(void) {
 #if defined(FCI_OS_WINDOWS)
-    static bool s_wsa_init = false;
-    if (!s_wsa_init) {
-        WSADATA wd;
-        if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) {
-            s_wsa_init = true;
-        }
-    }
+    static INIT_ONCE s_wsa_once = INIT_ONCE_STATIC_INIT;
+    (void)InitOnceExecuteOnce(&s_wsa_once, rc_wsa_init_once_cb, NULL, NULL);
 #endif
 }
 
@@ -301,6 +306,13 @@ static fci_status_t parse_remote_url(fci_remote_cas_t *rc, const char *url, fci_
     if (ulen >= sizeof(rc->raw_url)) {
         return fci_err_set(err, FCI_ERR_LIMIT, "remote cache URL too long");
     }
+    for (size_t i = 0U; i < ulen; ++i) {
+        unsigned char ch = (unsigned char)url[i];
+        if (ch < 0x20U || ch == 0x7FU) {
+            return fci_err_set(err, FCI_ERR_INVAL,
+                               "remote cache URL contains control character");
+        }
+    }
     memcpy(rc->raw_url, url, ulen + 1U);
     while (ulen > 0 && rc->raw_url[ulen - 1U] == '/') {
         rc->raw_url[--ulen] = '\0';
@@ -340,6 +352,13 @@ static fci_status_t parse_remote_url(fci_remote_cas_t *rc, const char *url, fci_
                            "unsupported remote cache scheme (use file://, http://, or https://)");
     }
 
+    for (const char *p = rest; *p != '\0'; ++p) {
+        if (*p == ' ' || *p == '\t' || *p == '?' || *p == '#') {
+            return fci_err_set(err, FCI_ERR_INVAL,
+                               "remote cache HTTP URL contains invalid character");
+        }
+    }
+
     const char *slash = strchr(rest, '/');
     size_t      auth_len = (slash != NULL) ? (size_t)(slash - rest) : strlen(rest);
     if (auth_len == 0 || auth_len >= sizeof(rc->host)) {
@@ -356,6 +375,20 @@ static fci_status_t parse_remote_url(fci_remote_cas_t *rc, const char *url, fci_
         size_t port_len = strlen(colon + 1);
         if (port_len == 0 || port_len >= sizeof(rc->port_str)) {
             return fci_err_set(err, FCI_ERR_INVAL, "invalid port in remote cache URL");
+        }
+        uint32_t port_val = 0U;
+        for (size_t i = 0U; i < port_len; ++i) {
+            unsigned char ch = (unsigned char)colon[1U + i];
+            if (ch < '0' || ch > '9') {
+                return fci_err_set(err, FCI_ERR_INVAL, "non-numeric port in remote cache URL");
+            }
+            port_val = port_val * 10U + (uint32_t)(ch - '0');
+            if (port_val > 65535U) {
+                return fci_err_set(err, FCI_ERR_INVAL, "port out of range in remote cache URL");
+            }
+        }
+        if (port_val == 0U) {
+            return fci_err_set(err, FCI_ERR_INVAL, "port 0 invalid in remote cache URL");
         }
         memcpy(rc->port_str, colon + 1, port_len + 1U);
     }
@@ -418,9 +451,25 @@ fci_remote_cas_t *fci_remote_cas_open(const fci_remote_cas_opts_t *opts, fci_err
     }
     if (tok != NULL && tok[0] != '\0') {
         size_t tlen = strlen(tok);
-        if (tlen < sizeof(rc->bearer_token)) {
-            memcpy(rc->bearer_token, tok, tlen + 1U);
+        if (tlen >= sizeof(rc->bearer_token)) {
+            fci_mutex_destroy(rc->mu);
+            fci_mutex_destroy(rc->net_mu);
+            free(rc);
+            (void)fci_err_set(err, FCI_ERR_INVAL, "remote CAS bearer token too long");
+            return NULL;
         }
+        for (size_t i = 0U; i < tlen; ++i) {
+            unsigned char ch = (unsigned char)tok[i];
+            if (ch < 0x20U || ch == 0x7FU) {
+                fci_mutex_destroy(rc->mu);
+                fci_mutex_destroy(rc->net_mu);
+                free(rc);
+                (void)fci_err_set(err, FCI_ERR_INVAL,
+                                  "remote CAS bearer token contains control character");
+                return NULL;
+            }
+        }
+        memcpy(rc->bearer_token, tok, tlen + 1U);
     }
     rc->timeout_ms = (opts->timeout_ms > 0U) ? opts->timeout_ms : RC_DEFAULT_TO_MS;
     rc->read_only  = opts->read_only;
@@ -515,6 +564,17 @@ static bool ascii_contains_ci(const char *hay, const char *needle) {
     return false;
 }
 
+/* Format HTTP/1.1 Host header value, bracketing IPv6 literals per RFC 9110. */
+static bool http_format_host_header(const fci_remote_cas_t *rc, char *out, size_t cap) {
+    int n;
+    if (strchr(rc->host, ':') != NULL) {
+        n = snprintf(out, cap, "[%s]:%s", rc->host, rc->port_str);
+    } else {
+        n = snprintf(out, cap, "%s:%s", rc->host, rc->port_str);
+    }
+    return n > 0 && (size_t)n < cap;
+}
+
 static bool http_parse_headers(const char *hdr, size_t hdr_len, http_resp_info_t *info) {
     memset(info, 0, sizeof(*info));
     info->content_length = -1;
@@ -527,6 +587,7 @@ static bool http_parse_headers(const char *hdr, size_t hdr_len, http_resp_info_t
     }
     info->status_code = atoi(sp + 1);
 
+    bool saw_cl = false;
     size_t pos = 0;
     while (pos < hdr_len) {
         const char *nl = (const char *)memchr(hdr + pos, '\n', hdr_len - pos);
@@ -539,10 +600,34 @@ static bool http_parse_headers(const char *hdr, size_t hdr_len, http_resp_info_t
         memcpy(line, hdr + pos, copy);
         line[copy] = '\0';
 
-        if (ascii_starts_with_ci(line, "content-length:")) {
+        if (ascii_starts_with_ci(line, "transfer-encoding:")) {
+            /* Chunked or other transfer encodings are not decoded by the raw HTTP/1.1
+             * client; reject explicitly instead of silently corrupting the payload. */
+            return false;
+        } else if (ascii_starts_with_ci(line, "content-length:")) {
             const char *v = line + 15U;
             while (*v == ' ' || *v == '\t') v++;
-            info->content_length = (int64_t)strtoll(v, NULL, 10);
+            const char *end = v + strlen(v);
+            while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
+            if (v == end) {
+                return false;
+            }
+            uint64_t cl = 0ULL;
+            for (const char *p = v; p < end; ++p) {
+                if (*p < '0' || *p > '9') {
+                    return false;
+                }
+                uint64_t digit = (uint64_t)(*p - '0');
+                if (cl > ((uint64_t)INT64_MAX - digit) / 10ULL) {
+                    return false;
+                }
+                cl = cl * 10ULL + digit;
+            }
+            if (saw_cl && info->content_length != (int64_t)cl) {
+                return false;
+            }
+            saw_cl               = true;
+            info->content_length = (int64_t)cl;
         } else if (ascii_starts_with_ci(line, "connection:")) {
             const char *v = line + 11U;
             if (ascii_contains_ci(v, "close")) {
@@ -581,24 +666,29 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
                              const char *dest_tmp, http_resp_info_t *info_out) {
     memset(info_out, 0, sizeof(*info_out));
 
+    char host_hdr[320];
+    if (!http_format_host_header(rc, host_hdr, sizeof(host_hdr))) {
+        return false;
+    }
+
     char req[3072];
     int  rlen = 0;
     if (rc->bearer_token[0] != '\0') {
         rlen = snprintf(req, sizeof(req),
                         "GET %s/%s HTTP/1.1\r\n"
-                        "Host: %s:%s\r\n"
+                        "Host: %s\r\n"
                         "User-Agent: FastCi/%s\r\n"
                         "Authorization: Bearer %s\r\n"
                         "Connection: keep-alive\r\n\r\n",
-                        rc->prefix, rel_uri, rc->host, rc->port_str,
+                        rc->prefix, rel_uri, host_hdr,
                         FCI_VERSION_STR, rc->bearer_token);
     } else {
         rlen = snprintf(req, sizeof(req),
                         "GET %s/%s HTTP/1.1\r\n"
-                        "Host: %s:%s\r\n"
+                        "Host: %s\r\n"
                         "User-Agent: FastCi/%s\r\n"
                         "Connection: keep-alive\r\n\r\n",
-                        rc->prefix, rel_uri, rc->host, rc->port_str, FCI_VERSION_STR);
+                        rc->prefix, rel_uri, host_hdr, FCI_VERSION_STR);
     }
     if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
         return false;
@@ -743,17 +833,22 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
         return false;
     }
 
+    char host_hdr[320];
+    if (!http_format_host_header(rc, host_hdr, sizeof(host_hdr))) {
+        return false;
+    }
+
     char req[3072];
     int  rlen = snprintf(req, sizeof(req),
                          "PUT %s/%s HTTP/1.1\r\n"
-                         "Host: %s:%s\r\n"
+                         "Host: %s\r\n"
                          "User-Agent: FastCi/%s\r\n"
                          "Content-Type: %s\r\n"
                          "Content-Length: %llu\r\n"
                          "%s%s%s"
                          "%s%s%s"
                          "Connection: keep-alive\r\n\r\n",
-                         rc->prefix, rel_uri, rc->host, rc->port_str, FCI_VERSION_STR,
+                         rc->prefix, rel_uri, host_hdr, FCI_VERSION_STR,
                          content_type, (unsigned long long)fst.size,
                          (blake3_hex != NULL && blake3_hex[0] != '\0') ? "X-FastCi-Blake3: " : "",
                          (blake3_hex != NULL && blake3_hex[0] != '\0') ? blake3_hex : "",
@@ -880,15 +975,38 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
     char cfg_path[FCI_MAX_PATH + 128U];
     cfg_path[0] = '\0';
     if (rc->bearer_token[0] != '\0') {
-        static uint64_t s_cseq = 0;
-        (void)snprintf(cfg_path, sizeof(cfg_path), "%s/rc_cfg_%llu_%llu.txt",
-                       tmp_dir, (unsigned long long)fci_now_ns(),
-                       (unsigned long long)(++s_cseq));
-        char cfg_body[640];
-        int  clen = snprintf(cfg_body, sizeof(cfg_body), "header = \"Authorization: Bearer %s\"\n",
-                             rc->bearer_token);
-        if (clen <= 0 || (size_t)clen >= sizeof(cfg_body) ||
-            fci_write_file_atomic(cfg_path, cfg_body, (size_t)clen, 0600U, NULL) != FCI_OK) {
+        uint64_t cseq = rc_next_seq();
+        int pn = snprintf(cfg_path, sizeof(cfg_path), "%s/rc_cfg_%lu_%llu_%llu.txt",
+                          tmp_dir, rc_pid(), (unsigned long long)fci_now_ns(),
+                          (unsigned long long)cseq);
+        if (pn <= 0 || (size_t)pn >= sizeof(cfg_path)) {
+            return false;
+        }
+        char   cfg_body[1152];
+        size_t pos = 0U;
+        const char *pfx = "header = \"Authorization: Bearer ";
+        size_t pfx_len  = strlen(pfx);
+        memcpy(cfg_body, pfx, pfx_len);
+        pos = pfx_len;
+        for (const char *p = rc->bearer_token; *p != '\0'; ++p) {
+            unsigned char ch = (unsigned char)*p;
+            if (ch < 0x20U || ch == 0x7FU) {
+                return false;
+            }
+            if (ch == '\\' || ch == '"') {
+                if (pos + 2U >= sizeof(cfg_body) - 3U) {
+                    return false;
+                }
+                cfg_body[pos++] = '\\';
+            } else if (pos + 1U >= sizeof(cfg_body) - 3U) {
+                return false;
+            }
+            cfg_body[pos++] = (char)ch;
+        }
+        cfg_body[pos++] = '"';
+        cfg_body[pos++] = '\n';
+        cfg_body[pos]   = '\0';
+        if (fci_write_file_atomic(cfg_path, cfg_body, pos, 0600U, NULL) != FCI_OK) {
             return false;
         }
     }
@@ -1431,25 +1549,49 @@ fci_status_t fci_remote_cas_ping(fci_remote_cas_t *rc, uint64_t *rtt_ns_out,
             }
             return FCI_ERR_IO;
         }
+        char host_hdr[320];
+        if (!http_format_host_header(rc, host_hdr, sizeof(host_hdr))) {
+            sock_close(s);
+            return FCI_ERR_INVAL;
+        }
         char req[1024];
         int  rlen = snprintf(req, sizeof(req),
                              "GET %s/healthz HTTP/1.1\r\n"
-                             "Host: %s:%s\r\n"
+                             "Host: %s\r\n"
                              "User-Agent: FastCi/%s\r\n"
                              "Connection: close\r\n\r\n",
-                             rc->prefix, rc->host, rc->port_str, FCI_VERSION_STR);
+                             rc->prefix, host_hdr, FCI_VERSION_STR);
         if (rlen <= 0 || (size_t)rlen >= sizeof(req) ||
             !sock_send_all(s, (const uint8_t *)req, (size_t)rlen)) {
             sock_close(s);
             return FCI_ERR_IO;
         }
         uint8_t rbuf[2048];
-        int64_t rn = sock_recv_some(s, rbuf, sizeof(rbuf) - 1U);
+        size_t  rpos    = 0U;
+        size_t  hdr_end = 0U;
+        while (rpos < sizeof(rbuf) - 1U) {
+            int64_t rn = sock_recv_some(s, rbuf + rpos, sizeof(rbuf) - 1U - rpos);
+            if (rn <= 0) {
+                break;
+            }
+            rpos += (size_t)rn;
+            for (size_t i = 0U; i + 4U <= rpos; ++i) {
+                if (rbuf[i] == '\r' && rbuf[i + 1U] == '\n' &&
+                    rbuf[i + 2U] == '\r' && rbuf[i + 3U] == '\n') {
+                    hdr_end = i + 4U;
+                    break;
+                }
+            }
+            if (hdr_end > 0U) {
+                break;
+            }
+        }
         sock_close(s);
-        if (rn <= 0) return FCI_ERR_IO;
-        rbuf[rn] = '\0';
+        if (rpos == 0U) return FCI_ERR_IO;
+        rbuf[rpos] = '\0';
+        size_t hdr_len = (hdr_end >= 4U) ? (hdr_end - 4U) : rpos;
         http_resp_info_t info;
-        if (!http_parse_headers((const char *)rbuf, (size_t)rn, &info)) {
+        if (!http_parse_headers((const char *)rbuf, hdr_len, &info)) {
             return FCI_ERR_IO;
         }
         if (rtt_ns_out != NULL) *rtt_ns_out = fci_now_ns() - t0;
@@ -2535,12 +2677,14 @@ fci_status_t fci_remote_cas_serve(const fci_remote_serve_opts_t *opts, fci_err_t
     }
 
     uint32_t spawned = 0;
+    fci_mutex_lock(ctx.mu);
     for (uint32_t i = 0; i < workers; ++i) {
         threads[i] = fci_thread_create(srv_worker_main, &ctx);
         if (threads[i] == NULL) break;
         spawned++;
     }
     ctx.workers = spawned;
+    fci_mutex_unlock(ctx.mu);
 
     uint16_t bound_port = opts->port;
     struct sockaddr_in bound_addr;

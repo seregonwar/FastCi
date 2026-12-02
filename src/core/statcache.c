@@ -115,7 +115,9 @@ static bool sc_sample_file_crc32c(const char *path, uint64_t file_size, uint32_t
     size_t  total_read = 0U;
 
 #if defined(FCI_OS_WINDOWS)
-    HANDLE h = CreateFileA(path, GENERIC_READ,
+    char        wbuf[FCI_MAX_PATH + 16U];
+    const char *wpath = fci_path_long(path, wbuf, sizeof(wbuf));
+    HANDLE h = CreateFileA(wpath, GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
@@ -473,7 +475,8 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                 fci_mutex_unlock(sc->mu);
 
                 uint32_t got_crc = 0U;
-                if (sc_sample_file_crc32c(file_path, fst.size, &got_crc) && got_crc == exp_crc) {
+                bool     sampled = sc_sample_file_crc32c(file_path, fst.size, &got_crc);
+                if (sampled && got_crc == exp_crc) {
                     fci_mutex_lock(sc->mu);
                     sc->hits++;
                     sc->verified_hits++;
@@ -483,13 +486,18 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                     if (hit_out != NULL)   *hit_out   = true;
                     return FCI_OK;
                 }
-                /* Sample mismatch on matching mtime+size! Re-hash fully and count tamper. */
+                /* Sample mismatch (or transient sample failure) on matching mtime+size.
+                 * Only count tamper and cache got_crc when sampling succeeded. */
                 fci_mutex_lock(sc->mu);
                 sc->misses++;
-                sc->tamper_detected++;
+                if (sampled) {
+                    sc->tamper_detected++;
+                }
                 fci_mutex_unlock(sc->mu);
-                sample_crc   = got_crc;
-                sample_flags = SC_FLAG_HAS_CRC;
+                if (sampled) {
+                    sample_crc   = got_crc;
+                    sample_flags = SC_FLAG_HAS_CRC;
+                }
                 goto do_rehash;
             }
             if (meta_same_mt && !meta_ok) {
@@ -806,17 +814,27 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
         return FCI_OK;
     }
     fci_mutex_lock(sc->mu);
-    if (!sc->dirty) {
-        fci_mutex_unlock(sc->mu);
+    bool dirty = sc->dirty;
+    fci_mutex_unlock(sc->mu);
+    if (!dirty) {
         return FCI_OK;
     }
-    /* Serialize merge+write across processes so two flushes cannot both load
-     * the same old file and overwrite each other's entries. */
+
+    /* Serialize merge+write across processes BEFORE acquiring sc->mu so lock
+     * ordering is strictly file_lock -> sc->mu everywhere (prevents ABBA
+     * deadlock if fci_write_file_atomic fails and re-marks sc->dirty). */
     sc_file_lock_t file_lock = SC_FILE_LOCK_INVALID;
     char           lock_path[FCI_MAX_PATH + 8U];
     int            lock_n = snprintf(lock_path, sizeof(lock_path), "%s.lock", sc->file_path);
     if (lock_n > 0 && (size_t)lock_n < sizeof(lock_path)) {
         file_lock = sc_file_lock_acquire(lock_path);
+    }
+
+    fci_mutex_lock(sc->mu);
+    if (!sc->dirty) {
+        fci_mutex_unlock(sc->mu);
+        sc_file_lock_release(file_lock);
+        return FCI_OK;
     }
     sc_merge_disk_entries(sc);
 
@@ -869,6 +887,11 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
     fci_mutex_unlock(sc->mu);
 
     fci_status_t st = fci_write_file_atomic(sc->file_path, buf, off, 0644U, err);
+    if (st != FCI_OK) {
+        fci_mutex_lock(sc->mu);
+        sc->dirty = true;
+        fci_mutex_unlock(sc->mu);
+    }
     sc_file_lock_release(file_lock);
     free(buf);
     return st;

@@ -16,6 +16,8 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#else
+#  include <pthread.h>
 #endif
 
 #if defined(FCI_CC_MSVC) && defined(FCI_ARCH_X86_64)
@@ -37,7 +39,11 @@
  * ============================================================================ */
 
 static fci_cpu_caps_t g_cpu_caps;
-static volatile int   g_cpu_init_done = 0;
+#if defined(FCI_OS_WINDOWS)
+static INIT_ONCE      g_cpu_once = INIT_ONCE_STATIC_INIT;
+#else
+static pthread_once_t g_cpu_once = PTHREAD_ONCE_INIT;
+#endif
 
 static void detect_cpu_once(void) {
     fci_cpu_caps_t c;
@@ -112,14 +118,24 @@ static void detect_cpu_once(void) {
     c.total_ram_mb = fci_os_total_ram_mb();
 
     g_cpu_caps = c;
-    fci_mem_fence();
-    g_cpu_init_done = 1;
 }
 
+#if defined(FCI_OS_WINDOWS)
+static BOOL CALLBACK detect_cpu_once_win(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    detect_cpu_once();
+    return TRUE;
+}
+#endif
+
 const fci_cpu_caps_t *fci_cpu_caps(void) {
-    if (FCI_UNLIKELY(!g_cpu_init_done)) {
-        detect_cpu_once();
-    }
+#if defined(FCI_OS_WINDOWS)
+    (void)InitOnceExecuteOnce(&g_cpu_once, detect_cpu_once_win, NULL, NULL);
+#else
+    (void)pthread_once(&g_cpu_once, detect_cpu_once);
+#endif
     return &g_cpu_caps;
 }
 
@@ -164,8 +180,12 @@ void fci_c_blake3_rounds(uint32_t state[16], const uint32_t msg[16]) {
 }
 
 /* Castagnoli polynomial 0x82F63B78 (reflected) lookup table, lazily built once */
-static uint32_t     g_crc32c_tab[256];
-static volatile int g_crc32c_tab_ready = 0;
+static uint32_t       g_crc32c_tab[256];
+#if defined(FCI_OS_WINDOWS)
+static INIT_ONCE      g_crc32c_once = INIT_ONCE_STATIC_INIT;
+#else
+static pthread_once_t g_crc32c_once = PTHREAD_ONCE_INIT;
+#endif
 
 static void crc32c_init_table(void) {
     for (uint32_t i = 0; i < 256U; ++i) {
@@ -175,14 +195,24 @@ static void crc32c_init_table(void) {
         }
         g_crc32c_tab[i] = c;
     }
-    fci_mem_fence();
-    g_crc32c_tab_ready = 1;
 }
 
+#if defined(FCI_OS_WINDOWS)
+static BOOL CALLBACK crc32c_init_once_win(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    crc32c_init_table();
+    return TRUE;
+}
+#endif
+
 uint32_t fci_c_crc32c(uint32_t crc, const uint8_t *buf, size_t len) {
-    if (FCI_UNLIKELY(!g_crc32c_tab_ready)) {
-        crc32c_init_table();
-    }
+#if defined(FCI_OS_WINDOWS)
+    (void)InitOnceExecuteOnce(&g_crc32c_once, crc32c_init_once_win, NULL, NULL);
+#else
+    (void)pthread_once(&g_crc32c_once, crc32c_init_table);
+#endif
     for (size_t i = 0; i < len; ++i) {
         crc = g_crc32c_tab[(crc ^ buf[i]) & 0xFFU] ^ (crc >> 8);
     }
