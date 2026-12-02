@@ -85,6 +85,10 @@ block must name the invariant it relies on and have a test for that invariant.
 - Two `cpp/user-controlled-bypass` findings on source-extension selection and
   URL-scheme validation are false positives (not authentication decisions) and
   are dismissed with a written rationale in the Security tab.
+- Three `cpp/path-injection` findings on the exclusive temp-file helpers are
+  dismissed after review: the path is the caller's explicit cache/build output
+  or a route validated as 64-character hex, the temp suffix is generated
+  internally, and `O_EXCL` plus mode 0644/0600 protects the create.
 
 ## Suppression policy
 
