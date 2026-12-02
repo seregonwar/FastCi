@@ -3592,6 +3592,195 @@ static void test_remote_cas_file_backend(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- 14b. Remote CAS blob integrity + parallel file:// staging ---- */
+typedef struct {
+    const char         *url;
+    const fci_digest_t *key;
+    const char         *data;
+    size_t              data_len;
+    char                cas_dir[FCI_MAX_PATH];
+    bool                push;
+    bool                ok;
+} mt_blob_arg_t;
+
+static void mt_blob_worker(void *arg) {
+    mt_blob_arg_t *a   = (mt_blob_arg_t *)arg;
+    fci_err_t      err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    if (fci_cas_open(&cas, a->cas_dir, 1U, &err) != FCI_OK) {
+        a->ok = false;
+        return;
+    }
+    fci_remote_cas_opts_t ro;
+    memset(&ro, 0, sizeof(ro));
+    ro.url        = a->url;
+    ro.timeout_ms = 5000U;
+    ro.read_only  = !a->push;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&ro, &err);
+    if (rc == NULL) {
+        a->ok = false;
+        return;
+    }
+    bool ok = true;
+    for (unsigned i = 0U; i < 6U && ok; ++i) {
+        if (a->push) {
+            if (fci_cas_put_blob_mem(&cas, a->key, a->data, a->data_len, &err) != FCI_OK) {
+                ok = false;
+                break;
+            }
+            fci_remote_cas_push_blob(rc, &cas, a->key);
+        } else {
+            bool hit = false;
+            if (fci_remote_cas_fetch_blob(rc, &cas, a->key, &hit) != FCI_OK || !hit) {
+                ok = false;
+                break;
+            }
+            uint8_t *buf = NULL;
+            size_t   len = 0U;
+            bool     got = false;
+            if (fci_cas_read_blob(&cas, a->key, 4U * 1024U * 1024U, &buf, &len, &got,
+                                  &err) != FCI_OK ||
+                !got || len != a->data_len || memcmp(buf, a->data, len) != 0) {
+                ok = false;
+            }
+            free(buf);
+        }
+    }
+    fci_remote_cas_close(rc);
+    a->ok = ok;
+}
+
+static void test_remote_cas_blob_integrity_and_parallel(void) {
+    char root[FCI_MAX_PATH], remote_dir[FCI_MAX_PATH], remote_url[FCI_MAX_PATH + 16U];
+    char src_dir[FCI_MAX_PATH], bad_dir[FCI_MAX_PATH], good_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rbi_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(remote_dir, sizeof(remote_dir), root, "remote"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src_dir, sizeof(src_dir), root, "src"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(bad_dir, sizeof(bad_dir), root, "bad"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(good_dir, sizeof(good_dir), root, "good"), FCI_OK);
+    (void)snprintf(remote_url, sizeof(remote_url), "file://%s", remote_dir);
+
+    static const char k_good[] = "fastci-blob-payload-0123456789";
+    static const char k_evil[] = "evil";
+    fci_digest_t key;
+    fci_blake3(k_good, sizeof(k_good) - 1U, &key);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas_src, cas_bad, cas_good;
+    EXPECT_EQ_U64(fci_cas_open(&cas_src, src_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_bad, bad_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_good, good_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_src, &key, k_evil, sizeof(k_evil) - 1U, &err),
+                  FCI_OK);
+
+    fci_remote_cas_opts_t rw;
+    memset(&rw, 0, sizeof(rw));
+    rw.url        = remote_url;
+    rw.timeout_ms = 5000U;
+    fci_remote_cas_t *rc_rw = fci_remote_cas_open(&rw, &err);
+    EXPECT_TRUE(rc_rw != NULL);
+    fci_remote_cas_push_blob(rc_rw, &cas_src, &key);
+
+    /* Poisoned remote content (self-consistent sidecar, wrong key) must be rejected. */
+    fci_remote_cas_opts_t ro;
+    memset(&ro, 0, sizeof(ro));
+    ro.url        = remote_url;
+    ro.timeout_ms = 5000U;
+    ro.read_only  = true;
+    fci_remote_cas_t *rc_ro = fci_remote_cas_open(&ro, &err);
+    EXPECT_TRUE(rc_ro != NULL);
+    bool hit = false;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc_ro, &cas_bad, &key, &hit), FCI_OK);
+    EXPECT_TRUE(!hit);
+    fci_remote_cas_stats_t bad_stats;
+    fci_remote_cas_stats(rc_ro, &bad_stats);
+    EXPECT_TRUE(bad_stats.errors >= 1U);
+
+    /* Repair the entry and verify a clean fetch installs the right bytes. */
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_good, &key, k_good, sizeof(k_good) - 1U, &err),
+                  FCI_OK);
+    fci_remote_cas_push_blob(rc_rw, &cas_good, &key);
+    hit = false;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc_ro, &cas_bad, &key, &hit), FCI_OK);
+    EXPECT_TRUE(hit);
+    fci_remote_cas_close(rc_ro);
+    fci_remote_cas_close(rc_rw);
+
+    /* Parallel pushes/fetches against the same file:// remote entry. */
+    /* Phase 1: parallel fetches of the same remote key into separate CAS dirs. */
+    enum { MT_BLOB_THREADS = 8 };
+    mt_blob_arg_t args[MT_BLOB_THREADS];
+    fci_thread_t *threads[MT_BLOB_THREADS];
+    memset(args, 0, sizeof(args));
+    memset(threads, 0, sizeof(threads));
+    for (unsigned i = 0U; i < MT_BLOB_THREADS; ++i) {
+        char rel[64];
+        (void)snprintf(rel, sizeof(rel), "f%u", i);
+        EXPECT_EQ_U64(fci_path_join(args[i].cas_dir, sizeof(args[i].cas_dir), root, rel),
+                      FCI_OK);
+        args[i].url      = remote_url;
+        args[i].key      = &key;
+        args[i].data     = k_good;
+        args[i].data_len = sizeof(k_good) - 1U;
+        args[i].push     = false;
+        threads[i]       = fci_thread_create(mt_blob_worker, &args[i]);
+        EXPECT_TRUE(threads[i] != NULL);
+    }
+    for (unsigned i = 0U; i < MT_BLOB_THREADS; ++i) {
+        fci_thread_join(threads[i]);
+        EXPECT_TRUE(args[i].ok);
+    }
+
+    /* Phase 2: parallel pushes of the same key (unique staging names, atomic commit). */
+    memset(args, 0, sizeof(args));
+    memset(threads, 0, sizeof(threads));
+    for (unsigned i = 0U; i < MT_BLOB_THREADS / 2U; ++i) {
+        char rel[64];
+        (void)snprintf(rel, sizeof(rel), "p%u", i);
+        EXPECT_EQ_U64(fci_path_join(args[i].cas_dir, sizeof(args[i].cas_dir), root, rel),
+                      FCI_OK);
+        args[i].url      = remote_url;
+        args[i].key      = &key;
+        args[i].data     = k_good;
+        args[i].data_len = sizeof(k_good) - 1U;
+        args[i].push     = true;
+        threads[i]       = fci_thread_create(mt_blob_worker, &args[i]);
+        EXPECT_TRUE(threads[i] != NULL);
+    }
+    for (unsigned i = 0U; i < MT_BLOB_THREADS / 2U; ++i) {
+        fci_thread_join(threads[i]);
+        EXPECT_TRUE(args[i].ok);
+    }
+
+    /* Final read-back from a fresh local CAS. */
+    char final_dir[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(final_dir, sizeof(final_dir), root, "final"), FCI_OK);
+    fci_cas_t cas_final;
+    EXPECT_EQ_U64(fci_cas_open(&cas_final, final_dir, 1U, &err), FCI_OK);
+    fci_remote_cas_opts_t ro2;
+    memset(&ro2, 0, sizeof(ro2));
+    ro2.url       = remote_url;
+    ro2.read_only = true;
+    fci_remote_cas_t *rc_final = fci_remote_cas_open(&ro2, &err);
+    EXPECT_TRUE(rc_final != NULL);
+    hit = false;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc_final, &cas_final, &key, &hit), FCI_OK);
+    EXPECT_TRUE(hit);
+    uint8_t *buf = NULL;
+    size_t   len = 0U;
+    bool     got = false;
+    EXPECT_EQ_U64(fci_cas_read_blob(&cas_final, &key, 4U * 1024U * 1024U, &buf, &len, &got,
+                                    &err), FCI_OK);
+    EXPECT_TRUE(got && len == sizeof(k_good) - 1U &&
+                memcmp(buf, k_good, sizeof(k_good) - 1U) == 0);
+    free(buf);
+    fci_remote_cas_close(rc_final);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 15. Built-in HTTP/1.1 Remote CAS server + Bearer auth + BLAKE3 tamper rejection ---- */
 typedef struct {
     fci_remote_serve_opts_t opts;
@@ -6756,6 +6945,7 @@ int main(void) {
     RUN_TEST(test_multilang_wrap_cache);
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);
     RUN_TEST(test_remote_cas_file_backend);
+    RUN_TEST(test_remote_cas_blob_integrity_and_parallel);
     RUN_TEST(test_remote_cas_http_server_and_integrity);
     RUN_TEST(test_ccache_rsp_and_toolchain_fingerprint);
     RUN_TEST(test_remote_cas_mt_keepalive_and_ping);

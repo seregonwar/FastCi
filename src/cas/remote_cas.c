@@ -71,6 +71,27 @@ struct fci_remote_cas {
  * Portable Socket Helpers
  * ============================================================================ */
 
+/* Unique suffix components for staging files. The counter is process-global and
+ * atomic: parallel fetches/pushes in one process must never share a temp path.
+ * The PID keeps separate processes (parallel CI jobs) apart. */
+#if defined(FCI_OS_WINDOWS)
+static volatile LONG64 g_rc_seq = 0;
+static uint64_t rc_next_seq(void) {
+    return (uint64_t)InterlockedIncrement64(&g_rc_seq);
+}
+static unsigned long rc_pid(void) {
+    return (unsigned long)GetCurrentProcessId();
+}
+#else
+static uint64_t g_rc_seq = 0;
+static uint64_t rc_next_seq(void) {
+    return __atomic_add_fetch(&g_rc_seq, 1ULL, __ATOMIC_RELAXED);
+}
+static unsigned long rc_pid(void) {
+    return (unsigned long)getpid();
+}
+#endif
+
 static void net_init_once(void) {
 #if defined(FCI_OS_WINDOWS)
     static bool s_wsa_init = false;
@@ -261,11 +282,10 @@ static fci_status_t ensure_parent_dir(const char *path) {
 
 static fci_status_t make_tmp_file_path(const fci_cas_t *cas, const char *tag,
                                        char *out, size_t cap) {
-    static uint64_t s_seq = 0;
-    uint64_t seq = ++s_seq;
-    int n = snprintf(out, cap, "%s/tmp/rc_%s_%llu_%llu.part",
-                     cas->root_dir, tag, (unsigned long long)fci_now_ns(),
-                     (unsigned long long)seq);
+    uint64_t seq = rc_next_seq();
+    int n = snprintf(out, cap, "%s/tmp/rc_%s_%lu_%llu_%llu.part",
+                     cas->root_dir, tag, rc_pid(),
+                     (unsigned long long)fci_now_ns(), (unsigned long long)seq);
     return (n >= 0 && (size_t)n < cap) ? FCI_OK : FCI_ERR_LIMIT;
 }
 
@@ -1022,8 +1042,9 @@ static bool remote_put_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
         if (ensure_parent_dir(rpath) != FCI_OK) return false;
 
         char rtmp[FCI_MAX_PATH + 192U];
-        int  n = snprintf(rtmp, sizeof(rtmp), "%s.part_%llu",
-                          rpath, (unsigned long long)fci_now_ns());
+        int  n = snprintf(rtmp, sizeof(rtmp), "%s.part_%lu_%llu_%llu",
+                          rpath, rc_pid(), (unsigned long long)fci_now_ns(),
+                          (unsigned long long)rc_next_seq());
         if (n < 0 || (size_t)n >= sizeof(rtmp)) return false;
         if (fci_copy_file(src_path, rtmp, NULL) != FCI_OK) {
             (void)fci_remove_file(rtmp);
@@ -1279,10 +1300,9 @@ fci_status_t fci_remote_cas_fetch_blob(fci_remote_cas_t *rc,
         return FCI_OK;
     }
 
-    char     exp_b3[65];
     uint64_t rx      = 0;
     bool     had_err = false;
-    if (!remote_get_file(rc, local_cas, "blobs", hex, ".blob", tpath, exp_b3, &rx, &had_err)) {
+    if (!remote_get_file(rc, local_cas, "blobs", hex, ".blob", tpath, NULL, &rx, &had_err)) {
         (void)fci_remove_file(tpath);
         fci_mutex_lock(rc->mu);
         rc->stats.misses++;
@@ -1291,22 +1311,22 @@ fci_status_t fci_remote_cas_fetch_blob(fci_remote_cas_t *rc,
         return FCI_OK;
     }
 
-    /* Verify BLAKE3 integrity whenever the server or sidecar provides X-FastCi-Blake3 */
-    if (is_valid_hex64(exp_b3)) {
-        fci_digest_t got_dig;
-        char         got_hex[65];
-        if (fci_blake3_file(tpath, &got_dig, NULL, NULL) != FCI_OK) {
-            (void)fci_remove_file(tpath);
-            return FCI_OK;
-        }
-        fci_digest_to_hex(&got_dig, got_hex);
-        if (strcmp(got_hex, exp_b3) != 0) {
-            (void)fci_remove_file(tpath);
-            fci_mutex_lock(rc->mu);
-            rc->stats.errors++;
-            fci_mutex_unlock(rc->mu);
-            return FCI_OK;
-        }
+    /* The blob key is its BLAKE3 digest. Always verify the downloaded bytes
+     * against the key itself: the sidecar/header is optional, may be missing
+     * after a crash, and is not trustworthy on its own. */
+    fci_digest_t got_dig;
+    char         got_hex[65];
+    if (fci_blake3_file(tpath, &got_dig, NULL, NULL) != FCI_OK) {
+        (void)fci_remove_file(tpath);
+        return FCI_OK;
+    }
+    fci_digest_to_hex(&got_dig, got_hex);
+    if (strcmp(got_hex, hex) != 0) {
+        (void)fci_remove_file(tpath);
+        fci_mutex_lock(rc->mu);
+        rc->stats.errors++;
+        fci_mutex_unlock(rc->mu);
+        return FCI_OK;
     }
 
     if (ensure_parent_dir(lpath) != FCI_OK || fci_move_file(tpath, lpath, NULL) != FCI_OK) {
@@ -2200,10 +2220,7 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 return;
             }
 
-            static uint64_t s_srv_seq = 0;
-            fci_mutex_lock(ctx->mu);
-            uint64_t seq = ++s_srv_seq;
-            fci_mutex_unlock(ctx->mu);
+            uint64_t seq = rc_next_seq();
 
             char tmp_path[FCI_MAX_PATH + 128U];
             int  tn = snprintf(tmp_path, sizeof(tmp_path), "%s.srv_%llu_%llu.part",
