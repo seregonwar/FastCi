@@ -4595,6 +4595,104 @@ static void test_link_cache_missing_blob(void) {
 #endif /* !_MSC_VER */
 }
 
+#if defined(_MSC_VER)
+/* MSVC link caching is intentionally not implemented (try_exec_link rejects
+ * is_msvc): the wrapper must stay a transparent pass-through, never report a
+ * hit/miss, and still produce a working executable. */
+static void test_msvc_link_passthrough_not_cached(void) {
+#if defined(FASTCI_TEST_BIN)
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], exe[FCI_MAX_PATH], stats[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvcl_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "unit.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(stats, sizeof(stats), cache, "stats.log"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int main(void) { return 0; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *cargv[5] = {FASTCI_TEST_CC, "/nologo", "/c", src, fo};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = cargv;
+    spec.argc             = 5U;
+    spec.timeout_ms       = 120000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_TRUE(fci_proc_run(&spec, &res, &err) == FCI_OK && res.exit_code == 0);
+    fci_proc_result_free(&res);
+
+    char fe[FCI_MAX_PATH + 8U];
+    fn = snprintf(fe, sizeof(fe), "/Fe:%s", exe);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fe));
+
+    for (unsigned i = 0U; i < 2U; ++i) {
+        (void)fci_remove_file(exe);
+        const char *largv[9] = {FASTCI_TEST_BIN, "wrap", "--cache-dir", cache, "--",
+                                FASTCI_TEST_CC, "/nologo", obj, fe};
+        memset(&spec, 0, sizeof(spec));
+        spec.argv             = largv;
+        spec.argc             = 9U;
+        spec.timeout_ms       = 120000U;
+        spec.max_output_bytes = 1024U * 1024U;
+        memset(&res, 0, sizeof(res));
+        bool linked = fci_proc_run(&spec, &res, &err) == FCI_OK && res.exit_code == 0;
+        if (!linked) {
+            cc_stress_dump_failure("MSVC passthrough link", &res);
+        }
+        fci_proc_result_free(&res);
+        EXPECT_TRUE(linked);
+        EXPECT_TRUE(fci_file_exists(exe));
+
+        const char *rargv[1] = {exe};
+        memset(&spec, 0, sizeof(spec));
+        spec.argv             = rargv;
+        spec.argc             = 1U;
+        spec.timeout_ms       = 120000U;
+        memset(&res, 0, sizeof(res));
+        EXPECT_TRUE(fci_proc_run(&spec, &res, &err) == FCI_OK && res.exit_code == 0);
+        fci_proc_result_free(&res);
+    }
+
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    EXPECT_EQ_U64(fci_read_file(stats, 64U * 1024U, &data, &len, &err), FCI_OK);
+    EXPECT_TRUE(data != NULL && len > 0U);
+    if (data != NULL) {
+        char *log = (char *)malloc(len + 1U);
+        EXPECT_TRUE(log != NULL);
+        if (log != NULL) {
+            memcpy(log, data, len);
+            log[len] = '\0';
+            unsigned direct = 0U;
+            for (const char *p = log; (p = strstr(p, "\tdirect\t")) != NULL; ++p) {
+                direct++;
+            }
+            EXPECT_TRUE(direct >= 2U);
+            EXPECT_TRUE(strstr(log, "\thit\t") == NULL);
+            EXPECT_TRUE(strstr(log, "\tmiss\t") == NULL);
+            free(log);
+        }
+    }
+    free(data);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+#endif /* _MSC_VER */
+
 /* ---- 9g. Scheduler statcache: mtime/size-preserving header edit ----
  * Each fastci run is a separate process, so the digest must come back from
  * <cache>/statcache.bin. The header is edited in place (same size) and its
@@ -9315,6 +9413,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_compile_cache_missing_blob);
     RUN_TEST(test_link_cache_cross_process_gc);
     RUN_TEST(test_link_cache_missing_blob);
+#if defined(_MSC_VER)
+    RUN_TEST(test_msvc_link_passthrough_not_cached);
+#endif
     RUN_TEST(test_scheduler_statcache_mtime_preserved);
     RUN_TEST(test_action_store_error_does_not_fail_job);
     RUN_TEST(test_stats_log_rollover);

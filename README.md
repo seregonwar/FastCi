@@ -70,11 +70,15 @@ irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1
 ### 3. Accelerate Your Build Immediately
 
 ```bash
-# Drop-in compiler + link cache for CMake + Ninja (GCC, Clang, MSVC cl.exe)
+# Drop-in compiler + link cache for CMake + Ninja
+# (GCC, Clang, MinGW; MSVC cl.exe compiler cache only — link steps pass through)
 cmake -S . -B build -G Ninja \
   -DCMAKE_C_COMPILER_LAUNCHER=fastci -DCMAKE_CXX_COMPILER_LAUNCHER=fastci \
   -DCMAKE_C_LINKER_LAUNCHER=fastci -DCMAKE_CXX_LINKER_LAUNCHER=fastci
 cmake --build build --parallel
+```
+
+> **MSVC link steps** are transparent pass-throughs (not cached): the MSVC CRT/import-library set is not fingerprinted yet. The compiler cache for `cl.exe` works normally, and the link cache covers GCC, Clang and MinGW.
 
 # Drop-in compiler cache for Rust / Cargo
 RUSTC_WRAPPER=fastci cargo build --release
@@ -171,7 +175,7 @@ Additional correctness guarantees:
 - **Globs & exclusions**: Pure C11 `*`, `?`, `**`, and `!exclude` pattern matching in `inputs` and `critical_inputs`.
 - **Shim-resilient compiler fingerprinting**: Caches real compiler identity (`rustc -vV`, `zig version`, MSVC `cl` banner, `--version`) rather than hashing proxy wrappers like `rustup` or `xcrun`.
 - **Response-file expansion (`@file.rsp`)**: Bounded recursive parsing in `fastci wrap` for cache keying while passing original unexpanded `argv` to the compiler (respecting Windows' 32 KiB command-line limit).
-- **Final link cache**: Set `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.29+) to reuse executables/shared libraries. Link keys hash every object/library by content and ignore build-directory paths; MinGW `--out-implib` side outputs are restored too.
+- **Final link cache**: Set `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.29+) to reuse executables/shared libraries. Link keys hash every object/library by content and ignore build-directory paths; MinGW `--out-implib` side outputs are restored too. MSVC `cl.exe` link steps are transparent pass-throughs (not cached) until the CRT/import-library set is fingerprinted; the compiler cache still applies.
 - **Optional preprocessed fallback (`FASTCI_PP_CACHE=1`)**: files with computed includes (e.g. Lua's conditional `#include LUA_USER_H`) are hashed through the compiler's `-E -P` output instead of bypassing the cache. This trades one extra preprocessor pass per run for full object-cache coverage; it is opt-in so first builds keep their lower overhead.
 
 ### Shared Remote CAS for Ephemeral CI Runners
