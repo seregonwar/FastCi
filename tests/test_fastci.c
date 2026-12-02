@@ -6290,6 +6290,191 @@ static void test_remote_cas_prune_preserves_staging(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Concurrent PUT/GET storm against a server that prunes aggressively. Every
+ * confirmed PUT must later be either a byte-exact hit or a clean 404 (pruned);
+ * a partial/corrupt body increments client errors and fails. A persistent
+ * in-flight .part must survive the whole run. */
+typedef struct {
+    const char *url;
+    unsigned    id;
+    unsigned    iterations;
+    fci_cas_t  *src;
+    fci_cas_t  *dst;
+    bool        ok;
+} prune_storm_client_t;
+
+static void prune_storm_client_fn(void *arg) {
+    prune_storm_client_t *c = (prune_storm_client_t *)arg;
+    c->ok = false;
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_remote_cas_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.url        = c->url;
+    opts.timeout_ms = 5000U;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&opts, &err);
+    if (rc == NULL) {
+        return;
+    }
+    const size_t blob_size = 350U * 1024U;
+    uint8_t *buf = (uint8_t *)malloc(blob_size);
+    if (buf == NULL) {
+        fci_remote_cas_close(rc);
+        return;
+    }
+
+    bool ok = true;
+    for (unsigned i = 0U; i < c->iterations && ok; ++i) {
+        for (size_t j = 0U; j < blob_size; ++j) {
+            buf[j] = (uint8_t)((j * 13U + c->id * 37U + i * 101U) & 0xFFU);
+        }
+        fci_digest_t key;
+        fci_blake3(buf, blob_size, &key);
+        if (fci_cas_put_blob_mem(c->src, &key, buf, blob_size, &err) != FCI_OK) {
+            ok = false;
+            break;
+        }
+
+        fci_remote_cas_stats_t before, after;
+        fci_remote_cas_stats(rc, &before);
+        fci_remote_cas_push_blob(rc, c->src, &key);
+        fci_remote_cas_stats(rc, &after);
+        if (after.uploads == before.uploads) {
+            ok = false; /* the PUT was not confirmed */
+            break;
+        }
+
+        fci_remote_cas_stats(rc, &before);
+        bool hit = false;
+        if (fci_remote_cas_fetch_blob(rc, c->dst, &key, &hit) != FCI_OK) {
+            ok = false;
+            break;
+        }
+        fci_remote_cas_stats(rc, &after);
+        if (!hit) {
+            if (after.errors != before.errors) {
+                ok = false; /* corrupt/incomplete body, not a clean 404 */
+            }
+            continue;
+        }
+
+        uint8_t *got = NULL;
+        size_t   glen = 0U;
+        bool     got_hit = false;
+        if (fci_cas_read_blob(c->dst, &key, blob_size * 2U, &got, &glen, &got_hit, &err) != FCI_OK ||
+            !got_hit || got == NULL || glen != blob_size || memcmp(got, buf, blob_size) != 0) {
+            ok = false;
+        }
+        free(got);
+    }
+
+    free(buf);
+    fci_remote_cas_close(rc);
+    c->ok = ok;
+}
+
+static void test_remote_cas_concurrent_put_prune_stress(void) {
+    char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH], stale[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rps_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(stale, sizeof(stale), srv_dir, "inflight.part"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(srv_dir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_write_file_atomic(stale, "PART", 4U, 0644U, &err), FCI_OK);
+    int64_t old_mtime_ms = fci_wall_time_ms() - 48LL * 60LL * 60LL * 1000LL;
+    EXPECT_TRUE(test_overwrite_preserve_mtime(stale, 0U, (uint8_t)'P',
+                                              old_mtime_ms * 1000000LL));
+
+    enum { CLIENTS = 3, ITERS = 4 };
+    fci_cas_t src_cas[CLIENTS], dst_cas[CLIENTS];
+    for (unsigned i = 0U; i < CLIENTS; ++i) {
+        char sd[FCI_MAX_PATH], dd[FCI_MAX_PATH], nm[32];
+        (void)snprintf(nm, sizeof(nm), "src%u", i);
+        EXPECT_EQ_U64(fci_path_join(sd, sizeof(sd), root, nm), FCI_OK);
+        (void)snprintf(nm, sizeof(nm), "dst%u", i);
+        EXPECT_EQ_U64(fci_path_join(dd, sizeof(dd), root, nm), FCI_OK);
+        EXPECT_EQ_U64(fci_cas_open(&src_cas[i], sd, 1U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_cas_open(&dst_cas[i], dd, 1U, &err), FCI_OK);
+    }
+
+    uint16_t     bound_port = 0;
+    volatile int ready      = 0;
+    static test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.workers        = 4U;
+    srv_arg.opts.max_mb         = 1U;
+    srv_arg.opts.max_requests   = 40U;
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+#else
+    pthread_t sth;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&sth, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+    for (uint32_t w = 0U; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    char url[128];
+    (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)bound_port);
+    static prune_storm_client_t clients[CLIENTS];
+    fci_thread_t *threads[CLIENTS];
+    memset(clients, 0, sizeof(clients));
+    memset(threads, 0, sizeof(threads));
+    for (unsigned i = 0U; i < CLIENTS; ++i) {
+        clients[i].url        = url;
+        clients[i].id         = i;
+        clients[i].iterations = ITERS;
+        clients[i].src        = &src_cas[i];
+        clients[i].dst        = &dst_cas[i];
+        threads[i] = fci_thread_create(prune_storm_client_fn, &clients[i]);
+        EXPECT_TRUE(threads[i] != NULL);
+    }
+    for (unsigned i = 0U; i < CLIENTS; ++i) {
+        fci_thread_join(threads[i]);
+        EXPECT_TRUE(clients[i].ok);
+    }
+
+    /* Drain the request budget so the server stops even if a client failed. */
+    fci_remote_cas_opts_t popts;
+    memset(&popts, 0, sizeof(popts));
+    popts.url        = url;
+    popts.timeout_ms = 3000U;
+    popts.read_only  = true;
+    fci_remote_cas_t *rc_ping = fci_remote_cas_open(&popts, &err);
+    if (rc_ping != NULL) {
+        for (unsigned i = 0U; i < 24U; ++i) {
+            uint64_t rtt = 0U;
+            char     detail[64];
+            if (fci_remote_cas_ping(rc_ping, &rtt, detail, sizeof(detail)) != FCI_OK) {
+                break;
+            }
+        }
+        fci_remote_cas_close(rc_ping);
+    }
+
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)sth, 10000U);
+    CloseHandle((HANDLE)sth);
+#else
+    (void)pthread_join(sth, NULL);
+#endif
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+    EXPECT_TRUE(fci_file_exists(stale));
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 18. Globs, !exclusions, and toolchain_cmd invalidation ---- */
 static void test_globs_exclusions_and_toolchain_cmd(void) {
     /* Pure glob matcher unit assertions */
@@ -9435,6 +9620,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ccache_rsp_and_toolchain_fingerprint);
     RUN_TEST(test_remote_cas_mt_keepalive_and_ping);
     RUN_TEST(test_remote_cas_prune_preserves_staging);
+    RUN_TEST(test_remote_cas_concurrent_put_prune_stress);
     RUN_TEST(test_remote_cas_http_concurrent_consistency);
     RUN_TEST(test_globs_exclusions_and_toolchain_cmd);
     RUN_TEST(test_security_route_and_exclusion_guards);

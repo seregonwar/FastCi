@@ -53,6 +53,7 @@ A link may only be cached when:
 - Staging names include the PID and an atomic process-wide counter; a timestamp alone is not unique across parallel jobs. Replacement on Windows retries transient sharing violations.
 - The built-in server's PUT path validates the route (`/ac|/cas|/blobs/<64 hex>`), verifies an optional `X-FastCi-Blake3` header, and commits with an atomic rename.
 - `remote-serve --max-mb N` prunes the oldest complete files when the quota is exceeded. In-flight staging names (`*.part`, `*.tmp.*`) are never counted or evicted, so a concurrent PUT cannot lose its temp file and fail its rename. Test: `test_remote_cas_prune_preserves_staging`.
+- Stress: `test_remote_cas_concurrent_put_prune_stress` runs 3 clients × 4 PUT/GET cycles of 350 KiB against `max_mb=1` while the server prunes. Every confirmed PUT must be a byte-exact hit or a clean 404; a corrupt/partial body increments the client error counter and fails. A persistent `.part` must survive the whole run.
 
 ## Concurrency
 
