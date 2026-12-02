@@ -141,6 +141,11 @@ def make_project(root):
         "int parity_def(void) { return PARITY_DEF; }\n",
     )
     write(
+        os.path.join(root, "src", "wp.c"),
+        "#ifndef PARITY_WP\n#error PARITY_WP missing\n#endif\n"
+        "int parity_wp(void) { return PARITY_WP; }\n",
+    )
+    write(
         os.path.join(root, "src", "unit.cpp"),
         '#include <numeric>\n#include <vector>\n'
         '#include "common.h"\n'
@@ -222,6 +227,25 @@ SCENARIOS = [
     {
         "name": "color diagnostics replay (ccache color_diagnostics)",
         "args": ["-fdiagnostics-color=always", "-Wall", "-c", "../src/warn.c", "-o", "out.o"],
+        "outputs": ["out.o"],
+        "cacheable": True,
+    },
+    {
+        "name": "json diagnostics replay (ccache serialize_diagnostics)",
+        "args": ["-fdiagnostics-format=json", "-Wall", "-c", "../src/warn.c", "-o", "out.o"],
+        "outputs": ["out.o"],
+        "cacheable": True,
+    },
+    {
+        "name": "macro prefix map (ccache debug_prefix_map)",
+        "args": ["-fmacro-prefix-map=..=/parity-src", "-O1",
+                 "-c", "../src/unit.c", "-o", "out.o"],
+        "outputs": ["out.o"],
+        "cacheable": True,
+    },
+    {
+        "name": "preprocessor define passthrough (ccache base)",
+        "args": ["-Wp,-DPARITY_WP=6", "-O1", "-c", "../src/wp.c", "-o", "out.o"],
         "outputs": ["out.o"],
         "cacheable": True,
     },
