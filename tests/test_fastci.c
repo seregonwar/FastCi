@@ -3577,12 +3577,14 @@ static void test_atomic_write_cross_process(void) {
 /* ---- 9c. Windows cache root longer than MAX_PATH ---- */
 static void test_windows_long_cache_path(void) {
 #if defined(FCI_OS_WINDOWS)
-    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], srcroot[FCI_MAX_PATH];
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache_prefix[FCI_MAX_PATH];
+    char srcroot[FCI_MAX_PATH];
     char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], probe[FCI_MAX_PATH];
     EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
     char rel[64];
     (void)snprintf(rel, sizeof(rel), ".fastci_t_lp_%llu", (unsigned long long)fci_now_ns());
-    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache_prefix, sizeof(cache_prefix), cwd, rel), FCI_OK);
+    (void)snprintf(root, sizeof(root), "%s", cache_prefix);
     size_t off = strlen(root);
     EXPECT_TRUE(off > 0 && off < sizeof(root));
     for (unsigned k = 0U; k < 3U; ++k) {
@@ -3641,7 +3643,8 @@ static void test_windows_long_cache_path(void) {
     EXPECT_TRUE(fci_file_exists(obj));
 
     /* Action CAS through the same long root: pack/get a nested output. slibz
-     * cannot open \\?\ paths, so this must stage through the short temp dir. */
+     * opens archives with CreateFileW + a \\?\ prefix, so no short staging is
+     * needed; this covers the long object path end to end. */
     char ws[FCI_MAX_PATH], nested[FCI_MAX_PATH];
     EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), srcroot, "ws"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(nested, sizeof(nested), ws, "nested/dir/out.txt"), FCI_OK);
@@ -3676,6 +3679,9 @@ static void test_windows_long_cache_path(void) {
     fci_err_t rm_err;
     fci_err_clear(&rm_err);
     EXPECT_EQ_U64(fci_remove_tree(root, &rm_err), FCI_OK);
+    /* root is the deepest component; remove the prefix so the empty 'a/b'
+     * parents created by the long path do not leak into the repository. */
+    EXPECT_EQ_U64(fci_remove_tree(cache_prefix, &rm_err), FCI_OK);
     EXPECT_EQ_U64(fci_remove_tree(srcroot, &rm_err), FCI_OK);
 #endif
 }
@@ -3850,8 +3856,9 @@ static void test_cross_process_cache_gc_stress(void) {
     char long_rel[96];
     (void)snprintf(long_rel, sizeof(long_rel), ".fastci_t_cgc_cache_%llu",
                    (unsigned long long)fci_now_ns());
-    char cache_base[FCI_MAX_PATH];
+    char cache_base[FCI_MAX_PATH], cache_prefix[FCI_MAX_PATH];
     EXPECT_EQ_U64(fci_path_join(cache_base, sizeof(cache_base), cwd, long_rel), FCI_OK);
+    (void)snprintf(cache_prefix, sizeof(cache_prefix), "%s", cache_base);
     size_t off = strlen(cache_base);
     for (unsigned k = 0U; k < 3U; ++k) {
         char part[81];
@@ -3961,6 +3968,7 @@ static void test_cross_process_cache_gc_stress(void) {
     (void)fci_remove_tree(root, NULL);
 #if defined(FCI_OS_WINDOWS)
     (void)fci_remove_tree(cache_base, NULL);
+    (void)fci_remove_tree(cache_prefix, NULL);
 #endif
 }
 
