@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "timestamp": "2026-12-02T00:44:15Z",
-  "commit": "093d8f5b0587aa0f932f9ea1361f6b275f38cceb",
-  "subject": "fix(dep-scan): hash GCC implicit header.gch PCH inputs",
+  "timestamp": "2026-12-02T00:48:06Z",
+  "commit": "f5ec4be81099431333acd1f3ae99cce729c17d20",
+  "subject": "fix(cas): reclaim orphaned tmp staging files during GC",
   "branch": "main",
-  "run_url": "https://github.com/seregonwar/FastCi/actions/runs/46781011008",
+  "run_url": "https://github.com/seregonwar/FastCi/actions/runs/46781523465",
   "targets": {
     "linux-x86_64-filc": {
       "label": "Linux x64 (Fil-C)",
@@ -23,44 +23,44 @@
         "host": "linux",
         "filc": true,
         "asm_kernels": true,
-        "blake3_asm_mbps": 707.36,
-        "blake3_c_mbps": 395.52,
-        "blake3_4x_asm_mbps": 1279.4,
-        "blake3_4x_c_mbps": 437.49,
-        "crc32c_hw_mbps": 9489.32,
-        "crc32c_c_mbps": 363.46,
-        "find_byte_asm_mbps": 23107.85,
-        "find_byte_c_mbps": 1214.17,
-        "mix64_asm_mbps": 4714.34,
-        "mix64_c_mbps": 4336.77,
-        "sjson_parse_us": 2.612,
-        "slz_pack_mbps": 220.39,
-        "slz_unpack_mbps": 474.44,
-        "dep_scan_mbps": 175.15,
-        "statcache_cold_us": 88.25,
-        "statcache_hot_us": 10.346,
-        "cas_pack_ms": 3.579,
-        "cas_restore_ms": 2.11,
-        "peak_rss_kb": 43596
+        "blake3_asm_mbps": 713.49,
+        "blake3_c_mbps": 386.59,
+        "blake3_4x_asm_mbps": 1318.97,
+        "blake3_4x_c_mbps": 442.82,
+        "crc32c_hw_mbps": 9578.24,
+        "crc32c_c_mbps": 367.98,
+        "find_byte_asm_mbps": 23166.02,
+        "find_byte_c_mbps": 1225.34,
+        "mix64_asm_mbps": 4875.11,
+        "mix64_c_mbps": 3208.87,
+        "sjson_parse_us": 2.629,
+        "slz_pack_mbps": 224.96,
+        "slz_unpack_mbps": 503.88,
+        "dep_scan_mbps": 178.95,
+        "statcache_cold_us": 93.783,
+        "statcache_hot_us": 9.833,
+        "cas_pack_ms": 3.2,
+        "cas_restore_ms": 2.132,
+        "peak_rss_kb": 45792
       },
       "pipeline": {
         "jobs": 12,
-        "cold_wall_ms": 73.293,
-        "warm_wall_ms": 6.2,
-        "cold_proc_ms": 79.175,
-        "warm_proc_ms": 10.66,
-        "speedup": 11.82,
+        "cold_wall_ms": 81.873,
+        "warm_wall_ms": 6.116,
+        "cold_proc_ms": 87.571,
+        "warm_proc_ms": 10.032,
+        "speedup": 13.39,
         "runner_cost_multiplier": 1.0,
-        "cold_billed_ms": 73.293,
-        "warm_billed_ms": 6.2,
+        "cold_billed_ms": 81.873,
+        "warm_billed_ms": 6.116,
         "warm_cached_jobs": 12,
         "warm_statcache_hits": 24,
         "warm_statcache_misses": 11,
-        "cold_rss_kb": 72532,
-        "warm_rss_kb": 24112
+        "cold_rss_kb": 68732,
+        "warm_rss_kb": 22004
       },
       "repo_deps": {
-        "wall_ms": 7.888,
+        "wall_ms": 7.33,
         "files_scanned": 18,
         "bytes_scanned": 122978
       },
@@ -69,60 +69,60 @@
           "status": "ok",
           "tus": 32,
           "baseline": {
-            "configure_ms": 1228.11,
-            "cold_ms": 524.52,
-            "incremental_ms": 108.56,
-            "clean_rebuild_ms": 358.1
+            "configure_ms": 1938.33,
+            "cold_ms": 868.41,
+            "incremental_ms": 98.48,
+            "clean_rebuild_ms": 350.27
           },
           "ccache": {
             "status": "ok",
-            "cold_ms": 464.9,
-            "incremental_ms": 121.24,
-            "cache_restored_ms": 108.42
+            "cold_ms": 420.9,
+            "incremental_ms": 105.05,
+            "cache_restored_ms": 99.84
           },
           "fastci": {
-            "cold_ms": 597.39,
-            "incremental_ms": 124.81,
-            "cache_restored_ms": 237.93,
-            "dag_restore_ms": 2.7,
-            "dag_proc_ms": 5.93
+            "cold_ms": 551.96,
+            "incremental_ms": 110.81,
+            "cache_restored_ms": 232.18,
+            "dag_restore_ms": 2.52,
+            "dag_proc_ms": 5.5
           }
         },
         "cargo": {
           "status": "ok",
           "crates": 3,
-          "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+          "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
           "baseline": {
-            "cold_ms": 154.87,
-            "incremental_ms": 56.79,
-            "clean_rebuild_ms": 152.94
+            "cold_ms": 142.13,
+            "incremental_ms": 49.38,
+            "clean_rebuild_ms": 134.28
           },
           "sccache": {
             "status": "skipped",
             "reason": "sccache not installed"
           },
           "fastci": {
-            "cold_ms": 250.24,
-            "incremental_ms": 70.55,
-            "cache_restored_ms": 91.47,
-            "dag_restore_ms": 3.42,
-            "dag_proc_ms": 6.59
+            "cold_ms": 228.21,
+            "incremental_ms": 60.89,
+            "cache_restored_ms": 83.75,
+            "dag_restore_ms": 3.33,
+            "dag_proc_ms": 6.43
           }
         },
         "gradle": {
           "status": "ok",
           "modules": 2,
           "classes": 24,
-          "gradle_version": "Gradle 9.9.2",
+          "gradle_version": "Gradle 9.9.3",
           "baseline": {
-            "cold_ms": 3920.61,
-            "incremental_ms": 3817.79,
-            "gradle_cache_restored_ms": 3834.74
+            "cold_ms": 3776.73,
+            "incremental_ms": 4031.8,
+            "gradle_cache_restored_ms": 3579.92
           },
           "fastci": {
-            "cold_ms": 3903.08,
-            "cache_restored_ms": 2.4,
-            "cache_restored_proc_ms": 5.58
+            "cold_ms": 3760.32,
+            "cache_restored_ms": 2.18,
+            "cache_restored_proc_ms": 5.4
           }
         }
       }
@@ -144,44 +144,44 @@
         "host": "linux",
         "filc": true,
         "asm_kernels": true,
-        "blake3_asm_mbps": 615.61,
-        "blake3_c_mbps": 329.05,
-        "blake3_4x_asm_mbps": 740.69,
-        "blake3_4x_c_mbps": 336.78,
-        "crc32c_hw_mbps": 9422.27,
-        "crc32c_c_mbps": 387.31,
-        "find_byte_asm_mbps": 7982.86,
-        "find_byte_c_mbps": 977.38,
-        "mix64_asm_mbps": 4910.3,
-        "mix64_c_mbps": 3794.3,
-        "sjson_parse_us": 3.39,
-        "slz_pack_mbps": 7.37,
-        "slz_unpack_mbps": 345.89,
-        "dep_scan_mbps": 159.94,
-        "statcache_cold_us": 160.531,
-        "statcache_hot_us": 14.019,
-        "cas_pack_ms": 3.435,
-        "cas_restore_ms": 2.524,
-        "peak_rss_kb": 69992
+        "blake3_asm_mbps": 607.2,
+        "blake3_c_mbps": 327.79,
+        "blake3_4x_asm_mbps": 735.48,
+        "blake3_4x_c_mbps": 329.49,
+        "crc32c_hw_mbps": 9323.23,
+        "crc32c_c_mbps": 385.6,
+        "find_byte_asm_mbps": 7529.04,
+        "find_byte_c_mbps": 970.71,
+        "mix64_asm_mbps": 4896.93,
+        "mix64_c_mbps": 3790.72,
+        "sjson_parse_us": 3.405,
+        "slz_pack_mbps": 164.62,
+        "slz_unpack_mbps": 311.65,
+        "dep_scan_mbps": 141.11,
+        "statcache_cold_us": 174.678,
+        "statcache_hot_us": 16.849,
+        "cas_pack_ms": 3.497,
+        "cas_restore_ms": 2.334,
+        "peak_rss_kb": 69212
       },
       "pipeline": {
         "jobs": 12,
-        "cold_wall_ms": 138.808,
-        "warm_wall_ms": 13.566,
-        "cold_proc_ms": 150.654,
-        "warm_proc_ms": 17.874,
-        "speedup": 10.23,
+        "cold_wall_ms": 158.725,
+        "warm_wall_ms": 13.637,
+        "cold_proc_ms": 170.732,
+        "warm_proc_ms": 19.614,
+        "speedup": 11.64,
         "runner_cost_multiplier": 1.0,
-        "cold_billed_ms": 138.808,
-        "warm_billed_ms": 13.566,
+        "cold_billed_ms": 158.725,
+        "warm_billed_ms": 13.637,
         "warm_cached_jobs": 12,
         "warm_statcache_hits": 24,
         "warm_statcache_misses": 11,
-        "cold_rss_kb": 93184,
-        "warm_rss_kb": 48520
+        "cold_rss_kb": 77292,
+        "warm_rss_kb": 49420
       },
       "repo_deps": {
-        "wall_ms": 10.247,
+        "wall_ms": 11.629,
         "files_scanned": 18,
         "bytes_scanned": 122978
       },
@@ -190,23 +190,23 @@
           "status": "ok",
           "tus": 32,
           "baseline": {
-            "configure_ms": 231.72,
-            "cold_ms": 354.91,
-            "incremental_ms": 132.79,
-            "clean_rebuild_ms": 348.43
+            "configure_ms": 211.54,
+            "cold_ms": 403.35,
+            "incremental_ms": 146.19,
+            "clean_rebuild_ms": 394.77
           },
           "ccache": {
             "status": "ok",
-            "cold_ms": 457.26,
-            "incremental_ms": 147.18,
-            "cache_restored_ms": 129.68
+            "cold_ms": 1860.15,
+            "incremental_ms": 161.79,
+            "cache_restored_ms": 147.44
           },
           "fastci": {
-            "cold_ms": 727.49,
-            "incremental_ms": 149.22,
-            "cache_restored_ms": 276.25,
-            "dag_restore_ms": 3.88,
-            "dag_proc_ms": 7.69
+            "cold_ms": 822.57,
+            "incremental_ms": 167.78,
+            "cache_restored_ms": 316.08,
+            "dag_restore_ms": 4.39,
+            "dag_proc_ms": 9.26
           }
         },
         "cargo": {
@@ -214,20 +214,20 @@
           "crates": 3,
           "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
           "baseline": {
-            "cold_ms": 213.42,
-            "incremental_ms": 97.31,
-            "clean_rebuild_ms": 213.51
+            "cold_ms": 245.9,
+            "incremental_ms": 111.28,
+            "clean_rebuild_ms": 247.84
           },
           "sccache": {
             "status": "skipped",
             "reason": "sccache not installed"
           },
           "fastci": {
-            "cold_ms": 343.72,
-            "incremental_ms": 111.94,
-            "cache_restored_ms": 113.71,
-            "dag_restore_ms": 4.7,
-            "dag_proc_ms": 9.35
+            "cold_ms": 393.9,
+            "incremental_ms": 127.42,
+            "cache_restored_ms": 140.28,
+            "dag_restore_ms": 5.06,
+            "dag_proc_ms": 10.62
           }
         },
         "gradle": {
@@ -236,14 +236,14 @@
           "classes": 24,
           "gradle_version": "Gradle 9.9.3",
           "baseline": {
-            "cold_ms": 4638.45,
-            "incremental_ms": 4629.25,
-            "gradle_cache_restored_ms": 4233.99
+            "cold_ms": 5390.1,
+            "incremental_ms": 5269.1,
+            "gradle_cache_restored_ms": 4905.2
           },
           "fastci": {
-            "cold_ms": 4746.67,
-            "cache_restored_ms": 3.86,
-            "cache_restored_proc_ms": 7.89
+            "cold_ms": 5435.24,
+            "cache_restored_ms": 4.7,
+            "cache_restored_proc_ms": 9.95
           }
         }
       }
@@ -253,10 +253,10 @@
       "toolchain": "GCC Release + ELF ASM",
       "system": {
         "os": "Linux",
-        "release": "7.0.0-1020-azure",
+        "release": "7.0.0-1018-aws",
         "arch": "x86_64",
         "cpus": 4,
-        "cpu_model": "1",
+        "cpu_model": "173",
         "runner_os": "Linux",
         "runner_arch": "X64"
       },
@@ -265,44 +265,44 @@
         "host": "linux",
         "filc": false,
         "asm_kernels": true,
-        "blake3_asm_mbps": 600.69,
-        "blake3_c_mbps": 492.36,
-        "blake3_4x_asm_mbps": 1266.39,
-        "blake3_4x_c_mbps": 562.42,
-        "crc32c_hw_mbps": 7845.53,
-        "crc32c_c_mbps": 382.98,
-        "find_byte_asm_mbps": 37593.04,
-        "find_byte_c_mbps": 2886.79,
-        "mix64_asm_mbps": 4039.82,
-        "mix64_c_mbps": 4074.53,
-        "sjson_parse_us": 0.958,
-        "slz_pack_mbps": 442.23,
-        "slz_unpack_mbps": 1767.56,
-        "dep_scan_mbps": 384.6,
-        "statcache_cold_us": 48.212,
-        "statcache_hot_us": 10.4,
-        "cas_pack_ms": 1.865,
-        "cas_restore_ms": 0.718,
-        "peak_rss_kb": 14132
+        "blake3_asm_mbps": 729.49,
+        "blake3_c_mbps": 798.77,
+        "blake3_4x_asm_mbps": 1472.13,
+        "blake3_4x_c_mbps": 707.2,
+        "crc32c_hw_mbps": 9345.13,
+        "crc32c_c_mbps": 455.96,
+        "find_byte_asm_mbps": 62711.32,
+        "find_byte_c_mbps": 3666.52,
+        "mix64_asm_mbps": 4895.71,
+        "mix64_c_mbps": 4912.15,
+        "sjson_parse_us": 0.66,
+        "slz_pack_mbps": 855.73,
+        "slz_unpack_mbps": 2648.22,
+        "dep_scan_mbps": 526.73,
+        "statcache_cold_us": 33.264,
+        "statcache_hot_us": 4.19,
+        "cas_pack_ms": 1.152,
+        "cas_restore_ms": 0.425,
+        "peak_rss_kb": 14272
       },
       "pipeline": {
         "jobs": 12,
-        "cold_wall_ms": 29.26,
-        "warm_wall_ms": 2.857,
-        "cold_proc_ms": 31.771,
-        "warm_proc_ms": 5.159,
-        "speedup": 10.24,
+        "cold_wall_ms": 16.987,
+        "warm_wall_ms": 1.423,
+        "cold_proc_ms": 18.112,
+        "warm_proc_ms": 2.486,
+        "speedup": 11.94,
         "runner_cost_multiplier": 1.0,
-        "cold_billed_ms": 29.26,
-        "warm_billed_ms": 2.857,
+        "cold_billed_ms": 16.987,
+        "warm_billed_ms": 1.423,
         "warm_cached_jobs": 12,
         "warm_statcache_hits": 24,
         "warm_statcache_misses": 11,
-        "cold_rss_kb": 14280,
-        "warm_rss_kb": 14280
+        "cold_rss_kb": 14272,
+        "warm_rss_kb": 14400
       },
       "repo_deps": {
-        "wall_ms": 3.337,
+        "wall_ms": 1.462,
         "files_scanned": 18,
         "bytes_scanned": 122978
       },
@@ -311,23 +311,23 @@
           "status": "ok",
           "tus": 32,
           "baseline": {
-            "configure_ms": 203.8,
-            "cold_ms": 554.41,
-            "incremental_ms": 162.79,
-            "clean_rebuild_ms": 566.88
+            "configure_ms": 100.47,
+            "cold_ms": 351.16,
+            "incremental_ms": 102.59,
+            "clean_rebuild_ms": 347.79
           },
           "ccache": {
             "status": "ok",
-            "cold_ms": 737.77,
-            "incremental_ms": 179.08,
-            "cache_restored_ms": 174.0
+            "cold_ms": 435.7,
+            "incremental_ms": 108.66,
+            "cache_restored_ms": 104.93
           },
           "fastci": {
-            "cold_ms": 685.53,
-            "incremental_ms": 174.28,
-            "cache_restored_ms": 191.88,
-            "dag_restore_ms": 1.44,
-            "dag_proc_ms": 2.64
+            "cold_ms": 388.41,
+            "incremental_ms": 103.42,
+            "cache_restored_ms": 110.9,
+            "dag_restore_ms": 0.76,
+            "dag_proc_ms": 1.56
           }
         },
         "cargo": {
@@ -335,22 +335,22 @@
           "crates": 3,
           "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
           "baseline": {
-            "cold_ms": 200.57,
-            "incremental_ms": 75.14,
-            "clean_rebuild_ms": 204.94
+            "cold_ms": 141.71,
+            "incremental_ms": 52.24,
+            "clean_rebuild_ms": 142.08
           },
           "sccache": {
             "status": "ok",
-            "cold_ms": 11497.67,
-            "incremental_ms": 81.89,
-            "cache_restored_ms": 191.56
+            "cold_ms": 3373.2,
+            "incremental_ms": 55.14,
+            "cache_restored_ms": 124.69
           },
           "fastci": {
-            "cold_ms": 310.81,
-            "incremental_ms": 93.29,
-            "cache_restored_ms": 91.52,
-            "dag_restore_ms": 2.58,
-            "dag_proc_ms": 4.04
+            "cold_ms": 209.7,
+            "incremental_ms": 57.85,
+            "cache_restored_ms": 68.73,
+            "dag_restore_ms": 1.61,
+            "dag_proc_ms": 2.52
           }
         },
         "gradle": {
@@ -359,14 +359,14 @@
           "classes": 24,
           "gradle_version": "Gradle 9.9.3",
           "baseline": {
-            "cold_ms": 5605.1,
-            "incremental_ms": 5343.93,
-            "gradle_cache_restored_ms": 4897.55
+            "cold_ms": 4133.95,
+            "incremental_ms": 3816.52,
+            "gradle_cache_restored_ms": 3699.99
           },
           "fastci": {
-            "cold_ms": 5960.05,
-            "cache_restored_ms": 1.67,
-            "cache_restored_proc_ms": 2.96
+            "cold_ms": 3936.06,
+            "cache_restored_ms": 0.8,
+            "cache_restored_proc_ms": 1.84
           }
         }
       }
@@ -388,36 +388,36 @@
         "host": "linux",
         "filc": false,
         "asm_kernels": true,
-        "blake3_asm_mbps": 700.02,
-        "blake3_c_mbps": 637.43,
-        "blake3_4x_asm_mbps": 875.53,
-        "blake3_4x_c_mbps": 695.86,
-        "crc32c_hw_mbps": 22403.48,
-        "crc32c_c_mbps": 458.81,
-        "find_byte_asm_mbps": 12671.81,
-        "find_byte_c_mbps": 2952.56,
-        "mix64_asm_mbps": 5106.35,
-        "mix64_c_mbps": 5087.47,
-        "sjson_parse_us": 0.781,
-        "slz_pack_mbps": 687.26,
-        "slz_unpack_mbps": 2436.01,
-        "dep_scan_mbps": 383.78,
-        "statcache_cold_us": 49.168,
-        "statcache_hot_us": 6.091,
-        "cas_pack_ms": 1.314,
-        "cas_restore_ms": 0.507,
+        "blake3_asm_mbps": 707.56,
+        "blake3_c_mbps": 635.96,
+        "blake3_4x_asm_mbps": 877.99,
+        "blake3_4x_c_mbps": 698.0,
+        "crc32c_hw_mbps": 21562.95,
+        "crc32c_c_mbps": 459.02,
+        "find_byte_asm_mbps": 12678.69,
+        "find_byte_c_mbps": 2927.27,
+        "mix64_asm_mbps": 5100.5,
+        "mix64_c_mbps": 5051.06,
+        "sjson_parse_us": 0.79,
+        "slz_pack_mbps": 49.03,
+        "slz_unpack_mbps": 2175.92,
+        "dep_scan_mbps": 352.59,
+        "statcache_cold_us": 51.332,
+        "statcache_hot_us": 6.176,
+        "cas_pack_ms": 5.809,
+        "cas_restore_ms": 0.535,
         "peak_rss_kb": 13212
       },
       "pipeline": {
         "jobs": 12,
-        "cold_wall_ms": 19.426,
-        "warm_wall_ms": 1.948,
-        "cold_proc_ms": 21.07,
-        "warm_proc_ms": 3.547,
-        "speedup": 9.97,
+        "cold_wall_ms": 67.605,
+        "warm_wall_ms": 2.198,
+        "cold_proc_ms": 69.579,
+        "warm_proc_ms": 7.941,
+        "speedup": 30.76,
         "runner_cost_multiplier": 1.0,
-        "cold_billed_ms": 19.426,
-        "warm_billed_ms": 1.948,
+        "cold_billed_ms": 67.605,
+        "warm_billed_ms": 2.198,
         "warm_cached_jobs": 12,
         "warm_statcache_hits": 24,
         "warm_statcache_misses": 11,
@@ -425,7 +425,7 @@
         "warm_rss_kb": 13212
       },
       "repo_deps": {
-        "wall_ms": 2.245,
+        "wall_ms": 2.373,
         "files_scanned": 18,
         "bytes_scanned": 122978
       },
@@ -434,62 +434,62 @@
           "status": "ok",
           "tus": 32,
           "baseline": {
-            "configure_ms": 160.36,
-            "cold_ms": 359.63,
-            "incremental_ms": 139.19,
-            "clean_rebuild_ms": 364.86
+            "configure_ms": 135.26,
+            "cold_ms": 384.86,
+            "incremental_ms": 143.99,
+            "clean_rebuild_ms": 385.69
           },
           "ccache": {
             "status": "ok",
-            "cold_ms": 464.73,
-            "incremental_ms": 149.79,
-            "cache_restored_ms": 135.1
+            "cold_ms": 492.97,
+            "incremental_ms": 157.55,
+            "cache_restored_ms": 139.1
           },
           "fastci": {
-            "cold_ms": 467.33,
-            "incremental_ms": 140.59,
-            "cache_restored_ms": 140.52,
-            "dag_restore_ms": 1.1,
-            "dag_proc_ms": 2.25
+            "cold_ms": 505.1,
+            "incremental_ms": 149.22,
+            "cache_restored_ms": 145.21,
+            "dag_restore_ms": 1.13,
+            "dag_proc_ms": 2.35
           }
         },
         "cargo": {
           "status": "ok",
           "crates": 3,
-          "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+          "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
           "baseline": {
-            "cold_ms": 222.88,
-            "incremental_ms": 99.48,
-            "clean_rebuild_ms": 219.06
+            "cold_ms": 240.74,
+            "incremental_ms": 106.62,
+            "clean_rebuild_ms": 239.04
           },
           "sccache": {
             "status": "ok",
-            "cold_ms": 3383.0,
-            "incremental_ms": 103.22,
-            "cache_restored_ms": 191.13
+            "cold_ms": 2456.93,
+            "incremental_ms": 107.1,
+            "cache_restored_ms": 211.83
           },
           "fastci": {
-            "cold_ms": 354.22,
-            "incremental_ms": 119.86,
-            "cache_restored_ms": 100.39,
-            "dag_restore_ms": 1.74,
-            "dag_proc_ms": 2.97
+            "cold_ms": 369.52,
+            "incremental_ms": 126.81,
+            "cache_restored_ms": 93.62,
+            "dag_restore_ms": 1.88,
+            "dag_proc_ms": 3.28
           }
         },
         "gradle": {
           "status": "ok",
           "modules": 2,
           "classes": 24,
-          "gradle_version": "Gradle 9.9.2",
+          "gradle_version": "Gradle 9.9.3",
           "baseline": {
-            "cold_ms": 4721.21,
-            "incremental_ms": 4701.94,
-            "gradle_cache_restored_ms": 4331.0
+            "cold_ms": 5215.5,
+            "incremental_ms": 4980.08,
+            "gradle_cache_restored_ms": 4677.28
           },
           "fastci": {
-            "cold_ms": 4795.83,
-            "cache_restored_ms": 1.15,
-            "cache_restored_proc_ms": 2.4
+            "cold_ms": 5148.76,
+            "cache_restored_ms": 1.25,
+            "cache_restored_proc_ms": 2.55
           }
         }
       }
@@ -511,44 +511,44 @@
         "host": "macos",
         "filc": false,
         "asm_kernels": true,
-        "blake3_asm_mbps": 661.19,
-        "blake3_c_mbps": 410.28,
-        "blake3_4x_asm_mbps": 767.85,
-        "blake3_4x_c_mbps": 518.99,
-        "crc32c_hw_mbps": 4918.03,
-        "crc32c_c_mbps": 214.04,
-        "find_byte_asm_mbps": 8620.69,
-        "find_byte_c_mbps": 1330.23,
-        "mix64_asm_mbps": 4271.98,
-        "mix64_c_mbps": 3482.3,
-        "sjson_parse_us": 0.819,
-        "slz_pack_mbps": 492.43,
-        "slz_unpack_mbps": 599.97,
-        "dep_scan_mbps": 339.13,
-        "statcache_cold_us": 66.969,
-        "statcache_hot_us": 16.82,
-        "cas_pack_ms": 1.929,
-        "cas_restore_ms": 2.52,
-        "peak_rss_kb": 5344
+        "blake3_asm_mbps": 710.06,
+        "blake3_c_mbps": 443.48,
+        "blake3_4x_asm_mbps": 858.49,
+        "blake3_4x_c_mbps": 583.12,
+        "crc32c_hw_mbps": 7366.48,
+        "crc32c_c_mbps": 281.99,
+        "find_byte_asm_mbps": 14814.81,
+        "find_byte_c_mbps": 2694.21,
+        "mix64_asm_mbps": 4297.99,
+        "mix64_c_mbps": 4026.85,
+        "sjson_parse_us": 0.689,
+        "slz_pack_mbps": 685.64,
+        "slz_unpack_mbps": 693.6,
+        "dep_scan_mbps": 319.66,
+        "statcache_cold_us": 128.5,
+        "statcache_hot_us": 44.867,
+        "cas_pack_ms": 5.21,
+        "cas_restore_ms": 2.036,
+        "peak_rss_kb": 5328
       },
       "pipeline": {
         "jobs": 12,
-        "cold_wall_ms": 62.048,
-        "warm_wall_ms": 12.429,
-        "cold_proc_ms": 69.982,
-        "warm_proc_ms": 20.685,
-        "speedup": 4.99,
+        "cold_wall_ms": 33.956,
+        "warm_wall_ms": 5.827,
+        "cold_proc_ms": 38.769,
+        "warm_proc_ms": 12.986,
+        "speedup": 5.83,
         "runner_cost_multiplier": 10.0,
-        "cold_billed_ms": 620.48,
-        "warm_billed_ms": 124.29,
+        "cold_billed_ms": 339.56,
+        "warm_billed_ms": 58.27,
         "warm_cached_jobs": 12,
         "warm_statcache_hits": 24,
         "warm_statcache_misses": 11,
-        "cold_rss_kb": 3280,
+        "cold_rss_kb": 3440,
         "warm_rss_kb": 2560
       },
       "repo_deps": {
-        "wall_ms": 8.071,
+        "wall_ms": 4.758,
         "files_scanned": 18,
         "bytes_scanned": 122978
       },
@@ -557,23 +557,23 @@
           "status": "ok",
           "tus": 32,
           "baseline": {
-            "configure_ms": 720.43,
-            "cold_ms": 1133.73,
-            "incremental_ms": 231.97,
-            "clean_rebuild_ms": 976.83
+            "configure_ms": 471.98,
+            "cold_ms": 738.77,
+            "incremental_ms": 206.61,
+            "clean_rebuild_ms": 924.81
           },
           "ccache": {
             "status": "ok",
-            "cold_ms": 2030.96,
-            "incremental_ms": 313.35,
-            "cache_restored_ms": 441.79
+            "cold_ms": 1364.67,
+            "incremental_ms": 275.7,
+            "cache_restored_ms": 468.22
           },
           "fastci": {
-            "cold_ms": 2007.44,
-            "incremental_ms": 253.96,
-            "cache_restored_ms": 379.12,
-            "dag_restore_ms": 2.63,
-            "dag_proc_ms": 9.76
+            "cold_ms": 1194.46,
+            "incremental_ms": 201.13,
+            "cache_restored_ms": 355.35,
+            "dag_restore_ms": 2.26,
+            "dag_proc_ms": 6.79
           }
         },
         "cargo": {
@@ -581,22 +581,22 @@
           "crates": 3,
           "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
           "baseline": {
-            "cold_ms": 796.32,
-            "incremental_ms": 281.98,
-            "clean_rebuild_ms": 746.86
+            "cold_ms": 484.75,
+            "incremental_ms": 184.14,
+            "clean_rebuild_ms": 751.2
           },
           "sccache": {
             "status": "ok",
-            "cold_ms": 2226.12,
-            "incremental_ms": 399.77,
-            "cache_restored_ms": 754.99
+            "cold_ms": 1672.02,
+            "incremental_ms": 279.4,
+            "cache_restored_ms": 643.31
           },
           "fastci": {
-            "cold_ms": 1055.57,
-            "incremental_ms": 413.79,
-            "cache_restored_ms": 507.78,
-            "dag_restore_ms": 5.98,
-            "dag_proc_ms": 16.02
+            "cold_ms": 842.17,
+            "incremental_ms": 305.29,
+            "cache_restored_ms": 411.49,
+            "dag_restore_ms": 2.74,
+            "dag_proc_ms": 7.19
           }
         },
         "gradle": {
@@ -605,14 +605,14 @@
           "classes": 24,
           "gradle_version": "Gradle 9.9.2",
           "baseline": {
-            "cold_ms": 8817.85,
-            "incremental_ms": 8278.43,
-            "gradle_cache_restored_ms": 8193.02
+            "cold_ms": 6083.11,
+            "incremental_ms": 5997.7,
+            "gradle_cache_restored_ms": 5282.92
           },
           "fastci": {
-            "cold_ms": 8483.38,
-            "cache_restored_ms": 3.91,
-            "cache_restored_proc_ms": 19.07
+            "cold_ms": 6599.53,
+            "cache_restored_ms": 3.61,
+            "cache_restored_proc_ms": 10.79
           }
         }
       }
@@ -625,7 +625,7 @@
         "release": "2025Server",
         "arch": "AMD64",
         "cpus": 4,
-        "cpu_model": "AMD EPYC 7763 64-Core Processor",
+        "cpu_model": "AMD EPYC 9V74 80-Core Processor",
         "runner_os": "Windows",
         "runner_arch": "X64"
       },
@@ -634,44 +634,44 @@
         "host": "windows",
         "filc": false,
         "asm_kernels": true,
-        "blake3_asm_mbps": 595.83,
-        "blake3_c_mbps": 442.53,
-        "blake3_4x_asm_mbps": 1225.92,
-        "blake3_4x_c_mbps": 524.01,
-        "crc32c_hw_mbps": 8126.23,
-        "crc32c_c_mbps": 382.02,
-        "find_byte_asm_mbps": 35492.46,
-        "find_byte_c_mbps": 2506.74,
-        "mix64_asm_mbps": 4097.94,
-        "mix64_c_mbps": 1568.34,
-        "sjson_parse_us": 1.317,
-        "slz_pack_mbps": 365.27,
-        "slz_unpack_mbps": 491.07,
-        "dep_scan_mbps": 188.19,
-        "statcache_cold_us": 125.581,
-        "statcache_hot_us": 51.148,
-        "cas_pack_ms": 4.569,
-        "cas_restore_ms": 2.864,
-        "peak_rss_kb": 6540
+        "blake3_asm_mbps": 735.1,
+        "blake3_c_mbps": 533.93,
+        "blake3_4x_asm_mbps": 1467.08,
+        "blake3_4x_c_mbps": 652.58,
+        "crc32c_hw_mbps": 9112.31,
+        "crc32c_c_mbps": 430.31,
+        "find_byte_asm_mbps": 41522.49,
+        "find_byte_c_mbps": 3456.92,
+        "mix64_asm_mbps": 4653.87,
+        "mix64_c_mbps": 1820.8,
+        "sjson_parse_us": 0.909,
+        "slz_pack_mbps": 432.18,
+        "slz_unpack_mbps": 546.96,
+        "dep_scan_mbps": 228.07,
+        "statcache_cold_us": 84.866,
+        "statcache_hot_us": 31.48,
+        "cas_pack_ms": 4.332,
+        "cas_restore_ms": 2.574,
+        "peak_rss_kb": 6548
       },
       "pipeline": {
         "jobs": 12,
-        "cold_wall_ms": 372.406,
-        "warm_wall_ms": 38.872,
-        "cold_proc_ms": 382.447,
-        "warm_proc_ms": 47.247,
-        "speedup": 9.58,
+        "cold_wall_ms": 422.789,
+        "warm_wall_ms": 37.204,
+        "cold_proc_ms": 433.504,
+        "warm_proc_ms": 45.445,
+        "speedup": 11.36,
         "runner_cost_multiplier": 2.0,
-        "cold_billed_ms": 744.813,
-        "warm_billed_ms": 77.745,
+        "cold_billed_ms": 845.578,
+        "warm_billed_ms": 74.409,
         "warm_cached_jobs": 12,
         "warm_statcache_hits": 24,
         "warm_statcache_misses": 11,
-        "cold_rss_kb": 5892,
-        "warm_rss_kb": 5180
+        "cold_rss_kb": 5880,
+        "warm_rss_kb": 5568
       },
       "repo_deps": {
-        "wall_ms": 10.316,
+        "wall_ms": 8.491,
         "files_scanned": 18,
         "bytes_scanned": 123105
       },
@@ -680,23 +680,23 @@
           "status": "ok",
           "tus": 32,
           "baseline": {
-            "configure_ms": 3042.38,
-            "cold_ms": 2223.05,
-            "incremental_ms": 289.19,
-            "clean_rebuild_ms": 2235.66
+            "configure_ms": 3637.96,
+            "cold_ms": 1723.11,
+            "incremental_ms": 343.15,
+            "clean_rebuild_ms": 1675.07
           },
           "ccache": {
             "status": "ok",
-            "cold_ms": 3618.62,
-            "incremental_ms": 363.17,
-            "cache_restored_ms": 410.72
+            "cold_ms": 2916.19,
+            "incremental_ms": 307.31,
+            "cache_restored_ms": 381.59
           },
           "fastci": {
-            "cold_ms": 2306.16,
-            "incremental_ms": 290.9,
-            "cache_restored_ms": 2317.07,
-            "dag_restore_ms": 10.97,
-            "dag_proc_ms": 19.72
+            "cold_ms": 1876.98,
+            "incremental_ms": 278.05,
+            "cache_restored_ms": 1851.31,
+            "dag_restore_ms": 7.55,
+            "dag_proc_ms": 14.97
           }
         },
         "cargo": {
@@ -704,20 +704,20 @@
           "crates": 3,
           "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
           "baseline": {
-            "cold_ms": 490.85,
-            "incremental_ms": 224.6,
-            "clean_rebuild_ms": 492.32
+            "cold_ms": 439.48,
+            "incremental_ms": 199.23,
+            "clean_rebuild_ms": 449.15
           },
           "sccache": {
             "status": "skipped",
             "reason": "sccache not installed"
           },
           "fastci": {
-            "cold_ms": 884.64,
-            "incremental_ms": 290.84,
-            "cache_restored_ms": 291.78,
-            "dag_restore_ms": 9.02,
-            "dag_proc_ms": 16.8
+            "cold_ms": 1154.25,
+            "incremental_ms": 249.79,
+            "cache_restored_ms": 267.36,
+            "dag_restore_ms": 6.62,
+            "dag_proc_ms": 14.24
           }
         },
         "gradle": {
@@ -726,14 +726,14 @@
           "classes": 24,
           "gradle_version": "Gradle 9.9.1",
           "baseline": {
-            "cold_ms": 10701.87,
-            "incremental_ms": 7827.89,
-            "gradle_cache_restored_ms": 7221.67
+            "cold_ms": 6504.63,
+            "incremental_ms": 6271.68,
+            "gradle_cache_restored_ms": 5843.01
           },
           "fastci": {
-            "cold_ms": 8139.23,
-            "cache_restored_ms": 16.1,
-            "cache_restored_proc_ms": 24.04
+            "cold_ms": 6439.18,
+            "cache_restored_ms": 11.22,
+            "cache_restored_proc_ms": 18.82
           }
         }
       }
