@@ -203,6 +203,41 @@ jobs:
           ./build-native/fastci run fastci.json --report report-warm.json
           grep -Eq '"jobs_cached"[[:space:]]*:[[:space:]]*5' report-warm.json
 
+  static-analysis:
+    name: Static analysis (cppcheck)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install cppcheck
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cppcheck
+
+      - name: Generate compile_commands.json
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DFASTCI_TESTS=OFF
+
+      - name: cppcheck (project sources only)
+        run: |
+          set -euo pipefail
+          cppcheck \
+            --project=build-static/compile_commands.json \
+            --enable=warning,performance,portability \
+            --inline-suppr \
+            --suppress='*:*third_party*' \
+            --error-exitcode=1 \
+            -q
+
   native-macos:
     name: Native macOS ARM64 (Apple Clang + Mach-O ASM + ASan/UBSan)
     runs-on: macos-latest
