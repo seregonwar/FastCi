@@ -1882,6 +1882,35 @@ static bool link_implicit_in_argv(const char *const *argv, size_t argc,
     return false;
 }
 
+/* Clang prints the absolute linker path as the first token of its -### line,
+ * including the linker selected by -fuse-ld=/--ld-path. Hash that file's stat
+ * so an in-place update of the real linker invalidates the key. */
+static bool link_is_linker_basename(const char *path) {
+    const char *s1 = strrchr(path, '/');
+    const char *s2 = strrchr(path, '\\');
+    const char *b  = (s1 > s2) ? (s1 + 1) : ((s2 != NULL) ? (s2 + 1) : path);
+    char        base[64];
+    size_t      n = strlen(b);
+    if (n > 4U && cc_ascii_ieq(b + n - 4U, ".exe")) {
+        n -= 4U;
+    }
+    if (n == 0U || n >= sizeof(base)) {
+        return false;
+    }
+    memcpy(base, b, n);
+    base[n] = '\0';
+    static const char *const k_names[] = {
+        "collect2", "ld", "ld.lld", "ld.gold", "ld.bfd",
+        "ld64", "ld64.lld", "lld-link", "mold", "wasm-ld"
+    };
+    for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); ++i) {
+        if (cc_ascii_ieq(base, k_names[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
                                size_t parse_argc, fci_statcache_t *sc,
                                cc_pathvec_t *defdirs, bool *ok) {
@@ -2023,7 +2052,23 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
             found = true;
             continue;
         }
-        if (tok[0] == '-' || !link_implicit_is_file(tok)) {
+        if (tok[0] == '-') {
+            continue;
+        }
+        if (link_is_linker_basename(tok)) {
+            fci_stat_t lst;
+            if (fci_stat(tok, &lst) == FCI_OK && lst.exists && !lst.is_dir) {
+                hash_str(h, "implicit-linker");
+                hash_str(h, tok);
+                uint8_t lmeta[16];
+                fci_store_le64(lmeta, lst.size);
+                fci_store_le64(lmeta + 8U, (uint64_t)lst.mtime_ns);
+                fci_blake3_update(h, lmeta, 16U);
+                found = true;
+            }
+            continue;
+        }
+        if (!link_implicit_is_file(tok)) {
             continue;
         }
         if (link_implicit_in_argv(parse_argv, parse_argc, tok)) {
@@ -2046,6 +2091,167 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
     if (!found || herr) {
         *ok = false;
     }
+}
+
+/* A -fuse-ld=/--ld-path= linker is resolved by the driver outside the usual
+ * toolset probe (-print-prog-name=ld keeps reporting the default ld). Hash the
+ * resolved linker by stat so an in-place lld/gold/mold update invalidates the
+ * link key; if it cannot be resolved, refuse to cache the link. */
+static bool fuse_ld_stat(const char *path, char *out, size_t cap, fci_stat_t *st) {
+    if (fci_stat(path, st) != FCI_OK || !st->exists || st->is_dir) {
+        return false;
+    }
+    size_t n = strlen(path);
+    if (n + 1U > cap) {
+        return false;
+    }
+    memcpy(out, path, n + 1U);
+    return true;
+}
+
+static bool fuse_ld_try_dir(const char *dir, const char *const *leafs, size_t leaf_n,
+                            char *out, size_t cap, fci_stat_t *st) {
+    for (size_t i = 0U; i < leaf_n; ++i) {
+        char candidate[FCI_MAX_PATH];
+        if (fci_path_join(candidate, sizeof(candidate), dir, leafs[i]) != FCI_OK) {
+            continue;
+        }
+        if (fuse_ld_stat(candidate, out, cap, st)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fuse_ld_resolve(const char *const *argv, size_t argc,
+                            char *out, size_t cap, fci_stat_t *st) {
+    const char *value = NULL;
+    bool        ld_path = false;
+    for (size_t i = 1U; i < argc; ++i) {
+        const char *a = argv[i];
+        if (strcmp(a, "-fuse-ld") == 0 && i + 1U < argc) {
+            value = argv[++i];
+        } else if (strncmp(a, "-fuse-ld=", 9U) == 0) {
+            value = a + 9U;
+        } else if (strcmp(a, "--ld-path") == 0 && i + 1U < argc) {
+            value = argv[++i];
+            ld_path = true;
+        } else if (strncmp(a, "--ld-path=", 10U) == 0) {
+            value = a + 10U;
+            ld_path = true;
+        }
+        if (value != NULL) {
+            break;
+        }
+    }
+    if (value == NULL || value[0] == '\0') {
+        return false; /* not requested */
+    }
+
+    bool has_sep = strchr(value, '/') != NULL || strchr(value, '\\') != NULL ||
+                   (value[0] != '\0' && value[1] == ':');
+    if (has_sep || ld_path) {
+        return fuse_ld_stat(value, out, cap, st);
+    }
+
+    char        leaf_store[6][256];
+    const char *leafs[6];
+    size_t      leaf_n = 0U;
+    int ln = snprintf(leaf_store[leaf_n], sizeof(leaf_store[0]), "ld.%s", value);
+    if (ln > 0 && (size_t)ln < sizeof(leaf_store[0])) {
+        leafs[leaf_n] = leaf_store[leaf_n];
+        leaf_n++;
+    }
+    ln = snprintf(leaf_store[leaf_n], sizeof(leaf_store[0]), "%s", value);
+    if (ln > 0 && (size_t)ln < sizeof(leaf_store[0])) {
+        leafs[leaf_n] = leaf_store[leaf_n];
+        leaf_n++;
+    }
+    ln = snprintf(leaf_store[leaf_n], sizeof(leaf_store[0]), "ld64.%s", value);
+    if (ln > 0 && (size_t)ln < sizeof(leaf_store[0])) {
+        leafs[leaf_n] = leaf_store[leaf_n];
+        leaf_n++;
+    }
+#if defined(FCI_OS_WINDOWS)
+    ln = snprintf(leaf_store[leaf_n], sizeof(leaf_store[0]), "ld.%s.exe", value);
+    if (ln > 0 && (size_t)ln < sizeof(leaf_store[0])) {
+        leafs[leaf_n] = leaf_store[leaf_n];
+        leaf_n++;
+    }
+    ln = snprintf(leaf_store[leaf_n], sizeof(leaf_store[0]), "%s.exe", value);
+    if (ln > 0 && (size_t)ln < sizeof(leaf_store[0])) {
+        leafs[leaf_n] = leaf_store[leaf_n];
+        leaf_n++;
+    }
+#endif
+
+    for (size_t i = 1U; i < argc; ++i) {
+        const char *a = argv[i];
+        const char *dir = NULL;
+        if (strcmp(a, "-B") == 0 && i + 1U < argc) {
+            dir = argv[++i];
+        } else if (strncmp(a, "-B", 2U) == 0 && a[2] != '\0') {
+            dir = a + 2U;
+        }
+        if (dir != NULL && fuse_ld_try_dir(dir, leafs, leaf_n, out, cap, st)) {
+            return true;
+        }
+    }
+
+    static const char *const k_env[] = {"COMPILER_PATH", "PATH"};
+    for (size_t e = 0U; e < sizeof(k_env) / sizeof(k_env[0]); ++e) {
+        const char *p = fci_getenv(k_env[e]);
+#if defined(FCI_OS_WINDOWS)
+        const char sep = ';';
+#else
+        const char sep = ':';
+#endif
+        while (p != NULL && *p != '\0') {
+            const char *end = strchr(p, sep);
+            size_t      n   = (end != NULL) ? (size_t)(end - p) : strlen(p);
+            if (n > 0U && n < FCI_MAX_PATH) {
+                char dir[FCI_MAX_PATH];
+                memcpy(dir, p, n);
+                dir[n] = '\0';
+                if (fuse_ld_try_dir(dir, leafs, leaf_n, out, cap, st)) {
+                    return true;
+                }
+            }
+            p = (end != NULL) ? (end + 1) : NULL;
+        }
+    }
+    return false;
+}
+
+static void link_fuse_ld_hash(fci_blake3_t *h, const char *const *argv, size_t argc,
+                              bool *ok) {
+    if (argc < 2U) {
+        return;
+    }
+    bool requested = false;
+    for (size_t i = 1U; i < argc; ++i) {
+        if (strcmp(argv[i], "-fuse-ld") == 0 || strncmp(argv[i], "-fuse-ld=", 9U) == 0 ||
+            strcmp(argv[i], "--ld-path") == 0 || strncmp(argv[i], "--ld-path=", 10U) == 0) {
+            requested = true;
+            break;
+        }
+    }
+    if (!requested) {
+        return;
+    }
+    char       path[FCI_MAX_PATH];
+    fci_stat_t st;
+    if (!fuse_ld_resolve(argv, argc, path, sizeof(path), &st)) {
+        hash_str(h, "fuse-ld-unresolved");
+        *ok = false;
+        return;
+    }
+    hash_str(h, "fuse-ld");
+    hash_str(h, path);
+    uint8_t meta[16];
+    fci_store_le64(meta, st.size);
+    fci_store_le64(meta + 8U, (uint64_t)st.mtime_ns);
+    fci_blake3_update(h, meta, 16U);
 }
 
 static bool try_exec_link(const fci_ccache_opts_t *opts,
@@ -2248,6 +2454,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     }
 
     bool ok = true;
+    link_fuse_ld_hash(&lh, parse_argv, parse_argc, &ok);
     {
         bool implicit_ok = true;
         link_implicit_hash(&lh, parse_argv, parse_argc, sc, &defdirs, &implicit_ok);

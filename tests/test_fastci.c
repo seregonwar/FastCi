@@ -2942,6 +2942,104 @@ static void test_implicit_gch_not_stale(void) {
 #endif
 }
 
+/* ---- 8ae. -fuse-ld= linker identity is part of the link key ---- */
+static void test_link_fuse_ld_not_stale(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    if (!link_test_run(probe, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], bdir[FCI_MAX_PATH], fake[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], app[FCI_MAX_PATH], direct[FCI_MAX_PATH];
+    char marker[FCI_MAX_PATH], script[1024], script2[1200];
+    (void)snprintf(root, sizeof(root), ".fastci_t_fuseld_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(bdir, sizeof(bdir), root, "bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fake, sizeof(fake), root, "bin/ld.lld"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct, sizeof(direct), root, "direct"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(marker, sizeof(marker), root, "marker"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(bdir, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *src_text = "int main(void) { return 0; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_text, strlen(src_text), 0644U, &err),
+                  FCI_OK);
+    const char *cc_obj[5] = {cc, "-c", src, "-o", obj};
+    if (!link_test_run(cc_obj, 5U)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    const char *old_path = fci_getenv("PATH");
+    if (old_path == NULL) old_path = "";
+    char old_copy[FCI_MAX_PATH];
+    (void)snprintf(old_copy, sizeof(old_copy), "%s", old_path);
+    char new_path[FCI_MAX_PATH * 2U];
+    int  npn = snprintf(new_path, sizeof(new_path), "%s:%s", bdir, old_copy);
+    if (npn <= 0 || (size_t)npn >= sizeof(new_path)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    int sn = snprintf(script, sizeof(script),
+                      "#!/bin/sh\necho used >> \"%s\"\nexec ld \"$@\"\n", marker);
+    int sn2 = snprintf(script2, sizeof(script2),
+                       "#!/bin/sh\necho used >> \"%s\"\nexec ld \"$@\"\n# v2\n", marker);
+    if (sn <= 0 || (size_t)sn >= sizeof(script) ||
+        sn2 <= 0 || (size_t)sn2 >= sizeof(script2)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+    EXPECT_EQ_U64(fci_write_file_atomic(fake, script, (size_t)sn, 0755U, &err), FCI_OK);
+    EXPECT_EQ_U64(setenv("PATH", new_path, 1), 0);
+
+    const char *direct_argv[5] = {cc, "-fuse-ld=lld", obj, "-o", direct};
+    int dcode = 0;
+    const char *run_direct[1] = {direct};
+    if (!link_test_run(direct_argv, 5U) || !fci_file_exists(marker) ||
+        !link_test_exit(run_direct, 1U, &dcode) || dcode != 0) {
+        EXPECT_EQ_U64(setenv("PATH", old_copy, 1), 0);
+        (void)fci_remove_tree(root, NULL);
+        return; /* compiler ignores -fuse-ld or has no lld */
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[5] = {cc, "-fuse-ld=lld", obj, "-o", app};
+    const char *run_app[1]   = {app};
+    fci_ccache_stats_t st1, st2, st3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &dcode) && dcode == 0);
+
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cache_hit);
+
+    /* Same flag and objects, different linker binary -> must miss. */
+    EXPECT_EQ_U64(fci_write_file_atomic(fake, script2, (size_t)sn2, 0755U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(!st3.cache_hit);
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &dcode) && dcode == 0);
+
+    EXPECT_EQ_U64(setenv("PATH", old_copy, 1), 0);
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8y. Apple framework include layouts resolve in the dep scanner ---- */
 static void test_framework_include_resolution(void) {
     char root[FCI_MAX_PATH], fwdir[FCI_MAX_PATH], hdr[FCI_MAX_PATH], src[FCI_MAX_PATH];
@@ -7119,6 +7217,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_link_script_attached_not_cached);
     RUN_TEST(test_link_implicit_startfile_not_stale);
     RUN_TEST(test_implicit_gch_not_stale);
+    RUN_TEST(test_link_fuse_ld_not_stale);
     RUN_TEST(test_framework_include_resolution);
     RUN_TEST(test_framework_include_cache);
     RUN_TEST(test_specs_file_change_not_cached);
