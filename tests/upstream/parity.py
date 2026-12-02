@@ -202,6 +202,12 @@ SCENARIOS = [
         "cacheable": True,
     },
     {
+        "name": "implicit depfile -MMD (ccache depend)",
+        "args": ["-MMD", "-c", "../src/unit.c", "-o", "out.o"],
+        "outputs": ["out.o", "out.d"],
+        "cacheable": True,
+    },
+    {
         "name": "position independent code (ccache base)",
         "args": ["-fPIC", "-O1", "-c", "../src/unit.c", "-o", "out.o"],
         "outputs": ["out.o"],

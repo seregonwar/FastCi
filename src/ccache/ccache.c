@@ -3876,6 +3876,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     const char *src_file      = NULL;
     const char *obj_file      = NULL;
     char        implicit_obj[FCI_MAX_PATH];
+    char        implicit_dep[FCI_MAX_PATH];
     const char *dep_file      = NULL;
     const char *mj_file       = NULL;
     bool        wants_dep     = false;
@@ -4152,6 +4153,31 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             memcpy(implicit_obj, base, stem);
             memcpy(implicit_obj + stem, ext, elen + 1U);
             obj_file = implicit_obj;
+        }
+    }
+
+    /* -MD/-MMD without -MF derives the dependency file from the object path:
+     * out/foo.o -> out/foo.d (gcc/clang). This is a common Makefile spelling
+     * and the compiler writes it implicitly. */
+    if (!bail && wants_dep && dep_file == NULL && obj_file != NULL) {
+        size_t olen = strlen(obj_file);
+        size_t off  = 0U;
+        for (size_t k = 0U; k < olen; ++k) {
+            if (obj_file[k] == '/' || obj_file[k] == '\\') {
+                off = k + 1U;
+            }
+        }
+        size_t stem = olen;
+        for (size_t k = olen; k > off; --k) {
+            if (obj_file[k - 1U] == '.') {
+                stem = k - 1U;
+                break;
+            }
+        }
+        if (stem + 3U <= sizeof(implicit_dep)) {
+            memcpy(implicit_dep, obj_file, stem);
+            memcpy(implicit_dep + stem, ".d", 3U);
+            dep_file = implicit_dep;
         }
     }
 
