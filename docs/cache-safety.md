@@ -107,7 +107,7 @@ These currently run the compiler directly instead of caching. They are deliberat
 
 - MSVC `#import` (generates `.tlh`/`.tli` next to the object).
 - Sanitizer/OpenMP/PGO/coverage links and `-static-lib*`/`-rtlib=` (implicit runtimes).
-- `-fsanitize-*` ignore lists, `-specs`, `-fplugin`, `-wrapper`, `-Xclang` file/plugin flags.
+- `-fsanitize-*` ignore lists, `-specs`, `-fplugin`, `-wrapper`, `-Xclang` file/plugin flags, `--config`, and Clang config directories (`CLANG_CONFIG_FILE_SYSTEM_DIR`/`CLANG_CONFIG_FILE_USER_DIR`, whose implicit `.cfg` flags are not in the key). Test: `test_clang_config_env_not_cached`.
 - `-save-temps`, `-gsplit-dwarf`, `-ftime-trace`, `-fstack-usage`, `-fdump-*`, optimization records, MSVC `/Zi`/`/ZI` and `/sourceDependencies`.
 - `-E`/`-M`/`-MM`/`-S`/`-x`/`-fsyntax-only` (and MSVC `/Zs`): no object at the modeled output path; `-o` default derivation does not apply.
 - Linker options that read extra files (scripts, version/dynamic lists, `-filelist`, `-force_load`, ...).

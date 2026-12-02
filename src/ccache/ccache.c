@@ -4263,6 +4263,14 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         (void)snprintf(st_local.reason, sizeof(st_local.reason),
                        "DEPENDENCIES_OUTPUT side dep file");
         bail = true;
+    } else if (strncmp(tname, "clang", 5U) == 0 &&
+               (cc_env_nonempty("CLANG_CONFIG_FILE_SYSTEM_DIR") ||
+                cc_env_nonempty("CLANG_CONFIG_FILE_USER_DIR"))) {
+        /* Clang loads implicit flags from <driver>.cfg in these directories;
+         * the file contents are not in the key, so never cache blindly. */
+        (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                       "Clang config file directory");
+        bail = true;
     } else if (source_uses_time_macros(src_file) ||
                argv_uses_time_macros(parse_argv, parse_argc)) {
         /* The object would embed the compile time: a cached copy is a different object. */
