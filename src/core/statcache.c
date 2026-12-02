@@ -443,14 +443,15 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
             prev_dig     = slot->digest;
             meta_same_mt = (slot->size == fst.size && slot->mtime_ns == fst.mtime_ns);
 
-            bool full_meta_ok = meta_same_mt &&
-                                slot->ctime_ns == fst.ctime_ns &&
-                                slot->inode_id == fst.inode_id &&
-                                slot->change_id == fst.change_id &&
-                                (slot->flags & SC_FLAG_EXACT_META) != 0U &&
-                                fst.identity_exact;
+            bool meta_ok = meta_same_mt &&
+                           slot->ctime_ns == fst.ctime_ns &&
+                           slot->inode_id == fst.inode_id &&
+                           slot->change_id == fst.change_id;
+            bool exact_ok = meta_ok &&
+                            (slot->flags & SC_FLAG_EXACT_META) != 0U &&
+                            fst.identity_exact;
 
-            if (verify == FCI_STATCACHE_FAST && full_meta_ok) {
+            if (verify == FCI_STATCACHE_FAST && exact_ok) {
                 *out = slot->digest;
                 sc->hits++;
                 fci_mutex_unlock(sc->mu);
@@ -458,7 +459,7 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                 if (hit_out != NULL)   *hit_out   = true;
                 return FCI_OK;
             }
-            if (verify == FCI_STATCACHE_SAMPLE && full_meta_ok &&
+            if (verify == FCI_STATCACHE_SAMPLE && meta_ok &&
                 (slot->flags & SC_FLAG_HAS_CRC) != 0U) {
                 uint32_t     exp_crc = slot->sample_crc32c;
                 fci_digest_t cand    = slot->digest;
@@ -484,7 +485,7 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                 sample_flags = SC_FLAG_HAS_CRC;
                 goto do_rehash;
             }
-            if (meta_same_mt && !full_meta_ok) {
+            if (meta_same_mt && !meta_ok) {
                 sc->tamper_detected++;
             }
         }
@@ -602,14 +603,15 @@ void fci_statcache_hash_buffer(fci_statcache_t *sc,
         prev_dig     = slot->digest;
         meta_same_mt = (slot->size == fst.size && slot->mtime_ns == fst.mtime_ns);
 
-        bool full_meta_ok = meta_same_mt &&
-                            slot->ctime_ns == fst.ctime_ns &&
-                            slot->inode_id == fst.inode_id &&
-                            slot->change_id == fst.change_id &&
-                            (slot->flags & SC_FLAG_EXACT_META) != 0U &&
-                            fst.identity_exact;
+        bool meta_ok = meta_same_mt &&
+                       slot->ctime_ns == fst.ctime_ns &&
+                       slot->inode_id == fst.inode_id &&
+                       slot->change_id == fst.change_id;
+        bool exact_ok = meta_ok &&
+                        (slot->flags & SC_FLAG_EXACT_META) != 0U &&
+                        fst.identity_exact;
 
-        if (verify == FCI_STATCACHE_FAST && full_meta_ok) {
+        if (verify == FCI_STATCACHE_FAST && exact_ok) {
             *out = slot->digest;
             sc->hits++;
             fci_mutex_unlock(sc->mu);
@@ -618,7 +620,7 @@ void fci_statcache_hash_buffer(fci_statcache_t *sc,
             }
             return;
         }
-        if (verify == FCI_STATCACHE_SAMPLE && full_meta_ok &&
+        if (verify == FCI_STATCACHE_SAMPLE && meta_ok &&
             (slot->flags & SC_FLAG_HAS_CRC) != 0U) {
             uint32_t     exp_crc = slot->sample_crc32c;
             fci_digest_t cand    = slot->digest;
@@ -644,7 +646,7 @@ void fci_statcache_hash_buffer(fci_statcache_t *sc,
             sample_flags = SC_FLAG_HAS_CRC;
             goto do_hash;
         }
-        if (meta_same_mt && !full_meta_ok) {
+        if (meta_same_mt && !meta_ok) {
             sc->tamper_detected++;
         }
     }
