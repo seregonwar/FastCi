@@ -52,10 +52,11 @@ free of bot commits).
    - 8 parallel leaf shard jobs -> 3 mid-tier aggregation jobs -> 1 final bundle job over 24 source files.
    - Measures **Cold** (empty CAS + empty statcache) vs **Warm** (outputs deleted, restored via CAS + statcache + direct-spawn), along with Peak RSS and GitHub Actions billed-minute weighting (`1x` Linux, `2x` Windows, `10x` macOS).
 3. **Real-world comparative build benchmarks** (`.github/bench/real_builds.py`, checksum-verified outputs):
-   - **CMake + Ninja** (32-TU C11 static library + executable): Baseline vs `CMAKE_C_COMPILER_LAUNCHER=ccache` vs `CMAKE_C_COMPILER_LAUNCHER=sccache` vs `CMAKE_C_COMPILER_LAUNCHER=fastci` vs FastCi DAG CAS restore across **Cold**, **1-file Incremental**, and **Clean Cache-Restored** runs.
+   - **CMake + Ninja** (32-TU C11 static library + executable): Baseline vs `CMAKE_C_COMPILER_LAUNCHER=ccache` vs `CMAKE_C_COMPILER_LAUNCHER=sccache` vs `CMAKE_C_COMPILER_LAUNCHER=fastci` (plus `CMAKE_C_LINKER_LAUNCHER=fastci` on GCC/Clang, so the link is cached too) vs FastCi DAG CAS restore across **Cold**, **1-file Incremental**, and **Clean Cache-Restored** runs.
    - **Cargo** (3-crate offline Rust workspace `core_math -> codec -> app_cli`, `--release`): Baseline vs `RUSTC_WRAPPER=sccache` vs `RUSTC_WRAPPER=fastci` vs FastCi DAG CAS restore across **Cold**, **1-file Incremental**, and **Clean Cache-Restored** runs.
    - **Java / Gradle** (2-module, 24-class offline Gradle project, `--no-daemon --offline`): Baseline Cold & Incremental vs Gradle local `--build-cache` clean restore vs FastCi DAG CAS restore (bypassing JVM startup on hit).
    - Every variant executes the produced binary or JAR and asserts its exact deterministic checksum so cache hits are verified for correctness, not just speed.
+   - ccache and sccache are compiler-only for this workload (ccache explicitly does not support linking); FastCi also caches the link on GCC/Clang, which is why its wrapper-restore bar includes the executable link.
    - After the timed configure, builds invoke Ninja directly (`ninja -C build`) for every variant, so the numbers measure compilation/cache work rather than an extra `cmake --build` process.
 
 ### Why Windows is dramatically faster with FastCi

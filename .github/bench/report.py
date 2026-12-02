@@ -307,6 +307,13 @@ def build_summary_md(result, baseline):
         lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
         lines.extend(rb_rows)
         lines.append("")
+        lines.append(
+            "_FastCi wrapper restore also caches the link step on GCC/Clang; "
+            "ccache and sccache are compiler-only (ccache explicitly does not "
+            "support linking). Windows uses MSVC link.exe, which FastCi currently "
+            "passes through._"
+        )
+        lines.append("")
 
     return "\n".join(lines)
 
@@ -526,7 +533,7 @@ def render_real_builds_svg(result, mode):
         f'<title>FastCi Real-World Comparative Build Benchmarks ({esc(sha)})</title>',
         f'<rect width="{W}" height="{H}" rx="12" fill="{c["bg"]}" stroke="{c["line"]}" stroke-width="1"/>',
         f'<text x="24" y="34" font-family="{FONT}" font-size="18" font-weight="700" fill="{c["fg"]}">Real-World Build Benchmarks: Cold vs Incremental vs Cache-Restored</text>',
-        f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{c["muted"]}">CMake+Ninja vs ccache/sccache/FastCi · Cargo vs sccache/FastCi · Gradle vs FastCi · commit {esc(sha)} · {esc(date)} (lower ms is faster)</text>',
+        f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{c["muted"]}">CMake+Ninja vs ccache/sccache/FastCi (cc+link) · Cargo vs sccache/FastCi · Gradle vs FastCi · commit {esc(sha)} · {esc(date)} (lower ms is faster)</text>',
         f'<line x1="24" y1="68" x2="{W - 24}" y2="68" stroke="{c["line"]}" stroke-width="1"/>',
     ]
 
@@ -565,7 +572,7 @@ def render_real_builds_svg(result, mode):
                     max_ms = max(max_ms, float(co.get("cache_restored_ms", 1.0)))
 
         legend = (
-            "Gray Cold · Amber ccache · Purple sccache · Blue FastCi · Green DAG"
+            "Gray Cold · Amber ccache · Purple sccache · Blue FastCi cc+link · Green DAG"
             if key == "cmake_ninja"
             else ("Gray Cold · Amber sccache · Blue FastCi · Green DAG"
                   if key == "cargo"

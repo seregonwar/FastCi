@@ -10,7 +10,9 @@ incremental builds, and clean cache-restored builds (simulating ephemeral CI run
        - Baseline (CMake + Ninja, no cache)
        - ccache   (CMAKE_C_COMPILER_LAUNCHER=ccache) [when installed]
        - sccache  (CMAKE_C_COMPILER_LAUNCHER=sccache) [when installed]
-       - FastCi   (CMAKE_C_COMPILER_LAUNCHER=fastci) + FastCi DAG full restore
+       - FastCi   (CMAKE_C_COMPILER_LAUNCHER=fastci, plus
+                   CMAKE_C_LINKER_LAUNCHER=fastci on GCC/Clang)
+                   + FastCi DAG full restore
 
   2. Cargo (3-crate Rust workspace: core_math -> codec -> app_cli, offline --release):
        - Baseline (Cargo, no cache)
@@ -196,7 +198,7 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None):
         with open(tu0_path, "r", encoding="utf-8") as f:
             tu0_orig = f.read()
 
-        def configure(bdir, launcher=None, env=None):
+        def configure(bdir, launcher=None, linker=None, env=None):
             if os.environ.get("FASTCI_BENCH_KEEP") and os.path.isdir(bdir):
                 # Keep mode preserves the cache for inspection, but a reused
                 # build dir would not exercise the clean-restore phase.
@@ -210,6 +212,8 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None):
                 cmd.append(f"-DCMAKE_C_COMPILER={c_compiler}")
             if launcher:
                 cmd.append(f"-DCMAKE_C_COMPILER_LAUNCHER={launcher}")
+            if linker:
+                cmd.append(f"-DCMAKE_C_LINKER_LAUNCHER={linker}")
             if os.environ.get("FASTCI_BENCH_DEBUG"):
                 sys.stderr.write("[real_builds] configure: " + " ".join(cmd) + "\n")
             _, _, cfg_ms, _ = run_cmd(cmd, env=env)
@@ -355,7 +359,7 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None):
         b_fci = os.path.join(work, "build-fastci")
 
         reset_tu0()
-        configure(b_fci, launcher=fastci_bin, env=fci_env)
+        configure(b_fci, launcher=fastci_bin, linker=(None if IS_WIN else fastci_bin), env=fci_env)
         fci_cold = build(b_fci, env=fci_env)
         if run_app(b_fci) != chk_orig:
             raise RuntimeError("FastCi CMake cold checksum mismatch")
@@ -367,7 +371,7 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None):
 
         reset_tu0()
         clean_dir(b_fci)
-        configure(b_fci, launcher=fastci_bin, env=fci_env)
+        configure(b_fci, launcher=fastci_bin, linker=(None if IS_WIN else fastci_bin), env=fci_env)
         fci_rest = build(b_fci, env=fci_env)
         if run_app(b_fci) != chk_orig:
             raise RuntimeError("FastCi CMake cache-restored checksum mismatch")
