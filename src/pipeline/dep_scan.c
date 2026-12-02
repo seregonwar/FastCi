@@ -992,7 +992,7 @@ static size_t strip_line_comment(const uint8_t *line, size_t line_len,
 }
 
 /* Advance C-style block/line comment state across a single line, ignoring
- * delimiters inside string/char literals so patterns like "src/*" do not blind scanning. */
+ * delimiters inside string/char literals so glob patterns do not blind scanning. */
 static void update_c_comments_ex(const uint8_t *line, size_t line_len,
                                  bool *in_block_comment, bool single_quote_strings) {
     if (!*in_block_comment && fci_find_byte(line, line_len, '/') >= line_len) {
@@ -1346,7 +1346,7 @@ static size_t skip_pp_ws_backward(const uint8_t *buf, size_t j) {
                 continue;
             }
         }
-        /* Inline block comment `/* ... */` */
+        /* Inline C-style block comment */
         if (j >= 4U && buf[j - 1U] == '/' && buf[j - 2U] == '*') {
             size_t k = j - 2U;
             bool found = false;
