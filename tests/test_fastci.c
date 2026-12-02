@@ -1029,6 +1029,7 @@ static bool link_test_run(const char *const *argv, size_t argc) {
     return ok;
 }
 
+#if defined(__x86_64__) || defined(__amd64__)
 static bool link_test_exit(const char *const *argv, size_t argc, int *code) {
     fci_proc_spec_t spec;
     memset(&spec, 0, sizeof(spec));
@@ -1044,6 +1045,7 @@ static bool link_test_exit(const char *const *argv, size_t argc, int *code) {
     fci_proc_result_free(&res);
     return ok;
 }
+#endif
 #endif
 
 static void test_link_cache(void) {
