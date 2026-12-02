@@ -97,6 +97,8 @@ static const char *g_test_filter = NULL;
     if (g_test_filter != NULL && strstr(#fn, g_test_filter) == NULL) {                \
         break;                                                                        \
     }                                                                                 \
+    fprintf(stderr, "[RUN] %s\n", #fn);                                               \
+    fflush(stderr);                                                                   \
     int _before = g_failed;                                                           \
     fn();                                                                             \
     if (g_failed == _before) {                                                        \
@@ -5527,6 +5529,16 @@ static bool test_raw_http_exchange(uint16_t port, const char *req, size_t req_le
         freeaddrinfo(res);
         return false;
     }
+#  if defined(SO_NOSIGPIPE)
+    /* The server may reject a malformed request and close the connection while
+     * this client is still sending. Without SO_NOSIGPIPE that kills the whole
+     * test process with SIGPIPE on macOS/BSD. */
+    {
+        int one = 1;
+        (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one,
+                         (socklen_t)sizeof(one));
+    }
+#  endif
     struct timeval tv;
     tv.tv_sec  = 3;
     tv.tv_usec = 0;
@@ -5540,8 +5552,12 @@ static bool test_raw_http_exchange(uint16_t port, const char *req, size_t req_le
     freeaddrinfo(res);
 
     size_t sent = 0;
+    int send_flags = 0;
+#  if defined(MSG_NOSIGNAL)
+    send_flags = MSG_NOSIGNAL;
+#  endif
     while (sent < req_len) {
-        ssize_t n = send(s, req + sent, req_len - sent, 0);
+        ssize_t n = send(s, req + sent, req_len - sent, send_flags);
         if (n < 0) {
             if (errno == EINTR) continue;
             (void)close(s);
