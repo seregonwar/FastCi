@@ -7067,6 +7067,145 @@ static void test_remote_cas_http_framing_storm(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Three helper processes push/fetch real action archives (CAS .slz + meta)
+ * against a server pruning at 1 MiB. Every fetched action must restore the
+ * exact 150 KiB output; every miss must be a clean 404. */
+typedef struct {
+    const char *url;
+    const char *root;
+    unsigned    id;
+    bool        ok;
+} action_storm_arg_t;
+
+static void action_storm_thread(void *arg) {
+    action_storm_arg_t *a = (action_storm_arg_t *)arg;
+    char idbuf[16];
+    (void)snprintf(idbuf, sizeof(idbuf), "%u", a->id);
+    const char *argv[7] = {g_test_self, "--remote-action-worker", a->url, a->root,
+                           idbuf, "3", NULL};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 6U;
+    spec.timeout_ms       = 120000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ok = fci_proc_run(&spec, &res, NULL) == FCI_OK && !res.timed_out &&
+              res.exit_code == 0;
+    if (!ok && res.stderr_len > 0U && res.stderr_buf != NULL) {
+        fprintf(stderr, "action worker %u failed: %.*s\n", a->id,
+                (int)res.stderr_len, res.stderr_buf);
+    }
+    fci_proc_result_free(&res);
+    a->ok = ok;
+}
+
+static void test_remote_cas_action_prune_stress(void) {
+    char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rap_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(srv_dir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    uint16_t       bound_port = 0;
+    volatile int   ready      = 0;
+    static test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.workers        = 4U;
+    srv_arg.opts.max_mb         = 1U;
+    srv_arg.opts.max_requests   = 128U;
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+#else
+    pthread_t sth;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&sth, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+    for (uint32_t w = 0U; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    char url[128];
+    (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)bound_port);
+    enum { CLIENTS = 3 };
+    static action_storm_arg_t args[CLIENTS];
+    fci_thread_t *threads[CLIENTS];
+    memset(args, 0, sizeof(args));
+    memset(threads, 0, sizeof(threads));
+    for (unsigned i = 0U; i < CLIENTS; ++i) {
+        args[i].url  = url;
+        args[i].root = root;
+        args[i].id   = i;
+        threads[i]   = fci_thread_create(action_storm_thread, &args[i]);
+        EXPECT_TRUE(threads[i] != NULL);
+    }
+    for (unsigned i = 0U; i < CLIENTS; ++i) {
+        fci_thread_join(threads[i]);
+        EXPECT_TRUE(args[i].ok);
+    }
+
+    unsigned hits = 0U, misses = 0U, errors = 0U;
+    for (unsigned i = 0U; i < CLIENTS; ++i) {
+        char rpath[FCI_MAX_PATH], rname[64];
+        (void)snprintf(rname, sizeof(rname), "result_%u.txt", i);
+        EXPECT_EQ_U64(fci_path_join(rpath, sizeof(rpath), root, rname), FCI_OK);
+        uint8_t *data = NULL;
+        size_t   len  = 0U;
+        unsigned h = 0U, m = 0U, e = 0U;
+        if (fci_read_file(rpath, 256U, &data, &len, &err) == FCI_OK && data != NULL) {
+            char text[129];
+            size_t copy = (len < 128U) ? len : 128U;
+            memcpy(text, data, copy);
+            text[copy] = '\0';
+            (void)sscanf(text, "%u %u %u", &h, &m, &e);
+        }
+        free(data);
+        hits += h;
+        misses += m;
+        errors += e;
+    }
+    EXPECT_EQ_U64(errors, 0U);
+    EXPECT_EQ_U64(hits + misses, 9U);
+    EXPECT_TRUE(hits > 0U);
+
+    fci_remote_cas_opts_t popts;
+    memset(&popts, 0, sizeof(popts));
+    popts.url        = url;
+    popts.timeout_ms = 3000U;
+    popts.read_only  = true;
+    fci_remote_cas_t *rc_ping = fci_remote_cas_open(&popts, &err);
+    if (rc_ping != NULL) {
+        for (unsigned i = 0U; i < 120U; ++i) {
+            uint64_t rtt = 0U;
+            char     detail[64];
+            if (fci_remote_cas_ping(rc_ping, &rtt, detail, sizeof(detail)) != FCI_OK) {
+                break;
+            }
+        }
+        fci_remote_cas_close(rc_ping);
+    }
+
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)sth, 10000U);
+    CloseHandle((HANDLE)sth);
+#else
+    (void)pthread_join(sth, NULL);
+#endif
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 18. Globs, !exclusions, and toolchain_cmd invalidation ---- */
 static void test_globs_exclusions_and_toolchain_cmd(void) {
     /* Pure glob matcher unit assertions */
@@ -10393,6 +10532,115 @@ int main(int argc, char **argv) {
         fci_statcache_close(sc);
         return rc;
     }
+    if (argc == 6 && strcmp(argv[1], "--remote-action-worker") == 0) {
+        const char *url  = argv[2];
+        const char *root = argv[3];
+        unsigned    id   = (unsigned)strtoul(argv[4], NULL, 10);
+        unsigned    iters = (unsigned)strtoul(argv[5], NULL, 10);
+        fci_err_t   err;
+        fci_err_clear(&err);
+        fci_remote_cas_opts_t ropts;
+        memset(&ropts, 0, sizeof(ropts));
+        ropts.url        = url;
+        ropts.timeout_ms = 10000U;
+        fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+        if (rc == NULL) {
+            return 1;
+        }
+        const size_t bsz = 150U * 1024U;
+        uint8_t *buf = (uint8_t *)malloc(bsz);
+        if (buf == NULL) {
+            fci_remote_cas_close(rc);
+            return 1;
+        }
+        unsigned hits = 0U, misses = 0U;
+        bool     ok   = true;
+        for (unsigned i = 0U; i < iters && ok; ++i) {
+            char ws[FCI_MAX_PATH], ws2[FCI_MAX_PATH], src[FCI_MAX_PATH], dst[FCI_MAX_PATH];
+            char out1[FCI_MAX_PATH], out2[FCI_MAX_PATH], nm[64], ktxt[64];
+            (void)snprintf(nm, sizeof(nm), "aws_%u_%u", id, i);
+            if (fci_path_join(ws, sizeof(ws), root, nm) != FCI_OK) { ok = false; break; }
+            (void)snprintf(nm, sizeof(nm), "aws2_%u_%u", id, i);
+            if (fci_path_join(ws2, sizeof(ws2), root, nm) != FCI_OK) { ok = false; break; }
+            (void)snprintf(nm, sizeof(nm), "asrc_%u_%u", id, i);
+            if (fci_path_join(src, sizeof(src), root, nm) != FCI_OK) { ok = false; break; }
+            (void)snprintf(nm, sizeof(nm), "adst_%u_%u", id, i);
+            if (fci_path_join(dst, sizeof(dst), root, nm) != FCI_OK) { ok = false; break; }
+            if (fci_path_join(out1, sizeof(out1), ws, "out.bin") != FCI_OK) { ok = false; break; }
+            if (fci_path_join(out2, sizeof(out2), ws2, "out.bin") != FCI_OK) { ok = false; break; }
+            if (fci_mkdir_p(ws, &err) != FCI_OK) { ok = false; break; }
+            if (fci_mkdir_p(ws2, &err) != FCI_OK) { ok = false; break; }
+
+            uint32_t state = id * 2654435761U + i * 40503U + 1U;
+            for (size_t j = 0U; j < bsz; ++j) {
+                state ^= state << 13U;
+                state ^= state >> 17U;
+                state ^= state << 5U;
+                buf[j] = (uint8_t)(state & 0xFFU);
+            }
+            if (fci_write_file_atomic(out1, buf, bsz, 0644U, &err) != FCI_OK) { ok = false; break; }
+
+            (void)snprintf(ktxt, sizeof(ktxt), "remote-action-%u-%u", id, i);
+            fci_digest_t key;
+            fci_blake3(ktxt, strlen(ktxt), &key);
+            fci_cas_t cas_src, cas_dst;
+            if (fci_cas_open(&cas_src, src, 1U, &err) != FCI_OK ||
+                fci_cas_open(&cas_dst, dst, 1U, &err) != FCI_OK) {
+                ok = false;
+                break;
+            }
+            const char *outs[1] = {"out.bin"};
+            if (fci_cas_put(&cas_src, &key, "job", ws, outs, 1U, 0, 1ULL,
+                            "", 0U, "", 0U, NULL, &err) != FCI_OK) {
+                ok = false;
+                break;
+            }
+            fci_remote_cas_push_action(rc, &cas_src, &key);
+            bool hit = false;
+            if (fci_remote_cas_fetch_action(rc, &cas_dst, &key, &hit) != FCI_OK) {
+                ok = false;
+                break;
+            }
+            if (hit) {
+                fci_cas_restore_t rest;
+                if (fci_cas_get(&cas_dst, &key, ws2, &rest, &err) != FCI_OK || !rest.hit) {
+                    fci_cas_restore_free(&rest);
+                    ok = false;
+                    break;
+                }
+                fci_cas_restore_free(&rest);
+                uint8_t *got = NULL;
+                size_t   glen = 0U;
+                if (fci_read_file(out2, bsz + 1U, &got, &glen, &err) != FCI_OK ||
+                    got == NULL || glen != bsz || memcmp(got, buf, bsz) != 0) {
+                    free(got);
+                    ok = false;
+                    break;
+                }
+                free(got);
+                hits++;
+            } else {
+                misses++;
+            }
+        }
+        free(buf);
+        fci_remote_cas_stats_t st;
+        fci_remote_cas_stats(rc, &st);
+        if (st.errors != 0U) {
+            ok = false;
+        }
+        char result[128];
+        int  rn = snprintf(result, sizeof(result), "%u %u %u", hits, misses,
+                           (unsigned)st.errors);
+        char rpath[FCI_MAX_PATH], rname[64];
+        (void)snprintf(rname, sizeof(rname), "result_%u.txt", id);
+        if (fci_path_join(rpath, sizeof(rpath), root, rname) != FCI_OK) { ok = false; }
+        if (rn > 0 && (size_t)rn < sizeof(result)) {
+            (void)fci_write_file_atomic(rpath, result, (size_t)rn, 0644U, NULL);
+        }
+        fci_remote_cas_close(rc);
+        return ok ? 0 : 1;
+    }
     if (argc > 0 && argv[0] != NULL) {
         (void)snprintf(g_test_self, sizeof(g_test_self), "%s", argv[0]);
     }
@@ -10490,6 +10738,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_prune_preserves_staging);
     RUN_TEST(test_remote_cas_concurrent_put_prune_stress);
     RUN_TEST(test_remote_cas_http_framing_storm);
+    RUN_TEST(test_remote_cas_action_prune_stress);
 #if defined(FCI_OS_WINDOWS)
     RUN_TEST(test_remote_cas_long_storage_path);
 #endif
