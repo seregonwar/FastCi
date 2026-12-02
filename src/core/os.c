@@ -342,6 +342,25 @@ const char *fci_path_long(const char *path, char *buf, size_t cap) {
     }
     bool drive = (isalpha((unsigned char)buf[0]) != 0 && buf[1] == ':');
     bool unc   = (buf[0] == '\\' && buf[1] == '\\');
+    if (!drive && !unc && plen >= 200U) {
+        /* A long relative path can exceed MAX_PATH once resolved against the
+         * cwd. Only pay for _fullpath for paths that are already long. */
+        char abs[FCI_MAX_PATH];
+        if (_fullpath(abs, buf, sizeof(abs)) != NULL) {
+            size_t alen = strlen(abs);
+            if (alen + 1U <= cap) {
+                memcpy(buf, abs, alen + 1U);
+                for (size_t i = 0U; i < alen; ++i) {
+                    if (buf[i] == '/') {
+                        buf[i] = '\\';
+                    }
+                }
+                plen  = alen;
+                drive = (isalpha((unsigned char)buf[0]) != 0 && buf[1] == ':');
+                unc   = (buf[0] == '\\' && buf[1] == '\\');
+            }
+        }
+    }
     if (!drive && !unc) {
         return path; /* relative paths are not prefixed */
     }
