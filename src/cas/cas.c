@@ -18,10 +18,17 @@ static volatile LONG64 g_cas_seq = 1;
 static uint64_t cas_next_seq(void) {
     return (uint64_t)InterlockedIncrement64(&g_cas_seq);
 }
+static unsigned long cas_pid(void) {
+    return (unsigned long)GetCurrentProcessId();
+}
 #else
+#  include <unistd.h>
 static uint64_t g_cas_seq = 1;
 static uint64_t cas_next_seq(void) {
     return __atomic_fetch_add(&g_cas_seq, 1ULL, __ATOMIC_RELAXED);
+}
+static unsigned long cas_pid(void) {
+    return (unsigned long)getpid();
 }
 #endif
 
@@ -239,11 +246,12 @@ fci_status_t fci_cas_open(fci_cas_t *cas, const char *root_dir, uint32_t threads
     return FCI_OK;
 }
 
-fci_status_t fci_archive_pack(const char *out_slz_path,
-                              const char *const *inputs, size_t input_count,
-                              uint32_t threads, int codec,
-                              uint64_t *files_out, uint64_t *in_bytes_out, uint64_t *out_bytes_out,
-                              fci_err_t *err) {
+static fci_status_t archive_pack_staged(const char *out_slz_path,
+                                        const char *const *inputs, size_t input_count,
+                                        uint32_t threads, int codec,
+                                        char *stage_path, size_t stage_cap,
+                                        uint64_t *files_out, uint64_t *in_bytes_out,
+                                        uint64_t *out_bytes_out, fci_err_t *err) {
     if (out_slz_path == NULL || inputs == NULL || input_count == 0) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid archive_pack arguments");
     }
@@ -258,8 +266,19 @@ fci_status_t fci_archive_pack(const char *out_slz_path,
     opts.threads    = threads;
     opts.block_size = 2U * 1024U * 1024U; /* 2 MiB blocks: low RAM & high parallelism */
 
-    int r = slz_create(out_slz_path, inputs, input_count, &opts);
+    /* slibz writes to "<path>.part" before renaming. Packing straight to the
+     * final object path makes concurrent puts of the same action key share and
+     * truncate that .part file. Stage on a unique path in the same directory,
+     * then let the caller publish it with an atomic replace. */
+    int pn = snprintf(stage_path, stage_cap, "%s.tmp.%lu.%llu",
+                      out_slz_path, cas_pid(), (unsigned long long)cas_next_seq());
+    if (pn <= 0 || (size_t)pn >= stage_cap) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "archive staging path too long");
+    }
+
+    int r = slz_create(stage_path, inputs, input_count, &opts);
     if (r != SLZ_OK) {
+        (void)fci_remove_file(stage_path);
         return fci_err_set(err, FCI_ERR_ARCHIVE, "slz_create failed (%s): %s",
                            slz_strerror(r), out_slz_path);
     }
@@ -267,6 +286,25 @@ fci_status_t fci_archive_pack(const char *out_slz_path,
     if (in_bytes_out != NULL)  *in_bytes_out  = opts.in_bytes;
     if (out_bytes_out != NULL) *out_bytes_out = opts.out_bytes;
     return FCI_OK;
+}
+
+fci_status_t fci_archive_pack(const char *out_slz_path,
+                              const char *const *inputs, size_t input_count,
+                              uint32_t threads, int codec,
+                              uint64_t *files_out, uint64_t *in_bytes_out, uint64_t *out_bytes_out,
+                              fci_err_t *err) {
+    char stage_path[FCI_MAX_PATH + 40U];
+    fci_status_t st = archive_pack_staged(out_slz_path, inputs, input_count, threads, codec,
+                                          stage_path, sizeof(stage_path),
+                                          files_out, in_bytes_out, out_bytes_out, err);
+    if (st != FCI_OK) {
+        return st;
+    }
+    st = fci_move_file(stage_path, out_slz_path, err);
+    if (st != FCI_OK) {
+        (void)fci_remove_file(stage_path);
+    }
+    return st;
 }
 
 fci_status_t fci_archive_unpack(const char *archive_path, const char *dest_dir,
@@ -373,17 +411,24 @@ fci_status_t fci_cas_put(const fci_cas_t *cas,
         const char *pack_inputs[1] = {payload_dir};
         uint64_t    files_packed   = 0;
         uint64_t    in_b           = 0;
-        st = fci_archive_pack(obj_path, pack_inputs, 1U, cas->threads, cas->codec,
-                              &files_packed, &in_b, &archive_bytes, err);
+        char        staged[FCI_MAX_PATH + 40U];
+        st = archive_pack_staged(obj_path, pack_inputs, 1U, cas->threads, cas->codec,
+                                 staged, sizeof(staged),
+                                 &files_packed, &in_b, &archive_bytes, err);
         (void)fci_remove_tree(stage_root, NULL);
         if (st != FCI_OK) {
             return st;
         }
 
-        /* Compute BLAKE3 integrity digest of the created .slz archive */
+        /* Hash the private staging file: the published object path can be
+         * replaced concurrently by another put (DrvFs briefly removes it). */
         fci_digest_t adig;
-        st = fci_blake3_file(obj_path, &adig, NULL, err);
+        st = fci_blake3_file(staged, &adig, NULL, err);
+        if (st == FCI_OK) {
+            st = fci_move_file(staged, obj_path, err);
+        }
         if (st != FCI_OK) {
+            (void)fci_remove_file(staged);
             return st;
         }
         fci_digest_to_hex(&adig, arch_hex);
@@ -838,24 +883,34 @@ fci_status_t fci_cas_stats(const fci_cas_t *cas, fci_cas_stats_t *out, fci_err_t
     return st;
 }
 
-/* Crashed or interrupted stages leave rc_*.part / st_* / ex_* entries under
- * <cas>/tmp forever: the LRU scan only looks at meta/ and blobs/. Clean files
- * older than a day so an active parallel build is never touched. */
-static void cas_cleanup_stale_tmp(const fci_cas_t *cas, fci_cas_stats_t *out) {
-    char tmp[FCI_MAX_PATH];
-    if (fci_path_join(tmp, sizeof(tmp), cas->root_dir, "tmp") != FCI_OK) {
-        return;
+static bool cas_is_stale_stage_name(const char *rel) {
+    const char *base = rel;
+    for (const char *p = rel; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
     }
+    if (strstr(base, ".tmp.") != NULL) {
+        return true;
+    }
+    size_t n = strlen(base);
+    return n >= 5U && strcmp(base + n - 5U, ".part") == 0;
+}
+
+static void cas_cleanup_tree(const char *root, bool stage_only, fci_cas_stats_t *out) {
     fci_str_list_t files;
     memset(&files, 0, sizeof(files));
-    if (fci_walk_files(tmp, true, &files, NULL) != FCI_OK) {
+    if (fci_walk_files(root, true, &files, NULL) != FCI_OK) {
         return;
     }
     const int64_t max_age_ms = 24LL * 60LL * 60LL * 1000LL;
     int64_t       cutoff     = fci_wall_time_ms() - max_age_ms;
     for (size_t i = 0; i < files.count; ++i) {
+        if (stage_only && !cas_is_stale_stage_name(files.paths[i])) {
+            continue;
+        }
         char full[FCI_MAX_PATH];
-        if (fci_path_join(full, sizeof(full), tmp, files.paths[i]) != FCI_OK) {
+        if (fci_path_join(full, sizeof(full), root, files.paths[i]) != FCI_OK) {
             continue;
         }
         fci_stat_t st;
@@ -867,6 +922,21 @@ static void cas_cleanup_stale_tmp(const fci_cas_t *cas, fci_cas_stats_t *out) {
         }
     }
     fci_str_list_free(&files);
+}
+
+/* Crashed or interrupted stages leave rc_*.part / st_* / ex_* entries under
+ * <cas>/tmp forever: the LRU scan only looks at meta/ and blobs/. Clean files
+ * older than a day so an active parallel build is never touched. Archive
+ * staging files (*.tmp.<pid>.<seq>, *.part) can also be orphaned directly in
+ * objects/ by a killed put, so sweep those too. */
+static void cas_cleanup_stale_tmp(const fci_cas_t *cas, fci_cas_stats_t *out) {
+    char sub[FCI_MAX_PATH];
+    if (fci_path_join(sub, sizeof(sub), cas->root_dir, "tmp") == FCI_OK) {
+        cas_cleanup_tree(sub, false, out);
+    }
+    if (fci_path_join(sub, sizeof(sub), cas->root_dir, "objects") == FCI_OK) {
+        cas_cleanup_tree(sub, true, out);
+    }
 }
 
 fci_status_t fci_cas_gc(const fci_cas_t *cas, uint64_t max_bytes,
