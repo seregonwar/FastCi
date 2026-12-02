@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-02
+
+### Added
+- **Distributed compilation (phase 1)**: transport-independent scheduler with capability matching, worker slots/leases, deterministic deadlines and idempotent jobs; authenticated HTTP/1.1 scheduler service; worker with CAS input fetch, BLAKE3 verification, isolated job directories, compiler heartbeat and checked object upload; `fastci cc` miss hook with scheduler/CAS upload, result verification and automatic local fallback. New CLI commands: `fastci dist-serve`, `fastci dist-worker`, `fastci dist-info`.
+- **Distributed hardening**: strict request-head parser (`fuzz_dist_http`), bounded bodies/headers, non-blocking connect, absolute request deadlines, constant-time bearer token checks, strict request-key recomputation, forwarded-flag denylist, and empty replay blobs so a distributed miss becomes a normal local cache hit.
+- **Verification pipeline**: CodeQL `security-extended` on push/PR/schedule, gating cppcheck with only third-party suppressions, TSan job for scheduler/HTTP/worker, and `docs/verification.md` with gating/advisory tools and suppression policy.
+
+### Changed
+- Distributed compilation is opt-in via `FASTCI_DIST_URL`, `FASTCI_DIST_TOKEN`, `FASTCI_DIST_CAS_URL`/`FASTCI_DIST_CAS_TOKEN` and `FASTCI_DIST_TIMEOUT_MS` (or the matching `fastci cc` flags). Without them the existing cache/build path is unchanged.
+- Distributed mode is limited to cacheable preprocessed C/C++ on GCC/Clang; MSVC, Rust, depfiles/MJ, PCH/modules, debug, LTO and side outputs fall back locally.
+
+### Fixed
+- **Statcache lock imbalance**: `fci_statcache_hash_buffer_ex` unlocked before slot lookup and unlocked again later; found by TSan and fixed by holding the mutex across the lookup (`#122`).
+- **Python absolute multi-imports**: `from pkg import a, b, c` now hashes `pkg/a.py`, `pkg/b.py` and `pkg/c.py` instead of only the entry file (`#123`).
+- **Audited high-impact fixes** across OS PAL, dependency scanning, ccache, CAS, scheduler, reporting, CLI and benchmarks (`#121`), plus cache/HTTP framing regression reproducers.
+
 ## [0.1.1] - 2026-12-01
 
 ### Added
