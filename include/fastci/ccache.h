@@ -15,6 +15,13 @@ typedef struct {
     const char            *remote_url;
     const char            *remote_token;
     bool                   remote_read_only;
+    /* Optional distributed compilation. Empty/unset disables it. */
+    const char            *dist_url;
+    const char            *dist_token;
+    const char            *dist_cas_url;
+    const char            *dist_cas_token;
+    const char            *dist_compiler_id;
+    uint32_t               dist_timeout_ms;
     bool                   has_verify_inputs;
     fci_statcache_verify_t verify_inputs;
     bool                   verbose;
@@ -24,6 +31,7 @@ typedef struct {
 typedef struct {
     bool     cache_hit;
     bool     remote_hit;
+    bool     distributed;
     bool     cacheable;
     int      exit_code;
     uint64_t total_ns;

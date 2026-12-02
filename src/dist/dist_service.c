@@ -567,6 +567,9 @@ static void svc_handler(const fci_dist_http_req_t *req, fci_dist_http_resp_t *re
             (void)json_obj_setz(root, ja, "ok", json_make_bool(ja, true));
             (void)json_obj_setz(root, ja, "service",
                                 json_make_stringz(ja, "fastci-dist"));
+            (void)json_obj_setz(root, ja, "workers",
+                                json_make_int(ja, (int64_t)fci_dist_sched_worker_count(
+                                                       ctx->sched)));
         }
         svc_json(resp, 200, ja, root);
         json_arena_destroy(ja);

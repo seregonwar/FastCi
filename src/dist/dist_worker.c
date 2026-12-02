@@ -121,7 +121,9 @@ bool fci_dist_worker_arg_safe(const char *arg) {
         "-fprofile-use", "-fprofile-instr-use", "-fauto-profile", "-fbranch-probabilities",
         "-fdump", "-fstack-usage", "-fcallgraph-info", "-fprofile-generate",
         "-fprofile-dir", "-fopt-info", "-fsave-optimization-record", "-MJ",
-        "-serialize-diagnostics", "-Xpreprocessor", "-Xassembler", "-Xlinker"
+        "-serialize-diagnostics", "-Xpreprocessor", "-Xassembler", "-Xlinker",
+        "-x", "-fprofile", "-fcoverage", "-ftest-coverage", "--coverage",
+        "-ftime-trace", "-fcrash-diagnostics-dir", "--config"
     };
     for (size_t i = 0U; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
         size_t plen = strlen(prefixes[i]);
@@ -476,9 +478,12 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
-    fci_remote_cas_push_blob(ctx->remote, &ctx->cas, &obj_dig);
-    dw_report(ctx, job->id, true, obj_hex, 0, NULL);
-    (void)fci_remove_tree(job_dir, NULL);
+    if (fci_remote_cas_push_blob_checked(ctx->remote, &ctx->cas, &obj_dig) != FCI_OK) {
+        dw_report(ctx, job->id, false, NULL, 0, "object upload failed");
+        (void)fci_remove_tree(job_dir, NULL);
+        return;
+    }
+    dw_report(ctx, job->id, true, obj_hex, 0, NULL);    (void)fci_remove_tree(job_dir, NULL);
 }
 
 static void dw_worker_main(void *arg) {
@@ -550,10 +555,13 @@ fci_status_t fci_dist_compiler_id(const char *compiler_path,
         if (*p == '/' || *p == '\\') base = p + 1;
     }
     const char *argv[2] = {compiler_path, "--version"};
+    const fci_env_kv_t env[2] = {{"LC_ALL", "C"}, {"LANG", "C"}};
     fci_proc_spec_t spec;
     memset(&spec, 0, sizeof(spec));
     spec.argv             = argv;
     spec.argc             = 2U;
+    spec.env              = env;
+    spec.env_count        = 2U;
     spec.timeout_ms       = 10000U;
     spec.max_output_bytes = DW_VERSION_MAX;
     fci_proc_result_t res;
@@ -611,6 +619,11 @@ fci_status_t fci_dist_worker_run(const fci_dist_worker_opts_t *opts, fci_err_t *
     }
     if (!dw_id_ok(opts->worker_id) || !dw_is_hex64(opts->compiler_id)) {
         return fci_err_set(err, FCI_ERR_INVAL, "dist worker: invalid id/compiler_id");
+    }
+    if ((strchr(opts->compiler_path, '/') != NULL ||
+         strchr(opts->compiler_path, '\\') != NULL) &&
+        !fci_is_regular_file(opts->compiler_path)) {
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "dist worker: compiler not found");
     }
     const char *os   = opts->os != NULL ? opts->os : fci_os_host_name();
     const char *arch = opts->arch != NULL ? opts->arch : fci_os_arch_name();

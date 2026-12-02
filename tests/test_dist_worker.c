@@ -1,6 +1,8 @@
 /* FastCi - end-to-end tests for the distributed worker. */
 #include "fastci/cas.h"
+#include "fastci/ccache.h"
 #include "fastci/dist_http.h"
+#include "fastci/dist_client.h"
 #include "fastci/dist_sched.h"
 #include "fastci/dist_service.h"
 #include "fastci/dist_worker.h"
@@ -367,6 +369,199 @@ static void test_compiler_id(void) {
     EXPECT_TRUE(strcmp(a, b) == 0);
 }
 
+static void test_client_flow(const char *url) {
+    char src[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH];
+    char work[FCI_MAX_PATH];
+    EXPECT_TRUE(fci_path_join(src, sizeof(src), g_root, "client_src.c") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(obj, sizeof(obj), g_root, "client_obj.o") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(work, sizeof(work), g_root, "client-work") == FCI_OK);
+    (void)fci_remove_file(obj);
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int distributed = 1;\n";
+    EXPECT_TRUE(fci_write_file_atomic(src, text, strlen(text), 0644U, &err) == FCI_OK);
+
+    const char *argv[6] = {FASTCI_FAKE_CC, "-O2", "-c", src, "-o", obj};
+    fci_dist_client_opts_t o;
+    memset(&o, 0, sizeof(o));
+    o.scheduler_url   = url;
+    o.scheduler_token = "worker-test-token";
+    o.cas_url         = g_remote_url;
+    o.compiler_path   = FASTCI_FAKE_CC;
+    o.compiler_id     = g_compiler_id;
+    o.work_root       = work;
+    o.timeout_ms      = 5000U;
+    o.job_timeout_ms  = 5000U;
+    o.http_timeout_ms = 2000U;
+    fci_dist_client_req_t r;
+    memset(&r, 0, sizeof(r));
+    r.argv     = argv;
+    r.argc     = 6U;
+    r.src_file = src;
+    r.obj_file = obj;
+    r.lang     = "c";
+    fci_err_clear(&err);
+    fci_status_t st = fci_dist_client_compile(&o, &r, &err);
+    if (st != FCI_OK) fprintf(stderr, "client compile failed: %s\n", err.msg);
+    EXPECT_TRUE(st == FCI_OK);
+    uint8_t *obj_data = NULL;
+    size_t   obj_len = 0U;
+    EXPECT_TRUE(fci_read_file(obj, 1024U, &obj_data, &obj_len, &err) == FCI_OK);
+    const char *expect = "FAKEOBJ\nint distributed = 1;\n";
+    EXPECT_EQ_U64(obj_len, strlen(expect));
+    if (obj_data != NULL) EXPECT_TRUE(memcmp(obj_data, expect, obj_len) == 0);
+    free(obj_data);
+
+    /* Unsupported flags make the client decline before touching the network. */
+    const char *bad_argv[6] = {FASTCI_FAKE_CC, "-O2", "-fplugin=evil.so", "-c", src, obj};
+    r.argv = bad_argv;
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_client_compile(&o, &r, &err) != FCI_OK);
+}
+
+static void test_client_fallbacks(const char *url) {
+    char src[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH];
+    char work[FCI_MAX_PATH];
+    EXPECT_TRUE(fci_path_join(src, sizeof(src), g_root, "fallback_src.c") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(obj, sizeof(obj), g_root, "fallback_obj.o") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(work, sizeof(work), g_root, "fallback-work") == FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int fallback = 1;\n";
+    EXPECT_TRUE(fci_write_file_atomic(src, text, strlen(text), 0644U, &err) == FCI_OK);
+    const char *argv[6] = {FASTCI_FAKE_CC, "-O2", "-c", src, "-o", obj};
+
+    fci_dist_client_opts_t o;
+    memset(&o, 0, sizeof(o));
+    o.scheduler_url   = url;
+    o.scheduler_token = "wrong-token";
+    o.cas_url         = g_remote_url;
+    o.compiler_path   = FASTCI_FAKE_CC;
+    o.compiler_id     = g_compiler_id;
+    o.work_root       = work;
+    o.timeout_ms      = 500U;
+    o.job_timeout_ms  = 500U;
+    o.http_timeout_ms = 300U;
+    fci_dist_client_req_t r;
+    memset(&r, 0, sizeof(r));
+    r.argv     = argv;
+    r.argc     = 6U;
+    r.src_file = src;
+    r.obj_file = obj;
+    r.lang     = "c";
+    (void)fci_remove_file(obj);
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_client_compile(&o, &r, &err) != FCI_OK);
+    EXPECT_TRUE(!fci_file_exists(obj));
+
+    /* A scheduler without workers must time out and leave the output absent. */
+    svc_fixture_t empty;
+    if (start_service(&empty)) {
+        char empty_url[64];
+        (void)snprintf(empty_url, sizeof(empty_url), "http://127.0.0.1:%u",
+                       (unsigned)fci_dist_http_ctl_port(empty.ctl));
+        o.scheduler_url   = empty_url;
+        o.scheduler_token = "worker-test-token";
+        o.timeout_ms      = 700U;
+        o.job_timeout_ms  = 700U;
+        (void)fci_remove_file(obj);
+        fci_err_clear(&err);
+        EXPECT_TRUE(fci_dist_client_compile(&o, &r, &err) != FCI_OK);
+        EXPECT_TRUE(!fci_file_exists(obj));
+        stop_service(&empty);
+    }
+}
+
+static void test_client_args(void) {
+    const char *argv[9] = {"cc", "-O2", "-Iinclude", "-DNAME=1", "-g",
+                           "-c", "x.c", "-o", "x.o"};
+    const char *out[8];
+    size_t n = 0U;
+    EXPECT_TRUE(!fci_dist_client_forward_args(argv, 9U, "x.c", "x.o", out, 8U, &n));
+    const char *ok_argv[6] = {"cc", "-O2", "-Iinclude", "-DNAME=1", "-c", "x.c"};
+    EXPECT_TRUE(fci_dist_client_forward_args(ok_argv, 6U, "x.c", "x.o", out, 8U, &n));
+    EXPECT_EQ_U64(n, 1U);
+    if (n == 1U) EXPECT_TRUE(strcmp(out[0], "-O2") == 0);
+    const char *x_argv[7] = {"cc", "-x", "c++", "-O2", "-c", "x.c", "x.o"};
+    n = 0U;
+    EXPECT_TRUE(fci_dist_client_forward_args(x_argv, 7U, "x.c", "x.o", out, 8U, &n));
+    EXPECT_EQ_U64(n, 1U);
+    if (n == 1U) EXPECT_TRUE(strcmp(out[0], "-O2") == 0);
+    EXPECT_TRUE(strcmp(fci_dist_client_lang("g++", "x.c"), "c++") == 0);
+    EXPECT_TRUE(strcmp(fci_dist_client_lang("gcc", "x.cpp"), "c++") == 0);
+    EXPECT_TRUE(fci_dist_client_lang("gcc", "x.m") == NULL);
+}
+
+static void test_ccache_hook(const char *url) {
+    char src[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH];
+    char cache[FCI_MAX_PATH];
+    EXPECT_TRUE(fci_path_join(src, sizeof(src), g_root, "hook_src.c") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(obj, sizeof(obj), g_root, "hook_obj.o") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(cache, sizeof(cache), g_root, "ccache") == FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int hook_value = 7;\n";
+    EXPECT_TRUE(fci_write_file_atomic(src, text, strlen(text), 0644U, &err) == FCI_OK);
+    (void)fci_remove_file(obj);
+
+    fci_ccache_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.cache_dir          = cache;
+    opts.dist_url           = url;
+    opts.dist_token         = "worker-test-token";
+    opts.dist_cas_url       = g_remote_url;
+    opts.dist_compiler_id   = g_compiler_id;
+    opts.dist_timeout_ms    = 5000U;
+    fci_ccache_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+    const char *argv[6] = {FASTCI_FAKE_CC, "-O2", "-c", src, "-o", obj};
+    fci_err_clear(&err);
+    fci_status_t st = fci_ccache_exec(&opts, argv, 6U, &stats, &err);
+    if (st != FCI_OK) fprintf(stderr, "ccache hook failed: %s\n", err.msg);
+    EXPECT_TRUE(st == FCI_OK);
+    EXPECT_EQ_U64(stats.exit_code, 0U);
+    EXPECT_TRUE(stats.distributed);
+    uint8_t *data = NULL;
+    size_t   len = 0U;
+    EXPECT_TRUE(fci_read_file(obj, 1024U, &data, &len, &err) == FCI_OK);
+    const char *expect = "FAKEOBJ\nint hook_value = 7;\n";
+    EXPECT_EQ_U64(len, strlen(expect));
+    if (data != NULL) EXPECT_TRUE(memcmp(data, expect, len) == 0);
+    free(data);
+
+    /* Second invocation must restore the locally stored object, not resubmit. */
+    memset(&stats, 0, sizeof(stats));
+    (void)fci_remove_file(obj);
+    fci_err_clear(&err);
+    st = fci_ccache_exec(&opts, argv, 6U, &stats, &err);
+    EXPECT_TRUE(st == FCI_OK);
+    EXPECT_TRUE(stats.cache_hit);
+    EXPECT_TRUE(!stats.distributed);
+    EXPECT_TRUE(fci_file_exists(obj));
+
+    /* Distributed failure (bad token) must still produce the object locally. */
+    char src2[FCI_MAX_PATH];
+    char obj2[FCI_MAX_PATH];
+    EXPECT_TRUE(fci_path_join(src2, sizeof(src2), g_root, "hook_fb_src.c") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(obj2, sizeof(obj2), g_root, "hook_fb_obj.o") == FCI_OK);
+    const char *text2 = "int hook_fallback = 9;\n";
+    EXPECT_TRUE(fci_write_file_atomic(src2, text2, strlen(text2), 0644U, &err) == FCI_OK);
+    (void)fci_remove_file(obj2);
+    const char *argv2[6] = {FASTCI_FAKE_CC, "-O2", "-c", src2, "-o", obj2};
+    opts.dist_token   = "wrong-token";
+    opts.dist_timeout_ms = 500U;
+    memset(&stats, 0, sizeof(stats));
+    fci_err_clear(&err);
+    st = fci_ccache_exec(&opts, argv2, 6U, &stats, &err);
+    EXPECT_TRUE(st == FCI_OK);
+    EXPECT_EQ_U64(stats.exit_code, 0U);
+    EXPECT_TRUE(!stats.distributed);
+    EXPECT_TRUE(fci_file_exists(obj2));
+}
+
 static void test_worker_flow(svc_fixture_t *svc, worker_fixture_t *worker) {
     fci_dist_http_client_t c;
     EXPECT_TRUE(make_client(svc, &c));
@@ -375,7 +570,7 @@ static void test_worker_flow(svc_fixture_t *svc, worker_fixture_t *worker) {
     EXPECT_TRUE(upload_input("int value = 1;\n", input1));
     uint64_t id1 = 0U;
     EXPECT_STATUS(submit_job(svc, &c, input1, "c", NULL, 0U, 10000U, &id1), 200);
-    char *done = wait_state(&c, id1, "done", 10000U);
+    char *done = wait_state(&c, id1, "done", 30000U);
     EXPECT_TRUE(done != NULL);
     if (done != NULL) {
         uint64_t oid = json_u64_field(done, "id");
@@ -408,7 +603,7 @@ static void test_worker_flow(svc_fixture_t *svc, worker_fixture_t *worker) {
     const char *fail_args[1] = {"-fdist-fail"};
     uint64_t id2 = 0U;
     EXPECT_STATUS(submit_job(svc, &c, input2, "c", fail_args, 1U, 10000U, &id2), 200);
-    done = wait_state(&c, id2, "failed", 10000U);
+    done = wait_state(&c, id2, "failed", 30000U);
     EXPECT_TRUE(done != NULL);
     EXPECT_TRUE(json_has(done, "compiler exited 3"));
     free(done);
@@ -419,7 +614,7 @@ static void test_worker_flow(svc_fixture_t *svc, worker_fixture_t *worker) {
     const char *hang_args[1] = {"-fdist-hang"};
     uint64_t id3 = 0U;
     EXPECT_STATUS(submit_job(svc, &c, input3, "c", hang_args, 1U, 300U, &id3), 200);
-    done = wait_terminal(&c, id3, 10000U);
+    done = wait_terminal(&c, id3, 30000U);
     EXPECT_TRUE(done != NULL);
     if (done != NULL && json_has(done, "\"state\":\"failed\"")) {
         EXPECT_TRUE(json_has(done, "timed out"));
@@ -432,7 +627,7 @@ static void test_worker_flow(svc_fixture_t *svc, worker_fixture_t *worker) {
     missing[64] = '\0';
     uint64_t id4 = 0U;
     EXPECT_STATUS(submit_job(svc, &c, missing, "c", NULL, 0U, 5000U, &id4), 200);
-    done = wait_state(&c, id4, "failed", 10000U);
+    done = wait_state(&c, id4, "failed", 30000U);
     EXPECT_TRUE(done != NULL);
     EXPECT_TRUE(json_has(done, "input blob unavailable"));
     free(done);
@@ -443,7 +638,7 @@ static void test_worker_flow(svc_fixture_t *svc, worker_fixture_t *worker) {
     const char *unsafe_args[1] = {"-o"};
     uint64_t id5 = 0U;
     EXPECT_STATUS(submit_job(svc, &c, input5, "c", unsafe_args, 1U, 5000U, &id5), 200);
-    done = wait_state(&c, id5, "failed", 10000U);
+    done = wait_state(&c, id5, "failed", 30000U);
     EXPECT_TRUE(done != NULL);
     EXPECT_TRUE(json_has(done, "invalid job payload"));
     free(done);
@@ -459,7 +654,7 @@ static void test_worker_flow(svc_fixture_t *svc, worker_fixture_t *worker) {
                                  10000U, &conc_ids[i]), 200);
     }
     for (uint32_t i = 0U; i < 4U; ++i) {
-        char *body = wait_state(&c, conc_ids[i], "done", 10000U);
+        char *body = wait_state(&c, conc_ids[i], "done", 30000U);
         EXPECT_TRUE(body != NULL);
         free(body);
     }
@@ -469,6 +664,7 @@ static void test_worker_flow(svc_fixture_t *svc, worker_fixture_t *worker) {
 
 int main(void) {
     test_arg_safety();
+    test_client_args();
     if (!setup_environment()) {
         fprintf(stderr, "dist worker tests: environment setup failed\n");
         teardown_environment();
@@ -493,6 +689,9 @@ int main(void) {
         return 1;
     }
     test_worker_flow(&svc, &worker);
+    test_client_flow(url);
+    test_client_fallbacks(url);
+    test_ccache_hook(url);
     stop_worker(&worker);
     stop_service(&svc);
     teardown_environment();

@@ -1,8 +1,9 @@
 # Distributed compilation
 
-Status: scheduler core, authenticated HTTP service and worker implemented on
-`feat/distributed-scheduler` (phase 1a/1b). The `fastci cc` client hook is the
-next phase; the normal build path is unchanged until it lands.
+Status: scheduler core, authenticated HTTP service, worker and `fastci cc`
+client hook implemented on `feat/distributed-scheduler`. Distributed
+compilation is opt-in via environment/flags; without them the normal cache and
+compile path is unchanged.
 
 ## Goals
 
@@ -137,20 +138,48 @@ Implementation and tests:
   matching, slots, leases, idempotency, deadlines, expiry).
 - `src/dist/dist_http.c` — strict bounded HTTP/1.1 server and client with
   short-lived connections, absolute read deadlines and non-blocking connect.
-- `src/dist/dist_service.c` — authenticated JSON adapter over the scheduler.
-- `src/dist/dist_worker.c` — worker: capability registration, heartbeat,
-  CAS input fetch + BLAKE3 verification, isolated job directory, compiler run,
-  object hash/store/push and result reporting.
+- `src/dist/dist_service.c` - authenticated JSON adapter over the scheduler.
+- `src/dist/dist_worker.c` - worker: registration/heartbeat, CAS input fetch
+  and verification, isolated job directory, compiler run, checked object push
+  and result reporting.
+- `src/dist/dist_client.c` - `fastci cc` miss path: local preprocessing, input
+  upload, scheduler submit/poll, CAS fetch, BLAKE3 verification and atomic
+  object install; every failure returns to the local compiler.
 - `tests/test_dist.c` — deterministic and randomized state-machine tests.
 - `tests/test_dist_http.c` — loopback tests: token/auth, malformed bodies,
   idempotency conflicts, wrong-worker/duplicate/late results, worker loss,
   job expiry, and concurrent submitters/workers.
-- `tests/test_dist_worker.c` — end-to-end worker with a fake compiler and file
-  Remote CAS: object transfer, compile failure, timeout, missing input, unsafe
-  args and two-slot concurrency.
+- `tests/test_dist_worker.c` — end-to-end worker and client with a fake compiler
+  and file Remote CAS: object transfer, compile failure, timeout, missing input,
+  unsafe args, two-slot concurrency, client fallback and the real ccache miss
+  hook (including a subsequent local cache hit).
 - `fuzz/fuzz_dist_http.c` — libFuzzer harness for the request-head parser.
 - Sanitizer gates: ASan/UBSan and TSan are clean locally for all three test
   binaries (WSL needs `setarch "$(uname -m)" -R` for ASan/TSan).
+
+## Client enablement
+
+```bash
+export FASTCI_DIST_URL=http://scheduler:8981
+export FASTCI_DIST_TOKEN=<shared-secret>
+export FASTCI_DIST_CAS_URL=http://cas:8980     # or file:///shared/cas
+export FASTCI_DIST_CAS_TOKEN=<cas-secret>     # optional
+export FASTCI_DIST_TIMEOUT_MS=30000           # total fallback budget
+# optional, when client/worker compiler basenames differ:
+export FASTCI_DIST_COMPILER_ID=<blake3>
+
+fastci dist-serve --port 8981 --token "$FASTCI_DIST_TOKEN"
+fastci dist-worker --scheduler "$FASTCI_DIST_URL" --token "$FASTCI_DIST_TOKEN" \
+  --cas "$FASTCI_DIST_CAS_URL" --id worker-1 --cc /usr/bin/gcc --slots 4
+```
+
+`fastci cc --dist-url ... --dist-token ... --dist-cas ...` overrides the
+environment. The client checks `/healthz` for a registered worker before doing
+preprocessing/upload, so a scheduler with no workers falls back immediately.
+The object is stored back in the local/remote cache under the normal action key,
+so the next invocation is an ordinary hit. Remote stdout/stderr capture is not
+part of phase 1; a successful remote compile installs an empty replay log, and a
+remote failure falls back to the local compiler with its real diagnostics.
 
 ## Transport and integrity
 
@@ -190,12 +219,14 @@ Implementation and tests:
 
 ## Phases and acceptance
 
-1. **Protocol + scheduler + worker + preprocessed C/C++**
-   - In-process scheduler/worker unit tests and loopback end-to-end test.
-   - Hit path unchanged; distributed miss returns a byte-correct object (linked
-     and executed); fallback tests for wrong token, no worker, timeout and
-     compiler mismatch.
-   - Concurrency: N clients × M workers, no job duplication.
+1. **Protocol + scheduler + worker + preprocessed C/C++** (implemented)
+   - Scheduler/service/worker/client unit and loopback end-to-end tests.
+   - Hit path unchanged; distributed miss returns a verified object (real GCC
+     link+run smoke test); fallback tests for wrong token, no worker, timeout,
+     compile failure and compiler mismatch.
+   - Concurrency: concurrent clients/workers, no job duplication.
+   - Not yet: remote stdout/stderr replay, depfile/MJ jobs (fallback local),
+     sandboxing and toolchain packaging.
 2. **CAS archive transport + MSVC/Rust**
    - Full input tree for source/depfile modes; MSVC `/E` and Rust `rustc` jobs.
    - Toolchain packaging/capability fingerprints.

@@ -133,6 +133,7 @@ set(FASTCI_LIB_SOURCES
   src/dist/dist_http.c
   src/dist/dist_service.c
   src/dist/dist_worker.c
+  src/dist/dist_client.c
   src/report/report.c
   src/bench/bench.c
 )

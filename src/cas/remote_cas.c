@@ -1347,11 +1347,11 @@ fci_status_t fci_remote_cas_fetch_blob(fci_remote_cas_t *rc,
     return FCI_OK;
 }
 
-void fci_remote_cas_push_blob(fci_remote_cas_t *rc,
-                              const fci_cas_t *local_cas,
-                              const fci_digest_t *key) {
+static bool push_blob_internal(fci_remote_cas_t *rc,
+                               const fci_cas_t *local_cas,
+                               const fci_digest_t *key) {
     if (rc == NULL || rc->read_only || local_cas == NULL || key == NULL) {
-        return;
+        return true; /* read-only/invalid inputs are a deliberate no-op */
     }
     char hex[65];
     fci_digest_to_hex(key, hex);
@@ -1359,7 +1359,7 @@ void fci_remote_cas_push_blob(fci_remote_cas_t *rc,
     char lpath[FCI_MAX_PATH + 128U];
     if (local_blob_path(local_cas, hex, lpath, sizeof(lpath)) != FCI_OK ||
         !fci_file_exists(lpath)) {
-        return;
+        return false;
     }
 
     fci_digest_t bdig;
@@ -1370,17 +1370,31 @@ void fci_remote_cas_push_blob(fci_remote_cas_t *rc,
     }
 
     uint64_t tx = 0;
-    if (remote_put_file(rc, local_cas, "blobs", hex, ".blob", lpath,
-                        "application/octet-stream", bhex, &tx)) {
-        fci_mutex_lock(rc->mu);
+    bool ok = remote_put_file(rc, local_cas, "blobs", hex, ".blob", lpath,
+                              "application/octet-stream", bhex, &tx);
+    fci_mutex_lock(rc->mu);
+    if (ok) {
         rc->stats.uploads++;
         rc->stats.bytes_tx += tx;
-        fci_mutex_unlock(rc->mu);
     } else {
-        fci_mutex_lock(rc->mu);
         rc->stats.errors++;
-        fci_mutex_unlock(rc->mu);
     }
+    fci_mutex_unlock(rc->mu);
+    return ok;
+}
+
+void fci_remote_cas_push_blob(fci_remote_cas_t *rc,
+                              const fci_cas_t *local_cas,
+                              const fci_digest_t *key) {
+    (void)push_blob_internal(rc, local_cas, key);
+}
+
+fci_status_t fci_remote_cas_push_blob_checked(fci_remote_cas_t *rc,
+                                              const fci_cas_t *local_cas,
+                                              const fci_digest_t *key) {
+    if (rc == NULL || local_cas == NULL || key == NULL) return FCI_ERR_INVAL;
+    if (rc->read_only) return FCI_OK;
+    return push_blob_internal(rc, local_cas, key) ? FCI_OK : FCI_ERR_IO;
 }
 
 /* ============================================================================

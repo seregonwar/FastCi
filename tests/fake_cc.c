@@ -10,6 +10,8 @@
 
 #if defined(_WIN32)
 #  include <windows.h>
+#  include <fcntl.h>
+#  include <io.h>
 static void fake_sleep_ms(unsigned ms) { Sleep(ms); }
 #else
 #  include <time.h>
@@ -62,16 +64,31 @@ int main(int argc, char **argv) {
     const char *out = NULL;
     bool fail = false;
     bool hang = false;
+    bool preprocess = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out = argv[++i];
         } else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
             in = argv[++i];
+        } else if (strcmp(argv[i], "-E") == 0) {
+            preprocess = true;
         } else if (strcmp(argv[i], "-fdist-fail") == 0) {
             fail = true;
         } else if (strcmp(argv[i], "-fdist-hang") == 0) {
             hang = true;
         }
+    }
+    if (preprocess) {
+        const char *src = in != NULL ? in : argv[argc - 1];
+        char  *data = NULL;
+        size_t len  = 0U;
+        if (!read_all(src, &data, &len)) return 4;
+#if defined(_WIN32)
+        (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
+        (void)fwrite(data, 1U, len, stdout);
+        free(data);
+        return 0;
     }
     if (hang) {
         fake_sleep_ms(10000U);

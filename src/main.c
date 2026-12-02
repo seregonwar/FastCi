@@ -8,6 +8,8 @@
 #include "fastci/ccache.h"
 #include "fastci/cpu.h"
 #include "fastci/dep_scan.h"
+#include "fastci/dist_service.h"
+#include "fastci/dist_worker.h"
 #include "fastci/err.h"
 #include "fastci/hash.h"
 #include "fastci/manifest.h"
@@ -47,6 +49,11 @@ static void print_usage(void) {
         "  fastci remote-serve --dir DIR [--host 127.0.0.1] [--port 8980]\n"
         "                      [--workers N] [--max-mb N] [--token SECRET]\n"
         "                      [--read-only] [--max-requests N]\n"
+        "  fastci dist-serve   --token SECRET [--host H] [--port N]\n"
+        "                      [--max-jobs N] [--worker-ttl-ms N] [--job-ttl-ms N] [--quiet]\n"
+        "  fastci dist-worker  --scheduler URL --token TOK --cas URL --id ID --cc PATH\n"
+        "                      [--slots N] [--work DIR] [--compiler-id HEX] [--cas-token TOK]\n"
+        "  fastci dist-info    (print this build's distributed support)\n"
         "  fastci doctor       [--cache-dir DIR] [--remote-cache URL] [--remote-token TOK] [--json]\n"
         "  fastci deps         [--lang auto|c|asm|rust|go|zig|python|js|java|csharp|swift]\n"
         "                      [-I DIR]... [-w DIR] [--json] <files...>\n"
@@ -289,6 +296,19 @@ static int cmd_cc(int argc, char **argv) {
             opts.remote_token = argv[++i];
         } else if (strcmp(argv[i], "--remote-read-only") == 0) {
             opts.remote_read_only = true;
+        } else if (strcmp(argv[i], "--dist-url") == 0 && i + 1 < argc) {
+            opts.dist_url = argv[++i];
+        } else if (strcmp(argv[i], "--dist-token") == 0 && i + 1 < argc) {
+            opts.dist_token = argv[++i];
+        } else if (strcmp(argv[i], "--dist-cas") == 0 && i + 1 < argc) {
+            opts.dist_cas_url = argv[++i];
+        } else if (strcmp(argv[i], "--dist-cas-token") == 0 && i + 1 < argc) {
+            opts.dist_cas_token = argv[++i];
+        } else if (strcmp(argv[i], "--dist-compiler-id") == 0 && i + 1 < argc) {
+            opts.dist_compiler_id = argv[++i];
+        } else if (strcmp(argv[i], "--dist-timeout-ms") == 0 && i + 1 < argc) {
+            unsigned long v = strtoul(argv[++i], NULL, 10);
+            if (v >= 100UL && v <= 3600000UL) opts.dist_timeout_ms = (uint32_t)v;
         } else if (strcmp(argv[i], "--verify-inputs") == 0 && i + 1 < argc) {
             const char *vname = argv[++i];
             if (!fci_statcache_verify_from_name(vname, &opts.verify_inputs)) {
@@ -730,6 +750,152 @@ static int cmd_remote_serve(int argc, char **argv) {
     }
     return 0;
 }
+
+static int cmd_dist_serve(int argc, char **argv) {
+    fci_dist_service_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.bind_host = "127.0.0.1";
+    opts.port      = 8981U;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
+            opts.bind_host = argv[++i];
+        } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            unsigned long v = strtoul(argv[++i], NULL, 10);
+            if (v > 65535UL) {
+                fprintf(stderr, "fastci dist-serve: invalid port\n");
+                return 2;
+            }
+            opts.port = (uint16_t)v;
+        } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
+            opts.bearer_token = argv[++i];
+        } else if (strcmp(argv[i], "--max-jobs") == 0 && i + 1 < argc) {
+            opts.max_jobs = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--worker-ttl-ms") == 0 && i + 1 < argc) {
+            opts.worker_ttl_ms = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--job-ttl-ms") == 0 && i + 1 < argc) {
+            opts.job_ttl_ms = strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
+            opts.quiet = true;
+        } else {
+            fprintf(stderr, "fastci dist-serve: unknown option '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (opts.bearer_token == NULL) {
+        opts.bearer_token = fci_getenv("FASTCI_DIST_TOKEN");
+    }
+    if (opts.bearer_token == NULL || opts.bearer_token[0] == '\0') {
+        fprintf(stderr, "fastci dist-serve: --token or FASTCI_DIST_TOKEN is required\n");
+        return 2;
+    }
+    fci_dist_http_ctl_t *ctl = fci_dist_http_ctl_create();
+    if (ctl == NULL) {
+        fprintf(stderr, "fastci dist-serve: out of memory\n");
+        return 1;
+    }
+    opts.ctl = ctl;
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_status_t st = fci_dist_service_serve(&opts, &err);
+    fci_dist_http_ctl_destroy(ctl);
+    if (st != FCI_OK) {
+        fprintf(stderr, "fastci dist-serve: %s\n", err.msg);
+        return 1;
+    }
+    return 0;
+}
+
+static int cmd_dist_worker(int argc, char **argv) {
+    fci_dist_worker_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.slots           = 1U;
+    opts.poll_interval_ms = 200U;
+    opts.work_root       = ".fastci/dist-worker";
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--scheduler") == 0 && i + 1 < argc) {
+            opts.scheduler_url = argv[++i];
+        } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
+            opts.scheduler_token = argv[++i];
+        } else if (strcmp(argv[i], "--cas") == 0 && i + 1 < argc) {
+            opts.cas_url = argv[++i];
+        } else if (strcmp(argv[i], "--cas-token") == 0 && i + 1 < argc) {
+            opts.cas_token = argv[++i];
+        } else if (strcmp(argv[i], "--id") == 0 && i + 1 < argc) {
+            opts.worker_id = argv[++i];
+        } else if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) {
+            opts.compiler_path = argv[++i];
+        } else if (strcmp(argv[i], "--compiler-id") == 0 && i + 1 < argc) {
+            opts.compiler_id = argv[++i];
+        } else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) {
+            unsigned long v = strtoul(argv[++i], NULL, 10);
+            if (v == 0UL || v > 32UL) {
+                fprintf(stderr, "fastci dist-worker: --slots must be 1..32\n");
+                return 2;
+            }
+            opts.slots = (uint32_t)v;
+        } else if (strcmp(argv[i], "--work") == 0 && i + 1 < argc) {
+            opts.work_root = argv[++i];
+        } else if (strcmp(argv[i], "--os") == 0 && i + 1 < argc) {
+            opts.os = argv[++i];
+        } else if (strcmp(argv[i], "--arch") == 0 && i + 1 < argc) {
+            opts.arch = argv[++i];
+        } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
+            opts.quiet = true;
+        } else {
+            fprintf(stderr, "fastci dist-worker: unknown option '%s'\n", argv[i]);
+            return 2;
+        }
+    }
+    if (opts.scheduler_token == NULL) {
+        opts.scheduler_token = fci_getenv("FASTCI_DIST_TOKEN");
+    }
+    if (opts.cas_token == NULL) {
+        opts.cas_token = fci_getenv("FASTCI_DIST_CAS_TOKEN");
+    }
+    if (opts.scheduler_url == NULL || opts.scheduler_token == NULL ||
+        opts.cas_url == NULL || opts.worker_id == NULL || opts.compiler_path == NULL) {
+        fprintf(stderr,
+                "fastci dist-worker: --scheduler, --token, --cas, --id and --cc are required\n");
+        return 2;
+    }
+    char compiler_id[FCI_DIST_COMPILER_ID_CAP];
+    if (opts.compiler_id == NULL) {
+        fci_err_t cerr;
+        fci_err_clear(&cerr);
+        if (fci_dist_compiler_id(opts.compiler_path, compiler_id, &cerr) != FCI_OK) {
+            fprintf(stderr, "fastci dist-worker: compiler identity: %s\n", cerr.msg);
+            return 1;
+        }
+        opts.compiler_id = compiler_id;
+    }
+    if (!opts.quiet) {
+        fprintf(stderr, "FastCi dist-worker compiler_id=%s\n", opts.compiler_id);
+    }
+    fci_dist_http_ctl_t *ctl = fci_dist_http_ctl_create();
+    if (ctl == NULL) {
+        fprintf(stderr, "fastci dist-worker: out of memory\n");
+        return 1;
+    }
+    opts.ctl = ctl;
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_status_t st = fci_dist_worker_run(&opts, &err);
+    fci_dist_http_ctl_destroy(ctl);
+    if (st != FCI_OK) {
+        fprintf(stderr, "fastci dist-worker: %s\n", err.msg);
+        return 1;
+    }
+    return 0;
+}
+
+static int cmd_dist_info(void) {
+    printf("FastCi distributed compilation: enabled\n");
+    printf("scheduler/worker: HTTP/1.1 + Remote CAS, phase 1 C/C++ preprocessed\n");
+    printf("env: FASTCI_DIST_URL FASTCI_DIST_TOKEN FASTCI_DIST_CAS_URL "
+           "FASTCI_DIST_CAS_TOKEN FASTCI_DIST_TIMEOUT_MS\n");
+    return 0;
+}
+
 
 static bool doctor_tool_on_path(const char *tool, char *found_out, size_t found_cap) {
     if (found_out != NULL && found_cap > 0) found_out[0] = '\0';
@@ -1380,6 +1546,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "emit-gha") == 0)     return cmd_emit_gha(argc, argv);
     if (strcmp(cmd, "remote-serve") == 0) return cmd_remote_serve(argc, argv);
+    if (strcmp(cmd, "dist-serve") == 0)  return cmd_dist_serve(argc, argv);
+    if (strcmp(cmd, "dist-worker") == 0) return cmd_dist_worker(argc, argv);
+    if (strcmp(cmd, "dist-info") == 0)   return cmd_dist_info();
     if (strcmp(cmd, "doctor") == 0)       return cmd_doctor(argc, argv);
     if (strcmp(cmd, "bench") == 0)        return cmd_bench(argc, argv);
 
