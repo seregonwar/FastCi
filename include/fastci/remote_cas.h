@@ -70,6 +70,12 @@ void fci_remote_cas_push_blob(fci_remote_cas_t *rc,
                               const fci_cas_t *local_cas,
                               const fci_digest_t *key);
 
+/* Same as push_blob but reports whether the remote accepted the blob.
+ * read_only handles return FCI_OK (intentional no-op). */
+fci_status_t fci_remote_cas_push_blob_checked(fci_remote_cas_t *rc,
+                                              const fci_cas_t *local_cas,
+                                              const fci_digest_t *key);
+
 /* Thread-safe telemetry snapshot. */
 void fci_remote_cas_stats(fci_remote_cas_t *rc, fci_remote_cas_stats_t *out);
 

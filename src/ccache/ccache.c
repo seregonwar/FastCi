@@ -6,12 +6,14 @@
 #include "fastci/ccache.h"
 #include "fastci/cas.h"
 #include "fastci/dep_scan.h"
+#include "fastci/dist_client.h"
 #include "fastci/hash.h"
 #include "fastci/os.h"
 #include "fastci/remote_cas.h"
 #include "fastci/statcache.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -989,6 +991,137 @@ static bool is_msvc_driver(const char *argv0) {
 
 /* Shared helper: try CAS + Remote CAS lookup/store for 1..4 output artifacts
  * plus optional captured stdout/stderr replay (MSVC `/showIncludes`, Cargo `rustc --json`). */
+static bool cc_dist_compiler_supported(const char *cmd) {
+    const char *base = cmd;
+    for (const char *p = cmd; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    char low[64];
+    size_t n = strlen(base);
+    if (n >= sizeof(low)) return false;
+    for (size_t i = 0U; i <= n; ++i) {
+        char c = base[i];
+        low[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+    }
+    if (n > 4U && strcmp(low + n - 4U, ".exe") == 0) {
+        low[n - 4U] = '\0';
+    }
+    if (strcmp(low, "zig") == 0 || strcmp(low, "nvcc") == 0 ||
+        strcmp(low, "cl") == 0 || strcmp(low, "clang-cl") == 0 ||
+        strcmp(low, "nasm") == 0 || strcmp(low, "ml") == 0 ||
+        strcmp(low, "ml64") == 0 || strcmp(low, "swiftc") == 0 ||
+        strcmp(low, "rustc") == 0 || strcmp(low, "esbuild") == 0) {
+        return false;
+    }
+    return true;
+}
+
+static const char *cc_dist_first(const char *a, const char *b, const char *env) {
+    if (a != NULL && a[0] != '\0') return a;
+    if (b != NULL && b[0] != '\0') return b;
+    const char *e = fci_getenv(env);
+    return (e != NULL && e[0] != '\0') ? e : NULL;
+}
+
+static uint32_t cc_dist_timeout(const fci_ccache_opts_t *opts) {
+    if (opts->dist_timeout_ms > 0U) return opts->dist_timeout_ms;
+    const char *e = fci_getenv("FASTCI_DIST_TIMEOUT_MS");
+    if (e != NULL && e[0] >= '0' && e[0] <= '9') {
+        char *end = NULL;
+        errno = 0;
+        unsigned long v = strtoul(e, &end, 10);
+        if (errno == 0 && end != NULL && *end == '\0' &&
+            v >= 100UL && v <= 3600000UL) {
+            return (uint32_t)v;
+        }
+    }
+    return 30000U;
+}
+
+/* Try distributed compilation after a confirmed cache miss. Returns true only
+ * when a verified object was installed; false means the caller must compile
+ * locally. Every error is a fallback, never a build failure. */
+static bool cc_try_distributed(const fci_ccache_opts_t *opts,
+                               const char *const *argv, size_t argc,
+                               const char *src_file, const char *obj_file,
+                               const fci_digest_t *key,
+                               fci_ccache_stats_t *st_local,
+                               uint64_t t_total) {
+    if (opts == NULL || opts->disabled || argv == NULL || argc == 0U ||
+        src_file == NULL || obj_file == NULL) {
+        return false;
+    }
+    if (!cc_dist_compiler_supported(argv[0])) return false;
+    const char *disable = fci_getenv("FASTCI_DIST");
+    if (disable != NULL && (strcmp(disable, "0") == 0 ||
+                            cc_ascii_ieq(disable, "false"))) {
+        return false;
+    }
+    const char *url = cc_dist_first(opts->dist_url, NULL, "FASTCI_DIST_URL");
+    const char *token = cc_dist_first(opts->dist_token, NULL, "FASTCI_DIST_TOKEN");
+    const char *cas_url = cc_dist_first(opts->dist_cas_url, opts->remote_url,
+                                        "FASTCI_DIST_CAS_URL");
+    if (cas_url == NULL) cas_url = fci_getenv("FASTCI_REMOTE_CACHE");
+    if (url == NULL || token == NULL || cas_url == NULL) return false;
+
+    const char *lang = fci_dist_client_lang(argv[0], src_file);
+    if (lang == NULL) return false;
+
+    char work_root[FCI_MAX_PATH];
+    const char *cdir = resolve_cache_dir(opts);
+    if (cdir == NULL || strlen(cdir) >= sizeof(work_root)) return false;
+    (void)snprintf(work_root, sizeof(work_root), "%s", cdir);
+
+    fci_dist_client_opts_t dopts;
+    memset(&dopts, 0, sizeof(dopts));
+    dopts.scheduler_url   = url;
+    dopts.scheduler_token = token;
+    dopts.cas_url         = cas_url;
+    dopts.cas_token       = cc_dist_first(opts->dist_cas_token, opts->remote_token,
+                                          "FASTCI_DIST_CAS_TOKEN");
+    if (dopts.cas_token == NULL) dopts.cas_token = fci_getenv("FASTCI_REMOTE_TOKEN");
+    dopts.compiler_path   = argv[0];
+    dopts.compiler_id     = cc_dist_first(opts->dist_compiler_id, NULL,
+                                          "FASTCI_DIST_COMPILER_ID");
+    dopts.work_root       = work_root;
+    dopts.timeout_ms      = cc_dist_timeout(opts);
+    dopts.job_timeout_ms  = dopts.timeout_ms;
+    dopts.http_timeout_ms = 5000U;
+    dopts.verbose         = opts->verbose;
+
+    fci_dist_client_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.argv     = argv;
+    req.argc     = argc;
+    req.src_file = src_file;
+    req.obj_file = obj_file;
+    req.lang     = lang;
+    req.cache_key = key;
+
+    uint64_t t0 = fci_now_ns();
+    fci_err_t derr;
+    fci_err_clear(&derr);
+    fci_status_t dst = fci_dist_client_compile(&dopts, &req, &derr);
+    if (dst != FCI_OK) {
+        if (opts->verbose) {
+            fprintf(stderr, "[fastci %s] DIST-FALLBACK %s: %s\n", st_local->tool_kind,
+                    src_file, derr.msg[0] != '\0' ? derr.msg : "unavailable");
+        }
+        return false;
+    }
+    st_local->cache_hit   = false;
+    st_local->cacheable   = true;
+    st_local->distributed = true;
+    st_local->exit_code  = 0;
+    st_local->exec_ns    = fci_now_ns() - t0;
+    st_local->total_ns   = fci_now_ns() - t_total;
+    if (opts->verbose) {
+        fprintf(stderr, "[fastci %s] DIST %s (%.2f ms) -> %s\n", st_local->tool_kind,
+                src_file, (double)st_local->exec_ns / 1e6, obj_file);
+    }
+    return true;
+}
+
 static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
                                          const char *const *argv, size_t argc,
                                          const char *tool_kind,
@@ -1184,6 +1317,28 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
                     tool_kind, from_rem ? "RHIT" : "HIT ", src_file, st_local->headers_hashed,
                     (double)st_local->total_ns / 1e6, out_paths[0]);
         }
+        return FCI_OK;
+    }
+
+    /* Cache miss: a configured distributed backend gets one bounded attempt.
+     * Any failure falls through to the local compiler. */
+    if (strcmp(tool_kind, "cc") == 0 && out_count == 1U &&
+        !is_msvc_driver(argv[0]) &&
+        cc_try_distributed(opts, argv, argc, src_file, out_paths[0], base_key,
+                           st_local, t_total)) {
+        /* The remote compile produced no captured diagnostics. Store empty
+         * replay blobs so the next invocation is a complete local hit. */
+        if (replay_stdout &&
+            fci_cas_put_blob_mem(cas, &stdout_key, "", 0U, NULL) == FCI_OK &&
+            rc != NULL) {
+            fci_remote_cas_push_blob(rc, cas, &stdout_key);
+        }
+        if (replay_stderr &&
+            fci_cas_put_blob_mem(cas, &stderr_key, "", 0U, NULL) == FCI_OK &&
+            rc != NULL) {
+            fci_remote_cas_push_blob(rc, cas, &stderr_key);
+        }
+        fci_remote_cas_close(rc);
         return FCI_OK;
     }
 

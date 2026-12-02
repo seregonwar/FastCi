@@ -188,7 +188,7 @@ jobs:
             -DFASTCI_FUZZ=ON \
             -DFASTCI_TESTS=OFF
           cmake --build build-fuzz -j "$(nproc)"
-          for tgt in fuzz_manifest fuzz_statcache fuzz_dep_scan fuzz_http_route; do
+          for tgt in fuzz_manifest fuzz_statcache fuzz_dep_scan fuzz_http_route fuzz_dist_http; do
             echo "=== libFuzzer smoke: ${tgt} ==="
             "./build-fuzz/${tgt}" -max_total_time=2 -print_final_stats=1
           done
@@ -237,6 +237,36 @@ jobs:
             --suppress='*:*third_party*' \
             --error-exitcode=1 \
             -q
+
+  dist-tsan:
+    name: Distributed scheduler/transport (TSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Configure & build with ThreadSanitizer
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-tsan \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DFASTCI_ASM=OFF \
+            -DFASTCI_TESTS=ON
+          cmake --build build-tsan -j "$(nproc)" \
+            --target fastci_dist_tests fastci_dist_http_tests fastci_dist_worker_tests
+
+      - name: Run distributed tests under TSan
+        run: |
+          set -euo pipefail
+          setarch "$(uname -m)" -R ./build-tsan/fastci_dist_tests
+          setarch "$(uname -m)" -R ./build-tsan/fastci_dist_http_tests
+          setarch "$(uname -m)" -R ./build-tsan/fastci_dist_worker_tests
 
   native-macos:
     name: Native macOS ARM64 (Apple Clang + Mach-O ASM + ASan/UBSan)

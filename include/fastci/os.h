@@ -11,6 +11,8 @@
 /* High-resolution monotonic clock (nanoseconds) and wall clock (milliseconds since epoch) */
 uint64_t fci_now_ns(void);
 int64_t  fci_wall_time_ms(void);
+/* Sleep for at least `ms` milliseconds (interruptible retry on POSIX). */
+void     fci_sleep_ms(uint32_t ms);
 
 /* System & self resource telemetry */
 uint32_t fci_os_cpu_count(void);
