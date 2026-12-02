@@ -191,7 +191,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cmake -S . -B build-win -DFASTCI_ASM=ON -DFASTCI_TESTS=ON
           cmake --build build-win --config Release --parallel
-          ctest --test-dir build-win -C Release --output-on-failure
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "call `"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" >nul && ctest --test-dir build-win -C Release --output-on-failure"
 
           $ver = "${{ steps.ver.outputs.tag }}"
           $asset = "fastci-$ver-${{ matrix.id }}.zip"
