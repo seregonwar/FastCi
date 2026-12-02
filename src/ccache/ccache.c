@@ -2508,6 +2508,118 @@ static bool try_exec_preprocessed(const fci_ccache_opts_t *opts,
 }
 
 /* ---- Rust (`rustc` / Cargo `RUSTC_WRAPPER`) caching ---- */
+/* ---- Rust sysroot identity ----
+ * rustup/xcrun-style proxies keep the same driver path while the real
+ * toolchain changes underneath. Resolve `rustc --print sysroot` once per
+ * driver/env and stat the real compiler plus the std rlibs on every run. */
+
+static bool rustc_probe_sysroot(const char *resolved, char *out, size_t cap) {
+    const char *argv[3] = {resolved, "--print", "sysroot"};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 3U;
+    spec.timeout_ms       = 10000U;
+    spec.max_output_bytes = 8192U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ok = fci_proc_run(&spec, &res, NULL) == FCI_OK && !res.timed_out &&
+              res.exit_code == 0 && res.stdout_buf != NULL && res.stdout_len > 0U;
+    if (ok) {
+        size_t n = 0U;
+        while (n < res.stdout_len && n + 1U < cap &&
+               res.stdout_buf[n] != '\n' && res.stdout_buf[n] != '\r') {
+            out[n] = res.stdout_buf[n];
+            n++;
+        }
+        out[n] = '\0';
+        ok = (n > 0U);
+    }
+    fci_proc_result_free(&res);
+    return ok;
+}
+
+static bool rustc_std_name(const char *base) {
+    static const char *const k_prefix[] = {
+        "libstd", "libcore", "liballoc", "libproc_macro",
+        "libcompiler_builtins", "libtest", "libpanic"
+    };
+    for (size_t i = 0U; i < sizeof(k_prefix) / sizeof(k_prefix[0]); ++i) {
+        if (strncmp(base, k_prefix[i], strlen(k_prefix[i])) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void rustc_sysroot_hash(fci_blake3_t *h, const char *cmd) {
+    if (h == NULL || cmd == NULL) {
+        return;
+    }
+    char resolved[FCI_MAX_PATH];
+    if (!resolve_compiler_path(cmd, resolved, sizeof(resolved))) {
+        return;
+    }
+    char sysroot[FCI_MAX_PATH];
+    if (!rustc_probe_sysroot(resolved, sysroot, sizeof(sysroot))) {
+        hash_str(h, "rustc-sysroot-unresolved");
+        return;
+    }
+    hash_str(h, "rustc-sysroot");
+    hash_str(h, sysroot);
+
+    uint8_t meta[16];
+    char real[FCI_MAX_PATH + 32U];
+#if defined(FCI_OS_WINDOWS)
+    int rn = snprintf(real, sizeof(real), "%s/bin/rustc.exe", sysroot);
+#else
+    int rn = snprintf(real, sizeof(real), "%s/bin/rustc", sysroot);
+#endif
+    if (rn > 0 && (size_t)rn < sizeof(real)) {
+        fci_stat_t rst;
+        if (fci_stat(real, &rst) == FCI_OK && rst.exists && !rst.is_dir) {
+            hash_str(h, "rustc-real");
+            hash_str(h, real);
+            fci_store_le64(meta, rst.size);
+            fci_store_le64(meta + 8U, (uint64_t)rst.mtime_ns);
+            fci_blake3_update(h, meta, 16U);
+        } else {
+            hash_str(h, "rustc-real-absent");
+        }
+    }
+
+    char rustlib[FCI_MAX_PATH];
+    if (fci_path_join(rustlib, sizeof(rustlib), sysroot, "lib/rustlib") == FCI_OK) {
+        fci_str_list_t files;
+        memset(&files, 0, sizeof(files));
+        if (fci_walk_files(rustlib, true, &files, NULL) == FCI_OK) {
+            hash_str(h, "rustc-std-v1");
+            for (size_t i = 0U; i < files.count; ++i) {
+                const char *rel = files.paths[i];
+                const char *s1  = strrchr(rel, '/');
+                const char *s2  = strrchr(rel, '\\');
+                const char *base = (s1 > s2) ? (s1 + 1) : ((s2 != NULL) ? (s2 + 1) : rel);
+                if (!rustc_std_name(base)) {
+                    continue;
+                }
+                char full[FCI_MAX_PATH];
+                if (fci_path_join(full, sizeof(full), rustlib, rel) != FCI_OK) {
+                    continue;
+                }
+                fci_stat_t sst;
+                if (fci_stat(full, &sst) != FCI_OK || !sst.exists || sst.is_dir) {
+                    continue;
+                }
+                hash_str(h, rel);
+                fci_store_le64(meta, sst.size);
+                fci_store_le64(meta + 8U, (uint64_t)sst.mtime_ns);
+                fci_blake3_update(h, meta, 16U);
+            }
+            fci_str_list_free(&files);
+        }
+    }
+}
+
 static bool try_exec_rustc(const fci_ccache_opts_t *opts,
                            const char *const *argv, size_t argc,
                            const char *const *exec_argv, size_t exec_argc,
@@ -2771,6 +2883,7 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
     hash_str(&h, FCI_ARCH_NAME);
     hash_str(&h, fci_os_arch_name());
     hash_compiler_identity(&h, argv[0], cdir, "rustc");
+    rustc_sysroot_hash(&h, argv[0]);
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
     }

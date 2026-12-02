@@ -17,6 +17,7 @@ A compile may only be cached when all of the following are true:
 - The input source, every included header, forced includes, `#embed`/`include_str!` files and computed includes are hashed by content.
 - Every flag that affects code generation is in the key, in normalized form. Unknown flags that read files or invoke plugins (`-specs`, `-Xclang`, `-Wp,`, `-Wa,`, `-wrapper`, `@file`, `-B`, PGO, modules, `CL`, `DEPENDENCIES_OUTPUT`, ...) either force a direct compile or have their inputs hashed.
 - The compiler identity includes the driver file and the resolved default tools (`cc1`, `cc1plus`, `as`, `ld`, `collect2`, `lto1`, `liblto_plugin`). Updating binutils in place without touching the driver must change the key.
+- Rust builds additionally fingerprint the real sysroot: the path from `rustc --print sysroot`, `<sysroot>/bin/rustc` and the `libstd`/`libcore`/`liballoc`/`libproc_macro`/compiler-builtins rlibs. This catches rustup/toolchain updates behind an unchanged proxy driver.
 - Tool overrides selected through `-B`, `COMPILER_PATH` and `GCC_EXEC_PREFIX` are part of the key.
 - The path spelling of the source file and the working directory are hashed whenever the compiler can embed them (`__FILE__`, debug info, `-fdebug-prefix-map` inputs).
 - Time-dependent macros (`__DATE__`, `__TIME__`, `__TIMESTAMP__`, `SOURCE_DATE_EPOCH`) are not cached unless the resolved value is in the key.
