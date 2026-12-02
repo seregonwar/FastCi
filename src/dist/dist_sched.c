@@ -12,21 +12,23 @@
 static bool dist_is_hex64(const char *s);
 static bool dist_caps_valid(const fci_dist_caps_t *c);
 
-void fci_dist_request_key(const fci_dist_caps_t *caps, const char *input_key,
-                          const char *const *args, size_t argc,
-                          char out[FCI_DIST_KEY_CAP]) {
+void fci_dist_request_key(const fci_dist_caps_t *caps, const char *lang,
+                          const char *input_key, const char *const *args,
+                          size_t argc, char out[FCI_DIST_KEY_CAP]) {
     if (out == NULL) return;
     out[0] = '\0';
-    if (caps == NULL || input_key == NULL || !dist_caps_valid(caps) ||
-        !dist_is_hex64(input_key)) {
+    if (caps == NULL || lang == NULL || input_key == NULL ||
+        !dist_caps_valid(caps) || !dist_is_hex64(input_key) ||
+        (strcmp(lang, "c") != 0 && strcmp(lang, "c++") != 0) ||
+        argc > (size_t)FCI_DIST_MAX_ARGS) {
         return;
     }
     fci_blake3_t h;
     fci_blake3_init(&h);
-    const char *tag = "fastci-dist-request-v1";
+    const char *tag = "fastci-dist-request-v2";
     fci_blake3_update(&h, tag, strlen(tag));
-    const char *parts[4] = {caps->os, caps->arch, caps->compiler_id, input_key};
-    for (size_t i = 0U; i < 4U; ++i) {
+    const char *parts[5] = {caps->os, caps->arch, caps->compiler_id, lang, input_key};
+    for (size_t i = 0U; i < 5U; ++i) {
         uint64_t len = (uint64_t)strlen(parts[i]);
         uint8_t  le[8];
         fci_store_le64(le, len);
@@ -65,6 +67,9 @@ typedef struct {
     char                request_key[FCI_DIST_KEY_CAP];
     char                input_key[FCI_DIST_KEY_CAP];
     char                object_key[FCI_DIST_KEY_CAP];
+    char                lang[FCI_DIST_LANG_CAP];
+    char               *args; /* packed NUL-separated argv, owned */
+    uint32_t            args_len;
     fci_dist_job_state_t state;
     int                 exit_code;
     char                error[FCI_DIST_ERROR_CAP];
@@ -123,6 +128,53 @@ static void dist_copy_caps(fci_dist_caps_t *dst, const fci_dist_caps_t *src) {
     (void)snprintf(dst->compiler_id, sizeof(dst->compiler_id), "%s", src->compiler_id);
 }
 
+static bool dist_lang_ok(const char *lang) {
+    return lang != NULL && (strcmp(lang, "c") == 0 || strcmp(lang, "c++") == 0);
+}
+
+static bool dist_pack_args(const char *const *args, size_t argc, char **out,
+                           uint32_t *out_len) {
+    if (out == NULL || out_len == NULL) return false;
+    *out     = NULL;
+    *out_len = 0U;
+    if (argc == 0U) return true;
+    if (args == NULL || argc > (size_t)FCI_DIST_MAX_ARGS) return false;
+    size_t total = 0U;
+    for (size_t i = 0U; i < argc; ++i) {
+        const char *a = args[i];
+        if (a == NULL || a[0] == '\0') return false;
+        size_t n = strlen(a);
+        if (n >= (size_t)FCI_DIST_ARG_CAP) return false;
+        if (total > (size_t)FCI_DIST_ARGS_BYTES - (n + 1U)) return false;
+        total += n + 1U;
+    }
+    char *packed = (char *)malloc(total);
+    if (packed == NULL) return false;
+    size_t pos = 0U;
+    for (size_t i = 0U; i < argc; ++i) {
+        size_t n = strlen(args[i]);
+        memcpy(packed + pos, args[i], n + 1U);
+        pos += n + 1U;
+    }
+    *out     = packed;
+    *out_len = (uint32_t)total;
+    return true;
+}
+
+static void dist_free_job_args(dist_job_t *j) {
+    free(j->args);
+    j->args     = NULL;
+    j->args_len = 0U;
+}
+
+static bool dist_args_equal(const dist_job_t *j, uint32_t packed_len,
+                            const char *packed) {
+    if (j->args_len != packed_len) return false;
+    if (packed_len == 0U) return true;
+    if (j->args == NULL || packed == NULL) return false;
+    return memcmp(j->args, packed, packed_len) == 0;
+}
+
 static int dist_find_worker(const fci_dist_sched_t *s, const char *id) {
     if (id == NULL) return -1;
     for (uint32_t i = 0U; i < s->max_workers; ++i) {
@@ -158,6 +210,12 @@ static void dist_fill_view(const dist_job_t *j, fci_dist_job_view_t *out) {
     (void)snprintf(out->request_key, sizeof(out->request_key), "%s", j->request_key);
     (void)snprintf(out->input_key, sizeof(out->input_key), "%s", j->input_key);
     (void)snprintf(out->object_key, sizeof(out->object_key), "%s", j->object_key);
+    (void)snprintf(out->lang, sizeof(out->lang), "%s", j->lang);
+    out->args_len = j->args_len;
+    if (j->args_len > 0U && j->args != NULL &&
+        j->args_len <= (uint32_t)sizeof(out->args)) {
+        memcpy(out->args, j->args, j->args_len);
+    }
     (void)snprintf(out->error, sizeof(out->error), "%s", j->error);
 }
 
@@ -212,38 +270,57 @@ fci_status_t fci_dist_sched_create(uint32_t max_jobs, uint32_t max_workers,
 
 void fci_dist_sched_destroy(fci_dist_sched_t *s) {
     if (s == NULL) return;
+    if (s->jobs != NULL) {
+        for (uint32_t i = 0U; i < s->max_jobs; ++i) {
+            dist_free_job_args(&s->jobs[i]);
+        }
+    }
     if (s->mu != NULL) fci_mutex_destroy(s->mu);
     free(s->workers);
     free(s->jobs);
     free(s);
 }
 
-fci_dist_rc_t fci_dist_sched_submit(fci_dist_sched_t *s, const fci_dist_caps_t *caps,
-                                    const char *request_key, const char *input_key,
-                                    uint32_t timeout_ms, int64_t now_ms,
-                                    uint64_t *job_id_out) {
+fci_dist_rc_t fci_dist_sched_submit_ex(fci_dist_sched_t *s,
+                                       const fci_dist_caps_t *caps,
+                                       const char *lang,
+                                       const char *request_key,
+                                       const char *input_key,
+                                       const char *const *args, size_t argc,
+                                       uint32_t timeout_ms, int64_t now_ms,
+                                       uint64_t *job_id_out) {
     if (job_id_out != NULL) *job_id_out = 0U;
-    if (s == NULL || !dist_caps_valid(caps) || !dist_is_hex64(request_key) ||
-        !dist_is_hex64(input_key) || timeout_ms == 0U || timeout_ms > FCI_DIST_MAX_JOB_TTL_MS) {
+    char    *packed     = NULL;
+    uint32_t packed_len = 0U;
+    if (s == NULL || !dist_caps_valid(caps) || !dist_lang_ok(lang) ||
+        !dist_is_hex64(request_key) || !dist_is_hex64(input_key) ||
+        timeout_ms == 0U || timeout_ms > FCI_DIST_MAX_JOB_TTL_MS ||
+        !dist_pack_args(args, argc, &packed, &packed_len)) {
+        free(packed);
         return FCI_DIST_INVAL;
     }
     fci_mutex_lock(s->mu);
 
     /* Idempotent retry: a pending/running/completed request returns its id.
-     * The key must still describe the same capability and input; a collision
-     * with different fields is rejected instead of returning a foreign job. */
+     * The key must still describe the same capability, language, input and
+     * args; a collision with different fields is rejected instead of
+     * returning a foreign job. */
     for (uint32_t i = 0U; i < s->max_jobs; ++i) {
         const dist_job_t *j = &s->jobs[i];
         if (j->used && j->state != FCI_DIST_JOB_FAILED &&
             j->state != FCI_DIST_JOB_EXPIRED &&
             strcmp(j->request_key, request_key) == 0) {
             if (!dist_caps_equal(&j->caps, caps) ||
-                strcmp(j->input_key, input_key) != 0) {
+                strcmp(j->lang, lang) != 0 ||
+                strcmp(j->input_key, input_key) != 0 ||
+                !dist_args_equal(j, packed_len, packed)) {
                 fci_mutex_unlock(s->mu);
+                free(packed);
                 return FCI_DIST_INVAL;
             }
             if (job_id_out != NULL) *job_id_out = j->id;
             fci_mutex_unlock(s->mu);
+            free(packed);
             return FCI_DIST_OK;
         }
     }
@@ -251,9 +328,11 @@ fci_dist_rc_t fci_dist_sched_submit(fci_dist_sched_t *s, const fci_dist_caps_t *
     int slot = dist_free_job_slot(s);
     if (slot < 0) {
         fci_mutex_unlock(s->mu);
+        free(packed);
         return FCI_DIST_QUEUE_FULL;
     }
     dist_job_t *j = &s->jobs[slot];
+    dist_free_job_args(j);
     memset(j, 0, sizeof(*j));
     j->used         = true;
     j->id           = s->next_job_id++;
@@ -264,10 +343,21 @@ fci_dist_rc_t fci_dist_sched_submit(fci_dist_sched_t *s, const fci_dist_caps_t *
     dist_copy_caps(&j->caps, caps);
     (void)snprintf(j->request_key, sizeof(j->request_key), "%s", request_key);
     (void)snprintf(j->input_key, sizeof(j->input_key), "%s", input_key);
+    (void)snprintf(j->lang, sizeof(j->lang), "%s", lang);
+    j->args     = packed;
+    j->args_len = packed_len;
     s->job_count++;
     if (job_id_out != NULL) *job_id_out = j->id;
     fci_mutex_unlock(s->mu);
     return FCI_DIST_OK;
+}
+
+fci_dist_rc_t fci_dist_sched_submit(fci_dist_sched_t *s, const fci_dist_caps_t *caps,
+                                    const char *request_key, const char *input_key,
+                                    uint32_t timeout_ms, int64_t now_ms,
+                                    uint64_t *job_id_out) {
+    return fci_dist_sched_submit_ex(s, caps, "c", request_key, input_key, NULL, 0U,
+                                    timeout_ms, now_ms, job_id_out);
 }
 
 fci_dist_rc_t fci_dist_sched_register_worker(fci_dist_sched_t *s, const char *worker_id,
@@ -501,6 +591,7 @@ fci_dist_rc_t fci_dist_sched_reap(fci_dist_sched_t *s, int64_t now_ms,
                    now_ms > j->finished_ms &&
                    (uint64_t)(now_ms - j->finished_ms) > s->job_ttl_ms) {
             j->used = false;
+            dist_free_job_args(j);
             s->job_count--;
         }
     }

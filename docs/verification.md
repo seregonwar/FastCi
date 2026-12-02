@@ -92,3 +92,7 @@ cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
 cmake --build build-tsan --target fastci_dist_tests
 setarch "$(uname -m)" -R ./build-tsan/fastci_dist_tests
 ```
+
+In WSL, ASan/UBSan runs can also need `setarch "$(uname -m)" -R`; use it for
+`fastci_dist_http_tests` and `fastci_dist_worker_tests` when the runtime is
+unstable without it.

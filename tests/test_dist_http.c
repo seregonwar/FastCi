@@ -260,17 +260,30 @@ static void test_health_and_auth(svc_fixture_t *f) {
 
 typedef struct {
     char  compiler[FCI_DIST_COMPILER_ID_CAP];
+    char  lang[FCI_DIST_LANG_CAP];
     char  req[FCI_DIST_KEY_CAP];
     char  in[FCI_DIST_KEY_CAP];
     char  obj[FCI_DIST_KEY_CAP];
     char  body[1024];
 } job_strings_t;
 
+static void compute_request_key(job_strings_t *s, const char *const *args,
+                                size_t argc) {
+    fci_dist_caps_t caps;
+    memset(&caps, 0, sizeof(caps));
+    (void)snprintf(caps.os, sizeof(caps.os), "linux");
+    (void)snprintf(caps.arch, sizeof(caps.arch), "x86_64");
+    (void)snprintf(caps.compiler_id, sizeof(caps.compiler_id), "%s", s->compiler);
+    if (s->lang[0] == '\0') (void)snprintf(s->lang, sizeof(s->lang), "c");
+    fci_dist_request_key(&caps, s->lang, s->in, args, argc, s->req);
+}
+
 static void fill_job_strings(job_strings_t *s, uint64_t n) {
+    memset(s, 0, sizeof(*s));
     make_compiler(s->compiler);
-    make_key(s->req, n * 3U + 1U);
     make_key(s->in, n * 3U + 2U);
     make_object(s->obj, n);
+    compute_request_key(s, NULL, 0U);
 }
 
 static int register_worker(const fci_dist_http_client_t *client, const char *id,
@@ -292,9 +305,35 @@ static int submit_job(const fci_dist_http_client_t *client, job_strings_t *s,
                       uint32_t timeout_ms, uint64_t *id_out) {
     (void)snprintf(s->body, sizeof(s->body),
                    "{\"request_key\":\"%s\",\"input_key\":\"%s\","
-                   "\"os\":\"linux\",\"arch\":\"x86_64\",\"compiler_id\":\"%s\","
-                   "\"timeout_ms\":%u}",
-                   s->req, s->in, s->compiler, (unsigned)timeout_ms);
+                   "\"lang\":\"%s\",\"os\":\"linux\",\"arch\":\"x86_64\","
+                   "\"compiler_id\":\"%s\",\"timeout_ms\":%u}",
+                   s->req, s->in, s->lang, s->compiler, (unsigned)timeout_ms);
+    char *resp = NULL;
+    int st = call_http(client, "POST", "/dist/jobs", s->body, &resp);
+    if (st == 200 && id_out != NULL) *id_out = json_job_id(resp);
+    free(resp);
+    return st;
+}
+
+static int submit_args_job(const fci_dist_http_client_t *client, job_strings_t *s,
+                           const char *const *args, size_t argc,
+                           uint32_t timeout_ms, uint64_t *id_out) {
+    char arg_json[512];
+    size_t pos = 0U;
+    arg_json[0] = '\0';
+    for (size_t i = 0U; i < argc; ++i) {
+        int n = snprintf(arg_json + pos, sizeof(arg_json) - pos, "%s\"%s\"",
+                         (i == 0U) ? "" : ",", args[i]);
+        if (n <= 0 || (size_t)n >= sizeof(arg_json) - pos) return 400;
+        pos += (size_t)n;
+    }
+    compute_request_key(s, args, argc);
+    (void)snprintf(s->body, sizeof(s->body),
+                   "{\"request_key\":\"%s\",\"input_key\":\"%s\","
+                   "\"lang\":\"%s\",\"os\":\"linux\",\"arch\":\"x86_64\","
+                   "\"compiler_id\":\"%s\",\"args\":[%s],\"timeout_ms\":%u}",
+                   s->req, s->in, s->lang, s->compiler, arg_json,
+                   (unsigned)timeout_ms);
     char *resp = NULL;
     int st = call_http(client, "POST", "/dist/jobs", s->body, &resp);
     if (st == 200 && id_out != NULL) *id_out = json_job_id(resp);
@@ -412,6 +451,30 @@ static void test_job_flow(svc_fixture_t *f) {
     resp = NULL;
     EXPECT_STATUS(get_job(&c, 999999U, &resp), 404);
     free(resp);
+
+    /* Forwarded code-generation args are bound to the request key and returned
+     * verbatim to the worker. */
+    job_strings_t args_job;
+    fill_job_strings(&args_job, 2U);
+    const char *args[2] = {"-O2", "-fPIC"};
+    uint64_t args_id = 0U;
+    EXPECT_STATUS(submit_args_job(&c, &args_job, args, 2U, 30000U, &args_id), 200);
+    EXPECT_TRUE(args_id != 0U);
+    uint64_t args_next = 0U;
+    EXPECT_STATUS(next_job(&c, "w1", &args_next, NULL, 0U), 200);
+    EXPECT_EQ_U64(args_next, args_id);
+    resp = NULL;
+    EXPECT_STATUS(get_job(&c, args_id, &resp), 200);
+    EXPECT_TRUE(json_has(resp, "\"lang\":\"c\""));
+    EXPECT_TRUE(json_has(resp, "\"args\":[\"-O2\",\"-fPIC\"]"));
+    free(resp);
+    EXPECT_STATUS(result_job(&c, args_id, "w1", &args_job), 200);
+
+    /* A key computed without the args must be rejected. */
+    job_strings_t bad_key;
+    fill_job_strings(&bad_key, 3U);
+    (void)snprintf(bad_key.req, sizeof(bad_key.req), "%s", args_job.req);
+    EXPECT_STATUS(submit_job(&c, &bad_key, 30000U, &args_id), 400);
 
     /* Heartbeat for an unknown worker is a 404, not a silent success. */
     resp = NULL;

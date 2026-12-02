@@ -141,6 +141,37 @@ static bool svc_get_i64(const JsonValue *obj, const char *key, int64_t *out) {
     return json_get_int(v, out) == JSON_OK;
 }
 
+static bool svc_get_args(const JsonValue *root, char storage[FCI_DIST_MAX_ARGS][FCI_DIST_ARG_CAP],
+                         const char **args, size_t *argc_out) {
+    if (storage == NULL || args == NULL || argc_out == NULL) return false;
+    *argc_out = 0U;
+    JsonValue *v = NULL;
+    if (json_obj_get(root, "args", &v) != JSON_OK) return true; /* optional */
+    if (!json_is_array(v)) return false;
+    uint32_t n = 0U;
+    if (json_get_arr_len(v, &n) != JSON_OK || n > (uint32_t)FCI_DIST_MAX_ARGS) {
+        return false;
+    }
+    for (uint32_t i = 0U; i < n; ++i) {
+        JsonValue *item = NULL;
+        if (json_arr_get(v, i, &item) != JSON_OK || !json_is_string(item)) return false;
+        const char *s = NULL;
+        uint32_t    len = 0U;
+        if (json_get_string(item, &s, &len) != JSON_OK || s == NULL ||
+            len == 0U || len >= (uint32_t)FCI_DIST_ARG_CAP) {
+            return false;
+        }
+        for (uint32_t k = 0U; k < len; ++k) {
+            if (s[k] == '\0') return false;
+        }
+        memcpy(storage[i], s, (size_t)len);
+        storage[i][len] = '\0';
+        args[i] = storage[i];
+    }
+    *argc_out = (size_t)n;
+    return true;
+}
+
 static bool svc_worker_id_ok(const char *s) {
     size_t n = strlen(s);
     if (n == 0U || n >= (size_t)FCI_DIST_WORKER_ID_CAP) return false;
@@ -205,6 +236,20 @@ static JsonValue *svc_job_json(JsonArena *ja, const fci_dist_job_view_t *view) {
     (void)json_obj_setz(root, ja, "request_key", json_make_stringz(ja, view->request_key));
     (void)json_obj_setz(root, ja, "input_key", json_make_stringz(ja, view->input_key));
     (void)json_obj_setz(root, ja, "object_key", json_make_stringz(ja, view->object_key));
+    (void)json_obj_setz(root, ja, "lang", json_make_stringz(ja, view->lang));
+    JsonValue *args = json_make_array(ja);
+    if (args != NULL) {
+        size_t off = 0U;
+        while (off < (size_t)view->args_len) {
+            const char *arg = view->args + off;
+            size_t n = 0U;
+            while (off + n < (size_t)view->args_len && arg[n] != '\0') n++;
+            if (n == 0U) break;
+            (void)json_arr_push(args, ja, json_make_stringz(ja, arg));
+            off += n + 1U;
+        }
+        (void)json_obj_setz(root, ja, "args", args);
+    }
     (void)json_obj_setz(root, ja, "exit_code", json_make_int(ja, (int64_t)view->exit_code));
     (void)json_obj_setz(root, ja, "error", json_make_stringz(ja, view->error));
     (void)json_obj_setz(root, ja, "timeout_ms",
@@ -296,23 +341,41 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     }
     char request_key[FCI_DIST_KEY_CAP];
     char input_key[FCI_DIST_KEY_CAP];
+    char lang[FCI_DIST_LANG_CAP];
+    const char *args[FCI_DIST_MAX_ARGS];
+    char arg_storage[FCI_DIST_MAX_ARGS][FCI_DIST_ARG_CAP];
+    size_t argc = 0U;
     int64_t timeout_ms = 0;
     fci_dist_caps_t caps;
     bool ok = svc_get_str(root, "request_key", request_key, sizeof(request_key), false) &&
               svc_get_str(root, "input_key", input_key, sizeof(input_key), false) &&
+              svc_get_str(root, "lang", lang, sizeof(lang), false) &&
               svc_get_i64(root, "timeout_ms", &timeout_ms) &&
-              svc_caps_from_json(root, &caps);
+              svc_caps_from_json(root, &caps) &&
+              svc_get_args(root, arg_storage, args, &argc);
     if (!ok || !svc_is_hex64(request_key) || !svc_is_hex64(input_key) ||
+        (strcmp(lang, "c") != 0 && strcmp(lang, "c++") != 0) ||
         timeout_ms < 1 || timeout_ms > (int64_t)FCI_DIST_MAX_JOB_TTL_MS) {
         json_arena_destroy(ja);
         svc_error(resp, 400, "invalid job fields");
         return;
     }
 
+    /* The scheduler never trusts a client-supplied idempotency key: recompute
+     * it so args/capability/input cannot disagree with the key. */
+    char computed[FCI_DIST_KEY_CAP];
+    fci_dist_request_key(&caps, lang, input_key, args, argc, computed);
+    if (computed[0] == '\0' || !svc_ct_eq(computed, request_key)) {
+        json_arena_destroy(ja);
+        svc_error(resp, 400, "request key mismatch");
+        return;
+    }
+
     uint64_t job_id = 0U;
-    fci_dist_rc_t rc = fci_dist_sched_submit(ctx->sched, &caps, request_key, input_key,
-                                             (uint32_t)timeout_ms, fci_wall_time_ms(),
-                                             &job_id);
+    fci_dist_rc_t rc = fci_dist_sched_submit_ex(ctx->sched, &caps, lang, request_key,
+                                                input_key, args, argc,
+                                                (uint32_t)timeout_ms,
+                                                fci_wall_time_ms(), &job_id);
     if (rc == FCI_DIST_OK) {
         JsonValue *out = json_make_object(ja);
         if (out != NULL) {

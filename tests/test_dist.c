@@ -412,9 +412,9 @@ static void test_request_key(void) {
     const char *args2[3] = {"-O2", "-fPIC", "-c"};
     const char *args3[3] = {"-O3", "-fPIC", "-c"};
     char k1[FCI_DIST_KEY_CAP], k2[FCI_DIST_KEY_CAP], k3[FCI_DIST_KEY_CAP];
-    fci_dist_request_key(&caps, in, args1, 3U, k1);
-    fci_dist_request_key(&caps, in, args2, 3U, k2);
-    fci_dist_request_key(&caps, in, args3, 3U, k3);
+    fci_dist_request_key(&caps, "c", in, args1, 3U, k1);
+    fci_dist_request_key(&caps, "c", in, args2, 3U, k2);
+    fci_dist_request_key(&caps, "c", in, args3, 3U, k3);
     EXPECT_TRUE(strlen(k1) == 64U);
     EXPECT_TRUE(strcmp(k1, k2) == 0);
     EXPECT_TRUE(strcmp(k1, k3) != 0);
@@ -422,14 +422,68 @@ static void test_request_key(void) {
     char other_in[FCI_DIST_KEY_CAP];
     make_key(other_in, '6');
     char k4[FCI_DIST_KEY_CAP];
-    fci_dist_request_key(&caps, other_in, args1, 3U, k4);
+    fci_dist_request_key(&caps, "c", other_in, args1, 3U, k4);
     EXPECT_TRUE(strcmp(k1, k4) != 0);
 
     fci_dist_caps_t bad = caps;
     bad.os[0] = '\0';
     char k5[FCI_DIST_KEY_CAP];
-    fci_dist_request_key(&bad, in, args1, 3U, k5);
+    fci_dist_request_key(&bad, "c", in, args1, 3U, k5);
     EXPECT_TRUE(k5[0] == '\0');
+
+    char k6[FCI_DIST_KEY_CAP];
+    fci_dist_request_key(&caps, "c++", in, args1, 3U, k6);
+    EXPECT_TRUE(strcmp(k1, k6) != 0);
+
+    char k7[FCI_DIST_KEY_CAP];
+    fci_dist_request_key(&caps, "invalid", in, args1, 3U, k7);
+    EXPECT_TRUE(k7[0] == '\0');
+}
+
+static void test_args_roundtrip(void) {
+    fci_dist_sched_t *s = make_sched(4U, 1U, 0U, 0U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t caps;
+    make_caps(&caps, "linux", "x86_64", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    char in[FCI_DIST_KEY_CAP];
+    make_key(in, 'c');
+    const char *args1[2] = {"-O2", "-fPIC"};
+    const char *args2[2] = {"-O3", "-fPIC"};
+    char req[FCI_DIST_KEY_CAP];
+    fci_dist_request_key(&caps, "c++", in, args1, 2U, req);
+    EXPECT_TRUE(strlen(req) == 64U);
+
+    uint64_t id1 = 0U, id2 = 0U;
+    EXPECT_RC(fci_dist_sched_submit_ex(s, &caps, "c++", req, in, args1, 2U,
+                                       2000U, 0, &id1), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_submit_ex(s, &caps, "c++", req, in, args1, 2U,
+                                       2000U, 0, &id2), FCI_DIST_OK);
+    EXPECT_EQ_U64(id1, id2);
+    EXPECT_RC(fci_dist_sched_submit_ex(s, &caps, "c++", req, in, args2, 2U,
+                                       2000U, 0, &id2), FCI_DIST_INVAL);
+    EXPECT_RC(fci_dist_sched_submit_ex(s, &caps, "c", req, in, args1, 2U,
+                                       2000U, 0, &id2), FCI_DIST_INVAL);
+
+    fci_dist_job_view_t view;
+    EXPECT_RC(fci_dist_sched_get(s, id1, 0, &view), FCI_DIST_OK);
+    EXPECT_TRUE(strcmp(view.lang, "c++") == 0);
+    EXPECT_EQ_U64(view.args_len, strlen("-O2") + 1U + strlen("-fPIC") + 1U);
+    EXPECT_TRUE(view.args_len > 0U);
+    EXPECT_TRUE(strcmp(view.args, "-O2") == 0);
+    EXPECT_TRUE(strcmp(view.args + strlen("-O2") + 1U, "-fPIC") == 0);
+
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &caps, 1U, 0), FCI_DIST_OK);
+    fci_dist_job_view_t next;
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 1, &next), FCI_DIST_OK);
+    EXPECT_EQ_U64(next.id, id1);
+    EXPECT_TRUE(strcmp(next.lang, "c++") == 0);
+    EXPECT_TRUE(strcmp(next.args, "-O2") == 0);
+
+    const char *bad_args[2] = {"-O2", ""};
+    EXPECT_RC(fci_dist_sched_submit_ex(s, &caps, "c", req, in, bad_args, 2U,
+                                       2000U, 0, &id2), FCI_DIST_INVAL);
+    fci_dist_sched_destroy(s);
 }
 
 static void test_result_for_wrong_worker(void) {    fci_dist_sched_t *s = make_sched(4U, 2U, 0U, 0U);
@@ -463,6 +517,7 @@ int main(void) {
     test_concurrent_submit_and_workers();
     test_randomized_state_machine();
     test_request_key();
+    test_args_roundtrip();
     test_result_for_wrong_worker();
     if (g_failures != 0) {
         fprintf(stderr, "dist scheduler tests: %d failure(s)\n", g_failures);

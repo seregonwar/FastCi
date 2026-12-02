@@ -21,6 +21,10 @@
 #define FCI_DIST_COMPILER_ID_CAP  65U
 #define FCI_DIST_KEY_CAP          65U
 #define FCI_DIST_ERROR_CAP        160U
+#define FCI_DIST_LANG_CAP         8U
+#define FCI_DIST_MAX_ARGS         64U
+#define FCI_DIST_ARG_CAP          512U
+#define FCI_DIST_ARGS_BYTES       8192U
 
 typedef enum {
     FCI_DIST_OK = 0,
@@ -54,6 +58,9 @@ typedef struct {
     char request_key[FCI_DIST_KEY_CAP];
     char input_key[FCI_DIST_KEY_CAP];
     char object_key[FCI_DIST_KEY_CAP];
+    char lang[FCI_DIST_LANG_CAP];
+    char args[FCI_DIST_ARGS_BYTES]; /* NUL-separated, args_len bytes */
+    uint32_t args_len;
     int  exit_code;
     char error[FCI_DIST_ERROR_CAP];
     uint32_t timeout_ms;
@@ -64,11 +71,11 @@ typedef struct {
 typedef struct fci_dist_sched fci_dist_sched_t;
 
 /* Compute the idempotency key for a compile request. It binds capabilities,
- * preprocessed input and every forwarded argument so a retry cannot collide
- * with a different job. Lowercase hex BLAKE3-256. */
-void fci_dist_request_key(const fci_dist_caps_t *caps, const char *input_key,
-                          const char *const *args, size_t argc,
-                          char out[FCI_DIST_KEY_CAP]);
+ * language, preprocessed input and every forwarded argument so a retry cannot
+ * collide with a different job. Lowercase hex BLAKE3-256. */
+void fci_dist_request_key(const fci_dist_caps_t *caps, const char *lang,
+                          const char *input_key, const char *const *args,
+                          size_t argc, char out[FCI_DIST_KEY_CAP]);
 
 /* max_jobs/max_workers 0 = defaults; job_ttl_ms/worker_ttl_ms 0 = defaults. */
 fci_status_t fci_dist_sched_create(uint32_t max_jobs, uint32_t max_workers,
@@ -77,11 +84,25 @@ fci_status_t fci_dist_sched_create(uint32_t max_jobs, uint32_t max_workers,
 void fci_dist_sched_destroy(fci_dist_sched_t *s);
 
 /* Idempotent by request_key: submitting the same key while it is pending or
- * running returns the existing job id with FCI_DIST_OK. */
+ * running returns the existing job id with FCI_DIST_OK. The full request
+ * (capability, language, input, args) must match; a key collision with
+ * different fields returns FCI_DIST_INVAL. */
 fci_dist_rc_t fci_dist_sched_submit(fci_dist_sched_t *s, const fci_dist_caps_t *caps,
                                     const char *request_key, const char *input_key,
                                     uint32_t timeout_ms, int64_t now_ms,
                                     uint64_t *job_id_out);
+
+/* Full submit used by the HTTP service and worker path. `args` are forwarded
+ * code-generation flags (not preprocessing flags); they are packed into the
+ * job and returned by next_job. argc 0 / args NULL is allowed. */
+fci_dist_rc_t fci_dist_sched_submit_ex(fci_dist_sched_t *s,
+                                       const fci_dist_caps_t *caps,
+                                       const char *lang,
+                                       const char *request_key,
+                                       const char *input_key,
+                                       const char *const *args, size_t argc,
+                                       uint32_t timeout_ms, int64_t now_ms,
+                                       uint64_t *job_id_out);
 fci_dist_rc_t fci_dist_sched_register_worker(fci_dist_sched_t *s, const char *worker_id,
                                              const fci_dist_caps_t *caps,
                                              uint32_t slots, int64_t now_ms);

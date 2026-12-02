@@ -132,6 +132,7 @@ set(FASTCI_LIB_SOURCES
   src/dist/dist_sched.c
   src/dist/dist_http.c
   src/dist/dist_service.c
+  src/dist/dist_worker.c
   src/report/report.c
   src/bench/bench.c
 )
@@ -276,6 +277,28 @@ if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
     target_compile_options(fastci_dist_http_tests PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
   endif()
   add_test(NAME fastci_dist_http COMMAND fastci_dist_http_tests)
+
+  # Distributed worker end-to-end (fake compiler, file Remote CAS, loopback).
+  add_executable(fastci_fake_cc tests/fake_cc.c)
+  if(FASTCI_SANITIZE AND NOT MSVC AND NOT FASTCI_IS_FILC)
+    # The fake compiler is a subprocess fixture. Keep it uninstrumented so the
+    # sanitizer runtime is not duplicated in every worker-spawned child.
+    target_compile_options(fastci_fake_cc PRIVATE -fno-sanitize=all)
+    target_link_options(fastci_fake_cc PRIVATE -fno-sanitize=all)
+  endif()
+  add_executable(fastci_dist_worker_tests tests/test_dist_worker.c)
+  target_link_libraries(fastci_dist_worker_tests PRIVATE fastci_core)
+  target_compile_definitions(fastci_dist_worker_tests PRIVATE
+    FASTCI_FAKE_CC="$<TARGET_FILE:fastci_fake_cc>")
+  add_dependencies(fastci_dist_worker_tests fastci_fake_cc)
+  if(MSVC)
+    target_compile_options(fastci_fake_cc PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+    target_compile_options(fastci_dist_worker_tests PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+  else()
+    target_compile_options(fastci_fake_cc PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+    target_compile_options(fastci_dist_worker_tests PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+  endif()
+  add_test(NAME fastci_dist_worker COMMAND fastci_dist_worker_tests)
 endif()
 
 # ---- libFuzzer Harnesses (Clang + ASan/UBSan) ----

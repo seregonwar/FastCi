@@ -1,9 +1,8 @@
 # Distributed compilation
 
-Status: scheduler core and authenticated HTTP service implemented on
-`feat/distributed-scheduler` (phase 1a/1b). Worker execution and the `fastci cc`
-client hook are the next phase; the normal build path is unchanged until they
-land.
+Status: scheduler core, authenticated HTTP service and worker implemented on
+`feat/distributed-scheduler` (phase 1a/1b). The `fastci cc` client hook is the
+next phase; the normal build path is unchanged until it lands.
 
 ## Goals
 
@@ -101,9 +100,17 @@ Submit body:
 {
   "os": "linux", "arch": "x86_64", "compiler_id": "<blake3>",
   "request_key": "<blake3>", "input_key": "<blake3>",
+  "lang": "c",
+  "args": ["-O2", "-fPIC"],
   "timeout_ms": 120000
 }
 ```
+
+`lang` is `c` or `c++`; `args` contains only forwarded code-generation flags.
+The scheduler recomputes `request_key` from capability, language, preprocessed
+input and args, and rejects a mismatch. Workers re-validate every forwarded flag
+against a denylist (output/preprocessing/plugin/response-file/side-output
+flags) before invoking the configured compiler.
 
 The idempotency check is strict: reusing `request_key` with a different
 capability or `input_key` is rejected instead of returning the existing job.
@@ -131,12 +138,19 @@ Implementation and tests:
 - `src/dist/dist_http.c` — strict bounded HTTP/1.1 server and client with
   short-lived connections, absolute read deadlines and non-blocking connect.
 - `src/dist/dist_service.c` — authenticated JSON adapter over the scheduler.
+- `src/dist/dist_worker.c` — worker: capability registration, heartbeat,
+  CAS input fetch + BLAKE3 verification, isolated job directory, compiler run,
+  object hash/store/push and result reporting.
 - `tests/test_dist.c` — deterministic and randomized state-machine tests.
 - `tests/test_dist_http.c` — loopback tests: token/auth, malformed bodies,
   idempotency conflicts, wrong-worker/duplicate/late results, worker loss,
   job expiry, and concurrent submitters/workers.
+- `tests/test_dist_worker.c` — end-to-end worker with a fake compiler and file
+  Remote CAS: object transfer, compile failure, timeout, missing input, unsafe
+  args and two-slot concurrency.
 - `fuzz/fuzz_dist_http.c` — libFuzzer harness for the request-head parser.
-- Sanitizer gates: ASan/UBSan and TSan are clean locally for both test binaries.
+- Sanitizer gates: ASan/UBSan and TSan are clean locally for all three test
+  binaries (WSL needs `setarch "$(uname -m)" -R` for ASan/TSan).
 
 ## Transport and integrity
 
