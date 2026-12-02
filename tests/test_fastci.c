@@ -12244,6 +12244,387 @@ static void test_cli_json_escape_and_gc_max_mb_overflow(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- 36. Issue #121 regressions: OS PAL, dep_scan, ccache, sched, remote CAS, report, bench ---- */
+static void test_os_pal_edge_cases_audit(void) {
+    char root[FCI_MAX_PATH], reg[FCI_MAX_PATH], sub[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_os121_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(reg, sizeof(reg), root, "plain.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(sub, sizeof(sub), reg, "child"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *payload = "keep-me-intact\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(reg, payload, strlen(payload), 0644U, &err), FCI_OK);
+
+    /* fci_mkdir_p on an existing regular file (and below it) MUST fail */
+    EXPECT_TRUE(fci_mkdir_p(reg, &err) != FCI_OK);
+    EXPECT_TRUE(fci_mkdir_p(sub, &err) != FCI_OK);
+
+    /* fci_link_or_copy_file(src, src) MUST preserve file contents intact */
+    EXPECT_EQ_U64(fci_link_or_copy_file(reg, reg, &err), FCI_OK);
+    uint8_t *got = NULL;
+    size_t   glen = 0U;
+    EXPECT_EQ_U64(fci_read_file(reg, 4096U, &got, &glen, &err), FCI_OK);
+    EXPECT_EQ_U64(glen, strlen(payload));
+    EXPECT_TRUE(got != NULL && memcmp(got, payload, glen) == 0);
+    free(got);
+
+    /* fci_proc_run MUST reject invalid spec.env entries (NULL, empty, or '=' in key) */
+#if defined(FCI_OS_WINDOWS)
+    const char *pargv[3] = {"cmd.exe", "/c", "echo ok"};
+    size_t      pargc    = 3U;
+#else
+    const char *pargv[3] = {"/bin/sh", "-c", "echo ok"};
+    size_t      pargc    = 3U;
+#endif
+    fci_env_kv_t bad_envs[3] = {
+        {NULL, "v"},
+        {"", "v"},
+        {"BAD=KEY", "v"}
+    };
+    for (size_t i = 0U; i < 3U; ++i) {
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv      = pargv;
+        spec.argc      = pargc;
+        spec.env       = &bad_envs[i];
+        spec.env_count = 1U;
+        fci_proc_result_t res;
+        memset(&res, 0, sizeof(res));
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_INVAL);
+        fci_proc_result_free(&res);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_dep_scan_audit_regressions(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_dep121_%llu", (unsigned long long)fci_now_ns());
+
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* 1. String literal containing block-comment opener must not hide #include;
+     *    and .c++ extension is recognized as C/C++. */
+    char c_src[FCI_MAX_PATH], c_hdr[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(c_src, sizeof(c_src), root, "unit.c++"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(c_hdr, sizeof(c_hdr), root, "real.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_lang_detect_ext(c_src), FCI_LANG_C);
+    const char *c_body =
+        "const char *s = \"/* not a comment\";\n"
+        "#include \"real.h\"\n"
+        "int v(void) { return REAL_V; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(c_src, c_body, strlen(c_body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(c_hdr, "#define REAL_V 1\n", 17U, 0644U, &err), FCI_OK);
+    const char *c_ent[1] = {"unit.c++"};
+    fci_dep_scan_result_t cr1, cr2;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_AUTO, root, c_ent, 1U, NULL, 0U, NULL, false, &cr1, &err), FCI_OK);
+    EXPECT_EQ_U64(cr1.files_scanned, 2U);
+    EXPECT_EQ_U64(fci_write_file_atomic(c_hdr, "#define REAL_V 2\n", 17U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_AUTO, root, c_ent, 1U, NULL, 0U, NULL, false, &cr2, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&cr1.combined_digest, &cr2.combined_digest));
+    fci_dep_scan_result_free(&cr1);
+    fci_dep_scan_result_free(&cr2);
+
+    /* 2. Rust lifetime ('a) must not start a char literal that eats mod sub; */
+    char rs_main[FCI_MAX_PATH], rs_sub[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(rs_main, sizeof(rs_main), root, "lib.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_sub,  sizeof(rs_sub),  root, "sub.rs"), FCI_OK);
+    const char *rs_body =
+        "pub fn borrow<'a>(s: &'a str) -> &'a str { s }\n"
+        "pub mod sub;\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_main, rs_body, strlen(rs_body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_sub, "pub fn x() -> i32 { 1 }\n", 24U, 0644U, &err), FCI_OK);
+    const char *rs_ent[1] = {"lib.rs"};
+    fci_dep_scan_result_t rsr;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, rs_ent, 1U, NULL, 0U, NULL, false, &rsr, &err), FCI_OK);
+    EXPECT_EQ_U64(rsr.files_scanned, 2U);
+    fci_dep_scan_result_free(&rsr);
+
+    /* 3. Python multi-import: from pkg import a, b, c */
+    char py_main[FCI_MAX_PATH], py_a[FCI_MAX_PATH], py_b[FCI_MAX_PATH], py_c[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(py_main, sizeof(py_main), root, "app.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_a,    sizeof(py_a),    root, "pkg/a.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_b,    sizeof(py_b),    root, "pkg/b.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_c,    sizeof(py_c),    root, "pkg/c.py"), FCI_OK);
+    const char *py_body = "from pkg import a, b, c\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(py_main, py_body, strlen(py_body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_a, "A = 1\n", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_b, "B = 2\n", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_c, "C = 3\n", 6U, 0644U, &err), FCI_OK);
+    const char *py_ent[1] = {"app.py"};
+    fci_dep_scan_result_t pyr;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, py_ent, 1U, NULL, 0U, NULL, false, &pyr, &err), FCI_OK);
+    EXPECT_EQ_U64(pyr.files_scanned, 4U);
+    fci_dep_scan_result_free(&pyr);
+
+    /* 4. JS multi-line import { ... } from './dep.js' */
+    char js_main[FCI_MAX_PATH], js_dep[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(js_main, sizeof(js_main), root, "entry.js"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(js_dep,  sizeof(js_dep),  root, "dep.js"), FCI_OK);
+    const char *js_body =
+        "import {\n"
+        "  alpha,\n"
+        "  beta\n"
+        "} from './dep.js';\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(js_main, js_body, strlen(js_body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(js_dep, "export const alpha = 1;\n", 24U, 0644U, &err), FCI_OK);
+    const char *js_ent[1] = {"entry.js"};
+    fci_dep_scan_result_t jsr;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, js_ent, 1U, NULL, 0U, NULL, false, &jsr, &err), FCI_OK);
+    EXPECT_EQ_U64(jsr.files_scanned, 2U);
+    fci_dep_scan_result_free(&jsr);
+
+    /* 5. Binary #embed payload containing NUL bytes must be hashed without scanning */
+    char emb_c[FCI_MAX_PATH], emb_bin[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(emb_c,   sizeof(emb_c),   root, "emb.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(emb_bin, sizeof(emb_bin), root, "data.bin"), FCI_OK);
+    const char *emb_body = "static const unsigned char d[] = {\n#embed \"data.bin\"\n};\n";
+    uint8_t bin1[8] = {0x00, '#', 'i', 'n', 'c', 0x00, 0x01, 0x02};
+    uint8_t bin2[8] = {0x00, '#', 'i', 'n', 'c', 0x00, 0x01, 0x09};
+    EXPECT_EQ_U64(fci_write_file_atomic(emb_c,   emb_body, strlen(emb_body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(emb_bin, bin1,     sizeof(bin1),     0644U, &err), FCI_OK);
+    const char *emb_ent[1] = {"emb.c"};
+    fci_dep_scan_result_t er1, er2;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_C, root, emb_ent, 1U, NULL, 0U, NULL, false, &er1, &err), FCI_OK);
+    EXPECT_EQ_U64(er1.files_scanned, 2U);
+    EXPECT_EQ_U64(fci_write_file_atomic(emb_bin, bin2, sizeof(bin2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_C, root, emb_ent, 1U, NULL, 0U, NULL, false, &er2, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&er1.combined_digest, &er2.combined_digest));
+    fci_dep_scan_result_free(&er1);
+    fci_dep_scan_result_free(&er2);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_ccache_audit_regressions(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_cc121_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* 1. fci_cas_has_blob reports existence accurately */
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 1U, &err), FCI_OK);
+    fci_digest_t bk;
+    fci_blake3("preflight-blob-key", 18U, &bk);
+    EXPECT_TRUE(!fci_cas_has_blob(&cas, &bk));
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas, &bk, "ok", 2U, &err), FCI_OK);
+    EXPECT_TRUE(fci_cas_has_blob(&cas, &bk));
+
+    /* 2. `fastci cc -- -c x.c` MUST fail with exit code 2 (explicit `--` requires a compiler) */
+#if defined(FASTCI_TEST_BIN)
+    {
+        const char *argv[5] = {FASTCI_TEST_BIN, "cc", "--", "-c", "x.c"};
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv       = argv;
+        spec.argc       = 5U;
+        spec.timeout_ms = 30000U;
+        fci_proc_result_t res;
+        memset(&res, 0, sizeof(res));
+        EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)res.exit_code, 2U);
+        fci_proc_result_free(&res);
+    }
+#endif
+
+    /* 3. Joined -xc, -Wl,-L / -Wl,-l link flags, and -Wp,-DMACRO handling */
+#if !defined(_MSC_VER)
+    {
+        char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "u.c"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "u.o"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "u.out"), FCI_OK);
+        const char *code = "int main(void) { return 0; }\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(src, code, strlen(code), 0644U, &err), FCI_OK);
+
+        fci_ccache_opts_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.cache_dir = cdir;
+        fci_ccache_stats_t st;
+
+        /* Joined -xc MUST bypass cache rather than colliding with C++ mode */
+        const char *argv_xc[6] = {FASTCI_TEST_CC, "-xc", "-c", src, "-o", obj};
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_xc, 6U, &st, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)st.exit_code, 0U);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+
+        /* Linker -Wl,-L<dir> MUST bypass link cache */
+        char wl_flag[FCI_MAX_PATH + 8U];
+        (void)snprintf(wl_flag, sizeof(wl_flag), "-Wl,-L%s", root);
+        const char *argv_wl[5] = {FASTCI_TEST_CC, obj, wl_flag, "-o", exe};
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_wl, 5U, &st, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)st.exit_code, 0U);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    }
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_sched_remote_report_bench_audit(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_sr121_%llu", (unsigned long long)fci_now_ns());
+
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* 1. Bench iterations overflow guard */
+    fci_bench_results_t bres;
+    EXPECT_EQ_U64(fci_bench_run(200000U, false, &bres, &err), FCI_ERR_INVAL);
+
+    /* 2. Remote CAS URL & bearer token CRLF/whitespace/port validation */
+    const char *bad_urls[] = {
+        "http://127.0.0.1:8080/a\r\nX-Injected: 1",
+        "http://127.0.0.1:8080/has space",
+        "http://127.0.0.1:notaport",
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:0"
+    };
+    for (size_t i = 0U; i < sizeof(bad_urls) / sizeof(bad_urls[0]); ++i) {
+        fci_remote_cas_opts_t ropts;
+        memset(&ropts, 0, sizeof(ropts));
+        ropts.url = bad_urls[i];
+        fci_err_clear(&err);
+        EXPECT_TRUE(fci_remote_cas_open(&ropts, &err) == NULL);
+    }
+
+    /* 3. GHA workflow YAML escaping prevents newline / quote injection */
+    char gha_path[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(gha_path, sizeof(gha_path), root, "ci.yml"), FCI_OK);
+    fci_pipeline_t gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.name      = "safe\ninjected_key: true\n'quoted'";
+    gp.cache_dir = ".fastci/cache";
+    EXPECT_EQ_U64(fci_report_emit_gha(gha_path, &gp, "fastci's\nmanifest.json", false, &err), FCI_OK);
+    uint8_t *ybuf = NULL;
+    size_t   ylen = 0U;
+    EXPECT_EQ_U64(fci_read_file(gha_path, 65536U, &ybuf, &ylen, &err), FCI_OK);
+    EXPECT_TRUE(ybuf != NULL && ylen > 0U);
+    if (ybuf != NULL) {
+        char *ytxt = (char *)malloc(ylen + 1U);
+        EXPECT_TRUE(ytxt != NULL);
+        if (ytxt != NULL) {
+            memcpy(ytxt, ybuf, ylen);
+            ytxt[ylen] = '\0';
+            EXPECT_TRUE(strstr(ytxt, "\ninjected_key:") == NULL);
+            EXPECT_TRUE(strstr(ytxt, "''quoted''") != NULL);
+            free(ytxt);
+        }
+    }
+    free(ybuf);
+
+    /* 4. Scheduler directory input with trailing slash ("src/") respects !exclusions */
+    char ws1[FCI_MAX_PATH], f_real[FCI_MAX_PATH], f_ign[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(ws1,    sizeof(ws1),    root, "ws_slash"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f_real, sizeof(f_real), ws1,  "src/real.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f_ign,  sizeof(f_ign),  ws1,  "src/ignored/tmp.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(f_real, "v1\n", 3U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(f_ign,  "n1\n", 3U, 0644U, &err), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    static const char k_slash_json[] =
+        "{\"name\":\"slash\",\"cache_dir\":\".cas\",\"jobs\":[{\"id\":\"j\","
+        "\"shell\":\"copy /y src\\\\real.txt out.txt >nul\","
+        "\"inputs\":[\"src/\",\"!src/ignored/**\"],\"outputs\":[\"out.txt\"]}]}";
+#else
+    static const char k_slash_json[] =
+        "{\"name\":\"slash\",\"cache_dir\":\".cas\",\"jobs\":[{\"id\":\"j\","
+        "\"shell\":\"cp src/real.txt out.txt\","
+        "\"inputs\":[\"src/\",\"!src/ignored/**\"],\"outputs\":[\"out.txt\"]}]}";
+#endif
+    fci_pipeline_t ps;
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_slash_json, sizeof(k_slash_json) - 1U, ws1, &ps, &err), FCI_OK);
+    fci_sched_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.max_workers = 1U;
+    sopts.use_cache   = true;
+    sopts.fail_fast   = true;
+    fci_run_summary_t s1, s2;
+    EXPECT_EQ_U64(fci_sched_run(&ps, &sopts, &s1, &err), FCI_OK);
+    EXPECT_TRUE(s1.success && s1.jobs_passed == 1U && s1.jobs_cached == 0U);
+    fci_run_summary_free(&s1);
+    EXPECT_EQ_U64(fci_write_file_atomic(f_ign, "n2-changed\n", 11U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&ps, &sopts, &s2, &err), FCI_OK);
+    EXPECT_TRUE(s2.success && s2.jobs_cached == 1U && s2.jobs_passed == 0U);
+    fci_run_summary_free(&s2);
+    fci_pipeline_destroy(&ps);
+
+    /* 5. Merkle-DAG: allow_failure upstream failure vs success produces distinct downstream key */
+    char ws2[FCI_MAX_PATH], trig[FCI_MAX_PATH], bout[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(ws2,  sizeof(ws2),  root, "ws_af"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(trig, sizeof(trig), ws2,  "trigger.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(bout, sizeof(bout), ws2,  "b.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(ws2, &err), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    static const char k_af_json[] =
+        "{\"name\":\"af\",\"cache_dir\":\".cas\",\"jobs\":["
+        "{\"id\":\"a\",\"cache\":false,\"allow_failure\":true,"
+        " \"shell\":\"if exist trigger.txt (exit /b 0) else (exit /b 1)\"},"
+        "{\"id\":\"b\",\"needs\":[\"a\"],"
+        " \"shell\":\"if exist trigger.txt (echo present>b.txt) else (echo missing>b.txt)\","
+        " \"outputs\":[\"b.txt\"]}]}";
+#else
+    static const char k_af_json[] =
+        "{\"name\":\"af\",\"cache_dir\":\".cas\",\"jobs\":["
+        "{\"id\":\"a\",\"cache\":false,\"allow_failure\":true,"
+        " \"shell\":\"test -f trigger.txt\"},"
+        "{\"id\":\"b\",\"needs\":[\"a\"],"
+        " \"shell\":\"if [ -f trigger.txt ]; then echo present > b.txt; else echo missing > b.txt; fi\","
+        " \"outputs\":[\"b.txt\"]}]}";
+#endif
+    fci_pipeline_t paf;
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_af_json, sizeof(k_af_json) - 1U, ws2, &paf, &err), FCI_OK);
+    fci_run_summary_t af1, af2, af3;
+    EXPECT_EQ_U64(fci_sched_run(&paf, &sopts, &af1, &err), FCI_OK);
+    EXPECT_TRUE(af1.success && af1.jobs_failed == 1U && af1.jobs_passed == 1U && af1.jobs_cached == 0U);
+    fci_run_summary_free(&af1);
+
+    EXPECT_EQ_U64(fci_write_file_atomic(trig, "1\n", 2U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&paf, &sopts, &af2, &err), FCI_OK);
+    EXPECT_TRUE(af2.success && af2.jobs_failed == 0U && af2.jobs_passed == 2U && af2.jobs_cached == 0U);
+    fci_run_summary_free(&af2);
+
+    uint8_t *bbuf = NULL;
+    size_t   blen = 0U;
+    EXPECT_EQ_U64(fci_read_file(bout, 1024U, &bbuf, &blen, &err), FCI_OK);
+    EXPECT_TRUE(bbuf != NULL && strstr((const char *)bbuf, "present") != NULL);
+    free(bbuf);
+
+    EXPECT_EQ_U64(fci_sched_run(&paf, &sopts, &af3, &err), FCI_OK);
+    EXPECT_TRUE(af3.success && af3.jobs_cached == 1U);
+    fci_run_summary_free(&af3);
+    fci_pipeline_destroy(&paf);
+
+    /* 6. `fastci cache stats --json` includes CAS storage fields */
+#if defined(FASTCI_TEST_BIN)
+    {
+        char cdir[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cli_cas"), FCI_OK);
+        const char *argv[6] = {FASTCI_TEST_BIN, "cache", "stats", "--cache-dir", cdir, "--json"};
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv       = argv;
+        spec.argc       = 6U;
+        spec.timeout_ms = 30000U;
+        fci_proc_result_t res;
+        memset(&res, 0, sizeof(res));
+        EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+        EXPECT_TRUE(res.stdout_buf != NULL &&
+                    strstr(res.stdout_buf, "\"cas_entries\":") != NULL &&
+                    strstr(res.stdout_buf, "\"cas_total_bytes\":") != NULL);
+        fci_proc_result_free(&res);
+    }
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--atomic-writer") == 0) {
         size_t len = strlen(argv[3]);
@@ -12530,6 +12911,10 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ccache_compile_link_linker_flags_and_pp_cache);
     RUN_TEST(test_remote_cas_token_and_fragmented_ping);
     RUN_TEST(test_cli_json_escape_and_gc_max_mb_overflow);
+    RUN_TEST(test_os_pal_edge_cases_audit);
+    RUN_TEST(test_dep_scan_audit_regressions);
+    RUN_TEST(test_ccache_audit_regressions);
+    RUN_TEST(test_sched_remote_report_bench_audit);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

@@ -814,17 +814,27 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
         return FCI_OK;
     }
     fci_mutex_lock(sc->mu);
-    if (!sc->dirty) {
-        fci_mutex_unlock(sc->mu);
+    bool dirty = sc->dirty;
+    fci_mutex_unlock(sc->mu);
+    if (!dirty) {
         return FCI_OK;
     }
-    /* Serialize merge+write across processes so two flushes cannot both load
-     * the same old file and overwrite each other's entries. */
+
+    /* Serialize merge+write across processes BEFORE acquiring sc->mu so lock
+     * ordering is strictly file_lock -> sc->mu everywhere (prevents ABBA
+     * deadlock if fci_write_file_atomic fails and re-marks sc->dirty). */
     sc_file_lock_t file_lock = SC_FILE_LOCK_INVALID;
     char           lock_path[FCI_MAX_PATH + 8U];
     int            lock_n = snprintf(lock_path, sizeof(lock_path), "%s.lock", sc->file_path);
     if (lock_n > 0 && (size_t)lock_n < sizeof(lock_path)) {
         file_lock = sc_file_lock_acquire(lock_path);
+    }
+
+    fci_mutex_lock(sc->mu);
+    if (!sc->dirty) {
+        fci_mutex_unlock(sc->mu);
+        sc_file_lock_release(file_lock);
+        return FCI_OK;
     }
     sc_merge_disk_entries(sc);
 

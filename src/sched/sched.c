@@ -38,6 +38,8 @@ static void hash_str_field(fci_blake3_t *h, const char *s) {
     }
 }
 
+static bool sched_env_key_eq(const char *a, const char *b);
+
 static int cmp_env_kv(const void *a, const void *b) {
     const fci_env_kv_t *x = (const fci_env_kv_t *)a;
     const fci_env_kv_t *y = (const fci_env_kv_t *)b;
@@ -63,7 +65,7 @@ static fci_status_t merge_job_env(const fci_pipeline_t *p, const fci_job_t *job,
     for (size_t i = 0; i < job->env_count; ++i) {
         bool replaced = false;
         for (size_t k = 0; k < n; ++k) {
-            if (strcmp(merged[k].key, job->env[i].key) == 0) {
+            if (sched_env_key_eq(merged[k].key, job->env[i].key)) {
                 merged[k].val = job->env[i].val;
                 replaced      = true;
                 break;
@@ -245,11 +247,16 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
         }
         for (size_t k = 0; k < files.count; ++k) {
             char ws_rel[FCI_MAX_PATH];
+            int  n;
             if (strcmp(prefix, ".") == 0) {
-                (void)snprintf(ws_rel, sizeof(ws_rel), "%s", files.paths[k]);
+                n = snprintf(ws_rel, sizeof(ws_rel), "%s", files.paths[k]);
             } else {
-                int n = snprintf(ws_rel, sizeof(ws_rel), "%s/%s", prefix, files.paths[k]);
-                if (n < 0 || (size_t)n >= sizeof(ws_rel)) continue;
+                n = snprintf(ws_rel, sizeof(ws_rel), "%s/%s", prefix, files.paths[k]);
+            }
+            if (n < 0 || (size_t)n >= sizeof(ws_rel)) {
+                fci_str_list_free(&files);
+                return fci_err_set(err, FCI_ERR_LIMIT,
+                                   "input relative path too long in job '%s'", job->id);
             }
             if (!fci_glob_match(rel_path, ws_rel)) continue;
             if (is_excluded_by(all_patterns, all_count, ws_rel)) continue;
@@ -299,13 +306,33 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
             fci_str_list_free(&files);
             return st;
         }
+        /* Strip trailing slashes from directory input rel_path so ws_rel never
+         * contains double slashes ("src//a.c") that break '!' exclusion matching. */
+        char   clean_rel[FCI_MAX_PATH];
+        size_t rlen = strlen(rel_path);
+        while (rlen > 1U && (rel_path[rlen - 1U] == '/' || rel_path[rlen - 1U] == '\\')) {
+            rlen--;
+        }
+        if (rlen >= sizeof(clean_rel)) {
+            fci_str_list_free(&files);
+            return fci_err_set(err, FCI_ERR_LIMIT,
+                               "input path too long in job '%s'", job->id);
+        }
+        memcpy(clean_rel, rel_path, rlen);
+        clean_rel[rlen] = '\0';
+
         for (size_t k = 0; k < files.count; ++k) {
             char ws_rel[FCI_MAX_PATH];
-            if (strcmp(rel_path, ".") == 0) {
-                (void)snprintf(ws_rel, sizeof(ws_rel), "%s", files.paths[k]);
+            int  n;
+            if (strcmp(clean_rel, ".") == 0) {
+                n = snprintf(ws_rel, sizeof(ws_rel), "%s", files.paths[k]);
             } else {
-                int n = snprintf(ws_rel, sizeof(ws_rel), "%s/%s", rel_path, files.paths[k]);
-                if (n < 0 || (size_t)n >= sizeof(ws_rel)) continue;
+                n = snprintf(ws_rel, sizeof(ws_rel), "%s/%s", clean_rel, files.paths[k]);
+            }
+            if (n < 0 || (size_t)n >= sizeof(ws_rel)) {
+                fci_str_list_free(&files);
+                return fci_err_set(err, FCI_ERR_LIMIT,
+                                   "input relative path too long in job '%s'", job->id);
             }
             if (is_excluded_by(all_patterns, all_count, ws_rel)) continue;
 
@@ -404,9 +431,22 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
     for (size_t d = 0; d < job->dep_count; ++d) {
         uint32_t dep = job->dep_indices[d];
         hash_str_field(&h, p->jobs[dep].id);
-        if (runs[dep].has_action_key) {
+        if (!runs[dep].has_action_key) {
+            if (out_uncacheable != NULL) {
+                *out_uncacheable = true;
+                return FCI_OK;
+            }
+        } else {
             fci_blake3_update(&h, runs[dep].action_key.bytes, 32U);
         }
+        /* Normalize OK and CACHED to the same success state so warm upstream hits
+         * preserve downstream cache hits, while allow_failure failures get a distinct key. */
+        uint32_t dep_ok = (runs[dep].state == FCI_JOB_OK ||
+                           runs[dep].state == FCI_JOB_CACHED) ? 1U : 0U;
+        uint8_t  dep_st[8];
+        fci_store_le32(dep_st, dep_ok);
+        fci_store_le32(dep_st + 4U, (uint32_t)runs[dep].exit_code);
+        fci_blake3_update(&h, dep_st, sizeof(dep_st));
     }
 
     /* Declared output paths */
@@ -509,10 +549,16 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
                                           job->scan_c_deps, job->scan_c_deps_count,
                                           job->include_dirs, job->include_dirs_count,
                                           &copts, sc, false, &dres, err);
+        if (st == FCI_ERR_LIMIT && out_uncacheable != NULL) {
+            *out_uncacheable = true;
+            return FCI_OK;
+        }
         if (st != FCI_OK) {
             return st;
         }
-        if (dres.has_computed_include && out_uncacheable != NULL) {
+        if ((dres.has_computed_include || dres.unresolved_asm_include ||
+             dres.has_asm_file_directive || dres.has_import_directive ||
+             dres.has_time_macros) && out_uncacheable != NULL) {
             fci_dep_scan_result_free(&dres);
             *out_uncacheable = true;
             return FCI_OK;
@@ -1098,7 +1144,8 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
                            ? opts->cache_dir
                            : pipeline->cache_dir;
         char cpath[FCI_MAX_PATH];
-        if (cdir != NULL && (cdir[0] == '/' || (cdir[0] != '\0' && cdir[1] == ':'))) {
+        if (cdir != NULL && (cdir[0] == '/' || cdir[0] == '\\' ||
+                             (isalpha((unsigned char)cdir[0]) && cdir[1] == ':'))) {
             (void)snprintf(cpath, sizeof(cpath), "%s", cdir);
         } else {
             fci_status_t st = fci_path_join(cpath, sizeof(cpath), pipeline->workspace_root,
@@ -1275,10 +1322,30 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM creating worker pool");
     }
 
+    uint32_t spawned = 0U;
     for (uint32_t w = 0; w < spawn_n; ++w) {
         wargs[w].ctx       = &ctx;
         wargs[w].worker_id = w;
         threads[w]         = fci_thread_create(worker_thread_fn, &wargs[w]);
+        if (threads[w] != NULL) {
+            spawned++;
+        }
+    }
+    if (spawned == 0U && ctx.remaining_active > 0U) {
+        free(threads);
+        free(wargs);
+        fci_remote_cas_close(ctx.remote_cas);
+        fci_statcache_close(ctx.statcache);
+        for (size_t u = 0; u < n; ++u) free(ctx.children[u]);
+        free(ctx.runs);
+        free(ctx.rem_deps);
+        free(ctx.active);
+        free(ctx.children);
+        free(ctx.child_counts);
+        free(ctx.ready);
+        fci_mutex_destroy(ctx.mu);
+        fci_cond_destroy(ctx.cv);
+        return fci_err_set(err, FCI_ERR_IO, "failed to create any scheduler worker threads");
     }
     for (uint32_t w = 0; w < spawn_n; ++w) {
         if (threads[w] != NULL) {

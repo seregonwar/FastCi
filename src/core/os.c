@@ -59,17 +59,33 @@ extern char **environ;
  * Clocks & System Telemetry
  * ============================================================================ */
 
+#if defined(FCI_OS_WINDOWS)
+static INIT_ONCE g_qpc_once = INIT_ONCE_STATIC_INIT;
+static uint64_t  g_qpc_freq = 0U;
+
+static BOOL CALLBACK init_qpc_freq_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    LARGE_INTEGER freq;
+    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+        g_qpc_freq = (uint64_t)freq.QuadPart;
+    }
+    return TRUE;
+}
+#endif
+
 uint64_t fci_now_ns(void) {
 #if defined(FCI_OS_WINDOWS)
-    static LARGE_INTEGER freq = {{0}};
-    if (freq.QuadPart == 0) {
-        QueryPerformanceFrequency(&freq);
+    InitOnceExecuteOnce(&g_qpc_once, init_qpc_freq_cb, NULL, NULL);
+    uint64_t f = g_qpc_freq;
+    if (f == 0U) {
+        return 0U;
     }
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     /* Avoid overflow: split seconds and remainder */
     uint64_t q = (uint64_t)now.QuadPart;
-    uint64_t f = (uint64_t)freq.QuadPart;
     return (q / f) * 1000000000ULL + ((q % f) * 1000000000ULL) / f;
 #else
     struct timespec ts;
@@ -732,21 +748,34 @@ bool fci_is_dir(const char *path) {
 }
 
 bool fci_is_regular_file(const char *path) {
-    fci_stat_t st;
-    return (fci_stat(path, &st) == FCI_OK) && st.exists && !st.is_dir;
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+#if defined(FCI_OS_WINDOWS)
+    char wbuf[FCI_MAX_PATH + 8U];
+    const char *wpath = fci_path_long(path, wbuf, sizeof(wbuf));
+    DWORD attr = GetFileAttributesA(wpath);
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    return (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) == 0U;
+#else
+    struct stat sb;
+    return (stat(path, &sb) == 0) && S_ISREG(sb.st_mode);
+#endif
 }
 
 static int mkdir_single(const char *p) {
 #if defined(FCI_OS_WINDOWS)
-    if (CreateDirectoryA(p, NULL) || GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (CreateDirectoryA(p, NULL)) {
         return 0;
     }
     return fci_is_dir(p) ? 0 : -1;
 #else
-    if (mkdir(p, 0755) == 0 || errno == EEXIST) {
+    if (mkdir(p, 0755) == 0) {
         return 0;
     }
-    return fci_is_dir(p) ? 0 : -1;
+    return (errno == EEXIST && fci_is_dir(p)) ? 0 : -1;
 #endif
 }
 
@@ -1124,6 +1153,13 @@ static bool win_transient_delete_error(DWORD e) {
            e == ERROR_LOCK_VIOLATION || e == ERROR_USER_MAPPED_FILE;
 }
 
+static void win_clear_readonly_attr(const char *path) {
+    DWORD attr = GetFileAttributesA(path);
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY) != 0U) {
+        (void)SetFileAttributesA(path, attr & ~(DWORD)FILE_ATTRIBUTE_READONLY);
+    }
+}
+
 /* Antivirus/indexer handles and just-closed mapping sections make DeleteFile
  * fail with a transient sharing error. Retry briefly so cache clears and test
  * cleanup do not leave trees behind; a real permission error still fails. */
@@ -1135,6 +1171,10 @@ static bool win_delete_file_retry(const char *path) {
         DWORD e = GetLastError();
         if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
             return true;
+        }
+        if (e == ERROR_ACCESS_DENIED && attempt == 0U) {
+            win_clear_readonly_attr(path);
+            continue;
         }
         if (!win_transient_delete_error(e)) {
             return false;
@@ -1169,6 +1209,10 @@ static bool win_move_replace_retry(const char *src, const char *dst) {
             return true;
         }
         DWORD e = GetLastError();
+        if (e == ERROR_ACCESS_DENIED && attempt == 0U) {
+            win_clear_readonly_attr(dst);
+            continue;
+        }
         if (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION &&
             e != ERROR_LOCK_VIOLATION && e != ERROR_USER_MAPPED_FILE) {
             return false;
@@ -1270,14 +1314,24 @@ fci_status_t fci_append_file(const char *path, const void *data, size_t len, fci
     if (fd < 0) {
         return fci_err_set(err, FCI_ERR_IO, "cannot open for append: %s (%s)", path, strerror(errno));
     }
-    ssize_t w;
-    do {
-        w = write(fd, data, len);
-    } while (w < 0 && errno == EINTR);
-    (void)close(fd);
-    if (w < 0 || (size_t)w != len) {
-        return fci_err_set(err, FCI_ERR_IO, "append failed: %s", path);
+    const uint8_t *p   = (const uint8_t *)data;
+    size_t         off = 0U;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            (void)close(fd);
+            return fci_err_set(err, FCI_ERR_IO, "append failed: %s (%s)", path, strerror(errno));
+        }
+        if (w == 0) {
+            (void)close(fd);
+            return fci_err_set(err, FCI_ERR_IO, "append short write: %s", path);
+        }
+        off += (size_t)w;
     }
+    (void)close(fd);
 #endif
     return FCI_OK;
 }
@@ -1523,26 +1577,84 @@ fci_status_t fci_restore_file(const char *src, const char *dst, fci_err_t *err) 
 #endif
 }
 
+static bool os_same_file(const char *a, const char *b) {
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+#if defined(FCI_OS_WINDOWS)
+    char wa_buf[FCI_MAX_PATH + 8U];
+    char wb_buf[FCI_MAX_PATH + 8U];
+    const char *wa = fci_path_long(a, wa_buf, sizeof(wa_buf));
+    const char *wb = fci_path_long(b, wb_buf, sizeof(wb_buf));
+    HANDLE ha = CreateFileA(wa, FILE_READ_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, 0, NULL);
+    if (ha == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    HANDLE hb = CreateFileA(wb, FILE_READ_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, 0, NULL);
+    if (hb == INVALID_HANDLE_VALUE) {
+        CloseHandle(ha);
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION ia, ib;
+    bool same = GetFileInformationByHandle(ha, &ia) &&
+                GetFileInformationByHandle(hb, &ib) &&
+                ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
+                ia.nFileIndexHigh == ib.nFileIndexHigh &&
+                ia.nFileIndexLow == ib.nFileIndexLow;
+    CloseHandle(hb);
+    CloseHandle(ha);
+    return same;
+#else
+    struct stat sa, sb;
+    return stat(a, &sa) == 0 && stat(b, &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+#endif
+}
+
 fci_status_t fci_link_or_copy_file(const char *src, const char *dst, fci_err_t *err) {
     if (src == NULL || dst == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid link_or_copy arguments");
+    }
+    if (!fci_is_regular_file(src)) {
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "source file not found: %s", src);
+    }
+    if (os_same_file(src, dst)) {
+        return FCI_OK;
     }
     fci_status_t rc = ensure_parent_dir(dst, err);
     if (rc != FCI_OK) {
         return rc;
     }
-    (void)fci_remove_file(dst);
+    char     tmp_path[FCI_MAX_PATH + 8U];
+    uint64_t seq = next_tmp_seq();
+    uint64_t ts  = fci_now_ns();
 #if defined(FCI_OS_WINDOWS)
     char wsrc_buf[FCI_MAX_PATH + 8U];
     char wdst_buf[FCI_MAX_PATH + 8U];
     const char *wsrc = fci_path_long(src, wsrc_buf, sizeof(wsrc_buf));
     const char *wdst = fci_path_long(dst, wdst_buf, sizeof(wdst_buf));
-    if (CreateHardLinkA(wdst, wsrc, NULL)) {
-        return FCI_OK;
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.lnk.%lu.%llu.%llu",
+                     wdst, tmp_pid(), (unsigned long long)ts,
+                     (unsigned long long)seq);
+    if (n > 0 && (size_t)n < sizeof(tmp_path) && CreateHardLinkA(tmp_path, wsrc, NULL)) {
+        if (win_move_replace_retry(tmp_path, wdst)) {
+            return FCI_OK;
+        }
+        (void)win_delete_file_retry(tmp_path);
     }
 #else
-    if (link(src, dst) == 0) {
-        return FCI_OK;
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.lnk.%lu.%llu.%llu",
+                     dst, tmp_pid(), (unsigned long long)ts,
+                     (unsigned long long)seq);
+    if (n > 0 && (size_t)n < sizeof(tmp_path) && link(src, tmp_path) == 0) {
+        if (rename(tmp_path, dst) == 0) {
+            return FCI_OK;
+        }
+        (void)unlink(tmp_path);
     }
 #endif
     return fci_copy_file(src, dst, err);
@@ -1991,19 +2103,18 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                 }
             }
         } else {
-            fci_stat_t st;
-            (void)fci_stat(next_full, &st);
-            if (!st.exists || st.is_symlink) {
+            struct stat lsb;
+            if (lstat(next_full, &lsb) != 0 || S_ISLNK(lsb.st_mode)) {
                 continue;
             }
-            if (st.is_dir) {
+            if (S_ISDIR(lsb.st_mode)) {
                 fci_status_t rc = walk_rec(root, next_rel, skip_vcs, false,
                                            depth + 1U, ancestors, out, err);
                 if (rc != FCI_OK) {
                     closedir(d);
                     return rc;
                 }
-            } else {
+            } else if (S_ISREG(lsb.st_mode)) {
                 fci_status_t rc = fci_str_list_push(out, next_rel);
                 if (rc != FCI_OK) {
                     closedir(d);
@@ -2513,6 +2624,17 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     if (spec == NULL || res == NULL || spec->argv == NULL || spec->argc == 0 || spec->argv[0] == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid subprocess spec");
     }
+    if (spec->env_count > 0U) {
+        if (spec->env == NULL) {
+            return fci_err_set(err, FCI_ERR_INVAL, "NULL env array with non-zero env_count");
+        }
+        for (size_t i = 0; i < spec->env_count; ++i) {
+            if (spec->env[i].key == NULL || spec->env[i].key[0] == '\0' ||
+                strchr(spec->env[i].key, '=') != NULL || spec->env[i].val == NULL) {
+                return fci_err_set(err, FCI_ERR_INVAL, "invalid env override entry");
+            }
+        }
+    }
     memset(res, 0, sizeof(*res));
     uint64_t t0 = fci_now_ns();
 
@@ -2527,6 +2649,10 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     }
 
     char *env_block = build_win_env_block(spec->env, spec->env_count);
+    if (spec->env != NULL && spec->env_count > 0U && env_block == NULL) {
+        free(cmdline);
+        return fci_err_set(err, FCI_ERR_NOMEM, "out of memory building child environment");
+    }
 
     char        app_path[FCI_MAX_PATH];
     const char *app_name = NULL;
@@ -2711,12 +2837,19 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
 
     if (n_readers > 0U) {
         DWORD pwait = INFINITE;
-        if (deadline_ns > 0ULL) {
+        if (res->timed_out) {
+            pwait = 200U;
+        } else if (deadline_ns > 0ULL) {
             uint64_t now = fci_now_ns();
             if (now >= deadline_ns) {
-                pwait = 0U;
+                /* Process exited right at the deadline; give pipe reader threads
+                 * a brief grace window to observe EOF before declaring timeout. */
+                pwait = 50U;
             } else {
                 uint64_t rem = (deadline_ns - now) / 1000000ULL;
+                if (rem < 50ULL) {
+                    rem = 50ULL;
+                }
                 pwait = (rem > (uint64_t)0x7FFFFFFFU) ? (DWORD)0x7FFFFFFFU : (DWORD)rem;
             }
         }
@@ -2931,6 +3064,17 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     if (spec == NULL || res == NULL || spec->argv == NULL || spec->argc == 0 || spec->argv[0] == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid subprocess spec");
     }
+    if (spec->env_count > 0U) {
+        if (spec->env == NULL) {
+            return fci_err_set(err, FCI_ERR_INVAL, "NULL env array with non-zero env_count");
+        }
+        for (size_t i = 0; i < spec->env_count; ++i) {
+            if (spec->env[i].key == NULL || spec->env[i].key[0] == '\0' ||
+                strchr(spec->env[i].key, '=') != NULL || spec->env[i].val == NULL) {
+                return fci_err_set(err, FCI_ERR_INVAL, "invalid env override entry");
+            }
+        }
+    }
     memset(res, 0, sizeof(*res));
     uint64_t t0 = fci_now_ns();
 
@@ -3043,7 +3187,11 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             uint64_t now = fci_now_ns();
             if (now >= deadline_ns) {
                 res->timed_out = true;
-                if (!killed_term) {
+                if (reaped) {
+                    /* Main child is already reaped; do not signal pid/pgid because
+                     * the OS may have recycled pid. Drop open pipes directly. */
+                    hard_stop = true;
+                } else if (!killed_term) {
                     (void)kill(-pid, SIGTERM);
                     (void)kill(pid, SIGTERM);
                     killed_term = true;
@@ -3120,7 +3268,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
                     }
                 }
             }
-        } else if (!reaped) {
+        } else if (!reaped && deadline_ns > 0) {
             struct timespec nap = {0, 10000000L}; /* 10ms */
             (void)nanosleep(&nap, NULL);
         }

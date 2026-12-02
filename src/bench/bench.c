@@ -28,6 +28,13 @@ fci_status_t fci_bench_run(uint32_t iterations, bool json_output,
     if (iterations == 0) {
         iterations = 16U;
     }
+    /* Guard against 32-bit multiplication overflow in iterations * 16384U and
+     * iterations * 100U (and absurdly large CLI values). */
+    if (iterations > 100000U) {
+        return fci_err_set(err, FCI_ERR_INVAL,
+                           "bench iterations %u exceeds maximum (100000)",
+                           (unsigned)iterations);
+    }
 
     const size_t buf_sz = 1024U * 1024U; /* 1 MiB */
     uint8_t *buf = (uint8_t *)malloc(buf_sz);

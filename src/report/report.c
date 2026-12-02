@@ -187,16 +187,30 @@ typedef struct {
     char  *buf;
     size_t len;
     size_t cap;
+    bool   oom;
 } strbuf_t;
 
 static bool sb_append(strbuf_t *sb, const char *s, size_t n) {
+    if (sb->oom) return false;
+    if (n == 0U) return true;
+    if (n > (SIZE_MAX - 1U) - sb->len) {
+        sb->oom = true;
+        return false;
+    }
     if (sb->len + n + 1U > sb->cap) {
         size_t ncap = (sb->cap == 0) ? 4096U : (sb->cap * 2U);
         while (ncap < sb->len + n + 1U) {
+            if (ncap > SIZE_MAX / 2U) {
+                ncap = sb->len + n + 1U;
+                break;
+            }
             ncap *= 2U;
         }
         char *nb = (char *)realloc(sb->buf, ncap);
-        if (nb == NULL) return false;
+        if (nb == NULL) {
+            sb->oom = true;
+            return false;
+        }
         sb->buf = nb;
         sb->cap = ncap;
     }
@@ -207,14 +221,101 @@ static bool sb_append(strbuf_t *sb, const char *s, size_t n) {
 }
 
 static FCI_PRINTF(2, 3) bool sb_appendf(strbuf_t *sb, const char *fmt, ...) {
+    if (sb->oom) return false;
     char tmp[1024];
-    va_list ap;
+    va_list ap, ap2;
     va_start(ap, fmt);
+    va_copy(ap2, ap);
     int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
     va_end(ap);
-    if (n < 0) return false;
-    size_t len = ((size_t)n < sizeof(tmp)) ? (size_t)n : (sizeof(tmp) - 1U);
-    return sb_append(sb, tmp, len);
+    if (n < 0) {
+        va_end(ap2);
+        return false;
+    }
+    if ((size_t)n < sizeof(tmp)) {
+        va_end(ap2);
+        return sb_append(sb, tmp, (size_t)n);
+    }
+    size_t need = (size_t)n;
+    char  *dyn  = (char *)malloc(need + 1U);
+    if (dyn == NULL) {
+        va_end(ap2);
+        sb->oom = true;
+        return false;
+    }
+    int n2 = vsnprintf(dyn, need + 1U, fmt, ap2);
+    va_end(ap2);
+    if (n2 < 0) {
+        free(dyn);
+        return false;
+    }
+    bool ok = sb_append(sb, dyn, ((size_t)n2 < need) ? (size_t)n2 : need);
+    free(dyn);
+    return ok;
+}
+
+/* Append a sanitized single-line comment fragment (no CR/LF/NUL/control chars). */
+static bool sb_append_comment_safe(strbuf_t *sb, const char *s) {
+    if (s == NULL) return true;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        char c = (*p < 0x20U || *p == 0x7FU) ? ' ' : (char)*p;
+        if (!sb_append(sb, &c, 1U)) return false;
+    }
+    return true;
+}
+
+/* Append a YAML single-quoted scalar ('...' with '' escaping and control chars stripped). */
+static bool sb_append_yaml_sq(strbuf_t *sb, const char *s) {
+    if (!sb_append(sb, "'", 1U)) return false;
+    if (s != NULL) {
+        for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+            if (*p == '\'') {
+                if (!sb_append(sb, "''", 2U)) return false;
+            } else if (*p < 0x20U || *p == 0x7FU) {
+                if (!sb_append(sb, " ", 1U)) return false;
+            } else {
+                char c = (char)*p;
+                if (!sb_append(sb, &c, 1U)) return false;
+            }
+        }
+    }
+    return sb_append(sb, "'", 1U);
+}
+
+/* Append a POSIX-sh single-quoted token (escapes ' as '\'' and strips CR/LF/control chars). */
+static bool sb_append_sh_sq(strbuf_t *sb, const char *s) {
+    if (!sb_append(sb, "'", 1U)) return false;
+    if (s != NULL) {
+        for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+            if (*p == '\'') {
+                if (!sb_append(sb, "'\\''", 4U)) return false;
+            } else if (*p < 0x20U || *p == 0x7FU) {
+                /* strip control characters so newlines cannot split shell commands */
+            } else {
+                char c = (char)*p;
+                if (!sb_append(sb, &c, 1U)) return false;
+            }
+        }
+    }
+    return sb_append(sb, "'", 1U);
+}
+
+/* Append a GitHub Actions expression single-quoted string literal ('...' inside ${{ ... }}). */
+static bool sb_append_gha_expr_sq(strbuf_t *sb, const char *s) {
+    if (!sb_append(sb, "'", 1U)) return false;
+    if (s != NULL) {
+        for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+            if (*p == '\'') {
+                if (!sb_append(sb, "''", 2U)) return false;
+            } else if (*p < 0x20U || *p == 0x7FU) {
+                /* strip control characters */
+            } else {
+                char c = (char)*p;
+                if (!sb_append(sb, &c, 1U)) return false;
+            }
+        }
+    }
+    return sb_append(sb, "'", 1U);
 }
 
 fci_status_t fci_report_write_markdown(const char *path,
@@ -273,7 +374,8 @@ fci_status_t fci_report_write_markdown(const char *path,
                          (unsigned long long)r->cache_archive_bytes);
     }
 
-    if (sb.buf == NULL) {
+    if (sb.buf == NULL || sb.oom) {
+        free(sb.buf);
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM building Markdown report");
     }
     fci_status_t st = fci_write_file_atomic(path, sb.buf, sb.len, 0644U, err);
@@ -293,15 +395,26 @@ fci_status_t fci_report_emit_gha(const char *out_path,
     const char *mpath = (manifest_rel_path != NULL && manifest_rel_path[0] != '\0')
                         ? manifest_rel_path
                         : "fastci.json";
+    const char *pname = (pipeline->name != NULL && pipeline->name[0] != '\0')
+                        ? pipeline->name
+                        : "FastCi Pipeline";
+    const char *cdir  = (pipeline->cache_dir != NULL && pipeline->cache_dir[0] != '\0')
+                        ? pipeline->cache_dir
+                        : ".fastci/cache";
 
     strbuf_t sb;
     memset(&sb, 0, sizeof(sb));
 
+    (void)sb_appendf(&sb, "# Generated by FastCi %s from ", FCI_VERSION_STR);
+    (void)sb_append_comment_safe(&sb, mpath);
     (void)sb_appendf(&sb,
-        "# Generated by FastCi %s from %s\n"
+        "\n"
         "# FastCi accelerates existing CI/CD platforms (GitHub Actions, GitLab CI, LocalCI)\n"
         "# without replacing them.\n"
-        "name: %s\n\n"
+        "name: ");
+    (void)sb_append_yaml_sq(&sb, pname);
+    (void)sb_appendf(&sb,
+        "\n\n"
         "on:\n"
         "  push:\n"
         "  pull_request:\n"
@@ -316,10 +429,7 @@ fci_status_t fci_report_emit_gha(const char *out_path,
         "    steps:\n"
         "      - uses: actions/checkout@v4\n"
         "        with:\n"
-        "          submodules: recursive\n",
-        FCI_VERSION_STR,
-        mpath,
-        pipeline->name ? pipeline->name : "FastCi Pipeline");
+        "          submodules: recursive\n");
 
     if (allow_defender_exclusion) {
         (void)sb_appendf(&sb,
@@ -341,8 +451,14 @@ fci_status_t fci_report_emit_gha(const char *out_path,
     (void)sb_appendf(&sb,
         "      - uses: actions/cache@v4\n"
         "        with:\n"
-        "          path: %s\n"
-        "          key: fastci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('%s') }}\n"
+        "          path: ");
+    (void)sb_append_yaml_sq(&sb, cdir);
+    (void)sb_appendf(&sb,
+        "\n"
+        "          key: fastci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles(");
+    (void)sb_append_gha_expr_sq(&sb, mpath);
+    (void)sb_appendf(&sb,
+        ") }}\n"
         "          restore-keys: |\n"
         "            fastci-${{ runner.os }}-${{ runner.arch }}-\n"
         "      - name: Run FastCi pipeline (%zu jobs)\n"
@@ -353,13 +469,14 @@ fci_status_t fci_report_emit_gha(const char *out_path,
         "          # FASTCI_REMOTE_TOKEN: ${{ secrets.FASTCI_REMOTE_TOKEN }}\n"
         "          FASTCI_REMOTE_READ_ONLY: ${{ github.event_name == 'pull_request' && '1' || '0' }}\n"
         "        run: |\n"
-        "          fastci run -f \"%s\" -v --report fastci-report.json --trace fastci-trace.json --summary \"$GITHUB_STEP_SUMMARY\"\n",
-        pipeline->cache_dir ? pipeline->cache_dir : ".fastci/cache",
-        mpath,
-        pipeline->job_count,
-        mpath);
+        "          fastci run -f ",
+        pipeline->job_count);
+    (void)sb_append_sh_sq(&sb, mpath);
+    (void)sb_appendf(&sb,
+        " -v --report fastci-report.json --trace fastci-trace.json --summary \"$GITHUB_STEP_SUMMARY\"\n");
 
-    if (sb.buf == NULL) {
+    if (sb.buf == NULL || sb.oom) {
+        free(sb.buf);
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM building GHA workflow YAML");
     }
     fci_status_t st = fci_write_file_atomic(out_path, sb.buf, sb.len, 0644U, err);

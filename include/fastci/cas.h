@@ -64,6 +64,7 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
 void fci_cas_restore_free(fci_cas_restore_t *r);
 
 /* Store/restore a single raw blob (used by `fastci cc` compiler cache for zero-overhead .o hits). */
+bool fci_cas_has_blob(const fci_cas_t *cas, const fci_digest_t *key);
 fci_status_t fci_cas_put_blob(const fci_cas_t *cas, const fci_digest_t *key,
                               const char *file_path, fci_err_t *err);
 fci_status_t fci_cas_get_blob(const fci_cas_t *cas, const fci_digest_t *key,

@@ -276,10 +276,12 @@ static int cmd_cc(int argc, char **argv) {
     fci_ccache_opts_t opts;
     memset(&opts, 0, sizeof(opts));
 
-    int cmd_start = -1;
+    int  cmd_start    = -1;
+    bool saw_dashdash = false;
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--") == 0) {
-            cmd_start = i + 1;
+            cmd_start    = i + 1;
+            saw_dashdash = true;
             break;
         } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
             opts.cache_dir = argv[++i];
@@ -308,11 +310,12 @@ static int cmd_cc(int argc, char **argv) {
     }
 
     /* `fastci cc -c x.c ...` (e.g. CC="fastci cc" in a Makefile, or launching a compiler that
-     * is literally named `cc`): the next argument is a compiler option, not a compiler, so `cc`
-     * itself is the compiler. `fastci wrap` keeps requiring the tool name. */
-    bool cc_is_compiler = cmd_start >= 0 && cmd_start < argc && argv[cmd_start][0] == '-' &&
-                          strcmp(argv[1], "cc") == 0;
-    if ((cmd_start < 0 || cmd_start >= argc) && !cc_is_compiler) {
+     * is literally named `cc`): without explicit `--`, a leading `-` option means `cc` itself
+     * is the compiler. After `--`, the first token must be an actual compiler command. */
+    bool cc_is_compiler = !saw_dashdash && cmd_start >= 0 && cmd_start < argc &&
+                          argv[cmd_start][0] == '-' && strcmp(argv[1], "cc") == 0;
+    if (cmd_start < 0 || cmd_start >= argc ||
+        (saw_dashdash && argv[cmd_start][0] == '-')) {
         fprintf(stderr, "fastci cc: missing compiler command after '--'\n");
         return 2;
     }
@@ -366,7 +369,12 @@ static int cmd_hash(int argc, char **argv) {
             uint64_t total_bytes = 0;
             for (size_t k = 0; k < files.count; ++k) {
                 char fp[FCI_MAX_PATH];
-                (void)fci_path_join(fp, sizeof(fp), argv[i], files.paths[k]);
+                if (fci_path_join(fp, sizeof(fp), argv[i], files.paths[k]) != FCI_OK) {
+                    fprintf(stderr, "fastci hash: path too long: %s/%s\n",
+                            argv[i], files.paths[k]);
+                    fci_str_list_free(&files);
+                    return 1;
+                }
                 fci_digest_t fd;
                 uint64_t     nb = 0;
                 if (fci_blake3_file(fp, &fd, &nb, &err) != FCI_OK) {
@@ -515,7 +523,7 @@ static void print_json_escaped(const char *s) {
 }
 
 /* Compiler-cache counters from <cache_dir>/stats.log (see fci_ccache_summary). */
-static int print_compiler_stats(const char *cdir, bool json) {
+static int print_compiler_stats(const char *cdir, bool json, const fci_cas_stats_t *cas_st) {
     fci_ccache_summary_t s;
     fci_err_t            err;
     fci_err_clear(&err);
@@ -546,7 +554,16 @@ static int print_compiler_stats(const char *cdir, bool json) {
             print_json_escaped(s.top_reasons[i]);
             printf("\":%llu", (unsigned long long)s.top_reason_counts[i]);
         }
-        printf("}}\n");
+        printf("}");
+        if (cas_st != NULL) {
+            printf(",\"cas_entries\":%llu,\"cas_archive_bytes\":%llu,"
+                   "\"cas_meta_bytes\":%llu,\"cas_total_bytes\":%llu",
+                   (unsigned long long)cas_st->entry_count,
+                   (unsigned long long)cas_st->total_archive_bytes,
+                   (unsigned long long)cas_st->total_meta_bytes,
+                   (unsigned long long)(cas_st->total_archive_bytes + cas_st->total_meta_bytes));
+        }
+        printf("}\n");
         return 0;
     }
     printf("Compiler cache '%s'\n", cdir);
@@ -629,9 +646,9 @@ static int cmd_cache(int argc, char **argv) {
             return 1;
         }
         if (json) {
-            return print_compiler_stats(cdir, true);
+            return print_compiler_stats(cdir, true, &st);
         }
-        int rc = print_compiler_stats(cdir, false);
+        int rc = print_compiler_stats(cdir, false, NULL);
         printf("CAS '%s': %llu entries | archives=%llu B | meta=%llu B | total=%.2f MiB\n",
                cdir, (unsigned long long)st.entry_count,
                (unsigned long long)st.total_archive_bytes,
