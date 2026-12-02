@@ -225,7 +225,10 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None):
             return cfg_ms
 
         def build(bdir, env=None):
-            _, _, ms, _ = run_cmd([cmake, "--build", bdir], env=env)
+            # Measure the build tool, not CMake's launcher wrapper. Configure is
+            # timed separately; invoking Ninja directly removes cmake.exe from
+            # every cold/incremental/restore sample for all variants equally.
+            _, _, ms, _ = run_cmd([ninja, "-C", bdir], env=env)
             return ms
 
         def run_app(bdir):

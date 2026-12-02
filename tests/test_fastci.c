@@ -403,6 +403,40 @@ static void test_dep_scanner(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* The metadata captured from the same handle as the data read must match a
+ * subsequent exact stat, or the dep-scan statcache would silently miss. */
+static void test_read_file_meta_matches_stat(void) {
+    char root[FCI_MAX_PATH], file[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rfmeta_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(file, sizeof(file), root, "meta.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "meta-data-0123456789";
+    EXPECT_EQ_U64(fci_write_file_atomic(file, text, strlen(text), 0644U, &err), FCI_OK);
+
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    fci_stat_t meta;
+    EXPECT_EQ_U64(fci_read_file_meta(file, 4096U, &data, &len, &meta, &err), FCI_OK);
+    EXPECT_EQ_U64(len, strlen(text));
+    EXPECT_TRUE(data != NULL && memcmp(data, text, len) == 0);
+    free(data);
+
+    fci_stat_t exact;
+    EXPECT_EQ_U64(fci_stat_exact(file, &exact), FCI_OK);
+    EXPECT_TRUE(meta.exists && exact.exists);
+    EXPECT_EQ_U64(meta.size, exact.size);
+    EXPECT_EQ_U64((uint64_t)meta.mtime_ns, (uint64_t)exact.mtime_ns);
+    EXPECT_EQ_U64((uint64_t)meta.ctime_ns, (uint64_t)exact.ctime_ns);
+    EXPECT_EQ_U64(meta.inode_id, exact.inode_id);
+    EXPECT_EQ_U64(meta.change_id, exact.change_id);
+    EXPECT_EQ_U64((uint64_t)meta.identity_exact, (uint64_t)exact.identity_exact);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 6. slibz CAS round-trip, tamper rejection & LRU GC ---- */
 static bool test_overwrite_preserve_mtime(const char *path, size_t offset, uint8_t new_byte,
                                           int64_t orig_mtime_ns);
@@ -11527,6 +11561,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_dep_scanner);
     RUN_TEST(test_dep_scan_relative_base);
     RUN_TEST(test_cas_roundtrip_and_gc);
+    RUN_TEST(test_read_file_meta_matches_stat);
     RUN_TEST(test_cas_concurrent_same_key);
     RUN_TEST(test_e2e_parallel_dag_and_cache);
     RUN_TEST(test_ccache_wrapper);

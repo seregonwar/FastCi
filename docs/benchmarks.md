@@ -56,6 +56,7 @@ free of bot commits).
    - **Cargo** (3-crate offline Rust workspace `core_math -> codec -> app_cli`, `--release`): Baseline vs `RUSTC_WRAPPER=sccache` vs `RUSTC_WRAPPER=fastci` vs FastCi DAG CAS restore across **Cold**, **1-file Incremental**, and **Clean Cache-Restored** runs.
    - **Java / Gradle** (2-module, 24-class offline Gradle project, `--no-daemon --offline`): Baseline Cold & Incremental vs Gradle local `--build-cache` clean restore vs FastCi DAG CAS restore (bypassing JVM startup on hit).
    - Every variant executes the produced binary or JAR and asserts its exact deterministic checksum so cache hits are verified for correctness, not just speed.
+   - After the timed configure, builds invoke Ninja directly (`ninja -C build`) for every variant, so the numbers measure compilation/cache work rather than an extra `cmake --build` process.
 
 ### Why Windows is dramatically faster with FastCi
 

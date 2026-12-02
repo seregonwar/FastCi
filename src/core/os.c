@@ -702,13 +702,65 @@ static fci_status_t ensure_parent_dir(const char *path, fci_err_t *err) {
     return fci_mkdir_p(parent, err);
 }
 
-fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_data,
-                           size_t *out_len, fci_err_t *err) {
+#if defined(FCI_OS_WINDOWS)
+/* Fill stat metadata from the exact handle used to read the file: avoids a
+ * second CreateFile/GetFileInformationByHandle/FSCTL_USN round-trip per input. */
+static void win_stat_from_read_handle(HANDLE h, fci_stat_t *out) {
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    BY_HANDLE_FILE_INFORMATION bhfi;
+    if (!GetFileInformationByHandle(h, &bhfi)) {
+        return;
+    }
+    const uint64_t epoch_diff = 116444736000000000ULL;
+    ULARGE_INTEGER sz, mt, ct;
+    sz.LowPart   = bhfi.nFileSizeLow;
+    sz.HighPart  = bhfi.nFileSizeHigh;
+    mt.LowPart   = bhfi.ftLastWriteTime.dwLowDateTime;
+    mt.HighPart  = bhfi.ftLastWriteTime.dwHighDateTime;
+    ct.LowPart   = bhfi.ftCreationTime.dwLowDateTime;
+    ct.HighPart  = bhfi.ftCreationTime.dwHighDateTime;
+    out->exists     = true;
+    out->is_dir     = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out->is_symlink = false; /* the handle follows symlinks/junctions */
+    out->size       = (uint64_t)sz.QuadPart;
+    out->mtime_ns   = (mt.QuadPart > epoch_diff)
+                      ? (int64_t)((mt.QuadPart - epoch_diff) * 100ULL) : 0;
+    out->ctime_ns   = (ct.QuadPart > epoch_diff)
+                      ? (int64_t)((ct.QuadPart - epoch_diff) * 100ULL) : 0;
+    out->inode_id   = (((uint64_t)bhfi.dwVolumeSerialNumber) << 32) ^
+                      ((((uint64_t)bhfi.nFileIndexHigh) << 32) |
+                       (uint64_t)bhfi.nFileIndexLow);
+    out->mode = 0644U;
+
+    unsigned char usn_buf[1024];
+    DWORD         usn_bytes = 0;
+    if (DeviceIoControl(h, FSCTL_READ_FILE_USN_DATA, NULL, 0U,
+                        usn_buf, (DWORD)sizeof(usn_buf), &usn_bytes, NULL) &&
+        usn_bytes >= 32U) {
+        uint64_t usn = 0U;
+        memcpy(&usn, usn_buf + 24U, 8U);
+        if (usn != 0U) {
+            out->change_id      = usn;
+            out->identity_exact = true;
+        }
+    }
+}
+#endif
+
+fci_status_t fci_read_file_meta(const char *path, size_t max_bytes,
+                                uint8_t **out_data, size_t *out_len,
+                                fci_stat_t *meta_out, fci_err_t *err) {
     if (path == NULL || out_data == NULL || out_len == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid read_file arguments");
     }
     *out_data = NULL;
     *out_len  = 0;
+    if (meta_out != NULL) {
+        memset(meta_out, 0, sizeof(*meta_out));
+    }
 
 #if defined(FCI_OS_WINDOWS)
     /* Direct Win32 sequential read avoids CRT lock contention and reallocs on NTFS */
@@ -727,6 +779,9 @@ fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_dat
         return fci_err_set(err, FCI_ERR_IO, "cannot query file size: %s", path);
     }
     uint64_t ulen = (uint64_t)fsz.QuadPart;
+    if (meta_out != NULL) {
+        win_stat_from_read_handle(h, meta_out);
+    }
     if (max_bytes > 0 && ulen > (uint64_t)max_bytes) {
         CloseHandle(h);
         return fci_err_set(err, FCI_ERR_LIMIT, "file exceeds max size (%zu bytes): %s",
@@ -827,12 +882,40 @@ fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_dat
         }
     }
 
+    if (meta_out != NULL) {
+        struct stat ms;
+        if (fstat(fileno(fp), &ms) == 0 && S_ISREG(ms.st_mode)) {
+            meta_out->exists     = true;
+            meta_out->is_dir     = false;
+            meta_out->is_symlink = false;
+            meta_out->size       = (uint64_t)ms.st_size;
+            meta_out->mode       = (uint32_t)(ms.st_mode & 07777U);
+            meta_out->inode_id   = (((uint64_t)ms.st_dev) << 32) ^ (uint64_t)ms.st_ino;
+#  if defined(FCI_OS_MACOS)
+            meta_out->mtime_ns = (int64_t)ms.st_mtimespec.tv_sec * 1000000000LL +
+                                 (int64_t)ms.st_mtimespec.tv_nsec;
+            meta_out->ctime_ns = (int64_t)ms.st_ctimespec.tv_sec * 1000000000LL +
+                                 (int64_t)ms.st_ctimespec.tv_nsec;
+#  else
+            meta_out->mtime_ns = (int64_t)ms.st_mtim.tv_sec * 1000000000LL +
+                                 (int64_t)ms.st_mtim.tv_nsec;
+            meta_out->ctime_ns = (int64_t)ms.st_ctim.tv_sec * 1000000000LL +
+                                 (int64_t)ms.st_ctim.tv_nsec;
+#  endif
+            meta_out->identity_exact = true;
+        }
+    }
     (void)fclose(fp);
     buf[len]  = '\0';
     *out_data = buf;
     *out_len  = len;
     return FCI_OK;
 #endif
+}
+
+fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_data,
+                           size_t *out_len, fci_err_t *err) {
+    return fci_read_file_meta(path, max_bytes, out_data, out_len, NULL, err);
 }
 
 #if defined(FCI_OS_WINDOWS)

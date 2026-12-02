@@ -557,11 +557,12 @@ fci_status_t fci_statcache_hash_file(fci_statcache_t *sc,
     return fci_statcache_hash_file_ex(sc, file_path, mode, out, bytes_out, hit_out, err);
 }
 
-void fci_statcache_hash_buffer(fci_statcache_t *sc,
-                               const char *file_path,
-                               const uint8_t *data, size_t len,
-                               fci_digest_t *out,
-                               bool *hit_out) {
+void fci_statcache_hash_buffer_ex(fci_statcache_t *sc,
+                                  const char *file_path,
+                                  const uint8_t *data, size_t len,
+                                  const fci_stat_t *meta,
+                                  fci_digest_t *out,
+                                  bool *hit_out) {
     if (hit_out != NULL) {
         *hit_out = false;
     }
@@ -580,8 +581,12 @@ void fci_statcache_hash_buffer(fci_statcache_t *sc,
     }
 
     fci_stat_t fst;
-    if (fci_stat_exact(file_path, &fst) != FCI_OK || !fst.exists || fst.is_dir ||
-        fst.size != (uint64_t)len) {
+    if (meta != NULL) {
+        fst = *meta;
+    } else if (fci_stat_exact(file_path, &fst) != FCI_OK) {
+        memset(&fst, 0, sizeof(fst));
+    }
+    if (!fst.exists || fst.is_dir || fst.size != (uint64_t)len) {
         fci_blake3(data, len, out);
         return;
     }
@@ -689,6 +694,14 @@ do_hash:
 
         *out = dig;
     }
+}
+
+void fci_statcache_hash_buffer(fci_statcache_t *sc,
+                               const char *file_path,
+                               const uint8_t *data, size_t len,
+                               fci_digest_t *out,
+                               bool *hit_out) {
+    fci_statcache_hash_buffer_ex(sc, file_path, data, len, NULL, out, hit_out);
 }
 
 void fci_statcache_stats(fci_statcache_t *sc, fci_statcache_stats_t *out) {

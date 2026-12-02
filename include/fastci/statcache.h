@@ -7,6 +7,7 @@
 
 #include "fastci/err.h"
 #include "fastci/hash.h"
+#include "fastci/os.h"
 #include "fastci/types.h"
 
 typedef struct fci_statcache fci_statcache_t;
@@ -60,9 +61,14 @@ fci_status_t fci_statcache_hash_file(fci_statcache_t *sc,
                                      fci_err_t *err);
 
 /* Compute or reuse a cached BLAKE3-256 digest for `file_path` whose complete contents
- * are already in memory (`data`, `len`). Honors the cache's default verification policy
- * (FAST / SAMPLE / STRICT) without re-reading the file from disk, and populates `sc`
- * on misses so subsequent calls hit immediately. Thread-safe; safe when `sc` is NULL. */
+ * are already in memory (`data`, `len`). `meta` may carry the exact stat obtained
+ * from the same open handle (avoids a second open/stat); pass NULL to stat again. */
+void fci_statcache_hash_buffer_ex(fci_statcache_t *sc,
+                                  const char *file_path,
+                                  const uint8_t *data, size_t len,
+                                  const fci_stat_t *meta,
+                                  fci_digest_t *out,
+                                  bool *hit_out);
 void fci_statcache_hash_buffer(fci_statcache_t *sc,
                                const char *file_path,
                                const uint8_t *data, size_t len,

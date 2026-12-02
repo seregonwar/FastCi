@@ -56,6 +56,11 @@ bool         fci_is_regular_file(const char *path);
 fci_status_t fci_mkdir_p(const char *path, fci_err_t *err);
 fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_data,
                            size_t *out_len, fci_err_t *err);
+/* Same, also returning the exact stat metadata from the same open handle/file
+ * (avoiding a second stat/open in dep scanning). */
+fci_status_t fci_read_file_meta(const char *path, size_t max_bytes,
+                                uint8_t **out_data, size_t *out_len,
+                                fci_stat_t *meta_out, fci_err_t *err);
 fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t len,
                                    uint32_t mode, fci_err_t *err);
 /* Appends `data` with one OS write in append mode, so concurrent processes appending

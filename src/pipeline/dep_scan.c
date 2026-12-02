@@ -3203,7 +3203,9 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
 
         uint8_t     *data = NULL;
         size_t       len  = 0;
-        fci_status_t st   = fci_read_file(path, FCI_DEP_MAX_FILE_SZ, &data, &len, err);
+        fci_stat_t   fmeta;
+        fci_status_t st   = fci_read_file_meta(path, FCI_DEP_MAX_FILE_SZ, &data, &len,
+                                               &fmeta, err);
         if (st != FCI_OK) {
             free(path);
             pq_free(&q);
@@ -3214,7 +3216,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
         }
 
         fci_digest_t fdig;
-        fci_statcache_hash_buffer(statcache, path, data, len, &fdig, NULL);
+        fci_statcache_hash_buffer_ex(statcache, path, data, len, &fmeta, &fdig, NULL);
 
         if (!dep_set_insert(&seen, path, ph, &fdig)) {
             free(data);
