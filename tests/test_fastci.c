@@ -4301,6 +4301,273 @@ static void test_compile_cache_missing_blob(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- 9f. Link cache: cross-process linkers vs concurrent GC ----
+ * Four processes link distinct objects through `fastci <cc> obj -o exe` into
+ * one shared cache while `fastci cache gc` loops; every executable is run so a
+ * stale/partial hit changes the exit code. MSVC link caching is not supported
+ * (try_exec_link() rejects is_msvc), so those jobs skip this test. */
+typedef struct {
+    const char *cache_dir;
+    const char *obj;
+    const char *exe;
+    int         expect;
+    bool        ok;
+} link_stress_worker_t;
+
+static bool link_stress_compile(const char *src, const char *obj, fci_err_t *err) {
+    const char *argv[5] = {FASTCI_TEST_CC, "-c", src, "-o", obj};
+    fci_proc_result_t res;
+    if (!cc_stress_spawn(argv, 5U, NULL, &res, err) || res.exit_code != 0) {
+        cc_stress_dump_failure("direct compile", &res);
+        fci_proc_result_free(&res);
+        return false;
+    }
+    fci_proc_result_free(&res);
+    return true;
+}
+
+static void link_stress_worker(void *arg) {
+    link_stress_worker_t *w = (link_stress_worker_t *)arg;
+    w->ok = false;
+    fci_err_t err;
+    fci_err_clear(&err);
+    (void)fci_remove_file(w->exe);
+
+    const char *largv[5] = {FASTCI_TEST_BIN, FASTCI_TEST_CC, w->obj, "-o", w->exe};
+    fci_proc_result_t res;
+    if (!cc_stress_spawn(largv, 5U, w->cache_dir, &res, &err) || res.exit_code != 0) {
+        cc_stress_dump_failure("wrapper link", &res);
+        fci_proc_result_free(&res);
+        return;
+    }
+    fci_proc_result_free(&res);
+    if (!fci_file_exists(w->exe)) {
+        fprintf(stderr, "link stress: executable missing after link: %s\n", w->exe);
+        return;
+    }
+
+    const char *rargv[1] = {w->exe};
+    if (!cc_stress_spawn(rargv, 1U, NULL, &res, &err)) {
+        cc_stress_dump_failure("run", &res);
+        fci_proc_result_free(&res);
+        return;
+    }
+    bool ok = (res.exit_code == w->expect);
+    if (!ok) {
+        fprintf(stderr, "link stress: %s returned %d, expected %d\n", w->exe,
+                res.exit_code, w->expect);
+    }
+    fci_proc_result_free(&res);
+    w->ok = ok;
+}
+
+static bool link_stress_batch(const char *cache_dir, link_stress_worker_t *args,
+                              unsigned count, const char *max_mb, unsigned rounds) {
+    volatile int      gc_stop = 0;
+    cache_stress_gc_t gc;
+    memset(&gc, 0, sizeof(gc));
+    gc.fastci    = FASTCI_TEST_BIN;
+    gc.cache_dir = cache_dir;
+    gc.max_mb    = max_mb;
+    gc.stop      = &gc_stop;
+    gc.ok        = true;
+
+    fci_thread_t *gc_thread = fci_thread_create(cache_stress_gc, &gc);
+    if (gc_thread == NULL) {
+        return false;
+    }
+    bool all = true;
+    for (unsigned r = 0U; r < rounds; ++r) {
+        fci_thread_t *threads[8];
+        memset(threads, 0, sizeof(threads));
+        for (unsigned i = 0U; i < count; ++i) {
+            args[i].ok = false;
+            threads[i] = fci_thread_create(link_stress_worker, &args[i]);
+            if (threads[i] == NULL) {
+                all = false;
+            }
+        }
+        for (unsigned i = 0U; i < count; ++i) {
+            fci_thread_join(threads[i]);
+            if (!args[i].ok) {
+                all = false;
+            }
+        }
+    }
+    gc_stop = 1;
+    fci_thread_join(gc_thread);
+    return all && gc.ok && gc.runs > 0U;
+}
+
+static void test_link_cache_cross_process_gc(void) {
+#if !defined(_MSC_VER) && defined(FASTCI_TEST_BIN)
+    int  failed_before = g_failed;
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_lkc_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+#if defined(FCI_OS_WINDOWS)
+    char cache_prefix[FCI_MAX_PATH];
+    char long_rel[96];
+    (void)snprintf(long_rel, sizeof(long_rel), ".fastci_t_lkc_cache_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cache_prefix, sizeof(cache_prefix), cwd, long_rel), FCI_OK);
+    (void)snprintf(cache, sizeof(cache), "%s", cache_prefix);
+    size_t off = strlen(cache);
+    for (unsigned k = 0U; k < 3U; ++k) {
+        char part[81];
+        memset(part, (int)('n' + k), 80U);
+        part[80] = '\0';
+        int n = snprintf(cache + off, sizeof(cache) - off, "/%s", part);
+        EXPECT_TRUE(n > 0 && off + (size_t)n < sizeof(cache));
+        off += (size_t)n;
+    }
+    EXPECT_TRUE(off > 260U);
+    EXPECT_EQ_U64(fci_mkdir_p(cache, NULL), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cache, NULL), FCI_OK);
+#endif
+
+    enum { WORKERS = 4 };
+    static char s_wdir[WORKERS][FCI_MAX_PATH];
+    static char s_src[WORKERS][FCI_MAX_PATH];
+    static char s_obj[WORKERS][FCI_MAX_PATH];
+    static char s_exe[WORKERS][FCI_MAX_PATH];
+    link_stress_worker_t args[WORKERS];
+    memset(args, 0, sizeof(args));
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    for (unsigned i = 0U; i < WORKERS; ++i) {
+        char wrel[32];
+        (void)snprintf(wrel, sizeof(wrel), "w%u", i);
+        EXPECT_EQ_U64(fci_path_join(s_wdir[i], FCI_MAX_PATH, root, wrel), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(s_wdir[i], NULL), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(s_src[i], FCI_MAX_PATH, s_wdir[i], "unit.c"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(s_obj[i], FCI_MAX_PATH, s_wdir[i], "unit.o"), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+        EXPECT_EQ_U64(fci_path_join(s_exe[i], FCI_MAX_PATH, s_wdir[i], "unit.exe"), FCI_OK);
+#else
+        EXPECT_EQ_U64(fci_path_join(s_exe[i], FCI_MAX_PATH, s_wdir[i], "unit.bin"), FCI_OK);
+#endif
+        char text[128];
+        int  n = snprintf(text, sizeof(text), "int main(void) { return %d; }\n", 40 + (int)i);
+        EXPECT_TRUE(n > 0 && (size_t)n < sizeof(text));
+        EXPECT_EQ_U64(fci_write_file_atomic(s_src[i], text, (size_t)n, 0644U, &err), FCI_OK);
+        EXPECT_TRUE(link_stress_compile(s_src[i], s_obj[i], &err));
+
+        args[i].cache_dir = cache;
+        args[i].obj       = s_obj[i];
+        args[i].exe       = s_exe[i];
+        args[i].expect    = 40 + (int)i;
+    }
+
+    /* Phase 1 seeds the cache; phase 2 deletes the executables and must hit. */
+    EXPECT_TRUE(link_stress_batch(cache, args, WORKERS, "4096", 1U));
+    EXPECT_TRUE(link_stress_batch(cache, args, WORKERS, "4096", 1U));
+
+    fci_ccache_summary_t sum;
+    memset(&sum, 0, sizeof(sum));
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &sum, &err), FCI_OK);
+    EXPECT_TRUE(sum.hits >= WORKERS);
+    EXPECT_EQ_U64(sum.failed, 0U);
+
+    /* Phase 3: new object content -> the link key must change. A stale hit would
+     * run the old executable (40+i instead of 50+i). */
+    for (unsigned i = 0U; i < WORKERS; ++i) {
+        char text[128];
+        int  n = snprintf(text, sizeof(text), "int main(void) { return %d; }\n", 50 + (int)i);
+        EXPECT_TRUE(n > 0 && (size_t)n < sizeof(text));
+        EXPECT_EQ_U64(fci_write_file_atomic(s_src[i], text, (size_t)n, 0644U, &err), FCI_OK);
+        EXPECT_TRUE(link_stress_compile(s_src[i], s_obj[i], &err));
+        args[i].expect = 50 + (int)i;
+    }
+
+    /* Aggressive GC: hits and misses must both return the new executable. */
+    EXPECT_TRUE(link_stress_batch(cache, args, WORKERS, "0", 1U));
+    EXPECT_TRUE(link_stress_batch(cache, args, WORKERS, "0", 2U));
+
+    if (g_failed != failed_before) {
+        const char *keep = getenv("FASTCI_TEST_KEEP");
+        if (keep != NULL && keep[0] != '\0') {
+            fprintf(stderr, "KEEP link-cache stress workspace: %s (cache %s)\n", root, cache);
+            return;
+        }
+    }
+    (void)fci_remove_tree(root, NULL);
+#if defined(FCI_OS_WINDOWS)
+    (void)fci_remove_tree(cache_prefix, NULL);
+#endif
+#endif /* !_MSC_VER */
+}
+
+/* A link hit must never be reported when the executable blob is missing:
+ * deleting it must force a relink, never leave the output absent. */
+static void test_link_cache_missing_blob(void) {
+#if !defined(_MSC_VER) && defined(FASTCI_TEST_BIN)
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_lkblob_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "unit.exe"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "unit.bin"), FCI_OK);
+#endif
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int main(void) { return 60; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(link_stress_compile(src, obj, &err));
+
+    link_stress_worker_t w;
+    memset(&w, 0, sizeof(w));
+    w.cache_dir = cache;
+    w.obj       = obj;
+    w.exe       = exe;
+    w.expect    = 60;
+    link_stress_worker(&w);
+    EXPECT_TRUE(w.ok);
+
+    char blobs[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(blobs, sizeof(blobs), cache, "blobs"), FCI_OK);
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    EXPECT_EQ_U64(fci_walk_files(blobs, true, &files, &err), FCI_OK);
+    unsigned removed = 0U;
+    for (size_t i = 0U; i < files.count; ++i) {
+        char full[FCI_MAX_PATH];
+        if (fci_path_join(full, sizeof(full), blobs, files.paths[i]) != FCI_OK) {
+            continue;
+        }
+        fci_stat_t st;
+        if (fci_stat(full, &st) == FCI_OK && st.exists && !st.is_dir && st.size > 0U &&
+            fci_remove_file(full) == FCI_OK) {
+            removed++;
+        }
+    }
+    fci_str_list_free(&files);
+    EXPECT_TRUE(removed >= 1U);
+
+    /* Metadata blob remains; the executable blob does not. Must relink. */
+    link_stress_worker(&w);
+    EXPECT_TRUE(w.ok);
+    EXPECT_TRUE(fci_file_exists(exe));
+
+    (void)fci_remove_tree(root, NULL);
+#endif /* !_MSC_VER */
+}
+
 /* ---- 10. Multi-language SIMD dependency scanner (all 10 language families) ---- */
 static void test_multilang_dep_scanner(void) {
     EXPECT_EQ_U64(fci_lang_from_name("rust"), FCI_LANG_RUST);
@@ -8534,6 +8801,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_cross_process_cache_gc_stress);
     RUN_TEST(test_compile_cache_cross_process_gc);
     RUN_TEST(test_compile_cache_missing_blob);
+    RUN_TEST(test_link_cache_cross_process_gc);
+    RUN_TEST(test_link_cache_missing_blob);
     RUN_TEST(test_atomic_write_cross_process);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);
