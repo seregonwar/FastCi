@@ -308,7 +308,7 @@ def build_summary_md(result, baseline):
         lines.extend(rb_rows)
         lines.append("")
         lines.append(
-            "_FastCi wrapper restore also caches the link step on GCC/Clang; "
+            "_FastCi wrapper restore also caches the link step on the native Linux GCC benchmarks; "
             "ccache and sccache are compiler-only (ccache explicitly does not "
             "support linking). Windows uses MSVC link.exe, which FastCi currently "
             "passes through._"

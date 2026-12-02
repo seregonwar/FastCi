@@ -183,7 +183,7 @@ target_link_libraries(fci_app PRIVATE fci_core)
     write_old(os.path.join(root, "CMakeLists.txt"), cmake_txt)
 
 
-def bench_cmake_ninja(fastci_bin, c_compiler=None):
+def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
     cmake = shutil.which("cmake")
     ninja = shutil.which("ninja")
     if not cmake or not ninja:
@@ -359,7 +359,7 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None):
         b_fci = os.path.join(work, "build-fastci")
 
         reset_tu0()
-        configure(b_fci, launcher=fastci_bin, linker=(None if IS_WIN else fastci_bin), env=fci_env)
+        configure(b_fci, launcher=fastci_bin, linker=linker_launcher, env=fci_env)
         fci_cold = build(b_fci, env=fci_env)
         if run_app(b_fci) != chk_orig:
             raise RuntimeError("FastCi CMake cold checksum mismatch")
@@ -371,7 +371,7 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None):
 
         reset_tu0()
         clean_dir(b_fci)
-        configure(b_fci, launcher=fastci_bin, linker=(None if IS_WIN else fastci_bin), env=fci_env)
+        configure(b_fci, launcher=fastci_bin, linker=linker_launcher, env=fci_env)
         fci_rest = build(b_fci, env=fci_env)
         if run_app(b_fci) != chk_orig:
             raise RuntimeError("FastCi CMake cache-restored checksum mismatch")
@@ -1058,11 +1058,11 @@ def bench_gradle(fastci_bin):
         clean_dir(work)
 
 
-def run_all_real_builds(fastci_bin, c_compiler=None, only=None):
+def run_all_real_builds(fastci_bin, c_compiler=None, only=None, linker_launcher=None):
     results = {}
     selected = set(only or [])
     for name, fn in [
-        ("cmake_ninja", lambda: bench_cmake_ninja(fastci_bin, c_compiler=c_compiler)),
+        ("cmake_ninja", lambda: bench_cmake_ninja(fastci_bin, c_compiler=c_compiler, linker_launcher=linker_launcher)),
         ("cargo", lambda: bench_cargo(fastci_bin)),
         ("gradle", lambda: bench_gradle(fastci_bin)),
     ]:
@@ -1080,13 +1080,15 @@ def main():
     ap = argparse.ArgumentParser(description="Run FastCi real-world comparative build benchmarks")
     ap.add_argument("--bin", required=True, help="Path to fastci binary")
     ap.add_argument("--cc", default=None, help="Explicit C compiler for CMake+Ninja workload")
+    ap.add_argument("--linker", default=None, help="Optional linker launcher for the CMake workload")
     ap.add_argument("--only", default=None,
                     help="Comma-separated workloads (cmake_ninja,cargo,gradle)")
     ap.add_argument("--out", default=None, help="Optional JSON output path")
     args = ap.parse_args()
 
     only = [x.strip() for x in (args.only or "").split(",") if x.strip()]
-    res = run_all_real_builds(os.path.abspath(args.bin), c_compiler=args.cc, only=only)
+    res = run_all_real_builds(os.path.abspath(args.bin), c_compiler=args.cc, only=only,
+                              linker_launcher=args.linker)
     text = json.dumps(res, indent=2)
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

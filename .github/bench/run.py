@@ -253,7 +253,13 @@ def main():
         if here not in sys.path:
             sys.path.insert(0, here)
         import real_builds as rb_mod
-        real_builds = rb_mod.run_all_real_builds(fastci_bin, c_compiler=args.real_cc)
+        linker = fastci_bin if args.target in (
+            "linux-x86_64-gcc",
+            "linux-aarch64-gcc",
+        ) else None
+        real_builds = rb_mod.run_all_real_builds(
+            fastci_bin, c_compiler=args.real_cc, linker_launcher=linker
+        )
     gmeta = git_meta(repo_dir)
 
     result = {
