@@ -23,16 +23,22 @@
 #  endif
 #  include <winsock2.h>
 #  include <ws2tcpip.h>
+#  include <fcntl.h>
+#  include <io.h>
+#  include <share.h>
+#  include <sys/stat.h>
 typedef SOCKET fci_sock_t;
 #  define FCI_INVALID_SOCK INVALID_SOCKET
 #  define FCI_SOCKLEN_CAST(x) ((int)(x))
 #else
 #  include <arpa/inet.h>
+#  include <fcntl.h>
 #  include <netdb.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
 #  include <sys/select.h>
 #  include <sys/socket.h>
+#  include <sys/stat.h>
 #  include <sys/time.h>
 #  include <sys/types.h>
 #  include <unistd.h>
@@ -508,6 +514,31 @@ void fci_remote_cas_stats(fci_remote_cas_t *rc, fci_remote_cas_stats_t *out) {
     fci_mutex_unlock(rc->mu);
 }
 
+/* Create a fresh temp file with non-world-writable permissions. */
+static FILE *rc_open_temp_exclusive(const char *path) {
+#if defined(FCI_OS_WINDOWS)
+    int fd = -1;
+    if (_sopen_s(&fd, path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                 _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0) {
+        return NULL;
+    }
+    FILE *fp = _fdopen(fd, "wb");
+    if (fp == NULL) {
+        (void)_close(fd);
+    }
+    return fp;
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, (mode_t)0644);
+    if (fd < 0) return NULL;
+    FILE *fp = fdopen(fd, "wb");
+    if (fp == NULL) {
+        (void)close(fd);
+        return NULL;
+    }
+    return fp;
+#endif
+}
+
 /* ============================================================================
  * Native HTTP/1.1 Client Transport (Keep-Alive Pool, GET / PUT / Ping)
  * ============================================================================ */
@@ -751,7 +782,7 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
 
         char dest_buf[FCI_MAX_PATH + 8U];
         const char *dest_open = fci_path_long(dest_tmp, dest_buf, sizeof(dest_buf));
-        FILE *fp = fopen(dest_open, "wb");
+        FILE *fp = rc_open_temp_exclusive(dest_open);
         if (fp == NULL) {
             sock_close(s);
             return false;
@@ -2477,7 +2508,7 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
 
             char tmp_buf[FCI_MAX_PATH + 8U];
             const char *tmp_open = fci_path_long(tmp_path, tmp_buf, sizeof(tmp_buf));
-            FILE *fp = fopen(tmp_open, "wb");
+            FILE *fp = rc_open_temp_exclusive(tmp_open);
             if (fp == NULL) {
                 srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"open failed\"}", false);
                 return;
