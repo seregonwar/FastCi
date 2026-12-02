@@ -44,7 +44,7 @@ FastCi is a standalone, minimal-resource execution engine written in strict **C1
 Works out of the box on `ubuntu-latest`, `macos-latest`, and `windows-latest` with `SHA256SUMS.txt` verification and `actions/cache@v4` wiring:
 
 ```yaml
-- uses: seregonwar/FastCi@v0.1.1
+- uses: seregonwar/FastCi@v0.2.0
   with:
     enable-cmake-launcher: 'true'   # exports CMAKE_C/CXX_COMPILER_LAUNCHER=fastci
     enable-rustc-wrapper: 'true'    # exports RUSTC_WRAPPER=fastci
@@ -320,7 +320,7 @@ Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds 
 
 | Guide | Topics Covered |
 | --- | --- |
-| [`docs/github-actions.md`](docs/github-actions.md) | `seregonwar/FastCi@v0.1.1` Action inputs/outputs and CMake, Cargo, Gradle & DAG recipes |
+| [`docs/github-actions.md`](docs/github-actions.md) | `seregonwar/FastCi@v0.2.0` Action inputs/outputs and CMake, Cargo, Gradle & DAG recipes |
 | [`docs/remote-cache.md`](docs/remote-cache.md) | `fastci remote-serve`, Keep-Alive HTTP/1.1, Caddy/Nginx TLS setup, metrics & PR isolation |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Continuous benchmark methodology, comparative build results & local reproduction |
 | [`docs/cache-safety.md`](docs/cache-safety.md) | Cache-key invariants, statcache/remote-CAS trust model and the PR checklist for cache changes |

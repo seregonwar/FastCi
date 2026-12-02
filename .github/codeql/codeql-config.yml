@@ -1,0 +1,8 @@
+# FastCi CodeQL scope.
+#
+# Third-party submodules are audited upstream and are not modified by FastCi.
+# Tests/fuzz harnesses are not shipped binaries; they are exercised separately.
+paths-ignore:
+  - third_party/**
+  - tests/**
+  - fuzz/**

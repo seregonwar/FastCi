@@ -65,6 +65,31 @@ block must name the invariant it relies on and have a test for that invariant.
 | Resource exhaustion | queue/body/size limits, prune stress, distributed scheduler limits |
 | Windows-only path/encoding bugs | MSVC/MinGW jobs, long-path/Unicode tests, `-fanalyzer`/cppcheck advisory |
 
+## Code scanning triage
+
+- Third-party submodules (`third_party/slibz`, `third_party/sJson`) are excluded
+  from CodeQL analysis by `.github/codeql/codeql-config.yml`; findings there are
+  tracked upstream, not in FastCi's source.
+- FastCi is a developer tool: manifest, compiler, archive, cache and output
+  paths passed on the command line or by the invoked build are the user's own
+  paths. CodeQL path-injection findings on those call chains are reviewed as
+  trusted-input design, not dismissed blindly.
+- HTTP-derived paths are validated before use: Remote CAS routes require a
+  64-character lowercase hex digest and are assembled under the configured
+  storage root; scheduler job ids/keys are parsed strictly and the request key
+  is recomputed server-side.
+- Files created by cache/RAS paths use exclusive creation with non-world-writable
+  modes (`fci_open_temp_exclusive` / `rc_open_temp_exclusive`), and temporary
+  modes are applied through the open descriptor rather than a later `chmod` by
+  path.
+- Two `cpp/user-controlled-bypass` findings on source-extension selection and
+  URL-scheme validation are false positives (not authentication decisions) and
+  are dismissed with a written rationale in the Security tab.
+- Three `cpp/path-injection` findings on the exclusive temp-file helpers are
+  dismissed after review: the path is the caller's explicit cache/build output
+  or a route validated as 64-character hex, the temp suffix is generated
+  internally, and `O_EXCL` plus mode 0644/0600 protects the create.
+
 ## Suppression policy
 
 - Suppress **only** third-party code by path (`--suppress='*:*third_party*'` for

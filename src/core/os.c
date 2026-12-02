@@ -31,8 +31,10 @@
 #  include <windows.h>
 #  include <winioctl.h>
 #  include <direct.h>
+#  include <fcntl.h>
 #  include <io.h>
 #  include <psapi.h>
+#  include <share.h>
 #  include <sys/stat.h>
 #else
 #  include <dirent.h>
@@ -1238,6 +1240,34 @@ static bool win_move_replace_retry(const char *src, const char *dst) {
 }
 #endif
 
+/* Create a fresh temporary file with a private mode instead of fopen("wb"),
+ * whose 0666 default is world-writable when the process umask allows it. */
+static FILE *fci_open_temp_exclusive(const char *path, uint32_t mode) {
+#if defined(FCI_OS_WINDOWS)
+    (void)mode;
+    int fd = -1;
+    if (_sopen_s(&fd, path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                 _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0) {
+        return NULL;
+    }
+    FILE *fp = _fdopen(fd, "wb");
+    if (fp == NULL) {
+        (void)_close(fd);
+    }
+    return fp;
+#else
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, (mode_t)(mode & 0777U));
+    if (fd < 0) return NULL;
+    FILE *fp = fdopen(fd, "wb");
+    if (fp == NULL) {
+        (void)close(fd);
+        return NULL;
+    }
+    (void)fchmod(fd, (mode_t)(mode & 0777U));
+    return fp;
+#endif
+}
+
 fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t len,
                                    uint32_t mode, fci_err_t *err) {
     if (path == NULL || (data == NULL && len > 0)) {
@@ -1264,7 +1294,8 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
         return fci_err_set(err, FCI_ERR_LIMIT, "atomic temp path too long");
     }
 
-    FILE *fp = fopen(tmp_path, "wb");
+    uint32_t file_mode = (mode != 0U) ? mode : 0644U;
+    FILE *fp = fci_open_temp_exclusive(tmp_path, file_mode);
     if (fp == NULL) {
         return fci_err_set(err, FCI_ERR_IO, "cannot create temp file: %s", tmp_path);
     }
@@ -1288,9 +1319,6 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
         return fci_err_set(err, FCI_ERR_IO, "atomic rename failed: %s -> %s", tmp_path, path);
     }
 #else
-    if (mode != 0) {
-        (void)chmod(tmp_path, (mode_t)(mode & 0777U));
-    }
     if (rename(tmp_path, path) != 0) {
         (void)unlink(tmp_path);
         return fci_err_set(err, FCI_ERR_IO, "atomic rename failed: %s -> %s (%s)",
