@@ -6475,6 +6475,101 @@ static void test_remote_cas_concurrent_put_prune_stress(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* The remote client/server use fopen() for blob streams. On Windows fopen()
+ * needs the \\?\ prefix above MAX_PATH; exercise a long storage dir, a long
+ * local CAS source and a long fetch destination. */
+#if defined(FCI_OS_WINDOWS)
+static void test_remote_cas_long_storage_path(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], base[FCI_MAX_PATH];
+    char srv_dir[FCI_MAX_PATH], cs_dir[FCI_MAX_PATH], cd_dir[FCI_MAX_PATH];
+    char body_path[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_rlp_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(base, sizeof(base), root, "long"), FCI_OK);
+    size_t off = strlen(base);
+    for (unsigned k = 0U; k < 3U; ++k) {
+        char part[81];
+        memset(part, (int)('q' + k), 80U);
+        part[80] = '\0';
+        int n = snprintf(base + off, sizeof(base) - off, "/%s", part);
+        EXPECT_TRUE(n > 0 && off + (size_t)n < sizeof(base));
+        off += (size_t)n;
+    }
+    EXPECT_TRUE(off > 260U);
+    EXPECT_EQ_U64(fci_mkdir_p(base, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), base, "srv"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cs_dir, sizeof(cs_dir), base, "cs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cd_dir, sizeof(cd_dir), base, "cd"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(body_path, sizeof(body_path), root, "body.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(srv_dir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *body = "remote-long-path-payload-0123456789";
+    EXPECT_EQ_U64(fci_write_file_atomic(body_path, body, strlen(body), 0644U, &err), FCI_OK);
+    fci_digest_t key;
+    fci_blake3(body, strlen(body), &key);
+
+    fci_cas_t cas_src, cas_dst;
+    EXPECT_EQ_U64(fci_cas_open(&cas_src, cs_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_dst, cd_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_src, &key, body, strlen(body), &err), FCI_OK);
+
+    uint16_t       bound_port = 0;
+    volatile int   ready      = 0;
+    test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.workers        = 2U;
+    srv_arg.opts.max_mb         = 0U;
+    srv_arg.opts.max_requests   = 2U; /* PUT + GET */
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+    for (uint32_t w = 0U; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    char url[128];
+    (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)bound_port);
+    fci_remote_cas_opts_t ropts;
+    memset(&ropts, 0, sizeof(ropts));
+    ropts.url        = url;
+    ropts.timeout_ms = 5000U;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+    EXPECT_TRUE(rc != NULL);
+    if (rc != NULL) {
+        fci_remote_cas_push_blob(rc, &cas_src, &key);
+        bool hit = false;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas_dst, &key, &hit), FCI_OK);
+        EXPECT_TRUE(hit);
+        uint8_t *got = NULL;
+        size_t   glen = 0U;
+        bool     got_hit = false;
+        EXPECT_EQ_U64(fci_cas_read_blob(&cas_dst, &key, 4096U, &got, &glen, &got_hit, &err),
+                      FCI_OK);
+        EXPECT_TRUE(got_hit && got != NULL && glen == strlen(body) &&
+                    memcmp(got, body, glen) == 0);
+        free(got);
+        fci_remote_cas_close(rc);
+    }
+
+    (void)WaitForSingleObject((HANDLE)sth, 10000U);
+    CloseHandle((HANDLE)sth);
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+
+    (void)fci_remove_tree(root, NULL);
+}
+#endif
+
 /* ---- 18. Globs, !exclusions, and toolchain_cmd invalidation ---- */
 static void test_globs_exclusions_and_toolchain_cmd(void) {
     /* Pure glob matcher unit assertions */
@@ -9621,6 +9716,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_mt_keepalive_and_ping);
     RUN_TEST(test_remote_cas_prune_preserves_staging);
     RUN_TEST(test_remote_cas_concurrent_put_prune_stress);
+#if defined(FCI_OS_WINDOWS)
+    RUN_TEST(test_remote_cas_long_storage_path);
+#endif
     RUN_TEST(test_remote_cas_http_concurrent_consistency);
     RUN_TEST(test_globs_exclusions_and_toolchain_cmd);
     RUN_TEST(test_security_route_and_exclusion_guards);

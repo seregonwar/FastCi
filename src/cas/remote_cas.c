@@ -659,7 +659,9 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
             return false;
         }
 
-        FILE *fp = fopen(dest_tmp, "wb");
+        char dest_buf[FCI_MAX_PATH + 8U];
+        const char *dest_open = fci_path_long(dest_tmp, dest_buf, sizeof(dest_buf));
+        FILE *fp = fopen(dest_open, "wb");
         if (fp == NULL) {
             sock_close(s);
             return false;
@@ -764,7 +766,9 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
     }
 
     for (int attempt = 0; attempt < 2; ++attempt) {
-        FILE *fp = fopen(src_path, "rb");
+        char src_buf[FCI_MAX_PATH + 8U];
+        const char *src_open = fci_path_long(src_path, src_buf, sizeof(src_buf));
+        FILE *fp = fopen(src_open, "rb");
         if (fp == NULL) {
             return false;
         }
@@ -2198,7 +2202,9 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 hlen = rem;
                 continue;
             }
-            FILE *fp = fopen(fs_path, "rb");
+            char fs_buf[FCI_MAX_PATH + 8U];
+            const char *fs_open = fci_path_long(fs_path, fs_buf, sizeof(fs_buf));
+            FILE *fp = fopen(fs_open, "rb");
             if (fp == NULL) {
                 fci_mutex_lock(ctx->mu);
                 ctx->misses++;
@@ -2313,7 +2319,9 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 return;
             }
 
-            FILE *fp = fopen(tmp_path, "wb");
+            char tmp_buf[FCI_MAX_PATH + 8U];
+            const char *tmp_open = fci_path_long(tmp_path, tmp_buf, sizeof(tmp_buf));
+            FILE *fp = fopen(tmp_open, "wb");
             if (fp == NULL) {
                 srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"open failed\"}", false);
                 return;
