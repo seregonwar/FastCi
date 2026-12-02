@@ -11,11 +11,11 @@ class of high-impact bug; gating tools must be green before an official release.
 | Fil-C | memory-safety violations at runtime on real builds | CI `filc-linux` x86_64/aarch64 |
 | MSVC + MinGW GCC/Clang | Windows path/PAL/compiler-specific behavior | CI `native-windows`, `native-mingw` |
 | Mutation engine | stale cache hits, side outputs, env/toolchain invalidation | `fastci_mutations --seed random` |
-| libFuzzer smoke | parser/framing crashes (manifest, statcache, dep_scan, HTTP routes) | CI clang job |
+| libFuzzer smoke | parser/framing crashes (manifest, statcache, dep_scan, HTTP routes, distributed HTTP head) | CI clang job |
 | Upstream parity corpus | direct-vs-cached compiler contract (ccache/sccache scenarios) | `tests/upstream/parity.py` |
 | cppcheck | project-source warnings: null checks, leaks, portability | CI `static-analysis` |
 | CodeQL `security-and-quality` | taint, injection, memory and API misuse | `.github/workflows/codeql.yml` |
-| ThreadSanitizer (distributed scheduler) | data races in scheduler/worker state machines | target-level gate for distributed feature |
+| ThreadSanitizer (distributed scheduler + HTTP service) | data races in scheduler, worker/connection pools and transport state | target-level gate for distributed feature |
 
 CodeQL findings are uploaded to the repository Security tab. A release requires
 no new high/critical CodeQL alerts; lower-severity alerts are triaged with an
