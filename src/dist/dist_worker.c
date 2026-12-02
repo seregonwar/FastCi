@@ -105,25 +105,46 @@ bool fci_dist_worker_arg_safe(const char *arg) {
     }
     if (arg[1] == '@') return false;
     static const char *const exact[] = {
-        "-o", "-c", "-S", "-E", "-x", "-M", "-MM", "-MD", "-MMD", "-MG",
-        "-MP", "-MF", "-MT", "-MQ", "-include", "-imacros", "-I", "-D", "-U",
-        "-Xclang", "-Xlinker", "-Xassembler", "-mllvm", "-save-temps",
-        "-fplugin", "-specs", "-B", "-wrapper", "--config", "-pipe"
+        "--", "-###", "-o", "-c", "-S", "-E", "-x", "-M", "-MM", "-MD", "-MMD",
+        "-MG", "-MP", "-MF", "-MT", "-MQ", "-include", "-imacros", "-I", "-D",
+        "-U", "-F", "-L", "-l", "-T", "-u", "-e", "-z", "-G", "-Xclang",
+        "-Xlinker", "-Xassembler", "-Xpreprocessor", "-Wa", "-Wl", "-Wp",
+        "-mllvm", "-load", "-save-temps", "-save-stats", "-fplugin",
+        "-fpass-plugin", "-specs", "-B", "-wrapper", "--wrapper", "--config",
+        "-pipe", "-target", "--target", "-arch", "-param", "--param",
+        "-fsyntax-only", "-emit-llvm", "-emit-ast", "-emit-pch",
+        "-gsplit-dwarf", "-gdwarf-fission"
     };
     for (size_t i = 0U; i < sizeof(exact) / sizeof(exact[0]); ++i) {
         if (strcmp(arg, exact[i]) == 0) return false;
     }
     static const char *const prefixes[] = {
-        "-o", "-MF", "-MT", "-MQ", "-I", "-D", "-U", "-include", "-imacros",
-        "-idirafter", "-iquote", "-isystem", "-isysroot", "--sysroot",
-        "-Wp,", "-Wa,", "-Wl,", "-specs=", "-fplugin", "-B", "-mllvm",
-        "-save-temps", "-fmodules", "-fmodule", "-include-pch", "-Winvalid-pch",
-        "-fprofile-use", "-fprofile-instr-use", "-fauto-profile", "-fbranch-probabilities",
-        "-fdump", "-fstack-usage", "-fcallgraph-info", "-fprofile-generate",
-        "-fprofile-dir", "-fopt-info", "-fsave-optimization-record", "-MJ",
-        "-serialize-diagnostics", "-Xpreprocessor", "-Xassembler", "-Xlinker",
-        "-x", "-fprofile", "-fcoverage", "-ftest-coverage", "--coverage",
-        "-ftime-trace", "-fcrash-diagnostics-dir", "--config"
+        "-o", "--output", "-MF", "-MT", "-MQ", "-I", "-D", "-U",
+        "-include", "--include", "-imacros", "--imacros",
+        "--define-macro", "--undefine-macro", "--preprocess", "--assemble",
+        "--compile", "-idirafter", "-iquote", "-isystem", "-isysroot",
+        "--sysroot", "-F", "-iframework", "-iprefix", "-iwithprefix",
+        "-embed-dir", "--embed-dir", "-ivfsoverlay", "-working-directory",
+        "-Wp,", "-Wa,", "-Wl,", "-specs=", "--specs", "-fplugin",
+        "-fpass-plugin", "-load", "-B", "--prefix", "-wrapper", "--wrapper",
+        "-mllvm", "-save-temps", "-save-stats", "-fmodules", "-fmodule",
+        "-include-pch", "-Winvalid-pch", "-fprofile-use", "-fprofile-instr-use",
+        "-fauto-profile", "-fbranch-probabilities", "-fdump", "-dumpdir",
+        "-dumpbase", "-auxbase", "-aux-info", "-fstack-usage",
+        "-fcallgraph-info", "-fprofile-generate", "-fcs-profile-generate",
+        "-fmemory-profile", "-fprofile-dir", "-fopt-info",
+        "-fsave-optimization-record", "-MJ", "-serialize-diagnostics",
+        "-Xclang", "-Xpreprocessor", "-Xassembler", "-Xlinker",
+        "-Xarch_", "-Xcuda-", "-Xopenmp-", "-x", "-fprofile", "-fcoverage",
+        "-ftest-coverage", "--coverage", "-ftime-trace",
+        "-fcrash-diagnostics-dir", "--config", "-fsanitize-ignorelist",
+        "-fsanitize-blacklist", "-fsanitize-system-ignorelist",
+        "-fbuild-session-file", "-fdeps-file", "-fdepfile-entry",
+        "-gsplit-dwarf", "-gdwarf-fission", "-gcc-toolchain",
+        "--gcc-toolchain", "-resource-dir", "--dyld-prefix", "-fuse-ld",
+        "--ld-path", "-fproc-stat-report", "-fthinlto-index", "-flto",
+        "-L", "-l", "-T", "-u", "-e", "-z", "-G", "-target", "--target",
+        "-arch", "-param", "--param"
     };
     for (size_t i = 0U; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
         size_t plen = strlen(prefixes[i]);
@@ -175,10 +196,17 @@ static bool dw_parse_job(const char *body, size_t len, dw_job_t *job) {
 
     JsonValue *v = NULL;
     int64_t id = 0;
+    if (json_obj_get(root, "id", &v) != JSON_OK || !json_is_integer(v) ||
+        json_get_int(v, &id) != JSON_OK || id <= 0) {
+        json_arena_destroy(ja);
+        return false;
+    }
+    /* Capture job id before validating remaining fields so a malformed job
+     * payload can still be reported back to the scheduler immediately. */
+    job->id = (uint64_t)id;
+
     int64_t timeout = 0;
-    bool ok = json_obj_get(root, "id", &v) == JSON_OK && json_is_integer(v) &&
-              json_get_int(v, &id) == JSON_OK && id > 0 &&
-              json_obj_get(root, "timeout_ms", &v) == JSON_OK && json_is_integer(v) &&
+    bool ok = json_obj_get(root, "timeout_ms", &v) == JSON_OK && json_is_integer(v) &&
               json_get_int(v, &timeout) == JSON_OK && timeout > 0 &&
               (uint64_t)timeout <= FCI_DIST_MAX_JOB_TTL_MS &&
               dw_str_field(root, "input_key", job->input_key, sizeof(job->input_key)) &&
@@ -188,7 +216,6 @@ static bool dw_parse_job(const char *body, size_t len, dw_job_t *job) {
         json_arena_destroy(ja);
         return false;
     }
-    job->id         = (uint64_t)id;
     job->timeout_ms = (uint32_t)timeout;
 
     if (json_obj_get(root, "args", &v) == JSON_OK) {
@@ -271,17 +298,13 @@ static bool dw_register(dw_ctx_t *ctx) {
                    "\"compiler_id\":\"%s\",\"slots\":%u}",
                    ctx->worker_id, ctx->os, ctx->arch, ctx->compiler_id,
                    (unsigned)ctx->slots);
-    fci_mutex_lock(ctx->reg_mu);
     int status = 0;
     bool ok = dw_http_call(ctx, "POST", "/dist/register", body, &status) &&
               status == 200;
-    if (!ok) {
-        fci_mutex_unlock(ctx->reg_mu);
-        return false;
-    }
-    ctx->registered = true;
+    fci_mutex_lock(ctx->reg_mu);
+    ctx->registered = ok;
     fci_mutex_unlock(ctx->reg_mu);
-    return true;
+    return ok;
 }
 
 static bool dw_ensure_registered(dw_ctx_t *ctx) {
@@ -322,8 +345,13 @@ static void dw_report(dw_ctx_t *ctx, uint64_t job_id, bool success,
 static void dw_heartbeat_main(void *arg) {
     dw_ctx_t *ctx = (dw_ctx_t *)arg;
     for (;;) {
-        if (fci_dist_http_ctl_stopping(ctx->opts->ctl)) return;
-        fci_sleep_ms(DW_HEARTBEAT_MS);
+        uint32_t rem = (uint32_t)DW_HEARTBEAT_MS;
+        while (rem > 0U) {
+            if (fci_dist_http_ctl_stopping(ctx->opts->ctl)) return;
+            uint32_t step = (rem > 25U) ? 25U : rem;
+            fci_sleep_ms(step);
+            rem -= step;
+        }
         if (fci_dist_http_ctl_stopping(ctx->opts->ctl)) return;
         char body[128];
         (void)snprintf(body, sizeof(body), "{\"worker_id\":\"%s\"}", ctx->worker_id);
@@ -458,7 +486,8 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     fci_proc_result_free(&res);
 
     fci_stat_t fst;
-    if (fci_stat(out_path, &fst) != FCI_OK || !fst.exists || fst.is_dir ||
+    if (!fci_is_regular_file(out_path) ||
+        fci_stat(out_path, &fst) != FCI_OK || !fst.exists || fst.is_dir ||
         fst.size == 0U || fst.size > ctx->max_object) {
         dw_report(ctx, job->id, false, NULL, 0, "invalid compiler output");
         (void)fci_remove_tree(job_dir, NULL);
@@ -466,7 +495,8 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     }
     fci_digest_t obj_dig;
     uint64_t     obj_bytes = 0U;
-    if (fci_blake3_file(out_path, &obj_dig, &obj_bytes, &err) != FCI_OK) {
+    if (fci_blake3_file(out_path, &obj_dig, &obj_bytes, &err) != FCI_OK ||
+        obj_bytes == 0U || obj_bytes > ctx->max_object) {
         dw_report(ctx, job->id, false, NULL, 0, "cannot hash compiler output");
         (void)fci_remove_tree(job_dir, NULL);
         return;
@@ -483,7 +513,8 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
-    dw_report(ctx, job->id, true, obj_hex, 0, NULL);    (void)fci_remove_tree(job_dir, NULL);
+    dw_report(ctx, job->id, true, obj_hex, 0, NULL);
+    (void)fci_remove_tree(job_dir, NULL);
 }
 
 static void dw_worker_main(void *arg) {
@@ -597,7 +628,11 @@ fci_status_t fci_dist_compiler_id(const char *compiler_path,
     fci_store_le64(le, (uint64_t)strlen(base));
     fci_blake3_update(&h, le, 8U);
     fci_blake3_update(&h, base, strlen(base));
-    fci_store_le64(le, (uint64_t)version_len);
+    size_t norm_len = 0U;
+    for (size_t i = 0U; i < version_len; ++i) {
+        if (version[i] != '\r') norm_len++;
+    }
+    fci_store_le64(le, (uint64_t)norm_len);
     fci_blake3_update(&h, le, 8U);
     for (size_t i = 0U; i < version_len; ++i) {
         char c = version[i];
@@ -619,6 +654,10 @@ fci_status_t fci_dist_worker_run(const fci_dist_worker_opts_t *opts, fci_err_t *
     }
     if (!dw_id_ok(opts->worker_id) || !dw_is_hex64(opts->compiler_id)) {
         return fci_err_set(err, FCI_ERR_INVAL, "dist worker: invalid id/compiler_id");
+    }
+    size_t work_len = strlen(opts->work_root);
+    if (work_len == 0U || work_len >= (size_t)FCI_MAX_PATH) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "dist worker: invalid work_root");
     }
     if ((strchr(opts->compiler_path, '/') != NULL ||
          strchr(opts->compiler_path, '\\') != NULL) &&

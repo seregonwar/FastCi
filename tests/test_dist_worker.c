@@ -339,18 +339,48 @@ static void test_arg_safety(void) {
     EXPECT_TRUE(fci_dist_worker_arg_safe("-O2"));
     EXPECT_TRUE(fci_dist_worker_arg_safe("-fPIC"));
     EXPECT_TRUE(fci_dist_worker_arg_safe("-Wall"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-Wpedantic"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-Wpointer-arith"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-Wlogical-op"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-fsanitize=address,undefined"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-std=c11"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-march=x86-64"));
     EXPECT_TRUE(fci_dist_worker_arg_safe("-fdist-fail"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-o"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-output.o"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("--output=evil.o"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-c"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-I."));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-DNDEBUG"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("@args.rsp"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-include header.h"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("--include=evil.h"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-x"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("input.c"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe(""));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("--"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-###"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-fplugin=evil.so"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-fpass-plugin=evil.so"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-load"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-Xclang"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-Wa"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-Wl"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-Wp"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-L/tmp"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-lfoo"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-F/tmp"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-iframework/tmp"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-wrapper"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("--wrapper"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-ivfsoverlay=x"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-fsanitize-ignorelist=x"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-gsplit-dwarf"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-target"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("--target=x86_64-linux-gnu"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-flto"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-fuse-ld=lld"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-embed-dir=."));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-specs=evil.specs"));
 }
 
@@ -456,7 +486,7 @@ static void test_client_fallbacks(const char *url) {
     EXPECT_TRUE(fci_dist_client_compile(&o, &r, &err) != FCI_OK);
     EXPECT_TRUE(!fci_file_exists(obj));
 
-    /* A scheduler without workers must time out and leave the output absent. */
+    /* A scheduler without workers must fail quickly and leave the output absent. */
     svc_fixture_t empty;
     if (start_service(&empty)) {
         char empty_url[64];
@@ -471,7 +501,22 @@ static void test_client_fallbacks(const char *url) {
         EXPECT_TRUE(fci_dist_client_compile(&o, &r, &err) != FCI_OK);
         EXPECT_TRUE(!fci_file_exists(obj));
         stop_service(&empty);
+
+        /* An unreachable scheduler must also fall back immediately. */
+        (void)fci_remove_file(obj);
+        fci_err_clear(&err);
+        EXPECT_TRUE(fci_dist_client_compile(&o, &r, &err) != FCI_OK);
+        EXPECT_TRUE(!fci_file_exists(obj));
     }
+
+    /* Dangling -x at end of argv must be rejected. */
+    const char *dangling_x[6] = {FASTCI_FAKE_CC, "-c", src, "-o", obj, "-x"};
+    r.argv = dangling_x;
+    r.argc = 6U;
+    o.scheduler_url   = url;
+    o.scheduler_token = "worker-test-token";
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_client_compile(&o, &r, &err) != FCI_OK);
 }
 
 static void test_client_args(void) {
@@ -489,8 +534,20 @@ static void test_client_args(void) {
     EXPECT_TRUE(fci_dist_client_forward_args(x_argv, 7U, "x.c", "x.o", out, 8U, &n));
     EXPECT_EQ_U64(n, 1U);
     if (n == 1U) EXPECT_TRUE(strcmp(out[0], "-O2") == 0);
+    const char *m_argv[8] = {"cc", "-M", "-MM", "-march=x86-64", "-m64", "-c", "x.c", "x.o"};
+    n = 0U;
+    EXPECT_TRUE(fci_dist_client_forward_args(m_argv, 8U, "x.c", "x.o", out, 8U, &n));
+    EXPECT_EQ_U64(n, 2U);
+    if (n == 2U) {
+        EXPECT_TRUE(strcmp(out[0], "-march=x86-64") == 0);
+        EXPECT_TRUE(strcmp(out[1], "-m64") == 0);
+    }
+    EXPECT_TRUE(strcmp(fci_dist_client_lang(NULL, "x.c"), "c") == 0);
     EXPECT_TRUE(strcmp(fci_dist_client_lang("g++", "x.c"), "c++") == 0);
     EXPECT_TRUE(strcmp(fci_dist_client_lang("gcc", "x.cpp"), "c++") == 0);
+    EXPECT_TRUE(strcmp(fci_dist_client_lang("gcc", "x.c++"), "c++") == 0);
+    EXPECT_TRUE(strcmp(fci_dist_client_lang("gcc", "x.cp"), "c++") == 0);
+    EXPECT_TRUE(strcmp(fci_dist_client_lang("gcc", "x.ii"), "c++") == 0);
     EXPECT_TRUE(fci_dist_client_lang("gcc", "x.m") == NULL);
 }
 

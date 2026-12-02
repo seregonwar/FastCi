@@ -219,6 +219,16 @@ static void test_parse_head(void) {
     (void)snprintf(nul, sizeof(nul),
                    "GET /x HTTP/1.1\r\nHost: x\r\nX-A: a%cb\r\n\r\n", '\0');
     EXPECT_TRUE(!fci_dist_http_parse_head((const uint8_t *)nul, strlen(nul), &h));
+
+    const char *bad_host_sp = "GET /x HTTP/1.1\r\nHost: bad host\r\n\r\n";
+    EXPECT_TRUE(!fci_dist_http_parse_head((const uint8_t *)bad_host_sp,
+                                          strlen(bad_host_sp), &h));
+    const char *bad_host_slash = "GET /x HTTP/1.1\r\nHost: evil/path\r\n\r\n";
+    EXPECT_TRUE(!fci_dist_http_parse_head((const uint8_t *)bad_host_slash,
+                                          strlen(bad_host_slash), &h));
+    const char *bad_host_at = "GET /x HTTP/1.1\r\nHost: user@host\r\n\r\n";
+    EXPECT_TRUE(!fci_dist_http_parse_head((const uint8_t *)bad_host_at,
+                                          strlen(bad_host_at), &h));
 }
 
 static void test_health_and_auth(svc_fixture_t *f) {
@@ -481,6 +491,55 @@ static void test_job_flow(svc_fixture_t *f) {
     EXPECT_STATUS(call_http(&c, "POST", "/dist/heartbeat",
                             "{\"worker_id\":\"ghost\"}", &resp), 404);
     free(resp);
+
+    /* Client URL/token/method validation regressions. */
+    fci_dist_http_client_t bad_cli;
+    fci_err_t cerr;
+    fci_err_clear(&cerr);
+    EXPECT_TRUE(fci_dist_http_client_init(&bad_cli, "http://::1:8981", "tok", 500U, &cerr) != FCI_OK);
+    char big_tok[FCI_DIST_HTTP_AUTH_CAP];
+    memset(big_tok, 'a', sizeof(big_tok) - 1U);
+    big_tok[sizeof(big_tok) - 1U] = '\0';
+    big_tok[FCI_DIST_HTTP_AUTH_CAP - 7U] = '\0'; /* "Bearer " + token would overflow */
+    fci_err_clear(&cerr);
+    EXPECT_TRUE(fci_dist_http_client_init(&bad_cli, "http://127.0.0.1:8981", big_tok, 500U, &cerr) != FCI_OK);
+    big_tok[FCI_DIST_HTTP_AUTH_CAP - 8U] = '\0'; /* exact max that fits */
+    fci_err_clear(&cerr);
+    EXPECT_TRUE(fci_dist_http_client_init(&bad_cli, "http://127.0.0.1:8981", big_tok, 500U, &cerr) == FCI_OK);
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "GET\r\nX-Bad: 1", "/healthz", NULL, &resp), -1);
+    free(resp);
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "get", "/healthz", NULL, &resp), -1);
+    free(resp);
+
+    /* Malformed result payloads ("error" + "object_key", non-string error, empty error). */
+    job_strings_t mr;
+    fill_job_strings(&mr, 99U);
+    uint64_t mr_id = 0U;
+    EXPECT_STATUS(submit_job(&c, &mr, 30000U, &mr_id), 200);
+    uint64_t mr_next = 0U;
+    EXPECT_STATUS(next_job(&c, "w1", &mr_next, NULL, 0U), 200);
+    EXPECT_EQ_U64(mr_next, mr_id);
+    char rpath[64];
+    (void)snprintf(rpath, sizeof(rpath), "/dist/jobs/%llu/result",
+                   (unsigned long long)mr_id);
+    char rbody[512];
+    (void)snprintf(rbody, sizeof(rbody),
+                   "{\"worker_id\":\"w1\",\"object_key\":\"%s\",\"error\":\"boom\",\"exit_code\":0}",
+                   mr.obj);
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "POST", rpath, rbody, &resp), 400);
+    free(resp);
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "POST", rpath,
+                            "{\"worker_id\":\"w1\",\"error\":123,\"exit_code\":1}", &resp), 400);
+    free(resp);
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "POST", rpath,
+                            "{\"worker_id\":\"w1\",\"error\":\"\",\"exit_code\":1}", &resp), 400);
+    free(resp);
+    EXPECT_STATUS(result_job(&c, mr_id, "w1", &mr), 200);
 }
 
 static void test_failure_and_expiry(svc_fixture_t *f) {

@@ -30,7 +30,7 @@ typedef SOCKET dh_sock_t;
 #  include <netdb.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
-#  include <sys/select.h>
+#  include <poll.h>
 #  include <sys/socket.h>
 #  include <sys/time.h>
 #  include <sys/types.h>
@@ -163,37 +163,42 @@ static bool dh_connect_timeout(dh_sock_t s, const struct sockaddr *addr,
     if (rc != 0) {
 #if defined(FCI_OS_WINDOWS)
         if (WSAGetLastError() != WSAEWOULDBLOCK) return false;
-#else
-        if (errno != EINPROGRESS) return false;
-#endif
         fd_set wfds;
+        fd_set efds;
         FD_ZERO(&wfds);
+        FD_ZERO(&efds);
         FD_SET(s, &wfds);
+        FD_SET(s, &efds);
         struct timeval tv;
-#if defined(FCI_OS_WINDOWS)
         tv.tv_sec  = (long)((int32_t)(timeout_ms / 1000U));
         tv.tv_usec = (long)((int32_t)((timeout_ms % 1000U) * 1000U));
-#else
-        tv.tv_sec  = (time_t)(timeout_ms / 1000U);
-        tv.tv_usec = (suseconds_t)((timeout_ms % 1000U) * 1000U);
-#endif
-#if defined(FCI_OS_WINDOWS)
-        int sr = select(0, NULL, &wfds, NULL, &tv);
-#else
-        int sr;
-        do {
-            sr = select(s + 1, NULL, &wfds, NULL, &tv);
-        } while (sr < 0 && errno == EINTR);
-#endif
-        if (sr <= 0) return false;
+        int sr = select(0, NULL, &wfds, &efds, &tv);
+        if (sr <= 0 || FD_ISSET(s, &efds)) return false;
         int err = 0;
-#if defined(FCI_OS_WINDOWS)
         int err_len = (int)sizeof(err);
         if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &err_len) != 0 ||
             err != 0) {
             return false;
         }
 #else
+        if (errno != EINPROGRESS) return false;
+        uint64_t deadline_ns = fci_now_ns() + (uint64_t)timeout_ms * 1000000ULL;
+        int sr = 0;
+        for (;;) {
+            uint64_t now_ns = fci_now_ns();
+            if (now_ns >= deadline_ns) return false;
+            uint64_t rem_ms = (deadline_ns - now_ns + 999999ULL) / 1000000ULL;
+            int wait_ms = (rem_ms > 2147483647ULL) ? 2147483647 : (int)rem_ms;
+            struct pollfd pfd;
+            pfd.fd      = s;
+            pfd.events  = POLLOUT;
+            pfd.revents = 0;
+            sr = poll(&pfd, 1, wait_ms);
+            if (sr < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (sr <= 0) return false;
+        int err = 0;
         socklen_t err_len = (socklen_t)sizeof(err);
         if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0 || err != 0) {
             return false;
@@ -412,6 +417,13 @@ bool fci_dist_http_parse_head(const uint8_t *data, size_t len,
 
         if (dh_name_ieq(data + start, nlen, "host")) {
             if (have_host || vlen == 0U) return false;
+            for (size_t k = 0U; k < vlen; ++k) {
+                uint8_t ch = val[k];
+                if (ch <= 0x20U || ch == (uint8_t)'/' || ch == (uint8_t)'@' ||
+                    ch >= 0x7FU) {
+                    return false;
+                }
+            }
             have_host = true;
         } else if (dh_name_ieq(data + start, nlen, "content-length")) {
             uint64_t cl = 0U;
@@ -657,7 +669,7 @@ static void dh_handle_connection(dh_server_t *srv, dh_sock_t c) {
         dh_send_response(c, &resp);
         return;
     }
-    if ((uint64_t)extra > (uint64_t)head.content_length) {
+    if (head.content_length >= 0 && (uint64_t)extra > (uint64_t)head.content_length) {
         fci_dist_http_resp_t resp;
         memset(&resp, 0, sizeof(resp));
         resp.status = 400;
@@ -799,6 +811,11 @@ fci_status_t fci_dist_http_serve(const fci_dist_http_opts_t *opts,
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
         dh_sock_t cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (cand == DH_INVALID_SOCK) continue;
+#if !defined(FCI_OS_WINDOWS)
+        int reuse = 1;
+        (void)setsockopt(cand, SOL_SOCKET, SO_REUSEADDR, &reuse,
+                         (socklen_t)sizeof(reuse));
+#endif
         if (bind(cand, ai->ai_addr, DH_SOCKLEN_CAST(ai->ai_addrlen)) == 0 &&
             listen(cand, 128) == 0) {
             listen_sock = cand;
@@ -814,14 +831,16 @@ fci_status_t fci_dist_http_serve(const fci_dist_http_opts_t *opts,
     uint16_t bound_port = opts->port;
     if (bound_port == 0U) {
         struct sockaddr_storage ss;
+        memset(&ss, 0, sizeof(ss));
         socklen_t slen = (socklen_t)sizeof(ss);
-        if (getsockname(listen_sock, (struct sockaddr *)&ss, &slen) == 0 &&
-            ss.ss_family == AF_INET) {
-            const struct sockaddr_in *in = (const struct sockaddr_in *)&ss;
-            bound_port = (uint16_t)ntohs(in->sin_port);
-        } else if (ss.ss_family == AF_INET6) {
-            const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)&ss;
-            bound_port = (uint16_t)ntohs(in6->sin6_port);
+        if (getsockname(listen_sock, (struct sockaddr *)&ss, &slen) == 0) {
+            if (ss.ss_family == AF_INET) {
+                const struct sockaddr_in *in = (const struct sockaddr_in *)&ss;
+                bound_port = (uint16_t)ntohs(in->sin_port);
+            } else if (ss.ss_family == AF_INET6) {
+                const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)&ss;
+                bound_port = (uint16_t)ntohs(in6->sin6_port);
+            }
         }
     }
     dh_server_t srv;
@@ -875,14 +894,11 @@ fci_status_t fci_dist_http_serve(const fci_dist_http_opts_t *opts,
         tv.tv_usec = 100000;
         int sr = select(0, &rfds, NULL, NULL, &tv);
 #else
-        if (listen_sock >= FD_SETSIZE) break;
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(listen_sock, &rfds);
-        struct timeval tv;
-        tv.tv_sec  = 0;
-        tv.tv_usec = 100000;
-        int sr = select(listen_sock + 1, &rfds, NULL, NULL, &tv);
+        struct pollfd pfd;
+        pfd.fd      = listen_sock;
+        pfd.events  = POLLIN;
+        pfd.revents = 0;
+        int sr = poll(&pfd, 1, 100);
 #endif
         if (sr < 0) {
 #if !defined(FCI_OS_WINDOWS)
@@ -954,7 +970,8 @@ fci_status_t fci_dist_http_client_init(fci_dist_http_client_t *client,
 
     char host[256];
     memset(host, 0, sizeof(host));
-    if (rest[0] == '[') {
+    bool is_ipv6 = (rest[0] == '[');
+    if (is_ipv6) {
         const char *close = strchr(rest, ']');
         if (close == NULL) {
             return fci_err_set(err, FCI_ERR_INVAL, "dist http: bad IPv6 host");
@@ -986,8 +1003,14 @@ fci_status_t fci_dist_http_client_init(fci_dist_http_client_t *client,
     }
     for (const char *p = host; *p != '\0'; ++p) {
         unsigned char ch = (unsigned char)*p;
-        if (!(isalnum(ch) || ch == '.' || ch == '-' || ch == '_' || ch == ':')) {
-            return fci_err_set(err, FCI_ERR_INVAL, "dist http: bad host character");
+        if (is_ipv6) {
+            if (!(isxdigit(ch) || ch == ':' || ch == '.')) {
+                return fci_err_set(err, FCI_ERR_INVAL, "dist http: bad IPv6 host character");
+            }
+        } else {
+            if (!(isalnum(ch) || ch == '.' || ch == '-' || ch == '_')) {
+                return fci_err_set(err, FCI_ERR_INVAL, "dist http: bad host character");
+            }
         }
     }
     if (client->port[0] == '\0') {
@@ -995,7 +1018,9 @@ fci_status_t fci_dist_http_client_init(fci_dist_http_client_t *client,
     }
     (void)snprintf(client->host, sizeof(client->host), "%s", host);
     if (token != NULL) {
-        if (strlen(token) >= sizeof(client->token)) {
+        size_t tlen = strlen(token);
+        if (tlen >= sizeof(client->token) ||
+            tlen + 7U >= (size_t)FCI_DIST_HTTP_AUTH_CAP) {
             return fci_err_set(err, FCI_ERR_LIMIT, "dist http: token too long");
         }
         for (const char *p = token; *p != '\0'; ++p) {
@@ -1012,7 +1037,7 @@ fci_status_t fci_dist_http_client_init(fci_dist_http_client_t *client,
 
 static bool dh_client_parse_head(const uint8_t *data, size_t len, int *status_out,
                                  int64_t *cl_out) {
-    if (data == NULL || len < 17U || status_out == NULL || cl_out == NULL) return false;
+    if (data == NULL || len < 16U || status_out == NULL || cl_out == NULL) return false;
     *cl_out = -1;
     size_t pos = 0U;
     while (pos + 1U < len && !(data[pos] == '\r' && data[pos + 1U] == '\n')) {
@@ -1020,10 +1045,11 @@ static bool dh_client_parse_head(const uint8_t *data, size_t len, int *status_ou
         if (ch < 0x20U || ch > 0x7EU) return false;
         pos++;
     }
-    if (pos < 12U) return false;
+    if (pos + 1U >= len || pos < 12U) return false;
     if (memcmp(data, "HTTP/1.1 ", 9U) != 0 && memcmp(data, "HTTP/1.0 ", 9U) != 0) {
         return false;
     }
+    if (pos > 12U && data[12] != (uint8_t)' ') return false;
     if (data[9] < (uint8_t)'1' || data[9] > (uint8_t)'5') return false;
     int status = 0;
     for (size_t i = 9U; i < 12U; ++i) {
@@ -1033,10 +1059,13 @@ static bool dh_client_parse_head(const uint8_t *data, size_t len, int *status_ou
     if (status < 100 || status > 599) return false;
     pos += 2U;
 
-    bool have_cl = false;
+    bool     have_cl      = false;
+    uint32_t header_count = 0U;
     while (pos < len) {
         size_t start = pos;
         while (pos + 1U < len && !(data[pos] == '\r' && data[pos + 1U] == '\n')) {
+            uint8_t ch = data[pos];
+            if (ch == 0x00U || ch == '\r' || ch == '\n') return false;
             pos++;
         }
         if (pos + 1U >= len) return false;
@@ -1046,9 +1075,16 @@ static bool dh_client_parse_head(const uint8_t *data, size_t len, int *status_ou
             if (pos != len) return false;
             break;
         }
+        if (++header_count > DH_MAX_HEADERS) return false;
+        if (data[start] == (uint8_t)' ' || data[start] == (uint8_t)'\t') {
+            return false;
+        }
         size_t colon = start;
         while (colon < start + hlen && data[colon] != (uint8_t)':') colon++;
         if (colon == start || colon >= start + hlen) return false;
+        for (size_t k = start; k < colon; ++k) {
+            if (!dh_is_tchar(data[k])) return false;
+        }
         size_t vstart = colon + 1U;
         size_t vend   = start + hlen;
         while (vstart < vend &&
@@ -1058,6 +1094,10 @@ static bool dh_client_parse_head(const uint8_t *data, size_t len, int *status_ou
         while (vend > vstart &&
                (data[vend - 1U] == (uint8_t)' ' || data[vend - 1U] == (uint8_t)'\t')) {
             vend--;
+        }
+        for (size_t k = vstart; k < vend; ++k) {
+            uint8_t ch = data[k];
+            if ((ch < 0x20U && ch != (uint8_t)'\t') || ch == 0x7FU) return false;
         }
         if (dh_name_ieq(data + start, colon - start, "content-length")) {
             uint64_t cl = 0U;
@@ -1091,6 +1131,11 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
         path[0] != '/') {
         return fci_err_set(err, FCI_ERR_INVAL, "dist http: invalid method/path");
     }
+    for (size_t i = 0U; i < mlen; ++i) {
+        if (method[i] < 'A' || method[i] > 'Z') {
+            return fci_err_set(err, FCI_ERR_INVAL, "dist http: invalid method byte");
+        }
+    }
     for (size_t i = 0U; i < plen; ++i) {
         unsigned char ch = (unsigned char)path[i];
         if (ch <= 0x20U || ch >= 0x7FU) {
@@ -1101,6 +1146,9 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
         (body_len > 0U && body == NULL)) {
         return fci_err_set(err, FCI_ERR_LIMIT, "dist http: body too large");
     }
+
+    uint64_t began_ns    = fci_now_ns();
+    uint64_t deadline_ns = (uint64_t)client->timeout_ms * 1000000ULL;
 
     dh_sock_t s = dh_connect_host(client->host, client->port, client->timeout_ms);
     if (s == DH_INVALID_SOCK) {
@@ -1114,18 +1162,27 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
         (void)snprintf(host_hdr, sizeof(host_hdr), "%s", client->host);
     }
 
-    char hdrs[1024];
+    bool send_cl = (body_len > 0U || strcmp(method, "POST") == 0 ||
+                    strcmp(method, "PUT") == 0 || strcmp(method, "PATCH") == 0);
+    char cl_hdr[64];
+    if (send_cl) {
+        (void)snprintf(cl_hdr, sizeof(cl_hdr), "Content-Length: %zu\r\n", body_len);
+    } else {
+        cl_hdr[0] = '\0';
+    }
+
+    char hdrs[1536];
     int  n = snprintf(hdrs, sizeof(hdrs),
                       "%s %s HTTP/1.1\r\n"
                       "Host: %s:%s\r\n"
                       "%s%s%s"
-                      "Content-Length: %zu\r\n"
+                      "%s"
                       "Connection: close\r\n\r\n",
                       method, path, host_hdr, client->port,
                       (client->token[0] != '\0') ? "Authorization: Bearer " : "",
                       (client->token[0] != '\0') ? client->token : "",
                       (client->token[0] != '\0') ? "\r\n" : "",
-                      body_len);
+                      cl_hdr);
     if (n <= 0 || (size_t)n >= sizeof(hdrs)) {
         dh_sock_close(s);
         return fci_err_set(err, FCI_ERR_INVAL, "dist http: request header too long");
@@ -1140,6 +1197,10 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
     size_t  hlen    = 0U;
     size_t  hdr_end = 0U;
     while (hdr_end == 0U && hlen < sizeof(hdr)) {
+        if (fci_now_ns() - began_ns > deadline_ns) {
+            dh_sock_close(s);
+            return fci_err_set(err, FCI_ERR_TIMEOUT, "dist http: response timeout");
+        }
         int64_t rn = dh_recv_some(s, hdr + hlen, sizeof(hdr) - hlen);
         if (rn <= 0) break;
         hlen += (size_t)rn;
@@ -1172,6 +1233,9 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
     }
     if (status == 204 || status == 304) {
         dh_sock_close(s);
+        if (cl > 0 || extra > 0U) {
+            return fci_err_set(err, FCI_ERR_IO, "dist http: unexpected body on 204/304");
+        }
         *status_out = status;
         return FCI_OK;
     }
@@ -1188,6 +1252,11 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
         if (extra > 0U) memcpy(out_body, hdr + hdr_end, extra);
         size_t got = extra;
         while (got < out_len) {
+            if (fci_now_ns() - began_ns > deadline_ns) {
+                free(out_body);
+                dh_sock_close(s);
+                return fci_err_set(err, FCI_ERR_TIMEOUT, "dist http: response timeout");
+            }
             int64_t rn = dh_recv_some(s, (uint8_t *)out_body + got, out_len - got);
             if (rn <= 0) {
                 free(out_body);
@@ -1198,22 +1267,26 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
         }
         out_body[out_len] = '\0';
     } else {
-        size_t cap = 4096U;
+        if (extra > (size_t)FCI_DIST_HTTP_RESP_CAP) {
+            dh_sock_close(s);
+            return fci_err_set(err, FCI_ERR_LIMIT, "dist http: response too large");
+        }
+        size_t cap = (extra > 4096U) ? extra : 4096U;
         out_body = (char *)malloc(cap + 1U);
         if (out_body == NULL) {
             dh_sock_close(s);
             return fci_err_set(err, FCI_ERR_NOMEM, "dist http: OOM response");
         }
         if (extra > 0U) {
-            if (extra > cap) {
-                free(out_body);
-                dh_sock_close(s);
-                return fci_err_set(err, FCI_ERR_LIMIT, "dist http: response too large");
-            }
             memcpy(out_body, hdr + hdr_end, extra);
             out_len = extra;
         }
         for (;;) {
+            if (fci_now_ns() - began_ns > deadline_ns) {
+                free(out_body);
+                dh_sock_close(s);
+                return fci_err_set(err, FCI_ERR_TIMEOUT, "dist http: response timeout");
+            }
             if (out_len == cap) {
                 if (cap >= (size_t)FCI_DIST_HTTP_RESP_CAP) {
                     free(out_body);

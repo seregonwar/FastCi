@@ -26,6 +26,10 @@ typedef struct {
     char                           token[FCI_DIST_HTTP_AUTH_CAP];
 } svc_ctx_t;
 
+static int64_t svc_now_ms(void) {
+    return (int64_t)(fci_now_ns() / 1000000ULL);
+}
+
 static bool svc_is_hex64(const char *s) {
     if (s == NULL || strlen(s) != 64U) return false;
     for (size_t i = 0U; i < 64U; ++i) {
@@ -230,34 +234,45 @@ static const char *svc_state_name(fci_dist_job_state_t state) {
 static JsonValue *svc_job_json(JsonArena *ja, const fci_dist_job_view_t *view) {
     JsonValue *root = json_make_object(ja);
     if (root == NULL) return NULL;
-    (void)json_obj_setz(root, ja, "id", json_make_int(ja, (int64_t)view->id));
-    (void)json_obj_setz(root, ja, "state",
-                        json_make_stringz(ja, svc_state_name(view->state)));
-    (void)json_obj_setz(root, ja, "request_key", json_make_stringz(ja, view->request_key));
-    (void)json_obj_setz(root, ja, "input_key", json_make_stringz(ja, view->input_key));
-    (void)json_obj_setz(root, ja, "object_key", json_make_stringz(ja, view->object_key));
-    (void)json_obj_setz(root, ja, "lang", json_make_stringz(ja, view->lang));
-    JsonValue *args = json_make_array(ja);
-    if (args != NULL) {
-        size_t off = 0U;
-        while (off < (size_t)view->args_len) {
-            const char *arg = view->args + off;
-            size_t n = 0U;
-            while (off + n < (size_t)view->args_len && arg[n] != '\0') n++;
-            if (n == 0U) break;
-            (void)json_arr_push(args, ja, json_make_stringz(ja, arg));
-            off += n + 1U;
-        }
-        (void)json_obj_setz(root, ja, "args", args);
+    if (json_obj_setz(root, ja, "id", json_make_int(ja, (int64_t)view->id)) != JSON_OK ||
+        json_obj_setz(root, ja, "state",
+                      json_make_stringz(ja, svc_state_name(view->state))) != JSON_OK ||
+        json_obj_setz(root, ja, "request_key",
+                      json_make_stringz(ja, view->request_key)) != JSON_OK ||
+        json_obj_setz(root, ja, "input_key",
+                      json_make_stringz(ja, view->input_key)) != JSON_OK ||
+        json_obj_setz(root, ja, "object_key",
+                      json_make_stringz(ja, view->object_key)) != JSON_OK ||
+        json_obj_setz(root, ja, "lang",
+                      json_make_stringz(ja, view->lang)) != JSON_OK) {
+        return NULL;
     }
-    (void)json_obj_setz(root, ja, "exit_code", json_make_int(ja, (int64_t)view->exit_code));
-    (void)json_obj_setz(root, ja, "error", json_make_stringz(ja, view->error));
-    (void)json_obj_setz(root, ja, "timeout_ms",
-                        json_make_int(ja, (int64_t)view->timeout_ms));
-    (void)json_obj_setz(root, ja, "submitted_ms",
-                        json_make_int(ja, (int64_t)view->submitted_ms));
-    (void)json_obj_setz(root, ja, "deadline_ms",
-                        json_make_int(ja, (int64_t)view->deadline_ms));
+    JsonValue *args = json_make_array(ja);
+    if (args == NULL) return NULL;
+    size_t off = 0U;
+    while (off < (size_t)view->args_len) {
+        const char *arg = view->args + off;
+        size_t n = 0U;
+        while (off + n < (size_t)view->args_len && arg[n] != '\0') n++;
+        if (n == 0U || off + n >= (size_t)view->args_len) return NULL;
+        if (json_arr_push(args, ja, json_make_stringz(ja, arg)) != JSON_OK) {
+            return NULL;
+        }
+        off += n + 1U;
+    }
+    if (json_obj_setz(root, ja, "args", args) != JSON_OK ||
+        json_obj_setz(root, ja, "exit_code",
+                      json_make_int(ja, (int64_t)view->exit_code)) != JSON_OK ||
+        json_obj_setz(root, ja, "error",
+                      json_make_stringz(ja, view->error)) != JSON_OK ||
+        json_obj_setz(root, ja, "timeout_ms",
+                      json_make_int(ja, (int64_t)view->timeout_ms)) != JSON_OK ||
+        json_obj_setz(root, ja, "submitted_ms",
+                      json_make_int(ja, (int64_t)view->submitted_ms)) != JSON_OK ||
+        json_obj_setz(root, ja, "deadline_ms",
+                      json_make_int(ja, (int64_t)view->deadline_ms)) != JSON_OK) {
+        return NULL;
+    }
     return root;
 }
 
@@ -315,12 +330,12 @@ static void svc_handle_register(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     (void)snprintf(caps.compiler_id, sizeof(caps.compiler_id), "%s", compiler_id);
 
     fci_dist_rc_t rc = fci_dist_sched_register_worker(ctx->sched, worker_id, &caps,
-                                                      (uint32_t)slots, fci_wall_time_ms());
+                                                      (uint32_t)slots, svc_now_ms());
     json_arena_destroy(ja);
     switch (rc) {
         case FCI_DIST_OK:        svc_ok(resp); break;
         case FCI_DIST_INVAL:     svc_error(resp, 400, "invalid worker capability"); break;
-        case FCI_DIST_BAD_STATE: svc_error(resp, 409, "slots below running jobs"); break;
+        case FCI_DIST_BAD_STATE: svc_error(resp, 409, "worker state conflict"); break;
         case FCI_DIST_QUEUE_FULL: svc_error(resp, 429, "worker table full"); break;
         default:                 svc_error(resp, 500, "worker registration failed"); break;
     }
@@ -339,11 +354,17 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
         svc_error(resp, 400, "invalid JSON body");
         return;
     }
+    char (*arg_storage)[FCI_DIST_ARG_CAP] =
+        (char (*)[FCI_DIST_ARG_CAP])calloc(FCI_DIST_MAX_ARGS, FCI_DIST_ARG_CAP);
+    if (arg_storage == NULL) {
+        json_arena_destroy(ja);
+        svc_error(resp, 500, "out of memory");
+        return;
+    }
     char request_key[FCI_DIST_KEY_CAP];
     char input_key[FCI_DIST_KEY_CAP];
     char lang[FCI_DIST_LANG_CAP];
     const char *args[FCI_DIST_MAX_ARGS];
-    char arg_storage[FCI_DIST_MAX_ARGS][FCI_DIST_ARG_CAP];
     size_t argc = 0U;
     int64_t timeout_ms = 0;
     fci_dist_caps_t caps;
@@ -356,6 +377,7 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     if (!ok || !svc_is_hex64(request_key) || !svc_is_hex64(input_key) ||
         (strcmp(lang, "c") != 0 && strcmp(lang, "c++") != 0) ||
         timeout_ms < 1 || timeout_ms > (int64_t)FCI_DIST_MAX_JOB_TTL_MS) {
+        free(arg_storage);
         json_arena_destroy(ja);
         svc_error(resp, 400, "invalid job fields");
         return;
@@ -366,6 +388,7 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     char computed[FCI_DIST_KEY_CAP];
     fci_dist_request_key(&caps, lang, input_key, args, argc, computed);
     if (computed[0] == '\0' || !svc_ct_eq(computed, request_key)) {
+        free(arg_storage);
         json_arena_destroy(ja);
         svc_error(resp, 400, "request key mismatch");
         return;
@@ -375,11 +398,13 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     fci_dist_rc_t rc = fci_dist_sched_submit_ex(ctx->sched, &caps, lang, request_key,
                                                 input_key, args, argc,
                                                 (uint32_t)timeout_ms,
-                                                fci_wall_time_ms(), &job_id);
+                                                svc_now_ms(), &job_id);
+    free(arg_storage);
     if (rc == FCI_DIST_OK) {
         JsonValue *out = json_make_object(ja);
-        if (out != NULL) {
-            (void)json_obj_setz(out, ja, "job_id", json_make_int(ja, (int64_t)job_id));
+        if (out != NULL &&
+            json_obj_setz(out, ja, "job_id", json_make_int(ja, (int64_t)job_id)) != JSON_OK) {
+            out = NULL;
         }
         svc_json(resp, 200, ja, out);
     } else if (rc == FCI_DIST_QUEUE_FULL) {
@@ -399,7 +424,7 @@ static void svc_handle_next(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     }
     fci_dist_job_view_t view;
     fci_dist_rc_t rc = fci_dist_sched_next_job(ctx->sched, worker_id,
-                                               fci_wall_time_ms(), &view);
+                                               svc_now_ms(), &view);
     if (rc == FCI_DIST_OK) {
         JsonArena *ja = json_arena_create(NULL, 4096U);
         if (ja == NULL) {
@@ -435,7 +460,7 @@ static void svc_handle_heartbeat(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
         return;
     }
     fci_dist_rc_t rc = fci_dist_sched_heartbeat(ctx->sched, worker_id,
-                                                fci_wall_time_ms());
+                                                svc_now_ms());
     if (rc == FCI_DIST_OK) {
         svc_ok(resp);
     } else if (rc == FCI_DIST_WORKER_UNKNOWN) {
@@ -467,9 +492,17 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     }
 
     char reason[SVC_MAX_REASON];
-    bool has_error = svc_get_str(root, "error", reason, sizeof(reason), false);
+    JsonValue *err_v = NULL;
+    JsonValue *obj_v = NULL;
+    bool has_error_key = (json_obj_get(root, "error", &err_v) == JSON_OK);
+    bool has_obj_key   = (json_obj_get(root, "object_key", &obj_v) == JSON_OK);
     fci_dist_rc_t rc;
-    if (has_error) {
+    if (has_error_key) {
+        if (has_obj_key || !svc_get_str(root, "error", reason, sizeof(reason), false)) {
+            json_arena_destroy(ja);
+            svc_error(resp, 400, "invalid error field");
+            return;
+        }
         for (size_t i = 0U; reason[i] != '\0'; ++i) {
             unsigned char ch = (unsigned char)reason[i];
             if (ch < 0x20U || ch == 0x7FU) {
@@ -479,7 +512,7 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
             }
         }
         rc = fci_dist_sched_fail(ctx->sched, worker_id, job_id, reason,
-                                 fci_wall_time_ms());
+                                 svc_now_ms());
     } else {
         int64_t exit_code = 0;
         if (!svc_get_i64(root, "exit_code", &exit_code) ||
@@ -492,7 +525,7 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
             char msg[64];
             (void)snprintf(msg, sizeof(msg), "compiler exited %d", (int)exit_code);
             rc = fci_dist_sched_fail(ctx->sched, worker_id, job_id, msg,
-                                     fci_wall_time_ms());
+                                     svc_now_ms());
         } else {
             char object_key[FCI_DIST_KEY_CAP];
             if (!svc_get_str(root, "object_key", object_key, sizeof(object_key), false) ||
@@ -502,7 +535,7 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
                 return;
             }
             rc = fci_dist_sched_complete(ctx->sched, worker_id, job_id, object_key,
-                                         0, fci_wall_time_ms());
+                                         0, svc_now_ms());
         }
     }
     json_arena_destroy(ja);
@@ -525,7 +558,7 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
 static void svc_handle_get(svc_ctx_t *ctx, uint64_t job_id,
                            fci_dist_http_resp_t *resp) {
     fci_dist_job_view_t view;
-    fci_dist_rc_t rc = fci_dist_sched_get(ctx->sched, job_id, fci_wall_time_ms(), &view);
+    fci_dist_rc_t rc = fci_dist_sched_get(ctx->sched, job_id, svc_now_ms(), &view);
     if (rc != FCI_DIST_OK) {
         svc_error(resp, 404, "job not found");
         return;
@@ -651,9 +684,17 @@ static void svc_reaper_main(void *arg) {
                             : ctx->opts->reaper_interval_ms;
     for (;;) {
         if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) break;
-        fci_sleep_ms(interval);
+        uint32_t rem = interval;
+        while (rem > 0U) {
+            if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) {
+                return;
+            }
+            uint32_t step = (rem > 25U) ? 25U : rem;
+            fci_sleep_ms(step);
+            rem -= step;
+        }
         if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) break;
-        (void)fci_dist_sched_reap(ctx->sched, fci_wall_time_ms(), NULL, NULL);
+        (void)fci_dist_sched_reap(ctx->sched, svc_now_ms(), NULL, NULL);
     }
 }
 
@@ -663,7 +704,7 @@ fci_status_t fci_dist_service_serve(const fci_dist_service_opts_t *opts,
         return fci_err_set(err, FCI_ERR_INVAL, "dist service: bearer token required");
     }
     size_t token_len = strlen(opts->bearer_token);
-    if (token_len >= (size_t)FCI_DIST_HTTP_AUTH_CAP) {
+    if (token_len + 7U >= (size_t)FCI_DIST_HTTP_AUTH_CAP) {
         return fci_err_set(err, FCI_ERR_LIMIT, "dist service: token too long");
     }
     for (const char *p = opts->bearer_token; *p != '\0'; ++p) {

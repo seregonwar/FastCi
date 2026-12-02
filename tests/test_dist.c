@@ -3,6 +3,7 @@
 #include "fastci/err.h"
 #include "fastci/os.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -486,7 +487,8 @@ static void test_args_roundtrip(void) {
     fci_dist_sched_destroy(s);
 }
 
-static void test_result_for_wrong_worker(void) {    fci_dist_sched_t *s = make_sched(4U, 2U, 0U, 0U);
+static void test_result_for_wrong_worker(void) {
+    fci_dist_sched_t *s = make_sched(4U, 2U, 0U, 0U);
     EXPECT_TRUE(s != NULL);
     if (s == NULL) return;
     fci_dist_caps_t c;
@@ -506,6 +508,67 @@ static void test_result_for_wrong_worker(void) {    fci_dist_sched_t *s = make_s
     fci_dist_sched_destroy(s);
 }
 
+static void test_hardening_regressions(void) {
+    fci_dist_caps_t c1, c2;
+    make_caps(&c1, "linux", "x86_64", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    make_caps(&c2, "linux", "aarch64", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP], obj[FCI_DIST_KEY_CAP];
+    make_key(in, 'a');
+    make_key(obj, 'b');
+
+    /* NULL args with argc > 0 must not dereference args. */
+    char bad_key[FCI_DIST_KEY_CAP];
+    fci_dist_request_key(&c1, "c", in, NULL, 1U, bad_key);
+    EXPECT_TRUE(bad_key[0] == '\0');
+
+    fci_dist_request_key(&c1, "c", in, NULL, 0U, req);
+    EXPECT_TRUE(strlen(req) == 64U);
+
+    fci_dist_sched_t *s = make_sched(4U, 2U, 100U, 500U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+
+    /* Overflow and negative now_ms guards. */
+    uint64_t id = 0U;
+    EXPECT_RC(fci_dist_sched_submit(s, &c1, req, in, 1000U, INT64_MAX, &id), FCI_DIST_INVAL);
+    EXPECT_RC(fci_dist_sched_submit(s, &c1, req, in, 1000U, -1, &id), FCI_DIST_INVAL);
+
+    /* Job completed at now_ms == 0 must still be evicted after job_ttl_ms. */
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c1, 1U, 0), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_submit(s, &c1, req, in, 50U, 0, &id), FCI_DIST_OK);
+    fci_dist_job_view_t v;
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 0, &v), FCI_DIST_OK);
+
+    /* NULL worker_id must return FCI_DIST_INVAL, not crash. */
+    EXPECT_RC(fci_dist_sched_complete(s, NULL, id, obj, 0, 0), FCI_DIST_INVAL);
+    EXPECT_RC(fci_dist_sched_fail(s, NULL, id, "err", 0), FCI_DIST_INVAL);
+
+    /* Changing capabilities while worker has running jobs must be rejected. */
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c2, 1U, 0), FCI_DIST_BAD_STATE);
+    EXPECT_RC(fci_dist_sched_complete(s, "w1", id, obj, 0, 0), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c2, 1U, 0), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c1, 1U, 0), FCI_DIST_OK);
+
+    uint32_t je = 0U, we = 0U;
+    EXPECT_RC(fci_dist_sched_reap(s, 101, &je, &we), FCI_DIST_OK);
+    EXPECT_EQ_U64(fci_dist_sched_job_count(s), 0U);
+
+    /* Idempotency must not coalesce into an un-reaped expired PENDING job. */
+    uint64_t id_exp = 0U, id_fresh = 0U;
+    EXPECT_RC(fci_dist_sched_submit(s, &c1, req, in, 50U, 200, &id_exp), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_submit(s, &c1, req, in, 1000U, 260, &id_fresh), FCI_DIST_OK);
+    EXPECT_TRUE(id_fresh != id_exp);
+
+    /* Failing a job must keep worker last_seen_ms fresh. */
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 260, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.id, id_fresh);
+    EXPECT_RC(fci_dist_sched_fail(s, "w1", id_fresh, "compile error", 600), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_reap(s, 900, &je, &we), FCI_DIST_OK);
+    EXPECT_EQ_U64(fci_dist_sched_worker_count(s), 1U);
+
+    fci_dist_sched_destroy(s);
+}
+
 int main(void) {
     test_lifecycle();
     test_capability_mismatch();
@@ -519,6 +582,7 @@ int main(void) {
     test_request_key();
     test_args_roundtrip();
     test_result_for_wrong_worker();
+    test_hardening_regressions();
     if (g_failures != 0) {
         fprintf(stderr, "dist scheduler tests: %d failure(s)\n", g_failures);
         return 1;

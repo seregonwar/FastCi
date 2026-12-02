@@ -6,6 +6,7 @@
 #include "fastci/hash.h"
 #include "fastci/os.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -20,7 +21,8 @@ void fci_dist_request_key(const fci_dist_caps_t *caps, const char *lang,
     if (caps == NULL || lang == NULL || input_key == NULL ||
         !dist_caps_valid(caps) || !dist_is_hex64(input_key) ||
         (strcmp(lang, "c") != 0 && strcmp(lang, "c++") != 0) ||
-        argc > (size_t)FCI_DIST_MAX_ARGS) {
+        argc > (size_t)FCI_DIST_MAX_ARGS ||
+        (argc > 0U && args == NULL)) {
         return;
     }
     fci_blake3_t h;
@@ -79,6 +81,7 @@ typedef struct {
     int64_t             submitted_ms;
     int64_t             deadline_ms;
     int64_t             finished_ms;
+    bool                has_finished;
 } dist_job_t;
 
 struct fci_dist_sched {
@@ -226,9 +229,10 @@ static void dist_release_running(fci_dist_sched_t *s, dist_job_t *j,
         dist_worker_t *w = &s->workers[j->worker_idx];
         if (w->active && w->used > 0U) w->used--;
     }
-    j->has_worker = false;
-    j->state      = state;
-    j->finished_ms = now_ms;
+    j->has_worker   = false;
+    j->state        = state;
+    j->finished_ms  = now_ms;
+    j->has_finished = true;
     if (error != NULL) {
         (void)snprintf(j->error, sizeof(j->error), "%s", error);
     }
@@ -295,6 +299,7 @@ fci_dist_rc_t fci_dist_sched_submit_ex(fci_dist_sched_t *s,
     if (s == NULL || !dist_caps_valid(caps) || !dist_lang_ok(lang) ||
         !dist_is_hex64(request_key) || !dist_is_hex64(input_key) ||
         timeout_ms == 0U || timeout_ms > FCI_DIST_MAX_JOB_TTL_MS ||
+        now_ms < 0 || now_ms > INT64_MAX - (int64_t)timeout_ms ||
         !dist_pack_args(args, argc, &packed, &packed_len)) {
         free(packed);
         return FCI_DIST_INVAL;
@@ -304,11 +309,13 @@ fci_dist_rc_t fci_dist_sched_submit_ex(fci_dist_sched_t *s,
     /* Idempotent retry: a pending/running/completed request returns its id.
      * The key must still describe the same capability, language, input and
      * args; a collision with different fields is rejected instead of
-     * returning a foreign job. */
+     * returning a foreign job. Skip active jobs whose deadline has elapsed
+     * so callers do not coalesce onto an un-reaped expired job. */
     for (uint32_t i = 0U; i < s->max_jobs; ++i) {
         const dist_job_t *j = &s->jobs[i];
         if (j->used && j->state != FCI_DIST_JOB_FAILED &&
             j->state != FCI_DIST_JOB_EXPIRED &&
+            !(j->state != FCI_DIST_JOB_DONE && now_ms >= j->deadline_ms) &&
             strcmp(j->request_key, request_key) == 0) {
             if (!dist_caps_equal(&j->caps, caps) ||
                 strcmp(j->lang, lang) != 0 ||
@@ -371,7 +378,7 @@ fci_dist_rc_t fci_dist_sched_register_worker(fci_dist_sched_t *s, const char *wo
     int idx = dist_find_worker(s, worker_id);
     if (idx >= 0) {
         dist_worker_t *w = &s->workers[idx];
-        if (slots < w->used) {
+        if (slots < w->used || (w->used > 0U && !dist_caps_equal(&w->caps, caps))) {
             fci_mutex_unlock(s->mu);
             return FCI_DIST_BAD_STATE;
         }
@@ -455,7 +462,10 @@ fci_dist_rc_t fci_dist_sched_next_job(fci_dist_sched_t *s, const char *worker_id
 fci_dist_rc_t fci_dist_sched_complete(fci_dist_sched_t *s, const char *worker_id,
                                       uint64_t job_id, const char *object_key,
                                       int exit_code, int64_t now_ms) {
-    if (s == NULL || !dist_is_hex64(object_key)) return FCI_DIST_INVAL;
+    if (s == NULL || worker_id == NULL || worker_id[0] == '\0' ||
+        !dist_is_hex64(object_key)) {
+        return FCI_DIST_INVAL;
+    }
     fci_mutex_lock(s->mu);
     int idx = dist_find_job(s, job_id);
     if (idx < 0) {
@@ -487,12 +497,13 @@ fci_dist_rc_t fci_dist_sched_complete(fci_dist_sched_t *s, const char *worker_id
         return FCI_DIST_EXPIRED;
     }
     dist_worker_t *w = &s->workers[j->worker_idx];
-    w->used--;
-    w->last_seen_ms = now_ms;
+    if (w->used > 0U) w->used--;
+    w->last_seen_ms  = now_ms;
     j->has_worker    = false;
     j->state         = FCI_DIST_JOB_DONE;
     j->exit_code     = exit_code;
     j->finished_ms   = now_ms;
+    j->has_finished  = true;
     (void)snprintf(j->object_key, sizeof(j->object_key), "%s", object_key);
     fci_mutex_unlock(s->mu);
     return FCI_DIST_OK;
@@ -500,7 +511,9 @@ fci_dist_rc_t fci_dist_sched_complete(fci_dist_sched_t *s, const char *worker_id
 
 fci_dist_rc_t fci_dist_sched_fail(fci_dist_sched_t *s, const char *worker_id,
                                   uint64_t job_id, const char *reason, int64_t now_ms) {
-    if (s == NULL) return FCI_DIST_INVAL;
+    if (s == NULL || worker_id == NULL || worker_id[0] == '\0') {
+        return FCI_DIST_INVAL;
+    }
     fci_mutex_lock(s->mu);
     int idx = dist_find_job(s, job_id);
     if (idx < 0) {
@@ -510,6 +523,7 @@ fci_dist_rc_t fci_dist_sched_fail(fci_dist_sched_t *s, const char *worker_id,
     dist_job_t *j = &s->jobs[idx];
     if (j->state != FCI_DIST_JOB_RUNNING || !j->has_worker ||
         j->worker_idx >= s->max_workers ||
+        !s->workers[j->worker_idx].active ||
         strcmp(s->workers[j->worker_idx].id, worker_id) != 0) {
         fci_mutex_unlock(s->mu);
         return FCI_DIST_BAD_STATE;
@@ -519,6 +533,7 @@ fci_dist_rc_t fci_dist_sched_fail(fci_dist_sched_t *s, const char *worker_id,
         fci_mutex_unlock(s->mu);
         return FCI_DIST_EXPIRED;
     }
+    s->workers[j->worker_idx].last_seen_ms = now_ms;
     dist_release_running(s, j, FCI_DIST_JOB_FAILED,
                          reason != NULL ? reason : "worker failure", now_ms);
     fci_mutex_unlock(s->mu);
@@ -577,8 +592,9 @@ fci_dist_rc_t fci_dist_sched_reap(fci_dist_sched_t *s, int64_t now_ms,
         if (!j->used) continue;
         if (j->state == FCI_DIST_JOB_PENDING) {
             if (now_ms >= j->deadline_ms) {
-                j->state       = FCI_DIST_JOB_EXPIRED;
-                j->finished_ms = now_ms;
+                j->state        = FCI_DIST_JOB_EXPIRED;
+                j->finished_ms  = now_ms;
+                j->has_finished = true;
                 (void)snprintf(j->error, sizeof(j->error), "queue deadline elapsed");
                 jobs_expired++;
             }
@@ -587,7 +603,7 @@ fci_dist_rc_t fci_dist_sched_reap(fci_dist_sched_t *s, int64_t now_ms,
                 dist_release_running(s, j, FCI_DIST_JOB_EXPIRED, "job deadline elapsed", now_ms);
                 jobs_expired++;
             }
-        } else if (j->finished_ms > 0 &&
+        } else if (j->has_finished &&
                    now_ms > j->finished_ms &&
                    (uint64_t)(now_ms - j->finished_ms) > s->job_ttl_ms) {
             j->used = false;

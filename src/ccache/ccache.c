@@ -1002,6 +1002,9 @@ static bool cc_dist_compiler_supported(const char *cmd) {
         char c = base[i];
         low[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
     }
+    if (n > 4U && strcmp(low + n - 4U, ".exe") == 0) {
+        low[n - 4U] = '\0';
+    }
     if (strcmp(low, "zig") == 0 || strcmp(low, "nvcc") == 0 ||
         strcmp(low, "cl") == 0 || strcmp(low, "clang-cl") == 0 ||
         strcmp(low, "nasm") == 0 || strcmp(low, "ml") == 0 ||
@@ -1022,9 +1025,14 @@ static const char *cc_dist_first(const char *a, const char *b, const char *env) 
 static uint32_t cc_dist_timeout(const fci_ccache_opts_t *opts) {
     if (opts->dist_timeout_ms > 0U) return opts->dist_timeout_ms;
     const char *e = fci_getenv("FASTCI_DIST_TIMEOUT_MS");
-    if (e != NULL && e[0] != '\0') {
-        unsigned long v = strtoul(e, NULL, 10);
-        if (v >= 100U && v <= 3600000UL) return (uint32_t)v;
+    if (e != NULL && e[0] >= '0' && e[0] <= '9') {
+        char *end = NULL;
+        errno = 0;
+        unsigned long v = strtoul(e, &end, 10);
+        if (errno == 0 && end != NULL && *end == '\0' &&
+            v >= 100UL && v <= 3600000UL) {
+            return (uint32_t)v;
+        }
     }
     return 30000U;
 }
@@ -1105,8 +1113,9 @@ static bool cc_try_distributed(const fci_ccache_opts_t *opts,
     fci_status_t pst = fci_cas_put_blob(cas, key, obj_file, &perr);
     if (pst == FCI_OK && rc != NULL) {
         fci_remote_cas_push_blob(rc, cas, key);
-    }    st_local->cache_hit  = false;
-    st_local->cacheable  = true;
+    }
+    st_local->cache_hit   = false;
+    st_local->cacheable   = true;
     st_local->distributed = true;
     st_local->exit_code  = 0;
     st_local->exec_ns    = fci_now_ns() - t0;

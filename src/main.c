@@ -23,9 +23,22 @@
 #include "json_pal.h"
 #include "slz.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool main_parse_u64_range(const char *s, uint64_t min_v, uint64_t max_v,
+                                 uint64_t *out) {
+    if (s == NULL || s[0] < '0' || s[0] > '9' || out == NULL) return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno != 0 || end == NULL || *end != '\0') return false;
+    if ((uint64_t)v < min_v || (uint64_t)v > max_v) return false;
+    *out = (uint64_t)v;
+    return true;
+}
 
 static void print_usage(void) {
     fprintf(stdout,
@@ -309,8 +322,12 @@ static int cmd_cc(int argc, char **argv) {
         } else if (strcmp(argv[i], "--dist-compiler-id") == 0 && i + 1 < argc) {
             opts.dist_compiler_id = argv[++i];
         } else if (strcmp(argv[i], "--dist-timeout-ms") == 0 && i + 1 < argc) {
-            unsigned long v = strtoul(argv[++i], NULL, 10);
-            if (v >= 100UL && v <= 3600000UL) opts.dist_timeout_ms = (uint32_t)v;
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 100ULL, 3600000ULL, &v)) {
+                fprintf(stderr, "fastci cc: invalid --dist-timeout-ms (expected 100..3600000)\n");
+                return 2;
+            }
+            opts.dist_timeout_ms = (uint32_t)v;
         } else if (strcmp(argv[i], "--verify-inputs") == 0 && i + 1 < argc) {
             const char *vname = argv[++i];
             if (!fci_statcache_verify_from_name(vname, &opts.verify_inputs)) {
@@ -798,8 +815,8 @@ static int cmd_dist_serve(int argc, char **argv) {
         if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) {
             opts.bind_host = argv[++i];
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
-            unsigned long v = strtoul(argv[++i], NULL, 10);
-            if (v > 65535UL) {
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 0ULL, 65535ULL, &v)) {
                 fprintf(stderr, "fastci dist-serve: invalid port\n");
                 return 2;
             }
@@ -807,11 +824,26 @@ static int cmd_dist_serve(int argc, char **argv) {
         } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
             opts.bearer_token = argv[++i];
         } else if (strcmp(argv[i], "--max-jobs") == 0 && i + 1 < argc) {
-            opts.max_jobs = (uint32_t)strtoul(argv[++i], NULL, 10);
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 1ULL, (uint64_t)FCI_DIST_MAX_JOBS, &v)) {
+                fprintf(stderr, "fastci dist-serve: invalid --max-jobs\n");
+                return 2;
+            }
+            opts.max_jobs = (uint32_t)v;
         } else if (strcmp(argv[i], "--worker-ttl-ms") == 0 && i + 1 < argc) {
-            opts.worker_ttl_ms = strtoull(argv[++i], NULL, 10);
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 1ULL, (uint64_t)FCI_DIST_MAX_JOB_TTL_MS, &v)) {
+                fprintf(stderr, "fastci dist-serve: invalid --worker-ttl-ms\n");
+                return 2;
+            }
+            opts.worker_ttl_ms = v;
         } else if (strcmp(argv[i], "--job-ttl-ms") == 0 && i + 1 < argc) {
-            opts.job_ttl_ms = strtoull(argv[++i], NULL, 10);
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 1ULL, (uint64_t)FCI_DIST_MAX_JOB_TTL_MS, &v)) {
+                fprintf(stderr, "fastci dist-serve: invalid --job-ttl-ms\n");
+                return 2;
+            }
+            opts.job_ttl_ms = v;
         } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
             opts.quiet = true;
         } else {
@@ -865,8 +897,8 @@ static int cmd_dist_worker(int argc, char **argv) {
         } else if (strcmp(argv[i], "--compiler-id") == 0 && i + 1 < argc) {
             opts.compiler_id = argv[++i];
         } else if (strcmp(argv[i], "--slots") == 0 && i + 1 < argc) {
-            unsigned long v = strtoul(argv[++i], NULL, 10);
-            if (v == 0UL || v > 32UL) {
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 1ULL, 32ULL, &v)) {
                 fprintf(stderr, "fastci dist-worker: --slots must be 1..32\n");
                 return 2;
             }

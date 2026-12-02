@@ -2,6 +2,12 @@
  * Copyright (c) 2026 Seregon.
  * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
  */
+#if !defined(_WIN32) && !defined(_WIN64)
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
+
 #include "fastci/dist_client.h"
 #include "fastci/cas.h"
 #include "fastci/dist_http.h"
@@ -13,9 +19,33 @@
 #include "fastci/ccache.h"
 #include "json_pal.h"
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(FCI_OS_WINDOWS)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+static volatile LONG64 g_dc_seq = 1;
+static uint64_t dc_next_seq(void) {
+    return (uint64_t)InterlockedIncrement64(&g_dc_seq);
+}
+static unsigned long dc_pid(void) {
+    return (unsigned long)GetCurrentProcessId();
+}
+#else
+#  include <unistd.h>
+static uint64_t g_dc_seq = 1;
+static uint64_t dc_next_seq(void) {
+    return __atomic_fetch_add(&g_dc_seq, 1ULL, __ATOMIC_RELAXED);
+}
+static unsigned long dc_pid(void) {
+    return (unsigned long)getpid();
+}
+#endif
 
 enum {
     DC_MAX_INPUT_BYTES = 64U * 1024U * 1024U,
@@ -40,6 +70,7 @@ static bool dc_starts(const char *s, const char *pfx) {
 }
 
 static bool dc_is_cpp_driver(const char *path) {
+    if (path == NULL) return false;
     const char *base = path;
     for (const char *p = path; *p != '\0'; ++p) {
         if (*p == '/' || *p == '\\') base = p + 1;
@@ -52,21 +83,20 @@ const char *fci_dist_client_lang(const char *compiler, const char *src_file) {
     if (src_file != NULL) {
         size_t n = strlen(src_file);
         if (n >= 4U && (strcmp(src_file + n - 4U, ".cpp") == 0 ||
-                        strcmp(src_file + n - 4U, ".cxx") == 0)) {
+                        strcmp(src_file + n - 4U, ".cxx") == 0 ||
+                        strcmp(src_file + n - 4U, ".c++") == 0)) {
             return "c++";
         }
         if (n >= 3U && (strcmp(src_file + n - 3U, ".cc") == 0 ||
-                        strcmp(src_file + n - 3U, ".CC") == 0)) {
+                        strcmp(src_file + n - 3U, ".CC") == 0 ||
+                        strcmp(src_file + n - 3U, ".cp") == 0 ||
+                        strcmp(src_file + n - 3U, ".ii") == 0)) {
             return "c++";
         }
         if (n >= 2U && strcmp(src_file + n - 2U, ".C") == 0) return "c++";
         if (n >= 2U && (strcmp(src_file + n - 2U, ".c") == 0 ||
                         strcmp(src_file + n - 2U, ".i") == 0)) {
             return dc_is_cpp_driver(compiler) ? "c++" : "c";
-        }
-        if (n >= 4U && (strcmp(src_file + n - 4U, ".cpp") == 0 ||
-                        strcmp(src_file + n - 4U, ".cxx") == 0)) {
-            return "c++";
         }
         return NULL; /* Objective-C/C++, CUDA, headers, ... are not phase 1 */
     }
@@ -76,7 +106,9 @@ const char *fci_dist_client_lang(const char *compiler, const char *src_file) {
 static bool dc_preproc_skip(const char *a, bool *skip_next) {
     *skip_next = false;
     if (strcmp(a, "-c") == 0 || strcmp(a, "-S") == 0 || strcmp(a, "-E") == 0 ||
-        strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0) {
+        strcmp(a, "-M") == 0 || strcmp(a, "-MM") == 0 ||
+        strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0 ||
+        strcmp(a, "-MG") == 0 || strcmp(a, "-MP") == 0) {
         return true;
     }
     if (strcmp(a, "-o") == 0 || strcmp(a, "-MF") == 0 || strcmp(a, "-MT") == 0 ||
@@ -96,6 +128,18 @@ static bool dc_preproc_skip(const char *a, bool *skip_next) {
     return false;
 }
 
+static bool dc_opt_takes_value(const char *a) {
+    static const char *const with_value[] = {
+        "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
+        "-D", "-U", "-x", "-MF", "-MT", "-MQ", "-MJ", "-o", "--sysroot",
+        "-isysroot", "-F", "-iframework"
+    };
+    for (size_t i = 0U; i < sizeof(with_value) / sizeof(with_value[0]); ++i) {
+        if (strcmp(a, with_value[i]) == 0) return true;
+    }
+    return false;
+}
+
 static bool dc_preproc_argv(const char *compiler, const char *const *argv,
                             size_t argc, const char *src_file,
                             const char ***out, size_t *out_count) {
@@ -105,12 +149,17 @@ static bool dc_preproc_argv(const char *compiler, const char *const *argv,
     pp[n++] = compiler;
     for (size_t i = 1U; i < argc; ++i) {
         const char *a = argv[i];
-        if (src_file != NULL && strcmp(a, src_file) == 0) continue;
         bool skip_next = false;
         if (dc_preproc_skip(a, &skip_next)) {
             if (skip_next && i + 1U < argc) i++;
             continue;
         }
+        if (dc_opt_takes_value(a)) {
+            pp[n++] = a;
+            if (i + 1U < argc) pp[n++] = argv[++i];
+            continue;
+        }
+        if (src_file != NULL && strcmp(a, src_file) == 0) continue;
         pp[n++] = a;
     }
     pp[n++] = "-E";
@@ -124,16 +173,9 @@ static bool dc_preproc_argv(const char *compiler, const char *const *argv,
 
 static bool dc_forward_skip(const char *a, bool *skip_next) {
     *skip_next = false;
-    static const char *const with_value[] = {
-        "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros",
-        "-D", "-U", "-x", "-MF", "-MT", "-MQ", "-MJ", "-o", "--sysroot",
-        "-isysroot", "-F", "-iframework"
-    };
-    for (size_t i = 0U; i < sizeof(with_value) / sizeof(with_value[0]); ++i) {
-        if (strcmp(a, with_value[i]) == 0) {
-            *skip_next = true;
-            return true;
-        }
+    if (dc_opt_takes_value(a)) {
+        *skip_next = true;
+        return true;
     }
     static const char *const prefixes[] = {
         "-I", "-D", "-U", "-isystem", "-iquote", "-idirafter", "-include",
@@ -150,7 +192,10 @@ static bool dc_forward_skip(const char *a, bool *skip_next) {
         strcmp(a, "-MP") == 0) {
         return true;
     }
-    if (dc_starts(a, "-M") && a[1] >= 'A' && a[1] <= 'Z') return true;
+    if (a[0] == '-' && a[1] == 'M' &&
+        (a[2] == '\0' || (a[2] >= 'A' && a[2] <= 'Z'))) {
+        return true;
+    }
     return false;
 }
 
@@ -221,7 +266,7 @@ static bool dc_parse_view(const char *body, char *state, size_t state_cap,
     const char *s = NULL;
     uint32_t n = 0U;
     if (ok && json_get_string(v, &s, &n) == JSON_OK && s != NULL && n > 0U &&
-        (size_t)n < state_cap) {
+        (size_t)n < state_cap && memchr(s, '\0', (size_t)n) == NULL) {
         memcpy(state, s, n);
         state[n] = '\0';
     } else {
@@ -229,7 +274,7 @@ static bool dc_parse_view(const char *body, char *state, size_t state_cap,
     }
     if (ok && json_obj_get(root, "object_key", &v) == JSON_OK && json_is_string(v) &&
         json_get_string(v, &s, &n) == JSON_OK && s != NULL && n > 0U &&
-        (size_t)n < key_cap) {
+        (size_t)n < key_cap && memchr(s, '\0', (size_t)n) == NULL) {
         memcpy(object_key, s, n);
         object_key[n] = '\0';
     }
@@ -257,7 +302,7 @@ static bool dc_has_workers(const fci_dist_http_client_t *client) {
     char *body = NULL;
     bool  ok = true;
     if (!dc_http_call(client, "GET", "/healthz", NULL, &status, &body)) {
-        return true; /* health endpoint unavailable: let submission decide */
+        return false; /* scheduler unreachable: fall back fast without preprocessing */
     }
     if (status == 200 && body != NULL) {
         JsonArena *ja = json_arena_create(NULL, 1024U);
@@ -314,8 +359,11 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
     if (strcmp(req->lang, "c") != 0 && strcmp(req->lang, "c++") != 0) {
         return fci_err_set(err, FCI_ERR_INVAL, "dist client: unsupported language");
     }
+    uint32_t total_ms = (opts->timeout_ms > 0U) ? opts->timeout_ms
+                                                : DC_DEFAULT_TOTAL_MS;
     uint32_t http_ms = (opts->http_timeout_ms > 0U) ? opts->http_timeout_ms
                                                      : DC_DEFAULT_HTTP_MS;
+    if (opts->timeout_ms > 0U && http_ms > total_ms) http_ms = total_ms;
     fci_dist_http_client_t sched;
     fci_err_clear(err);
     if (fci_dist_http_client_init(&sched, opts->scheduler_url,
@@ -328,19 +376,32 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
     const char *lang = req->lang;
     for (size_t i = 1U; i < req->argc; ++i) {
         const char *a = req->argv[i];
-        const char *v = NULL;
-        if (strcmp(a, "-x") == 0 && i + 1U < req->argc) {
-            v = req->argv[++i];
-        } else if (dc_starts(a, "-x") && a[2] != '\0') {
-            v = a + 2;
-        }
-        if (v != NULL) {
+        if (strcmp(a, "-x") == 0) {
+            if (i + 1U >= req->argc) {
+                return fci_err_set(err, FCI_ERR_UNSUP,
+                                   "dist client: missing -x language");
+            }
+            const char *v = req->argv[++i];
             if (strcmp(v, "c") == 0 || strcmp(v, "c++") == 0) {
                 lang = (strcmp(v, "c++") == 0) ? "c++" : "c";
             } else {
                 return fci_err_set(err, FCI_ERR_UNSUP,
                                    "dist client: unsupported -x language");
             }
+            continue;
+        }
+        if (dc_starts(a, "-x") && a[2] != '\0') {
+            const char *v = a + 2;
+            if (strcmp(v, "c") == 0 || strcmp(v, "c++") == 0) {
+                lang = (strcmp(v, "c++") == 0) ? "c++" : "c";
+            } else {
+                return fci_err_set(err, FCI_ERR_UNSUP,
+                                   "dist client: unsupported -x language");
+            }
+            continue;
+        }
+        if (dc_opt_takes_value(a) && i + 1U < req->argc) {
+            i++;
         }
     }
     const char *compiler = req->argv[0];
@@ -438,11 +499,12 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
     (void)pp_len; /* preprocessed bytes were uploaded; no temp copy remains */
     free(pp_data);
 
-    uint32_t total_ms = (opts->timeout_ms > 0U) ? opts->timeout_ms
-                                                 : DC_DEFAULT_TOTAL_MS;
     uint32_t job_ms = (opts->job_timeout_ms > 0U) ? opts->job_timeout_ms
                                                    : DC_DEFAULT_JOB_MS;
     if (job_ms > total_ms) job_ms = total_ms;
+    if ((uint64_t)job_ms > (uint64_t)FCI_DIST_MAX_JOB_TTL_MS) {
+        job_ms = (uint32_t)FCI_DIST_MAX_JOB_TTL_MS;
+    }
 
     JsonArena *ja = json_arena_create(NULL, 8192U);
     if (ja == NULL) {
@@ -516,6 +578,12 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
                        (unsigned long long)job_id);
         resp = NULL;
         if (dc_http_call(&sched, "GET", path, NULL, &status, &resp)) {
+            if (status == 404 || status == 401 || status == 403) {
+                free(resp);
+                fci_remote_cas_close(remote);
+                return fci_err_set(err, FCI_ERR_IO,
+                                   "dist client: job lost or unauthorized");
+            }
             char state[16];
             if (status == 200 && dc_parse_view(resp, state, sizeof(state),
                                                object_key, sizeof(object_key))) {
@@ -552,9 +620,10 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
         return fci_err_set(err, FCI_ERR_IO, "dist client: object fetch failed");
     }
     char tmp_path[FCI_MAX_PATH];
-    int  tn = snprintf(tmp_path, sizeof(tmp_path), "%s/tmp/out-%s-%llu",
+    int  tn = snprintf(tmp_path, sizeof(tmp_path), "%s/tmp/out-%s-%lu-%llu-%llu",
                        opts->work_root, object_key,
-                       (unsigned long long)fci_now_ns());
+                       dc_pid(), (unsigned long long)fci_now_ns(),
+                       (unsigned long long)dc_next_seq());
     if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_LIMIT, "dist client: temp path too long");
@@ -567,7 +636,8 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
     fci_digest_t got;
     uint64_t     obj_bytes = 0U;
     fci_stat_t   ost;
-    if (fci_blake3_file(tmp_path, &got, &obj_bytes, err) != FCI_OK ||
+    if (!fci_is_regular_file(tmp_path) ||
+        fci_blake3_file(tmp_path, &got, &obj_bytes, err) != FCI_OK ||
         !fci_digest_eq(&got, &obj_dig) || obj_bytes == 0U ||
         obj_bytes > DC_MAX_OBJECT_BYTES || fci_stat(tmp_path, &ost) != FCI_OK ||
         !ost.exists || ost.is_dir) {
