@@ -536,6 +536,35 @@ static void test_cas_roundtrip_and_gc(void) {
     EXPECT_TRUE(!fci_file_exists(blob_stale));
     EXPECT_TRUE(fci_file_exists(blob_fresh));
 
+    /* A crash between publishing objects/<shard>/<hex>.slz and writing
+     * meta/<shard>/<hex>.json leaves an orphan archive that the LRU scan
+     * never visits. Stale orphans must be reclaimed; a fresh orphan (a put
+     * still in its publish window) and an object whose metadata exists must
+     * survive even when old. */
+    char orphan_stale[FCI_MAX_PATH], orphan_fresh[FCI_MAX_PATH];
+    char paired_obj[FCI_MAX_PATH], paired_meta[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(orphan_stale, sizeof(orphan_stale), cdir,
+                                "objects/cc/deadbeef.slz"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(orphan_fresh, sizeof(orphan_fresh), cdir,
+                                "objects/cc/feedface.slz"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(paired_obj, sizeof(paired_obj), cdir,
+                                "objects/cc/cafebabe.slz"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(paired_meta, sizeof(paired_meta), cdir,
+                                "meta/cc/cafebabe.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(orphan_stale, "ORPHAN", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(orphan_fresh, "FLIGHT", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(paired_obj, "PAIRED", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(paired_meta, "{}", 2U, 0644U, &err), FCI_OK);
+    EXPECT_TRUE(test_overwrite_preserve_mtime(orphan_stale, 0U, (uint8_t)'O',
+                                              old_mtime_ms * 1000000LL));
+    EXPECT_TRUE(test_overwrite_preserve_mtime(paired_obj, 0U, (uint8_t)'P',
+                                              old_mtime_ms * 1000000LL));
+    EXPECT_EQ_U64(fci_cas_gc(&cas, 1ULL << 30, &gs, &err), FCI_OK);
+    EXPECT_TRUE(!fci_file_exists(orphan_stale));
+    EXPECT_TRUE(fci_file_exists(orphan_fresh));
+    EXPECT_TRUE(fci_file_exists(paired_obj));
+    EXPECT_TRUE(fci_file_exists(paired_meta));
+
     (void)fci_remove_tree(root, NULL);
 }
 
@@ -9611,9 +9640,108 @@ static void test_windows_child_path_resolution(void) {
 
     (void)fci_remove_tree(root, NULL);
 }
-#endif
 
-/* ---- 25. Line-continued #include directives in dep_scan & ccache (#5) ---- */
+typedef struct {
+    const char  *path;
+    fci_status_t status;
+    volatile int started;
+} remove_tree_locked_arg_t;
+
+static void remove_tree_locked_thread(void *arg) {
+    remove_tree_locked_arg_t *a = (remove_tree_locked_arg_t *)arg;
+    fci_err_t err;
+    fci_err_clear(&err);
+    a->started = 1;
+    a->status  = fci_remove_tree(a->path, &err);
+}
+
+/* A file held without FILE_SHARE_DELETE makes DeleteFile fail with a sharing
+ * violation. Cache clears can race with an antivirus scan or a just-closed
+ * mapping, so removal retries briefly instead of leaving the tree behind. */
+static void test_windows_remove_tree_retries_transient_locks(void) {
+    char root[FCI_MAX_PATH], dir[FCI_MAX_PATH], file[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rmlock_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(dir, sizeof(dir), root, "sub"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(file, sizeof(file), dir, "held.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(dir, NULL), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_write_file_atomic(file, "LOCK", 4U, 0644U, &err), FCI_OK);
+
+    HANDLE h = CreateFileA(file, GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    EXPECT_TRUE(h != INVALID_HANDLE_VALUE);
+
+    remove_tree_locked_arg_t arg;
+    arg.path    = root;
+    arg.status  = FCI_ERR_IO;
+    arg.started = 0;
+    fci_thread_t *t = fci_thread_create(remove_tree_locked_thread, &arg);
+    EXPECT_TRUE(t != NULL);
+    for (unsigned w = 0U; w < 2000U && !arg.started; ++w) {
+        test_sleep_ms(1U);
+    }
+    EXPECT_TRUE(arg.started != 0);
+    test_sleep_ms(60U);
+    EXPECT_TRUE(h != INVALID_HANDLE_VALUE && CloseHandle(h) != 0);
+    fci_thread_join(t);
+
+    EXPECT_EQ_U64(arg.status, FCI_OK);
+    EXPECT_TRUE(GetFileAttributesA(root) == INVALID_FILE_ATTRIBUTES);
+}
+/* A short relative path can still exceed MAX_PATH once the (legal, <260)
+ * current directory is prepended. The long-path helper must resolve relative
+ * paths before deciding whether the \\?\ prefix is needed. */
+static void test_windows_relative_path_with_long_cwd(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], dir[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    (void)snprintf(root, sizeof(root), ".fastci_t_longcwd_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(dir, sizeof(dir), cwd, root), FCI_OK);
+    while (strlen(dir) < 240U) {
+        char part[24];
+        memset(part, 'w', sizeof(part) - 1U);
+        part[sizeof(part) - 1U] = '\0';
+        if (strlen(dir) + strlen(part) + 2U > 250U) {
+            break;
+        }
+        size_t off = strlen(dir);
+        (void)snprintf(dir + off, sizeof(dir) - off, "/%s", part);
+    }
+    EXPECT_TRUE(strlen(dir) >= 240U && strlen(dir) < 251U);
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(dir, &err), FCI_OK);
+
+    /* Do not use EXPECT before restoring the cwd: a failed assertion aborts
+     * the test and would leave every later relative-path test in this long
+     * directory. */
+    const char *rel = "relative_probe_unit.bin";
+    bool chdir_ok = SetCurrentDirectoryA(dir) != 0;
+    bool write_ok = false;
+    bool exists_ok = false;
+    bool read_ok = false;
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    if (chdir_ok) {
+        write_ok  = fci_write_file_atomic(rel, "longcwd", 7U, 0644U, &err) == FCI_OK;
+        exists_ok = fci_file_exists(rel);
+        read_ok   = fci_read_file(rel, 32U, &data, &len, &err) == FCI_OK &&
+                    data != NULL && len == 7U && memcmp(data, "longcwd", 7U) == 0;
+    }
+    free(data);
+    bool restore_ok = SetCurrentDirectoryA(cwd) != 0;
+    EXPECT_TRUE(strlen(dir) + 1U + strlen(rel) > 260U);
+    EXPECT_TRUE(restore_ok);
+    EXPECT_TRUE(chdir_ok);
+    EXPECT_TRUE(write_ok);
+    EXPECT_TRUE(exists_ok);
+    EXPECT_TRUE(read_ok);
+
+    (void)fci_remove_tree(dir, NULL);
+}
+#endif
 static void test_line_continued_include_depscan_and_ccache(void) {
     char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH];
     char sub_dir[FCI_MAX_PATH], hdr[FCI_MAX_PATH], ign_hdr[FCI_MAX_PATH];
@@ -10856,6 +10984,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_direct_spawn_and_statcache_sched);
 #if defined(FCI_OS_WINDOWS)
     RUN_TEST(test_windows_child_path_resolution);
+    RUN_TEST(test_windows_remove_tree_retries_transient_locks);
+    RUN_TEST(test_windows_relative_path_with_long_cwd);
 #endif
     RUN_TEST(test_job_timeout_background_children);
     RUN_TEST(test_multilang_wrap_cache);

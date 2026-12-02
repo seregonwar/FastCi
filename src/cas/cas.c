@@ -924,6 +924,67 @@ static void cas_cleanup_tree(const char *root, bool stage_only, fci_cas_stats_t 
     fci_str_list_free(&files);
 }
 
+/* A put publishes objects/<shard>/<hex>.slz before writing the matching
+ * meta/<shard>/<hex>.json. A crash in that window leaves an archive the LRU
+ * scan never visits (it only enumerates meta/ and blobs/), so it leaks
+ * forever. Reclaim such orphans after the same one-day grace period used for
+ * staging temps: the publish-to-meta window is tiny, so a fresh orphan always
+ * belongs to a put that may still complete. Old objects with metadata are
+ * owned by the LRU and are left alone here. */
+static void cas_cleanup_orphan_objects(const fci_cas_t *cas, fci_cas_stats_t *out) {
+    char obj_root[FCI_MAX_PATH];
+    char meta_root[FCI_MAX_PATH];
+    if (fci_path_join(obj_root, sizeof(obj_root), cas->root_dir, "objects") != FCI_OK ||
+        fci_path_join(meta_root, sizeof(meta_root), cas->root_dir, "meta") != FCI_OK) {
+        return;
+    }
+    if (!fci_is_dir(obj_root)) {
+        return;
+    }
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files(obj_root, true, &files, NULL) != FCI_OK) {
+        return;
+    }
+    const int64_t max_age_ms = 24LL * 60LL * 60LL * 1000LL;
+    int64_t       cutoff     = fci_wall_time_ms() - max_age_ms;
+    for (size_t i = 0; i < files.count; ++i) {
+        const char *rel = files.paths[i];
+        size_t      n   = strlen(rel);
+        if (n < 6U || strcmp(rel + n - 4U, ".slz") != 0) {
+            continue;
+        }
+        char full[FCI_MAX_PATH];
+        if (fci_path_join(full, sizeof(full), obj_root, rel) != FCI_OK) {
+            continue;
+        }
+        fci_stat_t st;
+        if (fci_stat(full, &st) != FCI_OK || !st.exists || st.is_dir) {
+            continue;
+        }
+        if (st.mtime_ns / 1000000LL >= cutoff) {
+            continue;
+        }
+        char meta_rel[FCI_MAX_PATH];
+        if (n + 1U > sizeof(meta_rel)) {
+            continue;
+        }
+        memcpy(meta_rel, rel, n - 4U);
+        memcpy(meta_rel + n - 4U, ".json", 6U);
+        char meta_full[FCI_MAX_PATH];
+        if (fci_path_join(meta_full, sizeof(meta_full), meta_root, meta_rel) != FCI_OK) {
+            continue;
+        }
+        if (fci_file_exists(meta_full)) {
+            continue;
+        }
+        if (fci_remove_file(full) == FCI_OK) {
+            out->reclaimed_bytes += st.size;
+        }
+    }
+    fci_str_list_free(&files);
+}
+
 /* Crashed or interrupted stages leave rc_*.part / st_* / ex_* entries under
  * <cas>/tmp forever: the LRU scan only looks at meta/ and blobs/. Clean files
  * older than a day so an active parallel build is never touched. Archive
@@ -961,6 +1022,7 @@ fci_status_t fci_cas_gc(const fci_cas_t *cas, uint64_t max_bytes,
     }
 
     cas_cleanup_stale_tmp(cas, out);
+    cas_cleanup_orphan_objects(cas, out);
 
     uint64_t total = out->total_archive_bytes + out->total_meta_bytes;
     if (total > max_bytes && count > 0) {

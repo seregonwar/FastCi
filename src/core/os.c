@@ -320,6 +320,30 @@ fci_status_t fci_path_join(char *out, size_t out_cap, const char *base, const ch
     return (written >= 0 && (size_t)written < out_cap) ? FCI_OK : FCI_ERR_LIMIT;
 }
 
+#if defined(FCI_OS_WINDOWS)
+/* True when a relative path has a "." or ".." component. The manual
+ * cwd-join fallback below cannot normalize those, and \\?\ disables
+ * normalization, so such paths keep the historical behavior. */
+static bool win_rel_has_dot_component(const char *rel) {
+    const char *p = rel;
+    while (*p != '\0') {
+        const char *start = p;
+        while (*p != '\0' && *p != '/' && *p != '\\') {
+            ++p;
+        }
+        size_t n = (size_t)(p - start);
+        if ((n == 1U && start[0] == '.') ||
+            (n == 2U && start[0] == '.' && start[1] == '.')) {
+            return true;
+        }
+        if (*p != '\0') {
+            ++p;
+        }
+    }
+    return false;
+}
+#endif
+
 const char *fci_path_long(const char *path, char *buf, size_t cap) {
 #if defined(FCI_OS_WINDOWS)
     if (path == NULL || buf == NULL || cap == 0U || path[0] == '\0') {
@@ -340,13 +364,31 @@ const char *fci_path_long(const char *path, char *buf, size_t cap) {
     if (strncmp(buf, "\\\\?\\", 4U) == 0 || strncmp(buf, "\\\\.\\", 4U) == 0) {
         return buf;
     }
-    bool drive = (isalpha((unsigned char)buf[0]) != 0 && buf[1] == ':');
+    bool drive = (isalpha((unsigned char)buf[0]) != 0 && buf[1] == ':' &&
+                  (buf[2] == '\\' || buf[2] == '/'));
     bool unc   = (buf[0] == '\\' && buf[1] == '\\');
-    if (!drive && !unc && plen >= 200U) {
-        /* A long relative path can exceed MAX_PATH once resolved against the
-         * cwd. Only pay for _fullpath for paths that are already long. */
+    if (!drive && !unc) {
+        /* Resolve every relative path: a short name plus a legal (up to 259
+         * char) cwd can still exceed MAX_PATH, and the \\?\ prefix disables
+         * normalization anyway. MSVCRT's _fullpath (and GetFullPathNameA)
+         * rejects results longer than MAX_PATH, so join the cwd manually for
+         * simple names; drive-relative "C:name" and "."/".." components keep
+         * the historical fallback. */
         char abs[FCI_MAX_PATH];
-        if (_fullpath(abs, buf, sizeof(abs)) != NULL) {
+        bool have_abs = (_fullpath(abs, buf, sizeof(abs)) != NULL);
+        if (!have_abs && !(buf[1] == ':') && !win_rel_has_dot_component(buf)) {
+            char cwd[FCI_MAX_PATH];
+            if (_getcwd(cwd, sizeof(cwd)) != NULL) {
+                size_t      clen = strlen(cwd);
+                const char *sep  = (clen > 0U &&
+                                    (cwd[clen - 1U] == '\\' || cwd[clen - 1U] == '/'))
+                                       ? ""
+                                       : "\\";
+                int m = snprintf(abs, sizeof(abs), "%s%s%s", cwd, sep, buf);
+                have_abs = (m > 0 && (size_t)m < sizeof(abs));
+            }
+        }
+        if (have_abs) {
             size_t alen = strlen(abs);
             if (alen + 1U <= cap) {
                 memcpy(buf, abs, alen + 1U);
@@ -356,13 +398,14 @@ const char *fci_path_long(const char *path, char *buf, size_t cap) {
                     }
                 }
                 plen  = alen;
-                drive = (isalpha((unsigned char)buf[0]) != 0 && buf[1] == ':');
+                drive = (isalpha((unsigned char)buf[0]) != 0 && buf[1] == ':' &&
+                         (buf[2] == '\\' || buf[2] == '/'));
                 unc   = (buf[0] == '\\' && buf[1] == '\\');
             }
         }
-    }
-    if (!drive && !unc) {
-        return path; /* relative paths are not prefixed */
+        if (!drive && !unc) {
+            return path;
+        }
     }
     char tmp[FCI_MAX_PATH];
     if (plen + 1U > sizeof(tmp)) {
@@ -811,6 +854,50 @@ static unsigned long tmp_pid(void) {
 #endif
 
 #if defined(FCI_OS_WINDOWS)
+static bool win_transient_delete_error(DWORD e) {
+    return e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION ||
+           e == ERROR_LOCK_VIOLATION || e == ERROR_USER_MAPPED_FILE;
+}
+
+/* Antivirus/indexer handles and just-closed mapping sections make DeleteFile
+ * fail with a transient sharing error. Retry briefly so cache clears and test
+ * cleanup do not leave trees behind; a real permission error still fails. */
+static bool win_delete_file_retry(const char *path) {
+    for (unsigned attempt = 0U; attempt < 80U; ++attempt) {
+        if (DeleteFileA(path)) {
+            return true;
+        }
+        DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
+            return true;
+        }
+        if (!win_transient_delete_error(e)) {
+            return false;
+        }
+        Sleep(attempt < 40U ? 1U : 3U);
+    }
+    return false;
+}
+
+static bool win_remove_dir_retry(const char *path) {
+    for (unsigned attempt = 0U; attempt < 80U; ++attempt) {
+        if (RemoveDirectoryA(path)) {
+            return true;
+        }
+        DWORD e = GetLastError();
+        if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
+            return true;
+        }
+        if (e != ERROR_DIR_NOT_EMPTY && !win_transient_delete_error(e)) {
+            return false;
+        }
+        Sleep(attempt < 40U ? 1U : 3U);
+    }
+    return false;
+}
+#endif
+
+#if defined(FCI_OS_WINDOWS)
 static bool win_move_replace_retry(const char *src, const char *dst) {
     for (unsigned attempt = 0U; attempt < 80U; ++attempt) {
         if (MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING)) {
@@ -1189,14 +1276,7 @@ fci_status_t fci_remove_file(const char *path) {
 #if defined(FCI_OS_WINDOWS)
     char wbuf[FCI_MAX_PATH + 8U];
     path = fci_path_long(path, wbuf, sizeof(wbuf));
-    if (DeleteFileA(path)) {
-        return FCI_OK;
-    }
-    DWORD e = GetLastError();
-    if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) {
-        return FCI_OK;
-    }
-    return FCI_ERR_IO;
+    return win_delete_file_retry(path) ? FCI_OK : FCI_ERR_IO;
 #else
     if (remove(path) == 0 || errno == ENOENT) {
         return FCI_OK;
@@ -1219,18 +1299,18 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
     }
     if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            if (!RemoveDirectoryA(path)) {
+            if (!win_remove_dir_retry(path)) {
                 return fci_err_set(err, FCI_ERR_IO, "remove junction failed: %s", path);
             }
         } else {
-            if (!DeleteFileA(path)) {
+            if (!win_delete_file_retry(path)) {
                 return fci_err_set(err, FCI_ERR_IO, "remove symlink failed: %s", path);
             }
         }
         return FCI_OK;
     }
     if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        if (!DeleteFileA(path)) {
+        if (!win_delete_file_retry(path)) {
             return fci_err_set(err, FCI_ERR_IO, "remove failed: %s", path);
         }
         return FCI_OK;
@@ -1259,7 +1339,7 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
-    if (!RemoveDirectoryA(path)) {
+    if (!win_remove_dir_retry(path)) {
         return fci_err_set(err, FCI_ERR_IO, "rmdir failed: %s", path);
     }
 #else
