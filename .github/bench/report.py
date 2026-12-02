@@ -244,9 +244,15 @@ def build_summary_md(result, baseline):
             b = cm["baseline"]
             fci = cm["fastci"]
             cc = cm.get("ccache") or {}
+            sc = cm.get("sccache") or {}
             cc_str = (
                 f"{cc['cache_restored_ms']:.0f} ms"
                 if cc.get("status") == "ok"
+                else "n/a"
+            )
+            sc_str = (
+                f"{sc['cache_restored_ms']:.0f} ms"
+                if sc.get("status") == "ok"
                 else "n/a"
             )
             sp_wrap = b["clean_rebuild_ms"] / max(fci["cache_restored_ms"], 0.1)
@@ -254,7 +260,7 @@ def build_summary_md(result, baseline):
             rb_rows.append(
                 f"| **{label}** | CMake + Ninja (32 TUs) "
                 f"| {b['cold_ms']:.0f} ms | {b['incremental_ms']:.0f} ms "
-                f"| {b['clean_rebuild_ms']:.0f} ms | `ccache`: {cc_str} "
+                f"| {b['clean_rebuild_ms']:.0f} ms | `ccache`: {cc_str} · `sccache`: {sc_str} "
                 f"| **{fci['cache_restored_ms']:.0f} ms** ({fmt_times(sp_wrap)}) "
                 f"| **{fci['dag_restore_ms']:.1f} ms** ({fmt_times(sp_dag)}) |"
             )
@@ -520,7 +526,7 @@ def render_real_builds_svg(result, mode):
         f'<title>FastCi Real-World Comparative Build Benchmarks ({esc(sha)})</title>',
         f'<rect width="{W}" height="{H}" rx="12" fill="{c["bg"]}" stroke="{c["line"]}" stroke-width="1"/>',
         f'<text x="24" y="34" font-family="{FONT}" font-size="18" font-weight="700" fill="{c["fg"]}">Real-World Build Benchmarks: Cold vs Incremental vs Cache-Restored</text>',
-        f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{c["muted"]}">CMake+Ninja vs ccache/FastCi · Cargo vs sccache/FastCi · Gradle vs FastCi · commit {esc(sha)} · {esc(date)} (lower ms is faster)</text>',
+        f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{c["muted"]}">CMake+Ninja vs ccache/sccache/FastCi · Cargo vs sccache/FastCi · Gradle vs FastCi · commit {esc(sha)} · {esc(date)} (lower ms is faster)</text>',
         f'<line x1="24" y1="68" x2="{W - 24}" y2="68" stroke="{c["line"]}" stroke-width="1"/>',
     ]
 
@@ -549,15 +555,23 @@ def render_real_builds_svg(result, mode):
         for _, rb in entries:
             b = rb["baseline"]
             max_ms = max(max_ms, float(b.get("cold_ms", 1.0)), float(b.get("clean_rebuild_ms", 1.0)))
+            fci = rb.get("fastci") or {}
+            for v in (fci.get("cache_restored_ms"), fci.get("dag_restore_ms")):
+                if v is not None:
+                    max_ms = max(max_ms, float(v))
+            for ck in ("ccache", "sccache"):
+                co = rb.get(ck) or {}
+                if co.get("status") == "ok":
+                    max_ms = max(max_ms, float(co.get("cache_restored_ms", 1.0)))
 
         legend = (
-            "Gray=Cold · Amber=ccache · Blue=FastCi wrap · Green=DAG"
+            "Gray Cold · Amber ccache · Purple sccache · Blue FastCi · Green DAG"
             if key == "cmake_ninja"
-            else ("Gray=Cold · Amber=sccache · Blue=FastCi wrap · Green=DAG"
+            else ("Gray Cold · Amber sccache · Blue FastCi · Green DAG"
                   if key == "cargo"
-                  else "Gray=Cold · Amber=Gradle cache · Green=FastCi DAG")
+                  else "Gray Cold · Amber Gradle cache · Green FastCi DAG")
         )
-        out.append(f'<text x="{cx + 14}" y="{cy + 40}" font-family="{FONT}" font-size="9.5" fill="{c["muted"]}">{esc(legend)}</text>')
+        out.append(f'<text x="{cx + 14}" y="{cy + 40}" font-family="{FONT}" font-size="8.5" fill="{c["muted"]}">{esc(legend)}</text>')
 
         bx = cx + 14
         bmax = cw - 86
@@ -574,10 +588,22 @@ def render_real_builds_svg(result, mode):
                 comp_lbl = "Gradle"
                 wrap_ms = None
                 dag_ms = float(fci.get("cache_restored_ms", 1.0))
+                comparators = [(comp_lbl, comp_ms, c["warn"])] if comp_ms > 0 else []
             else:
-                comp_obj = rb.get(comp_key) or {}
-                comp_ms = float(comp_obj["cache_restored_ms"]) if comp_obj.get("status") == "ok" else None
-                comp_lbl = comp_key
+                comparators = []
+                if key == "cmake_ninja":
+                    for ck, col in (("ccache", c["warn"]), ("sccache", c["accent2"])):
+                        co = rb.get(ck) or {}
+                        if co.get("status") == "ok":
+                            comparators.append(
+                                (ck, float(co["cache_restored_ms"]), col)
+                            )
+                else:
+                    co = rb.get(comp_key) or {}
+                    if co.get("status") == "ok":
+                        comparators.append(
+                            (comp_key, float(co["cache_restored_ms"]), c["warn"])
+                        )
                 wrap_ms = float(fci.get("cache_restored_ms", 1.0))
                 dag_ms = float(fci.get("dag_restore_ms", 1.0))
 
@@ -586,8 +612,7 @@ def render_real_builds_svg(result, mode):
             out.append(f'<text x="{cx + cw - 12}" y="{ry}" text-anchor="end" font-family="{FONT}" font-size="10.5" font-weight="600" fill="{c["win"]}">{esc(fmt_times(sp))} faster</text>')
 
             bars = [("Cold", cold_ms, c["bar"])]
-            if comp_ms is not None and comp_ms > 0:
-                bars.append((comp_lbl, comp_ms, c["warn"]))
+            bars.extend(comparators)
             if wrap_ms is not None:
                 bars.append(("FastCi", wrap_ms, c["accent"]))
             bars.append(("DAG", dag_ms, c["win"]))

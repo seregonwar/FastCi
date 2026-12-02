@@ -3926,6 +3926,8 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             norm_flags[flag_count++] = a;
         } else if (strcmp(a, "-E") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "-MM") == 0 ||
                    strcmp(a, "-S") == 0 || strcmp(a, "-x") == 0 || strcmp(a, "-") == 0 ||
+                   strcmp(a, "-fsyntax-only") == 0 ||
+                   (is_msvc && (cc_ascii_ieq(a, "/Zs") || cc_ascii_ieq(a, "-Zs"))) ||
                    strcmp(a, "-I-") == 0 ||
                    /* Verbose driver output names the compiler's own install paths (build
                     * systems such as CMake parse it for the implicit include directories),

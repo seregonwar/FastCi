@@ -167,6 +167,15 @@ jobs:
           set -euo pipefail
           ./build-native/fastci_mutations --seed random
 
+      - name: Upstream ccache/sccache parity scenarios
+        if: matrix.cc == 'gcc' && matrix.arch == 'x86_64' && matrix.sanitize == 'OFF'
+        run: |
+          set -euo pipefail
+          python3 tests/upstream/parity.py --fastci ./build-native/fastci --cc gcc
+          if command -v clang >/dev/null 2>&1; then
+            python3 tests/upstream/parity.py --fastci ./build-native/fastci --cc clang
+          fi
+
       - name: Run Clang libFuzzer smoke suite (4 targets x 2s)
         if: matrix.cc == 'clang' && matrix.arch == 'x86_64'
         run: |

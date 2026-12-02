@@ -10,7 +10,7 @@ free of bot commits).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/seregonwar/FastCi/bench-data/svg/real-builds-dark.svg">
-  <img alt="FastCi real-world comparative build benchmarks: CMake+Ninja vs ccache/FastCi, Cargo vs sccache/FastCi, and Java/Gradle vs FastCi across Linux, Windows, and macOS" src="https://raw.githubusercontent.com/seregonwar/FastCi/bench-data/svg/real-builds-light.svg">
+  <img alt="FastCi real-world comparative build benchmarks: CMake+Ninja vs ccache/sccache/FastCi, Cargo vs sccache/FastCi, and Java/Gradle vs FastCi across Linux, Windows, and macOS" src="https://raw.githubusercontent.com/seregonwar/FastCi/bench-data/svg/real-builds-light.svg">
 </picture>
 
 <picture>
@@ -52,7 +52,7 @@ free of bot commits).
    - 8 parallel leaf shard jobs -> 3 mid-tier aggregation jobs -> 1 final bundle job over 24 source files.
    - Measures **Cold** (empty CAS + empty statcache) vs **Warm** (outputs deleted, restored via CAS + statcache + direct-spawn), along with Peak RSS and GitHub Actions billed-minute weighting (`1x` Linux, `2x` Windows, `10x` macOS).
 3. **Real-world comparative build benchmarks** (`.github/bench/real_builds.py`, checksum-verified outputs):
-   - **CMake + Ninja** (32-TU C11 static library + executable): Baseline vs `CMAKE_C_COMPILER_LAUNCHER=ccache` vs `CMAKE_C_COMPILER_LAUNCHER=fastci` vs FastCi DAG CAS restore across **Cold**, **1-file Incremental**, and **Clean Cache-Restored** runs.
+   - **CMake + Ninja** (32-TU C11 static library + executable): Baseline vs `CMAKE_C_COMPILER_LAUNCHER=ccache` vs `CMAKE_C_COMPILER_LAUNCHER=sccache` vs `CMAKE_C_COMPILER_LAUNCHER=fastci` vs FastCi DAG CAS restore across **Cold**, **1-file Incremental**, and **Clean Cache-Restored** runs.
    - **Cargo** (3-crate offline Rust workspace `core_math -> codec -> app_cli`, `--release`): Baseline vs `RUSTC_WRAPPER=sccache` vs `RUSTC_WRAPPER=fastci` vs FastCi DAG CAS restore across **Cold**, **1-file Incremental**, and **Clean Cache-Restored** runs.
    - **Java / Gradle** (2-module, 24-class offline Gradle project, `--no-daemon --offline`): Baseline Cold & Incremental vs Gradle local `--build-cache` clean restore vs FastCi DAG CAS restore (bypassing JVM startup on hit).
    - Every variant executes the produced binary or JAR and asserts its exact deterministic checksum so cache hits are verified for correctness, not just speed.

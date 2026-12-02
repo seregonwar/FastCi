@@ -9,6 +9,7 @@ incremental builds, and clean cache-restored builds (simulating ephemeral CI run
   1. CMake + Ninja (32-TU C11 static lib + executable):
        - Baseline (CMake + Ninja, no cache)
        - ccache   (CMAKE_C_COMPILER_LAUNCHER=ccache) [when installed]
+       - sccache  (CMAKE_C_COMPILER_LAUNCHER=sccache) [when installed]
        - FastCi   (CMAKE_C_COMPILER_LAUNCHER=fastci) + FastCi DAG full restore
 
   2. Cargo (3-crate Rust workspace: core_math -> codec -> app_cli, offline --release):
@@ -281,6 +282,49 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None):
             finally:
                 clean_dir(b_cc)
 
+        # --- Variant B2: CMake + Ninja + sccache (if installed) ---
+        sccache_res = {"status": "skipped", "reason": "sccache not installed"}
+        sccache_bin = shutil.which("sccache")
+        if sccache_bin:
+            sc_dir = os.path.join(work, "sccache-cmake-store")
+            os.makedirs(sc_dir, exist_ok=True)
+            sc_env = os.environ.copy()
+            sc_env["SCCACHE_DIR"] = sc_dir
+            sc_env["SCCACHE_IDLE_TIMEOUT"] = "60"
+            b_sc = os.path.join(work, "build-sccache")
+            run_cmd([sccache_bin, "--stop-server"], env=sc_env, check=False)
+            run_cmd([sccache_bin, "--start-server"], env=sc_env, check=False)
+            try:
+                reset_tu0()
+                configure(b_sc, launcher=sccache_bin, env=sc_env)
+                sc_cold = build(b_sc, env=sc_env)
+                if run_app(b_sc) != chk_orig:
+                    raise RuntimeError("sccache cold checksum mismatch")
+
+                mutate_tu0()
+                sc_inc = build(b_sc, env=sc_env)
+                if run_app(b_sc) != chk_mut:
+                    raise RuntimeError("sccache incremental checksum mismatch")
+
+                reset_tu0()
+                clean_dir(b_sc)
+                configure(b_sc, launcher=sccache_bin, env=sc_env)
+                sc_rest = build(b_sc, env=sc_env)
+                if run_app(b_sc) != chk_orig:
+                    raise RuntimeError("sccache restored checksum mismatch")
+
+                sccache_res = {
+                    "status": "ok",
+                    "cold_ms": round(sc_cold, 2),
+                    "incremental_ms": round(sc_inc, 2),
+                    "cache_restored_ms": round(sc_rest, 2),
+                }
+            except Exception as exc:
+                sccache_res = {"status": "skipped", "reason": str(exc)[:180]}
+            finally:
+                clean_dir(b_sc)
+                run_cmd([sccache_bin, "--stop-server"], env=sc_env, check=False)
+
         # --- Variant C: CMake + Ninja + FastCi (CMAKE_C_COMPILER_LAUNCHER=fastci) ---
         fci_cache = os.path.join(work, "fastci-cc-cache")
         os.makedirs(fci_cache, exist_ok=True)
@@ -358,6 +402,7 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None):
                 "clean_rebuild_ms": round(base_clean, 2),
             },
             "ccache": ccache_res,
+            "sccache": sccache_res,
             "fastci": {
                 "cold_ms": round(fci_cold, 2),
                 "incremental_ms": round(fci_inc, 2),
@@ -987,13 +1032,16 @@ def bench_gradle(fastci_bin):
         clean_dir(work)
 
 
-def run_all_real_builds(fastci_bin, c_compiler=None):
+def run_all_real_builds(fastci_bin, c_compiler=None, only=None):
     results = {}
+    selected = set(only or [])
     for name, fn in [
         ("cmake_ninja", lambda: bench_cmake_ninja(fastci_bin, c_compiler=c_compiler)),
         ("cargo", lambda: bench_cargo(fastci_bin)),
         ("gradle", lambda: bench_gradle(fastci_bin)),
     ]:
+        if selected and name not in selected:
+            continue
         try:
             results[name] = fn()
         except Exception as exc:
@@ -1006,10 +1054,13 @@ def main():
     ap = argparse.ArgumentParser(description="Run FastCi real-world comparative build benchmarks")
     ap.add_argument("--bin", required=True, help="Path to fastci binary")
     ap.add_argument("--cc", default=None, help="Explicit C compiler for CMake+Ninja workload")
+    ap.add_argument("--only", default=None,
+                    help="Comma-separated workloads (cmake_ninja,cargo,gradle)")
     ap.add_argument("--out", default=None, help="Optional JSON output path")
     args = ap.parse_args()
 
-    res = run_all_real_builds(os.path.abspath(args.bin), c_compiler=args.cc)
+    only = [x.strip() for x in (args.only or "").split(",") if x.strip()]
+    res = run_all_real_builds(os.path.abspath(args.bin), c_compiler=args.cc, only=only)
     text = json.dumps(res, indent=2)
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

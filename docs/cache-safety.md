@@ -108,6 +108,7 @@ These currently run the compiler directly instead of caching. They are deliberat
 - Sanitizer/OpenMP/PGO/coverage links and `-static-lib*`/`-rtlib=` (implicit runtimes).
 - `-fsanitize-*` ignore lists, `-specs`, `-fplugin`, `-wrapper`, `-Xclang` file/plugin flags.
 - `-save-temps`, `-gsplit-dwarf`, `-ftime-trace`, `-fstack-usage`, `-fdump-*`, optimization records, MSVC `/Zi`/`/Fd` and `/sourceDependencies`.
+- `-E`/`-M`/`-MM`/`-S`/`-x`/`-fsyntax-only` (and MSVC `/Zs`): no object at the modeled output path; `-o` default derivation does not apply.
 - Linker options that read extra files (scripts, version/dynamic lists, `-filelist`, `-force_load`, ...).
 - A requested `-fuse-ld`/`--ld-path` linker that cannot be resolved to a file.
 - Unresolved assembly `.include`/`.incbin` and inline assembly file directives.
