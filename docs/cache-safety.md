@@ -57,6 +57,7 @@ A link may only be cached when:
 - `remote-serve --max-mb N` prunes the oldest complete files when the quota is exceeded. In-flight staging names (`*.part`, `*.tmp.*`) are never counted or evicted, so a concurrent PUT cannot lose its temp file and fail its rename. Test: `test_remote_cas_prune_preserves_staging`.
 - Stress: `test_remote_cas_concurrent_put_prune_stress` runs 3 clients × 4 PUT/GET cycles of 350 KiB against `max_mb=1` while the server prunes. Every confirmed PUT must be a byte-exact hit or a clean 404; a corrupt/partial body increments the client error counter and fails. A persistent `.part` must survive the whole run.
 - Blob streams on Windows open with a `\\?\` prefix (client temp/local blobs and server storage), so a remote storage dir or local CAS root longer than `MAX_PATH` works. Test: `test_remote_cas_long_storage_path` (long server dir + long local source/destination CAS).
+- Framing stress: `test_remote_cas_http_framing_storm` runs six concurrent connections sending TE+CL, duplicate Content-Length, invalid routes and truncated bodies, then requires a valid PUT/GET to succeed. Deterministic verdicts (400/501 + close, no pipelined smuggling) are in `test_remote_cas_http_framing_security`; removing the TE+CL conflict check makes that test fail (501 instead of 400).
 
 ## Concurrency
 

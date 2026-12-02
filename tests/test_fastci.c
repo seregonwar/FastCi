@@ -407,6 +407,8 @@ static void test_dep_scanner(void) {
 static bool test_overwrite_preserve_mtime(const char *path, size_t offset, uint8_t new_byte,
                                           int64_t orig_mtime_ns);
 static void test_sleep_ms(uint32_t ms);
+static bool test_raw_http_exchange(uint16_t port, const char *req, size_t req_len,
+                                   char *resp_out, size_t resp_cap, size_t *resp_len_out);
 
 static void test_cas_roundtrip_and_gc(void) {
     char root[FCI_MAX_PATH], ws[FCI_MAX_PATH], cdir[FCI_MAX_PATH];
@@ -6640,6 +6642,171 @@ static void test_remote_cas_long_storage_path(void) {
 }
 #endif
 
+/* Malformed/pipelined HTTP framing storm: concurrent TE+CL, duplicate
+ * Content-Length, invalid routes and truncated bodies. The server must stay
+ * alive and serve a valid PUT/GET afterwards. Deterministic framing verdicts
+ * are covered by test_remote_cas_http_framing_security. */
+typedef struct {
+    uint16_t port;
+    unsigned id;
+    bool     ok;
+} framing_storm_arg_t;
+
+static void framing_storm_thread(void *arg) {
+    framing_storm_arg_t *a = (framing_storm_arg_t *)arg;
+    char hex[65];
+    memset(hex, 'a', 64U);
+    hex[64] = '\0';
+    char resp[2048];
+    for (unsigned i = 0U; i < 4U; ++i) {
+        char req[1024];
+        int  n = 0;
+        switch (i) {
+        case 0:
+            n = snprintf(req, sizeof(req),
+                         "POST /blobs/%s HTTP/1.1\r\nHost: x\r\n"
+                         "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", hex);
+            break;
+        case 1:
+            n = snprintf(req, sizeof(req),
+                         "PUT /blobs/%s HTTP/1.1\r\nHost: x\r\n"
+                         "Content-Length: 10\r\nContent-Length: 11\r\n\r\n", hex);
+            break;
+        case 2:
+            n = snprintf(req, sizeof(req),
+                         "GET /../../etc/passwd HTTP/1.1\r\nHost: x\r\n\r\n");
+            break;
+        default:
+            n = snprintf(req, sizeof(req),
+                         "POST /blobs/%s HTTP/1.1\r\nHost: x\r\n"
+                         "Content-Length: 100\r\n\r\nshort", hex);
+            break;
+        }
+        if (n <= 0 || (size_t)n >= sizeof(req)) {
+            continue;
+        }
+        size_t rl = 0U;
+        (void)test_raw_http_exchange(a->port, req, (size_t)n, resp, sizeof(resp), &rl);
+    }
+    a->ok = true;
+}
+
+static void test_remote_cas_http_framing_storm(void) {
+    char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_fst_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(srv_dir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    uint16_t       bound_port = 0;
+    volatile int   ready      = 0;
+    static test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.workers        = 4U;
+    srv_arg.opts.max_mb         = 0U;
+    srv_arg.opts.max_requests   = 64U;
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+#else
+    pthread_t sth;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&sth, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+    for (uint32_t w = 0U; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    enum { STORM = 6 };
+    static framing_storm_arg_t args[STORM];
+    fci_thread_t *threads[STORM];
+    memset(args, 0, sizeof(args));
+    memset(threads, 0, sizeof(threads));
+    for (unsigned i = 0U; i < STORM; ++i) {
+        args[i].port = bound_port;
+        args[i].id   = i;
+        threads[i]   = fci_thread_create(framing_storm_thread, &args[i]);
+        EXPECT_TRUE(threads[i] != NULL);
+    }
+    for (unsigned i = 0U; i < STORM; ++i) {
+        fci_thread_join(threads[i]);
+        EXPECT_TRUE(args[i].ok);
+    }
+
+    /* The server must still accept a normal PUT/GET after the storm. */
+    char url[128];
+    (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)bound_port);
+    char cs[FCI_MAX_PATH], cd[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(cs, sizeof(cs), root, "cs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cd, sizeof(cd), root, "cd"), FCI_OK);
+    fci_cas_t cas_src, cas_dst;
+    EXPECT_EQ_U64(fci_cas_open(&cas_src, cs, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_dst, cd, 1U, &err), FCI_OK);
+    const char *body = "framing-storm-valid-payload";
+    fci_digest_t key;
+    fci_blake3(body, strlen(body), &key);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_src, &key, body, strlen(body), &err), FCI_OK);
+
+    fci_remote_cas_opts_t ropts;
+    memset(&ropts, 0, sizeof(ropts));
+    ropts.url        = url;
+    ropts.timeout_ms = 5000U;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+    EXPECT_TRUE(rc != NULL);
+    if (rc != NULL) {
+        fci_remote_cas_push_blob(rc, &cas_src, &key);
+        bool hit = false;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas_dst, &key, &hit), FCI_OK);
+        EXPECT_TRUE(hit);
+        uint8_t *got = NULL;
+        size_t   glen = 0U;
+        bool     got_hit = false;
+        EXPECT_EQ_U64(fci_cas_read_blob(&cas_dst, &key, 4096U, &got, &glen, &got_hit, &err),
+                      FCI_OK);
+        EXPECT_TRUE(got_hit && got != NULL && glen == strlen(body) &&
+                    memcmp(got, body, glen) == 0);
+        free(got);
+        fci_remote_cas_close(rc);
+    }
+
+    /* Drain the request budget so the server stops even if a malformed request
+     * was never counted. */
+    fci_remote_cas_opts_t popts;
+    memset(&popts, 0, sizeof(popts));
+    popts.url        = url;
+    popts.timeout_ms = 3000U;
+    popts.read_only  = true;
+    fci_remote_cas_t *rc_ping = fci_remote_cas_open(&popts, &err);
+    if (rc_ping != NULL) {
+        for (unsigned i = 0U; i < 48U; ++i) {
+            uint64_t rtt = 0U;
+            char     detail[64];
+            if (fci_remote_cas_ping(rc_ping, &rtt, detail, sizeof(detail)) != FCI_OK) {
+                break;
+            }
+        }
+        fci_remote_cas_close(rc_ping);
+    }
+
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)sth, 10000U);
+    CloseHandle((HANDLE)sth);
+#else
+    (void)pthread_join(sth, NULL);
+#endif
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 18. Globs, !exclusions, and toolchain_cmd invalidation ---- */
 static void test_globs_exclusions_and_toolchain_cmd(void) {
     /* Pure glob matcher unit assertions */
@@ -10038,6 +10205,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_mt_keepalive_and_ping);
     RUN_TEST(test_remote_cas_prune_preserves_staging);
     RUN_TEST(test_remote_cas_concurrent_put_prune_stress);
+    RUN_TEST(test_remote_cas_http_framing_storm);
 #if defined(FCI_OS_WINDOWS)
     RUN_TEST(test_remote_cas_long_storage_path);
 #endif
