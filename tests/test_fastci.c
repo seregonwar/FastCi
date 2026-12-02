@@ -4599,6 +4599,76 @@ static void test_link_cache_missing_blob(void) {
 /* MSVC link caching is intentionally not implemented (try_exec_link rejects
  * is_msvc): the wrapper must stay a transparent pass-through, never report a
  * hit/miss, and still produce a working executable. */
+#if defined(FCI_OS_WINDOWS)
+/* /Zi + /Fd emit a sidecar PDB whose path is build-directory specific. The
+ * wrapper intentionally bails (no cache): each invocation must run cl, and the
+ * PDB must be recreated even after deleting it. */
+static void test_msvc_pdb_side_output_passthrough(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH], pdb[FCI_MAX_PATH];
+    uint64_t stamp = (uint64_t)fci_now_ns();
+    (void)snprintf(root, sizeof(root), ".fastci_t_msvcpdb_%llu", (unsigned long long)stamp);
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(pdb, sizeof(pdb), root, "unit.pdb"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+
+    const char *probe[3] = {"cl", "/nologo", "/Bv"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv             = probe;
+    pspec.argc             = 3U;
+    pspec.timeout_ms       = 60000U;
+    pspec.max_output_bytes = 256U * 1024U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    bool have_cl = fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0;
+    fci_proc_result_free(&pres);
+    if (!have_cl) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int f(void) { return 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    char fo[FCI_MAX_PATH + 8U];
+    char fd[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    fn = snprintf(fd, sizeof(fd), "/Fd%s", pdb);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fd));
+    const char *argv[7] = {"cl", "/nologo", "/Zi", fd, "/c", src, fo};
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    fci_ccache_stats_t st;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(!st.cacheable);
+    EXPECT_TRUE(!st.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj));
+    EXPECT_TRUE(fci_file_exists(pdb));
+    fci_stat_t pst;
+    EXPECT_EQ_U64(fci_stat(pdb, &pst), FCI_OK);
+    EXPECT_TRUE(pst.size > 0U);
+
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(pdb), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(!st.cacheable);
+    EXPECT_TRUE(!st.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj));
+    EXPECT_TRUE(fci_file_exists(pdb));
+
+    (void)fci_remove_tree(root, NULL);
+}
+#endif
+
 static void test_msvc_link_passthrough_not_cached(void) {
 #if defined(FASTCI_TEST_BIN)
     char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
@@ -9944,6 +10014,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_link_cache_missing_blob);
 #if defined(_MSC_VER)
     RUN_TEST(test_msvc_link_passthrough_not_cached);
+#endif
+#if defined(_MSC_VER)
+    RUN_TEST(test_msvc_pdb_side_output_passthrough);
 #endif
     RUN_TEST(test_scheduler_statcache_mtime_preserved);
     RUN_TEST(test_action_store_error_does_not_fail_job);
