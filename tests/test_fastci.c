@@ -4166,7 +4166,11 @@ static void test_compile_cache_cross_process_gc(void) {
         EXPECT_EQ_U64(fci_path_join(s_wdir[i], FCI_MAX_PATH, root, wrel), FCI_OK);
         EXPECT_EQ_U64(fci_mkdir_p(s_wdir[i], NULL), FCI_OK);
         EXPECT_EQ_U64(fci_path_join(s_src[i], FCI_MAX_PATH, s_wdir[i], "unit.c"), FCI_OK);
+#if defined(_MSC_VER)
+        EXPECT_EQ_U64(fci_path_join(s_obj[i], FCI_MAX_PATH, s_wdir[i], "unit.obj"), FCI_OK);
+#else
         EXPECT_EQ_U64(fci_path_join(s_obj[i], FCI_MAX_PATH, s_wdir[i], "unit.o"), FCI_OK);
+#endif
 #if defined(FCI_OS_WINDOWS)
         EXPECT_EQ_U64(fci_path_join(s_exe[i], FCI_MAX_PATH, s_wdir[i], "unit.exe"), FCI_OK);
 #else
@@ -4242,7 +4246,11 @@ static void test_compile_cache_missing_blob(void) {
     EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+#if defined(_MSC_VER)
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+#else
     EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+#endif
 #if defined(FCI_OS_WINDOWS)
     EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "unit.exe"), FCI_OK);
 #else
