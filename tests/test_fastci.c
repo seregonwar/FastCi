@@ -5298,6 +5298,124 @@ static void test_statcache_concurrent_flush(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* True cross-process version of the flush lock: two helper processes open the
+ * same empty statcache, hash different files, wait for a shared gate, then
+ * flush together. The inter-process lock must keep both entries. */
+typedef struct {
+    const char *scpath;
+    const char *file;
+    const char *gate;
+    const char *ready;
+    bool        ok;
+} statcache_xproc_arg_t;
+
+static void statcache_xproc_thread(void *arg) {
+    statcache_xproc_arg_t *a = (statcache_xproc_arg_t *)arg;
+    a->ok = false;
+    const char *argv[7] = {g_test_self, "--statcache-flush", a->scpath, a->file,
+                           a->gate, a->ready, NULL};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 6U;
+    spec.timeout_ms       = 30000U;
+    spec.max_output_bytes = 256U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ok = fci_proc_run(&spec, &res, NULL) == FCI_OK && !res.timed_out &&
+              res.exit_code == 0;
+    if (!ok && res.stderr_len > 0U && res.stderr_buf != NULL) {
+        fprintf(stderr, "statcache helper failed: %.*s\n", (int)res.stderr_len, res.stderr_buf);
+    }
+    fci_proc_result_free(&res);
+    a->ok = ok;
+}
+
+static void test_statcache_cross_process_flush(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_scx_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f1, sizeof(f1), root, "a.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f2, sizeof(f2), root, "b.bin"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *body1 = "xproc-statcache-entry-one";
+    const char *body2 = "xproc-statcache-entry-two";
+    EXPECT_EQ_U64(fci_write_file_atomic(f1, body1, strlen(body1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(f2, body2, strlen(body2), 0644U, &err), FCI_OK);
+
+    bool all_ok = true;
+    for (unsigned iter = 0U; iter < 10U && all_ok; ++iter) {
+        char scpath[FCI_MAX_PATH], gate[FCI_MAX_PATH], r1[FCI_MAX_PATH], r2[FCI_MAX_PATH];
+        char nr[32];
+        (void)snprintf(nr, sizeof(nr), "sc%u.bin", iter);
+        EXPECT_EQ_U64(fci_path_join(scpath, sizeof(scpath), root, nr), FCI_OK);
+        (void)snprintf(nr, sizeof(nr), "gate%u", iter);
+        EXPECT_EQ_U64(fci_path_join(gate, sizeof(gate), root, nr), FCI_OK);
+        (void)snprintf(nr, sizeof(nr), "ready%u_a", iter);
+        EXPECT_EQ_U64(fci_path_join(r1, sizeof(r1), root, nr), FCI_OK);
+        (void)snprintf(nr, sizeof(nr), "ready%u_b", iter);
+        EXPECT_EQ_U64(fci_path_join(r2, sizeof(r2), root, nr), FCI_OK);
+        (void)fci_remove_file(scpath);
+        (void)fci_remove_file(gate);
+        (void)fci_remove_file(r1);
+        (void)fci_remove_file(r2);
+
+        statcache_xproc_arg_t args[2];
+        memset(args, 0, sizeof(args));
+        args[0].scpath = scpath; args[0].file = f1; args[0].gate = gate; args[0].ready = r1;
+        args[1].scpath = scpath; args[1].file = f2; args[1].gate = gate; args[1].ready = r2;
+        fci_thread_t *t1 = fci_thread_create(statcache_xproc_thread, &args[0]);
+        fci_thread_t *t2 = fci_thread_create(statcache_xproc_thread, &args[1]);
+        EXPECT_TRUE(t1 != NULL && t2 != NULL);
+        for (unsigned w = 0U; w < 1000U; ++w) {
+            if (fci_file_exists(r1) && fci_file_exists(r2)) {
+                break;
+            }
+            test_sleep_ms(5U);
+        }
+        EXPECT_TRUE(fci_file_exists(r1) && fci_file_exists(r2));
+        EXPECT_EQ_U64(fci_write_file_atomic(gate, "1", 1U, 0644U, &err), FCI_OK);
+        fci_thread_join(t1);
+        fci_thread_join(t2);
+        if (!args[0].ok || !args[1].ok) {
+            all_ok = false;
+            break;
+        }
+
+        fci_statcache_t *check = fci_statcache_open(scpath);
+        EXPECT_TRUE(check != NULL);
+        if (check != NULL) {
+            fci_digest_t dig;
+            bool hit1 = false, hit2 = false;
+            EXPECT_EQ_U64(fci_statcache_hash_file(check, f1, &dig, NULL, &hit1, &err), FCI_OK);
+            EXPECT_EQ_U64(fci_statcache_hash_file(check, f2, &dig, NULL, &hit2, &err), FCI_OK);
+            if (!hit1 || !hit2) {
+                all_ok = false;
+            }
+            fci_statcache_close(check);
+        } else {
+            all_ok = false;
+        }
+        (void)fci_remove_file(scpath);
+        char lock_path[FCI_MAX_PATH];
+        int  ln = snprintf(lock_path, sizeof(lock_path), "%s.lock", scpath);
+        if (ln > 0 && (size_t)ln < sizeof(lock_path)) {
+            (void)fci_remove_file(lock_path);
+        }
+        (void)fci_remove_file(gate);
+        (void)fci_remove_file(r1);
+        (void)fci_remove_file(r2);
+    }
+    EXPECT_TRUE(all_ok);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 10. Multi-language SIMD dependency scanner (all 10 language families) ---- */
 static void test_multilang_dep_scanner(void) {
     EXPECT_EQ_U64(fci_lang_from_name("rust"), FCI_LANG_RUST);
@@ -10253,6 +10371,28 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (argc == 6 && strcmp(argv[1], "--statcache-flush") == 0) {
+        fci_statcache_t *sc = fci_statcache_open(argv[2]);
+        if (sc == NULL) {
+            return 1;
+        }
+        fci_digest_t dig;
+        bool hit = false;
+        if (fci_statcache_hash_file(sc, argv[3], &dig, NULL, &hit, NULL) != FCI_OK) {
+            fci_statcache_close(sc);
+            return 1;
+        }
+        if (fci_write_file_atomic(argv[5], "1", 1U, 0644U, NULL) != FCI_OK) {
+            fci_statcache_close(sc);
+            return 1;
+        }
+        for (unsigned i = 0U; i < 2000U && !fci_file_exists(argv[4]); ++i) {
+            test_sleep_ms(5U);
+        }
+        int rc = (fci_statcache_flush(sc, NULL) == FCI_OK) ? 0 : 1;
+        fci_statcache_close(sc);
+        return rc;
+    }
     if (argc > 0 && argv[0] != NULL) {
         (void)snprintf(g_test_self, sizeof(g_test_self), "%s", argv[0]);
     }
@@ -10332,6 +10472,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_stats_log_rollover);
     RUN_TEST(test_statcache_flush_merge);
     RUN_TEST(test_statcache_concurrent_flush);
+    RUN_TEST(test_statcache_cross_process_flush);
     RUN_TEST(test_atomic_write_cross_process);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);
