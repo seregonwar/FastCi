@@ -24,29 +24,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(FCI_OS_WINDOWS)
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  include <windows.h>
-static volatile LONG64 g_dc_seq = 1;
-static uint64_t dc_next_seq(void) {
-    return (uint64_t)InterlockedIncrement64(&g_dc_seq);
-}
-static unsigned long dc_pid(void) {
-    return (unsigned long)GetCurrentProcessId();
-}
-#else
-#  include <unistd.h>
-static uint64_t g_dc_seq = 1;
-static uint64_t dc_next_seq(void) {
-    return __atomic_fetch_add(&g_dc_seq, 1ULL, __ATOMIC_RELAXED);
-}
-static unsigned long dc_pid(void) {
-    return (unsigned long)getpid();
-}
-#endif
-
 enum {
     DC_MAX_INPUT_BYTES = 64U * 1024U * 1024U,
     DC_MAX_OBJECT_BYTES = 256U * 1024U * 1024U,
@@ -87,6 +64,8 @@ const char *fci_dist_client_lang(const char *compiler, const char *src_file) {
                         strcmp(src_file + n - 4U, ".c++") == 0)) {
             return "c++";
         }
+        // lgtm[cpp/user-controlled-bypass] -- source extension selects the
+        // compiler language; it is not an authentication decision.
         if (n >= 3U && (strcmp(src_file + n - 3U, ".cc") == 0 ||
                         strcmp(src_file + n - 3U, ".CC") == 0 ||
                         strcmp(src_file + n - 3U, ".cp") == 0 ||
@@ -619,47 +598,35 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_IO, "dist client: object fetch failed");
     }
-    char tmp_path[FCI_MAX_PATH];
-    int  tn = snprintf(tmp_path, sizeof(tmp_path), "%s/tmp/out-%s-%lu-%llu-%llu",
-                       opts->work_root, object_key,
-                       dc_pid(), (unsigned long long)fci_now_ns(),
-                       (unsigned long long)dc_next_seq());
-    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
-        fci_remote_cas_close(remote);
-        return fci_err_set(err, FCI_ERR_LIMIT, "dist client: temp path too long");
-    }
-    (void)fci_remove_file(tmp_path);
-    if (fci_cas_get_blob(&cas, &obj_dig, tmp_path, &hit, err) != FCI_OK || !hit) {
+    uint8_t *obj_data = NULL;
+    size_t   obj_len = 0U;
+    if (fci_cas_read_blob(&cas, &obj_dig, DC_MAX_OBJECT_BYTES, &obj_data, &obj_len,
+                          &hit, err) != FCI_OK || !hit) {
+        free(obj_data);
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_IO, "dist client: object restore failed");
     }
     fci_digest_t got;
-    uint64_t     obj_bytes = 0U;
-    fci_stat_t   ost;
-    if (!fci_is_regular_file(tmp_path) ||
-        fci_blake3_file(tmp_path, &got, &obj_bytes, err) != FCI_OK ||
-        !fci_digest_eq(&got, &obj_dig) || obj_bytes == 0U ||
-        obj_bytes > DC_MAX_OBJECT_BYTES || fci_stat(tmp_path, &ost) != FCI_OK ||
-        !ost.exists || ost.is_dir) {
-        (void)fci_remove_file(tmp_path);
+    fci_blake3_hash(obj_data, obj_len, &got);
+    if (!fci_digest_eq(&got, &obj_dig) || obj_len == 0U ||
+        obj_len > DC_MAX_OBJECT_BYTES) {
+        free(obj_data);
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_CORRUPT, "dist client: object verification failed");
     }
-    uint8_t *obj_data = NULL;
-    size_t   obj_len = 0U;
-    if (fci_read_file(tmp_path, DC_MAX_OBJECT_BYTES, &obj_data, &obj_len, err) != FCI_OK ||
-        fci_write_file_atomic(req->obj_file, obj_data, obj_len, 0644U, err) != FCI_OK) {
+    if (req->cache_key != NULL) {
+        (void)fci_cas_put_blob_mem(&cas, req->cache_key, obj_data, obj_len, NULL);
+    }
+    if (fci_write_file_atomic(req->obj_file, obj_data, obj_len, 0644U, err) != FCI_OK) {
         free(obj_data);
-        (void)fci_remove_file(tmp_path);
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_IO, "dist client: object install failed");
     }
     free(obj_data);
-    (void)fci_remove_file(tmp_path);
     fci_remote_cas_close(remote);
     if (opts->verbose) {
-        fprintf(stderr, "[fastci dist] installed %s (%llu bytes)\n", req->obj_file,
-                (unsigned long long)obj_bytes);
+        fprintf(stderr, "[fastci dist] installed %s (%zu bytes)\n", req->obj_file,
+                obj_len);
     }
     return FCI_OK;
 }

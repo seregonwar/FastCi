@@ -11,6 +11,7 @@
 #define FCI_DIST_CLIENT_H
 
 #include "fastci/dist_sched.h"
+#include "fastci/hash.h"
 #include "fastci/types.h"
 
 typedef struct {
@@ -35,6 +36,9 @@ typedef struct {
     const char *src_file;
     const char *obj_file;
     const char *lang; /* "c" or "c++" */
+    /* Optional ccache action key: the verified object bytes are also stored in
+     * the local CAS under this key, without reopening obj_file as a path. */
+    const fci_digest_t *cache_key;
 } fci_dist_client_req_t;
 
 /* Returns FCI_OK only when obj_file was installed and verified. */

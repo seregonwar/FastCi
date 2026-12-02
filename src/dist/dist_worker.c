@@ -387,22 +387,20 @@ static bool dw_fetch_input(dw_ctx_t *ctx, const dw_job_t *job, const char *path)
 
 static bool dw_build_argv(const dw_ctx_t *ctx, const dw_job_t *job,
                           const char *in_path, const char *out_path,
-                          char ***argv_out) {
-    size_t count = job->argc + 8U;
-    char **argv = (char **)calloc(count, sizeof(char *));
-    if (argv == NULL) return false;
+                          const char *argv[], size_t cap, size_t *argc_out) {
+    size_t need = job->argc + 7U; /* compiler + args + -x lang -c in -o out */
+    if (argv == NULL || argc_out == NULL || need > cap) return false;
     size_t k = 0U;
-    argv[k++] = (char *)ctx->opts->compiler_path;
+    argv[k++] = ctx->opts->compiler_path;
     for (size_t i = 0U; i < job->argc; ++i) argv[k++] = job->args[i];
-    argv[k++] = (char *)"-x";
-    argv[k++] = (char *)(strcmp(job->lang, "c++") == 0 ? "c++-cpp-output"
-                                                       : "cpp-output");
-    argv[k++] = (char *)"-c";
-    argv[k++] = (char *)in_path;
-    argv[k++] = (char *)"-o";
-    argv[k++] = (char *)out_path;
+    argv[k++] = "-x";
+    argv[k++] = strcmp(job->lang, "c++") == 0 ? "c++-cpp-output" : "cpp-output";
+    argv[k++] = "-c";
+    argv[k++] = in_path;
+    argv[k++] = "-o";
+    argv[k++] = out_path;
     argv[k]   = NULL;
-    *argv_out = argv;
+    *argc_out = k;
     return true;
 }
 
@@ -436,8 +434,10 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
         return;
     }
 
-    char **argv = NULL;
-    if (!dw_build_argv(ctx, job, in_path, out_path, &argv)) {
+    const char *argv[FCI_DIST_MAX_ARGS + 8U];
+    size_t      argv_count = 0U;
+    if (!dw_build_argv(ctx, job, in_path, out_path, argv,
+                       sizeof(argv) / sizeof(argv[0]), &argv_count)) {
         dw_report(ctx, job->id, false, NULL, 0, "cannot build compiler argv");
         (void)fci_remove_tree(job_dir, NULL);
         return;
@@ -445,9 +445,8 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
 
     fci_proc_spec_t spec;
     memset(&spec, 0, sizeof(spec));
-    spec.argv             = (const char *const *)argv;
-    spec.argc             = 0U;
-    while (argv[spec.argc] != NULL) spec.argc++;
+    spec.argv             = argv;
+    spec.argc             = argv_count;
     spec.cwd              = job_dir;
     /* Leave headroom so a killed compiler can still report before the
      * scheduler's end-to-end deadline expires. */
@@ -457,7 +456,6 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     fci_proc_result_t res;
     memset(&res, 0, sizeof(res));
     fci_status_t st = fci_proc_run(&spec, &res, &err);
-    free(argv);
 
     if (st != FCI_OK) {
         dw_report(ctx, job->id, false, NULL, 0, "compiler spawn failed");

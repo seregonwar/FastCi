@@ -1044,8 +1044,7 @@ static uint32_t cc_dist_timeout(const fci_ccache_opts_t *opts) {
 static bool cc_try_distributed(const fci_ccache_opts_t *opts,
                                const char *const *argv, size_t argc,
                                const char *src_file, const char *obj_file,
-                               const fci_digest_t *key, fci_cas_t *cas,
-                               fci_remote_cas_t *rc,
+                               const fci_digest_t *key,
                                fci_ccache_stats_t *st_local,
                                uint64_t t_total) {
     if (opts == NULL || opts->disabled || argv == NULL || argc == 0U ||
@@ -1097,6 +1096,7 @@ static bool cc_try_distributed(const fci_ccache_opts_t *opts,
     req.src_file = src_file;
     req.obj_file = obj_file;
     req.lang     = lang;
+    req.cache_key = key;
 
     uint64_t t0 = fci_now_ns();
     fci_err_t derr;
@@ -1108,12 +1108,6 @@ static bool cc_try_distributed(const fci_ccache_opts_t *opts,
                     src_file, derr.msg[0] != '\0' ? derr.msg : "unavailable");
         }
         return false;
-    }
-    fci_err_t perr;
-    fci_err_clear(&perr);
-    fci_status_t pst = fci_cas_put_blob(cas, key, obj_file, &perr);
-    if (pst == FCI_OK && rc != NULL) {
-        fci_remote_cas_push_blob(rc, cas, key);
     }
     st_local->cache_hit   = false;
     st_local->cacheable   = true;
@@ -1331,7 +1325,7 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
     if (strcmp(tool_kind, "cc") == 0 && out_count == 1U &&
         !is_msvc_driver(argv[0]) &&
         cc_try_distributed(opts, argv, argc, src_file, out_paths[0], base_key,
-                           cas, rc, st_local, t_total)) {
+                           st_local, t_total)) {
         /* The remote compile produced no captured diagnostics. Store empty
          * replay blobs so the next invocation is a complete local hit. */
         if (replay_stdout &&

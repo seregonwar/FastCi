@@ -14,7 +14,7 @@ class of high-impact bug; gating tools must be green before an official release.
 | libFuzzer smoke | parser/framing crashes (manifest, statcache, dep_scan, HTTP routes, distributed HTTP head) | CI clang job |
 | Upstream parity corpus | direct-vs-cached compiler contract (ccache/sccache scenarios) | `tests/upstream/parity.py` |
 | cppcheck | project-source warnings: null checks, leaks, portability | CI `static-analysis` |
-| CodeQL `security-and-quality` | taint, injection, memory and API misuse | `.github/workflows/codeql.yml` |
+| CodeQL `security-extended` | taint, injection, memory and API misuse | `.github/workflows/codeql.yml` |
 | ThreadSanitizer (distributed scheduler + HTTP service) | data races in scheduler, worker/connection pools and transport state | target-level gate for distributed feature |
 
 CodeQL findings are uploaded to the repository Security tab. A release requires
