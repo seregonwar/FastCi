@@ -507,6 +507,33 @@ static void test_cas_roundtrip_and_gc(void) {
     EXPECT_TRUE(!fci_file_exists(obj_stale));
     EXPECT_TRUE(fci_file_exists(obj_fresh));
 
+    /* Atomic temp files in meta/ and blobs/ (fci_write_file_atomic /
+     * fci_copy_file) can be orphaned by a crash too. They must be reclaimed
+     * after a day, while fresh in-flight temps are preserved. */
+    char meta_stale[FCI_MAX_PATH], meta_fresh[FCI_MAX_PATH];
+    char blob_stale[FCI_MAX_PATH], blob_fresh[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(meta_stale, sizeof(meta_stale), cdir,
+                                "meta/bb/dead.tmp.5.5"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(meta_fresh, sizeof(meta_fresh), cdir,
+                                "meta/bb/live.tmp.6.6"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(blob_stale, sizeof(blob_stale), cdir,
+                                "blobs/bb/dead.tmp.7.7"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(blob_fresh, sizeof(blob_fresh), cdir,
+                                "blobs/bb/live.tmp.8.8"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(meta_stale, "MMMM", 4U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(meta_fresh, "NNNN", 4U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(blob_stale, "OOOO", 4U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(blob_fresh, "PPPP", 4U, 0644U, &err), FCI_OK);
+    EXPECT_TRUE(test_overwrite_preserve_mtime(meta_stale, 0U, (uint8_t)'M',
+                                              old_mtime_ms * 1000000LL));
+    EXPECT_TRUE(test_overwrite_preserve_mtime(blob_stale, 0U, (uint8_t)'O',
+                                              old_mtime_ms * 1000000LL));
+    EXPECT_EQ_U64(fci_cas_gc(&cas, 1ULL << 30, &gs, &err), FCI_OK);
+    EXPECT_TRUE(!fci_file_exists(meta_stale));
+    EXPECT_TRUE(fci_file_exists(meta_fresh));
+    EXPECT_TRUE(!fci_file_exists(blob_stale));
+    EXPECT_TRUE(fci_file_exists(blob_fresh));
+
     (void)fci_remove_tree(root, NULL);
 }
 

@@ -927,15 +927,24 @@ static void cas_cleanup_tree(const char *root, bool stage_only, fci_cas_stats_t 
 /* Crashed or interrupted stages leave rc_*.part / st_* / ex_* entries under
  * <cas>/tmp forever: the LRU scan only looks at meta/ and blobs/. Clean files
  * older than a day so an active parallel build is never touched. Archive
- * staging files (*.tmp.<pid>.<seq>, *.part) can also be orphaned directly in
- * objects/ by a killed put, so sweep those too. */
+ * staging files (*.tmp.<pid>.<seq>, *.part) can be orphaned directly in
+ * objects/ by a killed put, and atomic metadata/blob temps can be orphaned in
+ * meta/ and blobs/, so sweep those too. */
 static void cas_cleanup_stale_tmp(const fci_cas_t *cas, fci_cas_stats_t *out) {
+    static const struct {
+        const char *name;
+        bool        stage_only;
+    } dirs[] = {
+        {"tmp", false},
+        {"objects", true},
+        {"meta", true},
+        {"blobs", true}
+    };
     char sub[FCI_MAX_PATH];
-    if (fci_path_join(sub, sizeof(sub), cas->root_dir, "tmp") == FCI_OK) {
-        cas_cleanup_tree(sub, false, out);
-    }
-    if (fci_path_join(sub, sizeof(sub), cas->root_dir, "objects") == FCI_OK) {
-        cas_cleanup_tree(sub, true, out);
+    for (size_t i = 0U; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
+        if (fci_path_join(sub, sizeof(sub), cas->root_dir, dirs[i].name) == FCI_OK) {
+            cas_cleanup_tree(sub, dirs[i].stage_only, out);
+        }
     }
 }
 
