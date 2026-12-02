@@ -23,6 +23,7 @@ A compile may only be cached when all of the following are true:
 - Time-dependent macros (`__DATE__`, `__TIME__`, `__TIMESTAMP__`, `SOURCE_DATE_EPOCH`) are not cached unless the resolved value is in the key.
 - Environment variables that affect compilation are hashed. `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CL`, `DEPENDENCIES_OUTPUT` and the ccache plumbing variables are never silently inherited into a key without a presence bit.
 - Side outputs (`-MD`, `/showIncludes`, depfiles, listing files, MSVC PDBs, import libraries) are restored together with the primary output, or the compile is not cached.
+- Rust: `test_rust_cache_cross_process_gc` runs three `fastci wrap -- rustc` workers against one shared cache while GC loops, changing the source between phases and running every binary (exit code catches stale/partial hits); `test_rust_cache_missing_blob` deletes the cached binary and requires a recompile. Both tests return early when rustc is absent. Negative: reporting a missing blob as a hit leaves the executable absent (verified by temporarily changing `fci_cas_get_blob`).
 
 ## Link cache
 
