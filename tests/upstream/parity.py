@@ -29,6 +29,7 @@ import tempfile
 
 FASTCI = None
 CC = None
+CXX = None
 VERBOSE = False
 
 
@@ -134,6 +135,21 @@ def make_project(root):
         os.path.join(root, "src", "unit.txt"),
         "int parity_x(void) { return 9; }\n",
     )
+    write(
+        os.path.join(root, "src", "def.c"),
+        "#ifndef PARITY_DEF\n#error PARITY_DEF missing\n#endif\n"
+        "int parity_def(void) { return PARITY_DEF; }\n",
+    )
+    write(
+        os.path.join(root, "src", "unit.cpp"),
+        '#include <numeric>\n#include <vector>\n'
+        '#include "common.h"\n'
+        "int parity_cpp(int n) {\n"
+        "    std::vector<int> values(static_cast<std::size_t>(n));\n"
+        "    std::iota(values.begin(), values.end(), 0);\n"
+        "    return std::accumulate(values.begin(), values.end(), 0) + parity_mix(2);\n"
+        "}\n",
+    )
 
 
 # Each scenario runs the compiler directly, then FastCi cold and warm in the
@@ -211,6 +227,33 @@ SCENARIOS = [
         "rsp": "-O2 -c ../src/unit.c -o out.o\n",
     },
     {
+        "name": "defines and pthread (ccache base)",
+        "args": ["-DPARITY_DEF=5", "-pthread", "-O1", "-c", "../src/def.c", "-o", "out.o"],
+        "outputs": ["out.o"],
+        "cacheable": True,
+    },
+    {
+        "name": "visibility (ccache base)",
+        "args": ["-fvisibility=hidden", "-O1", "-c", "../src/unit.c", "-o", "out.o"],
+        "outputs": ["out.o"],
+        "cacheable": True,
+    },
+    {
+        "name": "c++ template headers (ccache base)",
+        "args": ["-std=c++17", "-O2", "-c", "../src/unit.cpp", "-o", "out.o"],
+        "outputs": ["out.o"],
+        "cacheable": True,
+        "cxx": True,
+    },
+    {
+        "name": "c++ no exceptions/rtti (ccache base)",
+        "args": ["-std=c++17", "-fno-exceptions", "-fno-rtti", "-O1",
+                 "-c", "../src/unit.cpp", "-o", "out.o"],
+        "outputs": ["out.o"],
+        "cacheable": True,
+        "cxx": True,
+    },
+    {
         "name": "language override -x c (ccache base)",
         "args": ["-x", "c", "-c", "../src/unit.txt", "-o", "out.o"],
         "outputs": ["out.o"],
@@ -262,15 +305,22 @@ def snapshot(cwd, outputs):
 
 
 def main():
-    global FASTCI, CC, VERBOSE
+    global FASTCI, CC, CXX, VERBOSE
     ap = argparse.ArgumentParser()
     ap.add_argument("--fastci", required=True, help="fastci binary")
     ap.add_argument("--cc", default=os.environ.get("CC", "cc"))
+    ap.add_argument("--cxx", default=os.environ.get("CXX", ""))
     ap.add_argument("--filter", default="")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
     FASTCI = os.path.abspath(args.fastci)
     CC = args.cc
+    CXX = args.cxx
+    if not CXX:
+        for suffix, repl in (("gcc", "g++"), ("clang", "clang++"), ("cc", "c++")):
+            if os.path.basename(CC) == suffix:
+                CXX = os.path.join(os.path.dirname(CC), repl) if os.path.dirname(CC) else repl
+                break
     VERBOSE = args.verbose
 
     if not os.path.isfile(FASTCI):
@@ -280,6 +330,9 @@ def main():
     if probe.returncode != 0:
         print(f"parity: compiler unavailable: {CC}", file=sys.stderr)
         return 2
+    cxx_ok = False
+    if CXX:
+        cxx_ok = run([CXX, "--version"], cwd=os.getcwd()).returncode == 0
 
     passed = failed = skipped = 0
     root = tempfile.mkdtemp(prefix="fastci_parity_")
@@ -288,6 +341,11 @@ def main():
         for sc in SCENARIOS:
             if args.filter and args.filter not in sc["name"]:
                 continue
+            if sc.get("cxx") and not cxx_ok:
+                skipped += 1
+                log(f"SKIP {sc['name']}: C++ compiler unavailable")
+                continue
+            compiler = CXX if sc.get("cxx") else CC
             work = os.path.join(root, "work")
             shutil.rmtree(work, ignore_errors=True)
             os.makedirs(work)
@@ -299,16 +357,17 @@ def main():
             env = fci_env(cache)
             outputs = sc["outputs"]
 
-            direct = run([CC] + sc["args"], cwd=work)
+            direct = run([compiler] + sc["args"], cwd=work)
             if direct.returncode != 0:
                 skipped += 1
-                log(f"SKIP {sc['name']}: direct compiler rejected the scenario")
+                log(f"SKIP {sc['name']}: direct compiler rejected the scenario: "
+                    f"{direct.stderr.decode(errors='replace')[:300]}")
                 continue
             ref = snapshot(work, outputs)
             remove_outputs(work, outputs, extra=("out.d", "out.s", "unit.o"))
 
             zero(cache)
-            cold = run([FASTCI, "cc", CC] + sc["args"], cwd=work, env=env)
+            cold = run([FASTCI, "cc", compiler] + sc["args"], cwd=work, env=env)
             cold_stats = stats(cache)
             cold_out = snapshot(work, outputs)
 
@@ -331,7 +390,7 @@ def main():
                     ok = False
                     print(f"FAIL {sc['name']}: cold stats {cold_stats} (expected 1 miss)")
                 remove_outputs(work, outputs, extra=("out.d", "out.s", "unit.o"))
-                warm = run([FASTCI, "cc", CC] + sc["args"], cwd=work, env=env)
+                warm = run([FASTCI, "cc", compiler] + sc["args"], cwd=work, env=env)
                 warm_stats = stats(cache)
                 warm_out = snapshot(work, outputs)
                 if warm.returncode != direct.returncode:
@@ -354,7 +413,7 @@ def main():
                     ok = False
                     print(f"FAIL {sc['name']}: cold stats {cold_stats} (expected uncacheable)")
                 remove_outputs(work, outputs, extra=("out.d", "out.s", "unit.o"))
-                again = run([FASTCI, "cc", CC] + sc["args"], cwd=work, env=env)
+                again = run([FASTCI, "cc", compiler] + sc["args"], cwd=work, env=env)
                 again_stats = stats(cache)
                 again_out = snapshot(work, outputs)
                 if again.returncode != direct.returncode:
