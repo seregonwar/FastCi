@@ -23,10 +23,11 @@
 
 enum {
     SC_MAGIC          = 0x32534346U, /* "FCS2" */
-    SC_VERSION        = 2U,
+    SC_VERSION        = 3U,
     SC_HEADER_SIZE    = 16U,
     SC_RECORD_FIXED   = 76U, /* plen(4)+size(8)+mt(8)+ct(8)+ino(8)+scrc(4)+flags(4)+dig(32) */
     SC_FLAG_HAS_CRC   = 1U,
+    SC_FLAG_EXACT_META = 2U,
     SC_SAMPLE_SLICE   = 4096U,
     SC_SAMPLE_MAX     = 12288U, /* 3 x 4 KiB: head + middle + tail */
     SC_MAX_ENTRIES    = 65536U,
@@ -404,7 +405,7 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
     }
 
     fci_stat_t fst;
-    fci_status_t st = fci_stat(file_path, &fst);
+    fci_status_t st = fci_stat_exact(file_path, &fst);
     if (st != FCI_OK || !fst.exists || fst.is_dir) {
         return fci_err_set(err, FCI_ERR_NOTFOUND, "file not found: %s", file_path);
     }
@@ -499,9 +500,11 @@ do_rehash:
 
         if (plen_sz > 0 && plen_sz < FCI_MAX_PATH) {
             fci_mutex_lock(sc->mu);
+            uint32_t meta_flags = sample_flags |
+                                  (fst.identity_exact ? SC_FLAG_EXACT_META : 0U);
             if (sc_upsert_unlocked(sc, file_path, (uint32_t)plen_sz,
                                    nb, fst.mtime_ns, fst.ctime_ns, fst.inode_id,
-                                   sample_crc, sample_flags, &dig)) {
+                                   sample_crc, meta_flags, &dig)) {
                 sc->dirty = true;
             }
             fci_mutex_unlock(sc->mu);
@@ -553,7 +556,7 @@ void fci_statcache_hash_buffer(fci_statcache_t *sc,
     }
 
     fci_stat_t fst;
-    if (fci_stat(file_path, &fst) != FCI_OK || !fst.exists || fst.is_dir ||
+    if (fci_stat_exact(file_path, &fst) != FCI_OK || !fst.exists || fst.is_dir ||
         fst.size != (uint64_t)len) {
         fci_blake3(data, len, out);
         return;
@@ -579,7 +582,9 @@ void fci_statcache_hash_buffer(fci_statcache_t *sc,
 
         bool full_meta_ok = meta_same_mt &&
                             slot->ctime_ns == fst.ctime_ns &&
-                            slot->inode_id == fst.inode_id;
+                            slot->inode_id == fst.inode_id &&
+                            (slot->flags & SC_FLAG_EXACT_META) != 0U &&
+                            fst.identity_exact;
 
         if (verify == FCI_STATCACHE_FAST && full_meta_ok) {
             *out = slot->digest;
@@ -641,9 +646,11 @@ do_hash:
         }
 
         fci_mutex_lock(sc->mu);
+        uint32_t meta_flags = sample_flags |
+                              (fst.identity_exact ? SC_FLAG_EXACT_META : 0U);
         if (sc_upsert_unlocked(sc, file_path, plen,
                                fst.size, fst.mtime_ns, fst.ctime_ns, fst.inode_id,
-                               sample_crc, sample_flags, &dig)) {
+                               sample_crc, meta_flags, &dig)) {
             sc->dirty = true;
         }
         fci_mutex_unlock(sc->mu);

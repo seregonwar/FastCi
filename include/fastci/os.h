@@ -31,6 +31,7 @@ typedef struct {
     bool     exists;
     bool     is_dir;
     bool     is_symlink;
+    bool     identity_exact; /* ctime/inode identify the current file version */
     uint64_t size;
     int64_t  mtime_ns;
     int64_t  ctime_ns;
@@ -39,6 +40,10 @@ typedef struct {
 } fci_stat_t;
 
 fci_status_t fci_stat(const char *path, fci_stat_t *out);
+/* Like fci_stat, but guarantees identity_exact when possible: on Windows it
+ * reads the NTFS change time and the real file id through a handle, so
+ * same-size/same-mtime rewrites are still detected. Use for cache validation. */
+fci_status_t fci_stat_exact(const char *path, fci_stat_t *out);
 bool         fci_file_exists(const char *path);
 bool         fci_is_dir(const char *path);
 bool         fci_is_regular_file(const char *path);

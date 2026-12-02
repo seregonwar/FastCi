@@ -3440,6 +3440,20 @@ static void test_statcache_v2_tamper_and_critical_inputs(void) {
     EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f1, FCI_STATCACHE_STRICT, &d4, NULL, &hit, &err), FCI_OK);
     EXPECT_TRUE(!hit);
     EXPECT_TRUE(fci_digest_eq(&d4, &expected_mut));
+
+    /* A second same-size/same-mtime in-place rewrite: FAST must detect it via
+     * ctime/inode (NTFS change time on Windows), never serve the old digest. */
+    uint8_t mut_byte2 = (uint8_t)(buf[16385U] ^ 0x33U);
+    buf[16385U] = mut_byte2;
+    fci_digest_t expected_mut2;
+    fci_blake3(buf, k_sz, &expected_mut2);
+    EXPECT_TRUE(!fci_digest_eq(&expected_mut, &expected_mut2));
+    EXPECT_TRUE(test_overwrite_preserve_mtime(f1, 16385U, mut_byte2, fst_orig.mtime_ns));
+    fci_digest_t d5;
+    hit = true;
+    EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f1, FCI_STATCACHE_FAST, &d5, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_TRUE(fci_digest_eq(&d5, &expected_mut2));
     fci_statcache_close(sc);
     free(buf);
 

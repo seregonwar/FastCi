@@ -430,7 +430,55 @@ fci_status_t fci_stat(const char *path, fci_stat_t *out) {
     out->mtime_ns = (int64_t)eff.st_mtim.tv_sec * 1000000000LL + (int64_t)eff.st_mtim.tv_nsec;
     out->ctime_ns = (int64_t)eff.st_ctim.tv_sec * 1000000000LL + (int64_t)eff.st_ctim.tv_nsec;
 #  endif
+    out->identity_exact = true;
     return FCI_OK;
+#endif
+}
+
+fci_status_t fci_stat_exact(const char *path, fci_stat_t *out) {
+#if defined(FCI_OS_WINDOWS)
+    if (path == NULL || out == NULL) {
+        return FCI_ERR_INVAL;
+    }
+    fci_status_t st = fci_stat(path, out);
+    if (st != FCI_OK || !out->exists) {
+        return st;
+    }
+    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return st; /* identity_exact stays false: never trust a FAST hit */
+    }
+    BY_HANDLE_FILE_INFORMATION bhfi;
+    FILE_BASIC_INFO            bi;
+    memset(&bi, 0, sizeof(bi));
+    bool ok = GetFileInformationByHandle(h, &bhfi) != 0;
+    if (ok) {
+        ok = GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof(bi)) != 0;
+    }
+    if (ok) {
+        const uint64_t epoch_diff = 116444736000000000ULL;
+        ULARGE_INTEGER sz, mt;
+        sz.LowPart   = bhfi.nFileSizeLow;
+        sz.HighPart  = bhfi.nFileSizeHigh;
+        mt.LowPart   = bhfi.ftLastWriteTime.dwLowDateTime;
+        mt.HighPart  = bhfi.ftLastWriteTime.dwHighDateTime;
+        out->size     = (uint64_t)sz.QuadPart;
+        out->mtime_ns = (mt.QuadPart > epoch_diff)
+                        ? (int64_t)((mt.QuadPart - epoch_diff) * 100ULL) : 0;
+        LONGLONG ctime = bi.ChangeTime.QuadPart;
+        out->ctime_ns  = ((uint64_t)ctime > epoch_diff)
+                         ? (int64_t)(((uint64_t)ctime - epoch_diff) * 100ULL) : 0;
+        out->inode_id  = (((uint64_t)bhfi.dwVolumeSerialNumber) << 32) ^
+                         ((((uint64_t)bhfi.nFileIndexHigh) << 32) |
+                          (uint64_t)bhfi.nFileIndexLow);
+        out->identity_exact = true;
+    }
+    CloseHandle(h);
+    return st;
+#else
+    return fci_stat(path, out);
 #endif
 }
 
