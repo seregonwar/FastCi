@@ -8,45 +8,45 @@ Automatically published from `main` by `.github/workflows/bench.yml`. No bot com
 
 ![FastCi Trends](svg/trend-light.svg)
 
-## FastCi Continuous Benchmarks (`9c13ec8`)
+## FastCi Continuous Benchmarks (`c624e5e`)
 
 | Target | Runtime / ASM | CRC32C HW (vs C) | `find_byte` ASM (vs C) | BLAKE3-4x ASM (vs 1x) | `slibz` unpack | Statcache Cold -> Hot | 12-Job DAG Cold -> Warm | Billed Weight | Peak RSS |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Linux x64 (Fil-C)** | Fil-C SaRCAsm | **11,089** (21x) | **34,183** (16x) | **1,398** (2.9x) MB/s | 724 MB/s | 94.6 -> **16.2 us** (5.8x) | 74.7 -> **6.5 ms** (**11x**) | 1x | 24.5 MiB |
-| **Linux ARM64 (Fil-C)** | Fil-C SaRCAsm | **9,498** (24x) | **7,553** (7.8x) | **736** (1.27x) MB/s | 315 MB/s | 165.4 -> **15.1 us** (11x) | 145.0 -> **13.5 ms** (**11x**) | 1x | 59.6 MiB |
-| **Linux x64 (GCC)** | ASM | **9,590** (21x) | **64,221** (18x) | **1,483** (2.0x) MB/s | 2,870 MB/s | 32.3 -> **4.1 us** (7.8x) | 10.5 -> **1.4 ms** (**7.6x**) | 1x | 13.8 MiB |
-| **Linux ARM64 (GCC)** | ASM | **21,319** (47x) | **12,442** (4.3x) | **876** (1.24x) MB/s | 2,150 MB/s | 51.9 -> **6.2 us** (8.3x) | 19.6 -> **2.3 ms** (**8.5x**) | 1x | 12.9 MiB |
-| **macOS ARM64 (Clang)** | ASM | **6,940** (23x) | **14,035** (5.5x) | **642** (1.05x) MB/s | 460 MB/s | 172.2 -> **44.5 us** (3.9x) | 52.0 -> **8.4 ms** (**6.2x**) | 10x | 2.6 MiB |
-| **Windows x64 (MSVC+MASM64)** | ASM | **7,634** (18x) | **43,353** (26x) | **1,117** (1.9x) MB/s | 476 MB/s | 95.3 -> **30.8 us** (3.1x) | 357.4 -> **33.2 ms** (**11x**) | 2x | 5.4 MiB |
+| **Linux x64 (Fil-C)** | Fil-C SaRCAsm | **7,847** (21x) | **15,546** (15x) | **1,046** (1.8x) MB/s | 316 MB/s | 186.6 -> **21.0 us** (8.9x) | 101.1 -> **10.9 ms** (**9.3x**) | 1x | 24.0 MiB |
+| **Linux ARM64 (Fil-C)** | Fil-C SaRCAsm | **9,200** (24x) | **7,596** (8.1x) | **738** (1.24x) MB/s | 315 MB/s | 171.6 -> **13.6 us** (13x) | 138.5 -> **12.3 ms** (**11x**) | 1x | 52.6 MiB |
+| **Linux x64 (GCC)** | ASM | **9,420** (21x) | **64,205** (17x) | **1,477** (2.0x) MB/s | 2,667 MB/s | 32.8 -> **4.3 us** (7.7x) | 10.8 -> **1.4 ms** (**7.7x**) | 1x | 13.7 MiB |
+| **Linux ARM64 (GCC)** | ASM | **22,373** (49x) | **12,754** (4.3x) | **876** (1.24x) MB/s | 2,412 MB/s | 49.8 -> **6.1 us** (8.1x) | 16.8 -> **2.2 ms** (**7.8x**) | 1x | 12.9 MiB |
+| **macOS ARM64 (Clang)** | ASM | **7,022** (21x) | **9,748** (3.9x) | **1,174** (1.6x) MB/s | 770 MB/s | 221.3 -> **28.2 us** (7.9x) | 41.1 -> **6.5 ms** (**6.3x**) | 10x | 2.5 MiB |
+| **Windows x64 (MSVC+MASM64)** | ASM | **7,400** (18x) | **36,243** (19x) | **1,083** (1.9x) MB/s | 454 MB/s | 104.9 -> **33.6 us** (3.1x) | 429.5 -> **36.2 ms** (**12x**) | 2x | 5.3 MiB |
 
 ### Noise / Drift Notices (non-failing)
-- macOS ARM64 (Clang): 12-job warm DAG shifted 4.1ms -> 8.4ms
+- Linux x64 (Fil-C): 12-job warm DAG shifted 6.5ms -> 10.9ms
 
-> **Windows Cost Reduction (2x runner billing):** MASM64 hardware CRC32C **7,634 MB/s**, SSE2 `find_byte` **43,353 MB/s**, statcache **95.3 -> 30.8 us/file**, and CAS hardlink/move restore cut the 12-job DAG from **357.4 ms** to **33.2 ms** (**10.8x faster**, saving **648.5 billed ms** per run).
+> **Windows Cost Reduction (2x runner billing):** MASM64 hardware CRC32C **7,400 MB/s**, SSE2 `find_byte` **36,243 MB/s**, statcache **104.9 -> 33.6 us/file**, and CAS hardlink/move restore cut the 12-job DAG from **429.5 ms** to **36.2 ms** (**11.8x faster**, saving **786.5 billed ms** per run).
 
 ### Real-World Comparative Build Benchmarks (Cold · Incremental · Cache-Restored)
 
 | Target | Workload | Cold | Incremental | Clean Rebuild (no cache) | Comparator Cache Restore | FastCi Wrapper Restore | FastCi DAG CAS Restore |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Linux x64 (Fil-C)** | CMake + Ninja (32 TUs) | 349 ms | 118 ms | 398 ms | `ccache`: 122 ms · `sccache`: 136 ms | **242 ms** (1.6x) | **2.3 ms** (172x) |
-| **Linux x64 (Fil-C)** | Cargo (3 crates) | 157 ms | 60 ms | 155 ms | `sccache`: 151 ms | **171 ms** (0.91x) | **3.3 ms** (47x) |
-| **Linux x64 (Fil-C)** | Java / Gradle (24 classes) | 3410 ms | 3360 ms | 3410 ms | Gradle `--build-cache`: 3034 ms | — | **2.5 ms** (1381x) |
-| **Linux ARM64 (Fil-C)** | CMake + Ninja (32 TUs) | 561 ms | 140 ms | 376 ms | `ccache`: 135 ms · `sccache`: 154 ms | **296 ms** (1.27x) | **4.0 ms** (93x) |
-| **Linux ARM64 (Fil-C)** | Cargo (3 crates) | 227 ms | 104 ms | 235 ms | `sccache`: 205 ms | **156 ms** (1.50x) | **4.8 ms** (48x) |
-| **Linux ARM64 (Fil-C)** | Java / Gradle (24 classes) | 4922 ms | 4779 ms | 4922 ms | Gradle `--build-cache`: 4470 ms | — | **4.5 ms** (1091x) |
-| **Linux x64 (GCC)** | CMake + Ninja (32 TUs) | 340 ms | 96 ms | 341 ms | `ccache`: 141 ms · `sccache`: 115 ms | **108 ms** (3.2x) | **0.8 ms** (443x) |
-| **Linux x64 (GCC)** | Cargo (3 crates) | 138 ms | 47 ms | 128 ms | `sccache`: 109 ms | **69 ms** (1.8x) | **1.6 ms** (80x) |
-| **Linux x64 (GCC)** | Java / Gradle (24 classes) | 4035 ms | 3590 ms | 4035 ms | Gradle `--build-cache`: 3369 ms | — | **0.8 ms** (4861x) |
-| **Linux ARM64 (GCC)** | CMake + Ninja (32 TUs) | 393 ms | 148 ms | 388 ms | `ccache`: 143 ms · `sccache`: 160 ms | **150 ms** (2.6x) | **1.2 ms** (315x) |
-| **Linux ARM64 (GCC)** | Cargo (3 crates) | 252 ms | 111 ms | 249 ms | `sccache`: 230 ms | **149 ms** (1.7x) | **2.0 ms** (124x) |
-| **Linux ARM64 (GCC)** | Java / Gradle (24 classes) | 5579 ms | 5356 ms | 5579 ms | Gradle `--build-cache`: 4962 ms | — | **1.4 ms** (4133x) |
-| **macOS ARM64 (Clang)** | CMake + Ninja (32 TUs) | 999 ms | 244 ms | 1005 ms | `ccache`: 426 ms · `sccache`: 380 ms | **424 ms** (2.4x) | **3.9 ms** (261x) |
-| **macOS ARM64 (Clang)** | Cargo (3 crates) | 625 ms | 223 ms | 648 ms | `sccache`: 739 ms | **478 ms** (1.36x) | **12.4 ms** (52x) |
-| **macOS ARM64 (Clang)** | Java / Gradle (24 classes) | 8967 ms | 7535 ms | 8967 ms | Gradle `--build-cache`: 6652 ms | — | **6.7 ms** (1344x) |
-| **Windows x64 (MSVC+MASM64)** | CMake + Ninja (32 TUs) | 1986 ms | 257 ms | 1990 ms | `ccache`: 345 ms · `sccache`: 1334 ms | **440 ms** (4.5x) | **9.5 ms** (210x) |
-| **Windows x64 (MSVC+MASM64)** | Cargo (3 crates) | 513 ms | 233 ms | 510 ms | `sccache`: 725 ms | **375 ms** (1.36x) | **7.0 ms** (73x) |
-| **Windows x64 (MSVC+MASM64)** | Java / Gradle (24 classes) | 7848 ms | 7492 ms | 7848 ms | Gradle `--build-cache`: 7063 ms | — | **11.4 ms** (690x) |
+| **Linux x64 (Fil-C)** | CMake + Ninja (32 TUs) | 787 ms | 169 ms | 585 ms | `ccache`: 171 ms · `sccache`: 189 ms | **386 ms** (1.5x) | **3.5 ms** (166x) |
+| **Linux x64 (Fil-C)** | Cargo (3 crates) | 219 ms | 84 ms | 219 ms | `sccache`: 204 ms | **161 ms** (1.36x) | **4.7 ms** (47x) |
+| **Linux x64 (Fil-C)** | Java / Gradle (24 classes) | 5622 ms | 5655 ms | 5622 ms | Gradle `--build-cache`: 5051 ms | — | **3.6 ms** (1575x) |
+| **Linux ARM64 (Fil-C)** | CMake + Ninja (32 TUs) | 385 ms | 139 ms | 379 ms | `ccache`: 133 ms · `sccache`: 153 ms | **285 ms** (1.33x) | **4.2 ms** (91x) |
+| **Linux ARM64 (Fil-C)** | Cargo (3 crates) | 236 ms | 106 ms | 232 ms | `sccache`: 210 ms | **167 ms** (1.39x) | **5.1 ms** (46x) |
+| **Linux ARM64 (Fil-C)** | Java / Gradle (24 classes) | 5028 ms | 4848 ms | 5028 ms | Gradle `--build-cache`: 4570 ms | — | **4.2 ms** (1194x) |
+| **Linux x64 (GCC)** | CMake + Ninja (32 TUs) | 356 ms | 110 ms | 356 ms | `ccache`: 106 ms · `sccache`: 117 ms | **116 ms** (3.1x) | **0.8 ms** (445x) |
+| **Linux x64 (GCC)** | Cargo (3 crates) | 148 ms | 54 ms | 159 ms | `sccache`: 138 ms | **83 ms** (1.9x) | **1.7 ms** (95x) |
+| **Linux x64 (GCC)** | Java / Gradle (24 classes) | 4079 ms | 3873 ms | 4079 ms | Gradle `--build-cache`: 3906 ms | — | **0.8 ms** (4914x) |
+| **Linux ARM64 (GCC)** | CMake + Ninja (32 TUs) | 375 ms | 139 ms | 371 ms | `ccache`: 143 ms · `sccache`: 152 ms | **154 ms** (2.4x) | **1.1 ms** (323x) |
+| **Linux ARM64 (GCC)** | Cargo (3 crates) | 230 ms | 103 ms | 237 ms | `sccache`: 208 ms | **137 ms** (1.7x) | **1.9 ms** (126x) |
+| **Linux ARM64 (GCC)** | Java / Gradle (24 classes) | 4957 ms | 4869 ms | 4957 ms | Gradle `--build-cache`: 4603 ms | — | **1.2 ms** (3998x) |
+| **macOS ARM64 (Clang)** | CMake + Ninja (32 TUs) | 794 ms | 157 ms | 649 ms | `ccache`: 260 ms · `sccache`: 268 ms | **292 ms** (2.2x) | **2.5 ms** (263x) |
+| **macOS ARM64 (Clang)** | Cargo (3 crates) | 397 ms | 141 ms | 377 ms | `sccache`: 476 ms | **273 ms** (1.38x) | **2.4 ms** (158x) |
+| **macOS ARM64 (Clang)** | Java / Gradle (24 classes) | 4294 ms | 3926 ms | 4294 ms | Gradle `--build-cache`: 3221 ms | — | **2.6 ms** (1671x) |
+| **Windows x64 (MSVC+MASM64)** | CMake + Ninja (32 TUs) | 2163 ms | 285 ms | 2114 ms | `ccache`: 403 ms · `sccache`: 1469 ms | **456 ms** (4.6x) | **12.6 ms** (168x) |
+| **Windows x64 (MSVC+MASM64)** | Cargo (3 crates) | 565 ms | 248 ms | 545 ms | `sccache`: 792 ms | **414 ms** (1.32x) | **7.9 ms** (69x) |
+| **Windows x64 (MSVC+MASM64)** | Java / Gradle (24 classes) | 8336 ms | 8071 ms | 8336 ms | Gradle `--build-cache`: 7596 ms | — | **12.5 ms** (668x) |
 
 _FastCi wrapper restore also caches the link step on the native Linux GCC benchmarks; ccache and sccache are compiler-only (ccache explicitly does not support linking). Windows uses MSVC link.exe, which FastCi currently passes through._
 
-Total archived runs in [`history.json`](history.json): **111**.
+Total archived runs in [`history.json`](history.json): **112**.
