@@ -4568,6 +4568,154 @@ static void test_link_cache_missing_blob(void) {
 #endif /* !_MSC_VER */
 }
 
+/* ---- 9g. Scheduler statcache: mtime/size-preserving header edit ----
+ * Each fastci run is a separate process, so the digest must come back from
+ * <cache>/statcache.bin. The header is edited in place (same size) and its
+ * mtime restored: only ctime/USN/sample-CRC can tell the content changed.
+ * ext4/NTFS store the restored timestamp exactly; WSL DrvFs rounds it, so
+ * there the edit is detected by the mtime change instead (still a valid miss). */
+static int statcache_test_report_field(const char *path, const char *field) {
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    if (fci_read_file(path, 1024U * 1024U, &data, &len, NULL) != FCI_OK || data == NULL) {
+        free(data);
+        return -1;
+    }
+    char *text = (char *)malloc(len + 1U);
+    if (text == NULL) {
+        free(data);
+        return -1;
+    }
+    memcpy(text, data, len);
+    text[len] = '\0';
+    free(data);
+
+    char pat[64];
+    int  pn = snprintf(pat, sizeof(pat), "\"%s\"", field);
+    int  value = -1;
+    if (pn > 0 && (size_t)pn < sizeof(pat)) {
+        const char *p = strstr(text, pat);
+        if (p != NULL) {
+            p += (size_t)pn;
+            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+            if (*p == ':') {
+                p++;
+                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+                char *end = NULL;
+                long  v   = strtol(p, &end, 10);
+                if (end != p && v >= 0 && v <= 1000000L) {
+                    value = (int)v;
+                }
+            }
+        }
+    }
+    free(text);
+    return value;
+}
+
+static bool statcache_test_run(const char *ws, const char *cache, const char *report,
+                               fci_err_t *err) {
+    const char *argv[9] = {FASTCI_TEST_BIN, "run", "-f", "fastci.json",
+                           "--cache-dir", cache, "--report", report, NULL};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 8U;
+    spec.cwd              = ws;
+    spec.timeout_ms       = 120000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ok = fci_proc_run(&spec, &res, err) == FCI_OK && !res.timed_out && res.exit_code == 0;
+    if (!ok && res.stderr_len > 0U && res.stderr_buf != NULL) {
+        fprintf(stderr, "statcache scheduler child: %.*s\n", (int)res.stderr_len, res.stderr_buf);
+    }
+    fci_proc_result_free(&res);
+    return ok;
+}
+
+static bool statcache_test_out_is(const char *path, const char *expect, size_t expect_len) {
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    if (fci_read_file(path, expect_len + 1U, &data, &len, NULL) != FCI_OK || data == NULL) {
+        free(data);
+        return false;
+    }
+    bool ok = (len == expect_len && memcmp(data, expect, len) == 0);
+    free(data);
+    return ok;
+}
+
+static void test_scheduler_statcache_mtime_preserved(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], ws[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char incdir[FCI_MAX_PATH], hdr[FCI_MAX_PATH], out[FCI_MAX_PATH], man[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_scm_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(incdir, sizeof(incdir), ws, "include"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), incdir, "value.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out, sizeof(out), ws, "out.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(man, sizeof(man), ws, "fastci.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(incdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *hdr_a = "header-payload-AAAA\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, hdr_a, strlen(hdr_a), 0644U, &err), FCI_OK);
+
+#if defined(FCI_OS_WINDOWS)
+    const char *manifest =
+        "{\"version\":\"1\",\"name\":\"sc-mtime\",\"jobs\":[{\"id\":\"copy\","
+        "\"shell\":\"copy /y include\\\\value.h out.txt >nul\","
+        "\"inputs\":[\"include/value.h\"],\"outputs\":[\"out.txt\"]}]}";
+#else
+    const char *manifest =
+        "{\"version\":\"1\",\"name\":\"sc-mtime\",\"jobs\":[{\"id\":\"copy\","
+        "\"shell\":\"cp include/value.h out.txt\","
+        "\"inputs\":[\"include/value.h\"],\"outputs\":[\"out.txt\"]}]}";
+#endif
+    EXPECT_EQ_U64(fci_write_file_atomic(man, manifest, strlen(manifest), 0644U, &err), FCI_OK);
+
+    char r1[FCI_MAX_PATH], r2[FCI_MAX_PATH], r3[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(r1, sizeof(r1), ws, "r1.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(r2, sizeof(r2), ws, "r2.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(r3, sizeof(r3), ws, "r3.json"), FCI_OK);
+
+    /* Run 1: cold, executes. */
+    EXPECT_TRUE(statcache_test_run(ws, cache, "r1.json", &err));
+    EXPECT_TRUE(statcache_test_out_is(out, hdr_a, strlen(hdr_a)));
+    EXPECT_EQ_U64((uint64_t)statcache_test_report_field(r1, "jobs_cached"), 0U);
+    EXPECT_EQ_U64((uint64_t)statcache_test_report_field(r1, "jobs_passed"), 1U);
+
+    /* statcache.bin must have been flushed for the next process to load. */
+    char scpath[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(scpath, sizeof(scpath), cache, "statcache.bin"), FCI_OK);
+    EXPECT_TRUE(fci_file_exists(scpath));
+
+    /* Run 2: change one header byte, restore mtime, delete the output. The
+     * action key must change; a statcache false hit restores the old bytes. */
+    fci_stat_t st;
+    EXPECT_EQ_U64(fci_stat(hdr, &st), FCI_OK);
+    EXPECT_TRUE(test_overwrite_preserve_mtime(hdr, 15U, (uint8_t)'B', st.mtime_ns));
+    EXPECT_EQ_U64(fci_remove_file(out), FCI_OK);
+    EXPECT_TRUE(statcache_test_run(ws, cache, "r2.json", &err));
+    EXPECT_TRUE(statcache_test_out_is(out, "header-payload-BAAA\n", 20U));
+    EXPECT_EQ_U64((uint64_t)statcache_test_report_field(r2, "jobs_cached"), 0U);
+    EXPECT_EQ_U64((uint64_t)statcache_test_report_field(r2, "jobs_passed"), 1U);
+
+    /* Run 3: the new key is cached; deleting the output must restore it. */
+    EXPECT_EQ_U64(fci_remove_file(out), FCI_OK);
+    EXPECT_TRUE(statcache_test_run(ws, cache, "r3.json", &err));
+    EXPECT_TRUE(statcache_test_out_is(out, "header-payload-BAAA\n", 20U));
+    EXPECT_EQ_U64((uint64_t)statcache_test_report_field(r3, "jobs_cached"), 1U);
+    EXPECT_EQ_U64((uint64_t)statcache_test_report_field(r3, "jobs_passed"), 0U);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 10. Multi-language SIMD dependency scanner (all 10 language families) ---- */
 static void test_multilang_dep_scanner(void) {
     EXPECT_EQ_U64(fci_lang_from_name("rust"), FCI_LANG_RUST);
@@ -8803,6 +8951,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_compile_cache_missing_blob);
     RUN_TEST(test_link_cache_cross_process_gc);
     RUN_TEST(test_link_cache_missing_blob);
+    RUN_TEST(test_scheduler_statcache_mtime_preserved);
     RUN_TEST(test_atomic_write_cross_process);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);

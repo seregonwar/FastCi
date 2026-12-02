@@ -44,6 +44,7 @@ A link may only be cached when:
 - `fast` trusts this identity. On Windows it is upgraded to `sample` because some filesystems expose no reliable monotonic file id. `sample` additionally compares a 12 KiB head/mid/tail CRC32C sample. `strict` re-hashes the whole file with BLAKE3. The default is `sample`; NFS/SMB users should keep it or use `strict`.
 - `critical_inputs` in a manifest always use `strict`, independent of the global mode.
 - Any change to the record layout or semantics bumps `SC_VERSION`; old entries are discarded rather than reinterpreted.
+- Regression: `test_scheduler_statcache_mtime_preserved` runs `fastci run` in three separate processes, edits an input header in place with the same size and restored mtime, and asserts the middle run re-executes (`jobs_cached=0`, new bytes) while the last run hits the new key. Disabling the ctime/USN/sample-CRC verification makes the middle run hit the old key and restore the old bytes (verified on NTFS). On WSL DrvFs the timestamp cannot be restored exactly, so the edit is detected by the mtime change; ext4 and NTFS exercise the same-mtime path.
 
 ## Remote CAS
 
