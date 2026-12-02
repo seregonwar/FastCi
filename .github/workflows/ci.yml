@@ -75,7 +75,7 @@ jobs:
       - name: Run unit, ASM differential, CAS & E2E tests (Fil-C)
         run: |
           set -euo pipefail
-          ctest --test-dir build-filc --output-on-failure
+          ctest --test-dir build-filc --timeout 300 --output-on-failure
 
       - name: Run test suite with FUGC_VERIFY=1 (Fil-C GC verification)
         env:
@@ -158,7 +158,7 @@ jobs:
           set -euo pipefail
           ./build-native/fastci version
           ./build-native/fastci doctor --json > /dev/null
-          ctest --test-dir build-native --output-on-failure
+          ctest --test-dir build-native --timeout 300 --output-on-failure
           ./build-native/fastci bench --size-mb 8
 
       - name: Randomized cache mutation fuzz
@@ -219,7 +219,7 @@ jobs:
           set -euo pipefail
           ./build-mac/fastci version
           ./build-mac/fastci version | grep -q "ASM Kernels : enabled"
-          ctest --test-dir build-mac --output-on-failure
+          ctest --test-dir build-mac --timeout 300 --output-on-failure
           ./build-mac/fastci bench --size-mb 8
           ./build-mac/fastci run fastci.json --report report-cold.json
           rm -rf .fastci-dogfood
@@ -235,7 +235,7 @@ jobs:
             -DFASTCI_SANITIZE=ON \
             -DFASTCI_TESTS=ON
           cmake --build build-mac-san -j "$(sysctl -n hw.ncpu)"
-          ctest --test-dir build-mac-san --output-on-failure
+          ctest --test-dir build-mac-san --timeout 300 --output-on-failure
 
   native-windows:
     name: Native Windows x86_64 (MSVC + MASM64)
@@ -263,6 +263,7 @@ jobs:
           cmake --build build-win --config Release --parallel
 
       - name: Test, Benchmark & Dogfood (Windows)
+        timeout-minutes: 20
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -276,7 +277,7 @@ jobs:
           }
           & $env:FASTCI_BIN doctor --json | Out-Null
           $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          cmd /c "call `"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" >nul && ctest --test-dir build-win -C Release --output-on-failure"
+          cmd /c "call `"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" >nul && ctest --test-dir build-win -C Release --timeout 180 --output-on-failure"
           & $env:FASTCI_BIN bench --size-mb 8
           & $env:FASTCI_BIN run fastci.json --report report-cold.json
           Remove-Item -Recurse -Force .fastci-dogfood
@@ -315,13 +316,14 @@ jobs:
           install: ${{ matrix.packages }}
 
       - name: Configure, build and test (-Werror)
+        timeout-minutes: 20
         shell: msys2 {0}
         run: |
           set -euo pipefail
           cmake -S . -B build-mingw -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=${{ matrix.compiler }} -DFASTCI_TESTS=ON
           cmake --build build-mingw --parallel
-          ctest --test-dir build-mingw --output-on-failure
+          ctest --test-dir build-mingw --timeout 300 --output-on-failure
           ./build-mingw/fastci.exe version
 
   action-smoke:
