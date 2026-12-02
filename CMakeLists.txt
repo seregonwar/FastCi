@@ -189,12 +189,32 @@ else()
   endif()
 endif()
 
+# ---- Windows UTF-8 / long-path manifest ----
+# The manifest sets the process active code page to UTF-8 (Windows 10 1903+),
+# so ANSI argv/env/file APIs carry UTF-8 and non-ACP paths work. It is embedded
+# through one .rc for both MSVC (rc.exe) and MinGW (windres).
+set(FCI_WIN_MANIFEST_RC)
+if(WIN32)
+  enable_language(RC)
+  configure_file(resources/fastci.manifest ${CMAKE_CURRENT_BINARY_DIR}/fastci.manifest COPYONLY)
+  configure_file(resources/fastci.rc ${CMAKE_CURRENT_BINARY_DIR}/fastci.rc COPYONLY)
+  set(FCI_WIN_MANIFEST_RC ${CMAKE_CURRENT_BINARY_DIR}/fastci.rc)
+  if(MSVC)
+    set_source_files_properties(${FCI_WIN_MANIFEST_RC} PROPERTIES
+      COMPILE_FLAGS "/I\"${CMAKE_CURRENT_BINARY_DIR}\"")
+  else()
+    set_source_files_properties(${FCI_WIN_MANIFEST_RC} PROPERTIES
+      COMPILE_FLAGS "-I\"${CMAKE_CURRENT_BINARY_DIR}\"")
+  endif()
+endif()
+
 # ---- FastCi CLI Executable ----
 if(NOT FASTCI_FUZZ)
-  add_executable(fastci src/main.c)
+  add_executable(fastci src/main.c ${FCI_WIN_MANIFEST_RC})
   target_link_libraries(fastci PRIVATE fastci_core)
   if(MSVC)
     target_compile_options(fastci PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+    target_link_options(fastci PRIVATE /MANIFEST:NO)
   else()
     target_compile_options(fastci PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
   endif()
@@ -203,7 +223,7 @@ endif()
 # ---- Unit & Integration Tests ----
 if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
   enable_testing()
-  add_executable(fastci_tests tests/test_fastci.c)
+  add_executable(fastci_tests tests/test_fastci.c ${FCI_WIN_MANIFEST_RC})
   target_link_libraries(fastci_tests PRIVATE fastci_core)
   # The compiler-parity test drives the real launcher binary.
   add_dependencies(fastci_tests fastci)
@@ -212,6 +232,7 @@ if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
     FASTCI_TEST_CC="${CMAKE_C_COMPILER}")
   if(MSVC)
     target_compile_options(fastci_tests PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+    target_link_options(fastci_tests PRIVATE /MANIFEST:NO)
   else()
     target_compile_options(fastci_tests PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
   endif()
@@ -220,12 +241,13 @@ if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
   # Randomized differential engine: mutates headers, env, toolchain wrappers,
   # archives, Cargo metadata, embedded files and side outputs, then verifies
   # that FastCi and a direct compile agree.
-  add_executable(fastci_mutations tests/test_mutations.c)
+  add_executable(fastci_mutations tests/test_mutations.c ${FCI_WIN_MANIFEST_RC})
   target_link_libraries(fastci_mutations PRIVATE fastci_core)
   add_dependencies(fastci_mutations fastci)
   target_compile_definitions(fastci_mutations PRIVATE FASTCI_TEST_BIN="$<TARGET_FILE:fastci>")
   if(MSVC)
     target_compile_options(fastci_mutations PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+    target_link_options(fastci_mutations PRIVATE /MANIFEST:NO)
   else()
     target_compile_options(fastci_mutations PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
   endif()

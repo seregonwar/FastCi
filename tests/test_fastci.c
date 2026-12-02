@@ -10181,6 +10181,105 @@ static void test_windows_remove_tree_retries_transient_locks(void) {
     EXPECT_EQ_U64(arg.status, FCI_OK);
     EXPECT_TRUE(GetFileAttributesA(root) == INVALID_FILE_ATTRIBUTES);
 }
+/* Non-ACP paths must survive argv/env and file APIs once the UTF-8 manifest
+ * sets the Windows active code page. Includes a child CLI and an MSVC compile
+ * through the wrapper; MinGW GCC's assembler still rejects Unicode output
+ * paths, so the compile part is MSVC-only. */
+static void test_windows_utf8_paths(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], uni[FCI_MAX_PATH], file[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_utf8_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    const char *uni_name = "\xE6\xB8\xAC\xE8\xA9\xA6" "-" "\xF0\x9F\x98\x80";
+    EXPECT_EQ_U64(fci_path_join(uni, sizeof(uni), root, uni_name), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(uni, NULL), FCI_OK);
+    EXPECT_TRUE(fci_is_dir(uni));
+    /* The same bytes interpreted as UTF-8 must be the real directory name;
+     * a mojibake ANSI directory would fail this wide-path check. */
+    wchar_t wuni[FCI_MAX_PATH];
+    int     wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, uni, -1,
+                                       wuni, (int)(sizeof(wuni) / sizeof(wuni[0])));
+    EXPECT_TRUE(wlen > 0);
+    EXPECT_TRUE(wlen > 0 && GetFileAttributesW(wuni) != INVALID_FILE_ATTRIBUTES);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_path_join(file, sizeof(file), uni, "data.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(file, "unicode", 7U, 0644U, &err), FCI_OK);
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    EXPECT_EQ_U64(fci_read_file(file, 32U, &data, &len, &err), FCI_OK);
+    EXPECT_EQ_U64(len, 7U);
+    EXPECT_TRUE(data != NULL && memcmp(data, "unicode", 7U) == 0);
+    free(data);
+
+    char cache[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), uni, "cache"), FCI_OK);
+    fci_cas_t cas;
+    EXPECT_EQ_U64((uint64_t)fci_cas_open(&cas, cache, 1U, &err), (uint64_t)FCI_OK);
+    fci_cas_stats_t cst;
+    EXPECT_EQ_U64((uint64_t)fci_cas_stats(&cas, &cst, &err), (uint64_t)FCI_OK);
+
+    char child_cache[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(child_cache, sizeof(child_cache), uni, "childcache"), FCI_OK);
+    fci_env_kv_t env[1];
+    env[0].key = "FASTCI_CACHE_DIR";
+    env[0].val = child_cache;
+    const char *argv[3] = {FASTCI_TEST_BIN, "cache", "stats"};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 3U;
+    spec.env              = env;
+    spec.env_count        = 1U;
+    spec.timeout_ms       = 120000U;
+    spec.max_output_bytes = 256U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    EXPECT_EQ_U64(res.exit_code, 0);
+    fci_proc_result_free(&res);
+    EXPECT_TRUE(fci_is_dir(child_cache));
+    wchar_t wchild[FCI_MAX_PATH];
+    int     wclen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, child_cache, -1,
+                                        wchild, (int)(sizeof(wchild) / sizeof(wchild[0])));
+    EXPECT_TRUE(wclen > 0);
+    EXPECT_TRUE(wclen > 0 && GetFileAttributesW(wchild) != INVALID_FILE_ATTRIBUTES);
+
+#if defined(_MSC_VER)
+    char src_dir[FCI_MAX_PATH], src[FCI_MAX_PATH], out_dir[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(src_dir, sizeof(src_dir), uni, "src"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dir, sizeof(out_dir), uni, "out"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(src_dir, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(out_dir, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), src_dir, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), out_dir, "unit.obj"), FCI_OK);
+    const char *text = "int fci_utf8_path(void) { return 4; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *cargv[6] = {FASTCI_TEST_CC, "/nologo", "/O2", "/c", src, fo};
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, cargv, 6U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj));
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, cargv, 6U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+    EXPECT_TRUE(fci_file_exists(obj));
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* A non-ACP Unicode cache path reaches the ANSI layer as '?'. Reject it
  * before a literal "??" directory is created. */
 static void test_windows_non_ansi_cache_path_rejected(void) {
@@ -11497,6 +11596,7 @@ int main(int argc, char **argv) {
 #if defined(FCI_OS_WINDOWS)
     RUN_TEST(test_windows_child_path_resolution);
     RUN_TEST(test_windows_remove_tree_retries_transient_locks);
+    RUN_TEST(test_windows_utf8_paths);
     RUN_TEST(test_windows_non_ansi_cache_path_rejected);
     RUN_TEST(test_windows_relative_path_with_long_cwd);
 #endif
