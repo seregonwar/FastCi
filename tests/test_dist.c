@@ -330,6 +330,71 @@ static void test_concurrent_submit_and_workers(void) {
     fci_dist_sched_destroy(s);
 }
 
+static void test_randomized_state_machine(void) {
+    fci_dist_sched_t *s = make_sched(64U, 8U, 5000U, 500U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t caps;
+    make_caps(&caps, "linux", "x86_64", "3333333333333333333333333333333333333333333333333333333333333333");
+    int64_t now = 0;
+    unsigned rng = 0x12345678U;
+    uint64_t ids[64];
+    size_t id_count = 0U;
+
+#define DIST_RAND() (rng = rng * 1103515245U + 12345U)
+    for (unsigned step = 0U; step < 20000U; ++step) {
+        unsigned op = DIST_RAND() % 6U;
+        now += (int64_t)(DIST_RAND() % 11U);
+        if (op == 0U || op == 1U) {
+            char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP];
+            unsigned v = (unsigned)(DIST_RAND() & 0x7fffffffU);
+            (void)snprintf(req, sizeof(req), "%016x%016x%016x%016x", v, step,
+                           v ^ 0x9e3779b9U, step ^ 0x7f4a7c15U);
+            (void)snprintf(in, sizeof(in), "%016x%016x%016x%016x", v ^ 1U,
+                           step ^ 1U, v ^ 0x85ebca6bU, step ^ 0xc2b2ae35U);
+            uint64_t id = 0;
+            if (fci_dist_sched_submit(s, &caps, req, in,
+                                      (uint32_t)(50U + (DIST_RAND() % 1000U)), now,
+                                      &id) == FCI_DIST_OK && id != 0U) {
+                if (id_count < sizeof(ids) / sizeof(ids[0])) ids[id_count++] = id;
+            }
+        } else if (op == 2U) {
+            char wid[32];
+            (void)snprintf(wid, sizeof(wid), "w%u", DIST_RAND() % 8U);
+            (void)fci_dist_sched_register_worker(s, wid, &caps,
+                                                 1U + (DIST_RAND() % 4U), now);
+        } else if (op == 3U) {
+            char wid[32];
+            (void)snprintf(wid, sizeof(wid), "w%u", DIST_RAND() % 8U);
+            fci_dist_job_view_t v;
+            if (fci_dist_sched_next_job(s, wid, now, &v) == FCI_DIST_OK) {
+                char obj[FCI_DIST_KEY_CAP];
+                (void)snprintf(obj, sizeof(obj), "%064x", (unsigned)(v.id & 0xffffffffU));
+                (void)fci_dist_sched_complete(s, wid, v.id, obj,
+                                               (int)(DIST_RAND() % 3U), now);
+            }
+        } else if (op == 4U && id_count > 0U) {
+            uint64_t id = ids[DIST_RAND() % id_count];
+            fci_dist_job_view_t v;
+            if (fci_dist_sched_get(s, id, now, &v) == FCI_DIST_OK) {
+                EXPECT_TRUE(v.state <= FCI_DIST_JOB_EXPIRED);
+            }
+        } else if (op == 5U) {
+            uint32_t je = 0U, we = 0U;
+            (void)fci_dist_sched_reap(s, now, &je, &we);
+        }
+        EXPECT_TRUE(fci_dist_sched_job_count(s) <= 64U);
+        EXPECT_TRUE(fci_dist_sched_worker_count(s) <= 8U);
+    }
+    uint32_t je = 0U, we = 0U;
+    (void)fci_dist_sched_reap(s, now + 1000000, &je, &we);
+    (void)fci_dist_sched_reap(s, now + 2000000, &je, &we);
+    EXPECT_EQ_U64(fci_dist_sched_job_count(s), 0U);
+    EXPECT_EQ_U64(fci_dist_sched_worker_count(s), 0U);
+#undef DIST_RAND
+    fci_dist_sched_destroy(s);
+}
+
 static void test_result_for_wrong_worker(void) {    fci_dist_sched_t *s = make_sched(4U, 2U, 0U, 0U);
     EXPECT_TRUE(s != NULL);
     if (s == NULL) return;
@@ -359,6 +424,7 @@ int main(void) {
     test_expiry();
     test_worker_loss();
     test_concurrent_submit_and_workers();
+    test_randomized_state_machine();
     test_result_for_wrong_worker();
     if (g_failures != 0) {
         fprintf(stderr, "dist scheduler tests: %d failure(s)\n", g_failures);
