@@ -5156,6 +5156,148 @@ static void test_statcache_flush_merge(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Two flushes that start together must serialize through the inter-process
+ * lock: without it both can load the empty file and the last writer discards
+ * the other's entry. Repeat with a fresh statcache path so previous entries
+ * cannot mask a loss. */
+typedef struct {
+    fci_mutex_t *mu;
+    fci_cond_t  *cv;
+    int          arrived;
+    int          total;
+    int          generation;
+} statcache_barrier_t;
+
+static void statcache_barrier_wait(statcache_barrier_t *b) {
+    fci_mutex_lock(b->mu);
+    int gen = b->generation;
+    if (++b->arrived == b->total) {
+        b->arrived = 0;
+        b->generation++;
+        for (int i = 0; i < b->total; ++i) {
+            fci_cond_signal(b->cv);
+        }
+    } else {
+        while (gen == b->generation) {
+            fci_cond_wait(b->cv, b->mu);
+        }
+    }
+    fci_mutex_unlock(b->mu);
+}
+
+typedef struct {
+    const char             *scpath;
+    const char             *file;
+    statcache_barrier_t    *barrier;
+    bool                    ok;
+} statcache_flush_thread_arg_t;
+
+static void statcache_flush_thread(void *arg) {
+    statcache_flush_thread_arg_t *a = (statcache_flush_thread_arg_t *)arg;
+    a->ok = false;
+    fci_statcache_t *sc = fci_statcache_open(a->scpath);
+    if (sc == NULL) {
+        return;
+    }
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_digest_t dig;
+    bool hit = true;
+    if (fci_statcache_hash_file(sc, a->file, &dig, NULL, &hit, &err) != FCI_OK || hit) {
+        fci_statcache_close(sc);
+        return;
+    }
+    statcache_barrier_wait(a->barrier);
+    bool ok = fci_statcache_flush(sc, &err) == FCI_OK;
+    fci_statcache_close(sc);
+    a->ok = ok;
+}
+
+static void test_statcache_concurrent_flush(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_scc_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f1, sizeof(f1), root, "a.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f2, sizeof(f2), root, "b.bin"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *body1 = "concurrent-statcache-entry-one";
+    const char *body2 = "concurrent-statcache-entry-two";
+    EXPECT_EQ_U64(fci_write_file_atomic(f1, body1, strlen(body1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(f2, body2, strlen(body2), 0644U, &err), FCI_OK);
+
+    statcache_barrier_t barrier;
+    memset(&barrier, 0, sizeof(barrier));
+    barrier.mu    = fci_mutex_create();
+    barrier.cv    = fci_cond_create();
+    barrier.total = 2;
+    EXPECT_TRUE(barrier.mu != NULL && barrier.cv != NULL);
+    if (barrier.mu == NULL || barrier.cv == NULL) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    bool all_ok = true;
+    for (unsigned iter = 0U; iter < 20U && all_ok; ++iter) {
+        char scpath[FCI_MAX_PATH];
+        char srel[64];
+        (void)snprintf(srel, sizeof(srel), "sc%u.bin", iter);
+        EXPECT_EQ_U64(fci_path_join(scpath, sizeof(scpath), root, srel), FCI_OK);
+        (void)fci_remove_file(scpath);
+
+        statcache_flush_thread_arg_t args[2];
+        memset(args, 0, sizeof(args));
+        args[0].scpath  = scpath;
+        args[0].file    = f1;
+        args[0].barrier = &barrier;
+        args[1].scpath  = scpath;
+        args[1].file    = f2;
+        args[1].barrier = &barrier;
+        barrier.arrived    = 0;
+        barrier.generation = 0;
+
+        fci_thread_t *t1 = fci_thread_create(statcache_flush_thread, &args[0]);
+        fci_thread_t *t2 = fci_thread_create(statcache_flush_thread, &args[1]);
+        EXPECT_TRUE(t1 != NULL && t2 != NULL);
+        fci_thread_join(t1);
+        fci_thread_join(t2);
+        if (!args[0].ok || !args[1].ok) {
+            all_ok = false;
+            break;
+        }
+
+        fci_statcache_t *check = fci_statcache_open(scpath);
+        EXPECT_TRUE(check != NULL);
+        if (check != NULL) {
+            fci_digest_t dig;
+            bool hit1 = false, hit2 = false;
+            EXPECT_EQ_U64(fci_statcache_hash_file(check, f1, &dig, NULL, &hit1, &err), FCI_OK);
+            EXPECT_EQ_U64(fci_statcache_hash_file(check, f2, &dig, NULL, &hit2, &err), FCI_OK);
+            if (!hit1 || !hit2) {
+                all_ok = false;
+            }
+            fci_statcache_close(check);
+        } else {
+            all_ok = false;
+        }
+        (void)fci_remove_file(scpath);
+        char lock_path[FCI_MAX_PATH];
+        int  ln = snprintf(lock_path, sizeof(lock_path), "%s.lock", scpath);
+        if (ln > 0 && (size_t)ln < sizeof(lock_path)) {
+            (void)fci_remove_file(lock_path);
+        }
+    }
+    EXPECT_TRUE(all_ok);
+
+    fci_cond_destroy(barrier.cv);
+    fci_mutex_destroy(barrier.mu);
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 10. Multi-language SIMD dependency scanner (all 10 language families) ---- */
 static void test_multilang_dep_scanner(void) {
     EXPECT_EQ_U64(fci_lang_from_name("rust"), FCI_LANG_RUST);
@@ -10189,6 +10331,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_action_store_error_does_not_fail_job);
     RUN_TEST(test_stats_log_rollover);
     RUN_TEST(test_statcache_flush_merge);
+    RUN_TEST(test_statcache_concurrent_flush);
     RUN_TEST(test_atomic_write_cross_process);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);

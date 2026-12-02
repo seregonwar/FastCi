@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #if defined(FCI_OS_WINDOWS)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -19,6 +20,9 @@
 #  include <windows.h>
 #else
 #  include <sys/types.h>
+#  include <sys/file.h>
+#  include <fcntl.h>
+#  include <unistd.h>
 #endif
 
 enum {
@@ -701,6 +705,61 @@ void fci_statcache_stats(fci_statcache_t *sc, fci_statcache_stats_t *out) {
     fci_mutex_unlock(sc->mu);
 }
 
+#if defined(FCI_OS_WINDOWS)
+typedef HANDLE sc_file_lock_t;
+#define SC_FILE_LOCK_INVALID INVALID_HANDLE_VALUE
+static sc_file_lock_t sc_file_lock_acquire(const char *path) {
+    char wbuf[FCI_MAX_PATH + 8U];
+    const char *p = fci_path_long(path, wbuf, sizeof(wbuf));
+    HANDLE h = CreateFileA(p, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return SC_FILE_LOCK_INVALID;
+    }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov)) {
+        CloseHandle(h);
+        return SC_FILE_LOCK_INVALID;
+    }
+    return h;
+}
+static void sc_file_lock_release(sc_file_lock_t h) {
+    if (h == SC_FILE_LOCK_INVALID) {
+        return;
+    }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    (void)UnlockFileEx(h, 0, 1, 0, &ov);
+    CloseHandle(h);
+}
+#else
+typedef int sc_file_lock_t;
+#define SC_FILE_LOCK_INVALID (-1)
+static sc_file_lock_t sc_file_lock_acquire(const char *path) {
+    int fd = open(path, O_CREAT | O_RDWR, 0600);
+    if (fd < 0) {
+        return SC_FILE_LOCK_INVALID;
+    }
+    while (flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        (void)close(fd);
+        return SC_FILE_LOCK_INVALID;
+    }
+    return fd;
+}
+static void sc_file_lock_release(sc_file_lock_t fd) {
+    if (fd == SC_FILE_LOCK_INVALID) {
+        return;
+    }
+    (void)flock(fd, LOCK_UN);
+    (void)close(fd);
+}
+#endif
+
 /* Best-effort merge of entries another process flushed after this instance
  * loaded. Keep our entry when both describe the same path; a later run
  * revalidates identity anyway. Without this, concurrent flushes overwrite
@@ -736,6 +795,14 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
         fci_mutex_unlock(sc->mu);
         return FCI_OK;
     }
+    /* Serialize merge+write across processes so two flushes cannot both load
+     * the same old file and overwrite each other's entries. */
+    sc_file_lock_t file_lock = SC_FILE_LOCK_INVALID;
+    char           lock_path[FCI_MAX_PATH + 8U];
+    int            lock_n = snprintf(lock_path, sizeof(lock_path), "%s.lock", sc->file_path);
+    if (lock_n > 0 && (size_t)lock_n < sizeof(lock_path)) {
+        file_lock = sc_file_lock_acquire(lock_path);
+    }
     sc_merge_disk_entries(sc);
 
     size_t total = SC_HEADER_SIZE;
@@ -746,12 +813,14 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
     }
     if (total > SC_MAX_FILE) {
         fci_mutex_unlock(sc->mu);
+        sc_file_lock_release(file_lock);
         return FCI_OK; /* skip oversized flush gracefully */
     }
 
     uint8_t *buf = (uint8_t *)malloc(total);
     if (buf == NULL) {
         fci_mutex_unlock(sc->mu);
+        sc_file_lock_release(file_lock);
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM serializing statcache");
     }
 
@@ -785,6 +854,7 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
     fci_mutex_unlock(sc->mu);
 
     fci_status_t st = fci_write_file_atomic(sc->file_path, buf, off, 0644U, err);
+    sc_file_lock_release(file_lock);
     free(buf);
     return st;
 }
