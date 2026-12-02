@@ -235,6 +235,11 @@ jobs:
           ./build-mac/fastci run fastci.json --report report-warm.json
           grep -Eq '"jobs_cached"[[:space:]]*:[[:space:]]*5' report-warm.json
 
+      - name: Upstream ccache/sccache parity scenarios
+        run: |
+          set -euo pipefail
+          python3 tests/upstream/parity.py --fastci ./build-mac/fastci --cc clang
+
       - name: Build & Test (ASan + UBSan)
         run: |
           set -euo pipefail
