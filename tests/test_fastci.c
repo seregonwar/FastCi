@@ -11454,7 +11454,7 @@ static void test_statcache_hash_buffer_mt_and_flush_dirty(void) {
         const char *sc_file = (mode == 0) ? sc_fast_path : sc_sample_path;
         fci_statcache_t *sc = fci_statcache_open(sc_file);
         EXPECT_TRUE(sc != NULL);
-        fci_statcache_set_verify_mode(sc, mode == 0 ? FCI_STATCACHE_FAST : FCI_STATCACHE_SAMPLE);
+        fci_statcache_set_verify(sc, mode == 0 ? FCI_STATCACHE_FAST : FCI_STATCACHE_SAMPLE);
 
         sc_mt_buf_ctx_t ctx;
         memset(&ctx, 0, sizeof(ctx));
@@ -11771,15 +11771,15 @@ static void test_dep_scan_asm_transitive_headers(void) {
     const char *incs[1]    = {root};
     fci_dep_scan_result_t dres;
     memset(&dres, 0, sizeof(dres));
-    EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_ASM, entries, 1U, incs, 1U,
-                                  NULL, 0U, NULL, &dres, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_ASM, root, entries, 1U, incs, 1U,
+                                  NULL, NULL, true, &dres, &err), FCI_OK);
 
     bool found_a = false, found_b = false, found_frag = false, found_c = false;
-    for (size_t k = 0U; k < dres.count; ++k) {
-        if (strstr(dres.deps[k].path, "a.h") != NULL) found_a = true;
-        if (strstr(dres.deps[k].path, "b.h") != NULL) found_b = true;
-        if (strstr(dres.deps[k].path, "frag.inc") != NULL) found_frag = true;
-        if (strstr(dres.deps[k].path, "c.h") != NULL) found_c = true;
+    for (size_t k = 0U; k < dres.resolved_files.count; ++k) {
+        if (strstr(dres.resolved_files.paths[k], "a.h") != NULL) found_a = true;
+        if (strstr(dres.resolved_files.paths[k], "b.h") != NULL) found_b = true;
+        if (strstr(dres.resolved_files.paths[k], "frag.inc") != NULL) found_frag = true;
+        if (strstr(dres.resolved_files.paths[k], "c.h") != NULL) found_c = true;
     }
     EXPECT_TRUE(found_a);
     EXPECT_TRUE(found_b);
@@ -12085,7 +12085,7 @@ typedef struct {
 static void mt_init_once_worker(void *arg) {
     mt_init_ctx_t *ctx = (mt_init_ctx_t *)arg;
     const fci_cpu_caps_t *caps = fci_cpu_caps();
-    if (caps == NULL || caps->logical_cores == 0U) {
+    if (caps == NULL || caps->logical_cpus == 0U) {
         ctx->bad = 1;
         return;
     }
@@ -12141,9 +12141,9 @@ static void test_remote_cas_token_and_fragmented_ping(void) {
 #endif
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
-    addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port        = 0;
+    addr.sin_family = AF_INET;
+    EXPECT_EQ_U64((uint64_t)inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr), 1U);
+    addr.sin_port   = 0;
     EXPECT_EQ_U64((uint64_t)bind(lfd, (struct sockaddr *)&addr, alen), 0U);
     EXPECT_EQ_U64((uint64_t)listen(lfd, 2), 0U);
     EXPECT_EQ_U64((uint64_t)getsockname(lfd, (struct sockaddr *)&addr, &alen), 0U);
