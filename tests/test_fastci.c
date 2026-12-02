@@ -3049,6 +3049,114 @@ static void test_link_fuse_ld_not_stale(void) {
 #endif
 }
 
+/* ---- 8i2c. MSVC #import emits .tlh/.tli side outputs: compile directly ---- */
+#if defined(FCI_OS_WINDOWS)
+static bool test_win_proc_at(const char *cwd, const char *const *argv, size_t argc,
+                             int *exit_code) {
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv       = argv;
+    spec.argc       = argc;
+    spec.cwd        = cwd;
+    spec.timeout_ms = 120000U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ok = fci_proc_run(&spec, &res, NULL) == FCI_OK && !res.timed_out;
+    if (ok && exit_code != NULL) {
+        *exit_code = res.exit_code;
+    }
+    fci_proc_result_free(&res);
+    return ok;
+}
+
+static bool test_win_proc(const char *const *argv, size_t argc, int *exit_code) {
+    return test_win_proc_at(NULL, argv, argc, exit_code);
+}
+#endif
+
+static void test_msvc_import_not_cached(void) {
+#if defined(FCI_OS_WINDOWS)
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], idl[FCI_MAX_PATH], tlb[FCI_MAX_PATH];
+    char hdr[FCI_MAX_PATH], src[FCI_MAX_PATH], outdir[FCI_MAX_PATH];
+    char directdir[FCI_MAX_PATH], obj[FCI_MAX_PATH], dobj[FCI_MAX_PATH];
+    char fo[FCI_MAX_PATH + 8U], dfo[FCI_MAX_PATH + 8U], inc[FCI_MAX_PATH + 8U];
+    char tlh[FCI_MAX_PATH], tli[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_import_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(idl, sizeof(idl), root, "demo.idl"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(tlb, sizeof(tlb), root, "demo.tlb"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), root, "demo.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "test.cpp"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(outdir, sizeof(outdir), root, "out"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(directdir, sizeof(directdir), root, "direct"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "out/test.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dobj, sizeof(dobj), root, "direct/test.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(tlh, sizeof(tlh), root, "out/demo.tlh"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(tli, sizeof(tli), root, "out/demo.tli"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(outdir, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(directdir, NULL), FCI_OK);
+
+    static const char k_idl[] =
+        "import \"oaidl.idl\";\n"
+        "[ uuid(12345678-1234-1234-1234-1234567890ab), version(1.0) ]\n"
+        "library DemoLib\n"
+        "{\n"
+        "    [ uuid(12345678-1234-1234-1234-1234567890ac) ]\n"
+        "    interface IDemo : IUnknown\n"
+        "    {\n"
+        "        HRESULT Ping(void);\n"
+        "    };\n"
+        "};\n";
+    static const char k_src[] = "#import \"demo.tlb\"\nint main(void) { return 0; }\n";
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_write_file_atomic(idl, k_idl, sizeof(k_idl) - 1U, 0644U, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, k_src, sizeof(k_src) - 1U, 0644U, &err),
+                  FCI_OK);
+    (void)snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    (void)snprintf(dfo, sizeof(dfo), "/Fo%s", dobj);
+    (void)snprintf(inc, sizeof(inc), "/I%s", root);
+
+    const char *midl_argv[7] = {"midl", "/nologo", "/tlb", tlb, "/h", hdr, idl};
+    int code = 0;
+    if (!test_win_proc_at(root, midl_argv, 7U, &code) || code != 0 ||
+        !fci_file_exists(tlb)) {
+        (void)fci_remove_tree(root, NULL); /* no midl/SDK on this runner */
+        return;
+    }
+
+    const char *direct_argv[6] = {"cl", "/nologo", "/c", src, inc, dfo};
+    if (!test_win_proc(direct_argv, 6U, &code) || code != 0) {
+        fprintf(stderr, "DBG direct cl code=%d\n", code);
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *cl_argv[6] = {"cl", "/nologo", "/c", src, inc, fo};
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 6U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(!st1.cacheable);
+    EXPECT_TRUE(strstr(st1.reason, "#import") != NULL);
+    EXPECT_TRUE(fci_file_exists(tlh) && fci_file_exists(tli));
+
+    EXPECT_EQ_U64(fci_remove_file(tlh), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(tli), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 6U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(!st2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(tlh) && fci_file_exists(tli));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8y. Apple framework include layouts resolve in the dep scanner ---- */
 static void test_framework_include_resolution(void) {
     char root[FCI_MAX_PATH], fwdir[FCI_MAX_PATH], hdr[FCI_MAX_PATH], src[FCI_MAX_PATH];
@@ -7231,6 +7339,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_framework_include_cache);
     RUN_TEST(test_specs_file_change_not_cached);
     RUN_TEST(test_profile_use_flag_not_cached);
+    RUN_TEST(test_msvc_import_not_cached);
     RUN_TEST(test_wrapper_flag_not_cached);
     RUN_TEST(test_default_cc1_identity_not_stale);
     RUN_TEST(test_xclang_file_flag_not_cached);

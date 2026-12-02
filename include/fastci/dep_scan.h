@@ -32,6 +32,7 @@ typedef struct {
     size_t         unresolved_system_includes;
     bool           unresolved_asm_include; /* .include/.incbin operand the scanner could not resolve */
     bool           has_asm_file_directive; /* C/C++ source or header contains inline .incbin/.include */
+    bool           has_import_directive;  /* C/C++ source or header uses #import (MSVC .tlh/.tli side outputs) */
     bool           has_computed_include; /* true if #include/#import/#include_next used non-literal operand */
     bool           has_time_macros;      /* source/header mentions __DATE__, __TIME__ or __TIMESTAMP__ */
     /* Details for computed includes (C family): the macro names used as a bare `#include NAME`

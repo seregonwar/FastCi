@@ -4354,17 +4354,22 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         return st;
     }
 
-    const char *asm_bail_reason = NULL;
+    const char *bail_reason = NULL;
     if (src_lang == FCI_LANG_ASM && dres.unresolved_asm_include) {
         /* The assembler found an .include/.incbin file that our scanner could
          * not resolve, so the real input is missing from the key. */
-        asm_bail_reason = "unresolved assembly include";
+        bail_reason = "unresolved assembly include";
     } else if (dres.has_asm_file_directive) {
         /* Inline asm can embed or include files (.incbin/.include) whose bytes
          * the C scanner does not model. */
-        asm_bail_reason = "inline assembly reads files";
+        bail_reason = "inline assembly reads files";
+    } else if (is_msvc && dres.has_import_directive) {
+        /* cl #import emits <name>.tlh/.tli next to the object. They are real
+         * compiler outputs consumed by later sources; compile directly until
+         * they are captured/restored with the object. */
+        bail_reason = "MSVC #import side outputs";
     }
-    if (asm_bail_reason != NULL) {
+    if (bail_reason != NULL) {
         fci_dep_scan_result_free(&dres);
         cc_dir_vec_free(&scan_dirs);
         free(iquote_dirs);
@@ -4376,7 +4381,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         free(norm_flags);
         rsp_vec_free(&rsp_expanded);
         st_local.cacheable = false;
-        (void)snprintf(st_local.reason, sizeof(st_local.reason), "%s", asm_bail_reason);
+        (void)snprintf(st_local.reason, sizeof(st_local.reason), "%s", bail_reason);
         fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
         st_local.total_ns = fci_now_ns() - t_total;
         if (stats_out != NULL) *stats_out = st_local;

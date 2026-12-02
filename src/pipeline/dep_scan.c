@@ -1444,6 +1444,7 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                                   path_queue_t *queue,
                                   size_t *unresolved_sys,
                                   bool *has_computed_include,
+                                  bool *has_import_directive,
                                   bool *has_time_macros,
                                   fci_str_list_t *computed_macros,
                                   bool *computed_opaque,
@@ -1564,6 +1565,9 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                     is_inc = true;
                 } else if (dlen == 6U && memcmp(logic_line + d0, "import", 6U) == 0) {
                     is_inc = true;
+                    if (has_import_directive != NULL) {
+                        *has_import_directive = true;
+                    }
                 } else if (dlen == 12U && memcmp(logic_line + d0, "include_next", 12U) == 0) {
                     is_inc  = true;
                     is_next = true;
@@ -3254,7 +3258,9 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                                         quote_dirs, quote_dir_count,
                                         eff_search_dirs, eff_search_count,
                                         &q, &out->unresolved_system_includes,
-                                        &out->has_computed_include, &out->has_time_macros,
+                                        &out->has_computed_include,
+                                        &out->has_import_directive,
+                                        &out->has_time_macros,
                                         &out->computed_macros, &out->computed_opaque,
                                         &out->has_asm_file_directive);
                 break;
@@ -3273,7 +3279,9 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                                             quote_dirs, quote_dir_count,
                                             eff_search_dirs, eff_search_count,
                                             &q, &out->unresolved_system_includes,
-                                            &out->has_computed_include, &out->has_time_macros,
+                                            &out->has_computed_include,
+                                            &out->has_import_directive,
+                                            &out->has_time_macros,
                                             &out->computed_macros, &out->computed_opaque,
                                             &out->has_asm_file_directive);
                 }
