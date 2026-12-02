@@ -4821,6 +4821,64 @@ static void test_stats_log_rollover(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Two statcache instances opened before either flush both start empty. The
+ * second flush must merge the first instance's entries, not overwrite them:
+ * concurrent processes lose each other's hashes with last-writer-wins. */
+static void test_statcache_flush_merge(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], scpath[FCI_MAX_PATH];
+    char f1[FCI_MAX_PATH], f2[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_scmrg_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(scpath, sizeof(scpath), root, "statcache.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f1, sizeof(f1), root, "a.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f2, sizeof(f2), root, "b.bin"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *body1 = "first-statcache-entry-payload";
+    const char *body2 = "second-statcache-entry-payload";
+    EXPECT_EQ_U64(fci_write_file_atomic(f1, body1, strlen(body1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(f2, body2, strlen(body2), 0644U, &err), FCI_OK);
+
+    fci_statcache_t *a = fci_statcache_open(scpath);
+    fci_statcache_t *b = fci_statcache_open(scpath);
+    EXPECT_TRUE(a != NULL && b != NULL);
+    if (a == NULL || b == NULL) {
+        fci_statcache_close(a);
+        fci_statcache_close(b);
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_digest_t dig;
+    bool hit = true;
+    EXPECT_EQ_U64(fci_statcache_hash_file(a, f1, &dig, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_EQ_U64(fci_statcache_hash_file(b, f2, &dig, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+
+    EXPECT_EQ_U64(fci_statcache_flush(a, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_statcache_flush(b, &err), FCI_OK);
+    fci_statcache_close(a);
+    fci_statcache_close(b);
+
+    fci_statcache_t *c = fci_statcache_open(scpath);
+    EXPECT_TRUE(c != NULL);
+    if (c != NULL) {
+        hit = false;
+        EXPECT_EQ_U64(fci_statcache_hash_file(c, f1, &dig, NULL, &hit, &err), FCI_OK);
+        EXPECT_TRUE(hit);
+        hit = false;
+        EXPECT_EQ_U64(fci_statcache_hash_file(c, f2, &dig, NULL, &hit, &err), FCI_OK);
+        EXPECT_TRUE(hit);
+        fci_statcache_close(c);
+    }
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 10. Multi-language SIMD dependency scanner (all 10 language families) ---- */
 static void test_multilang_dep_scanner(void) {
     EXPECT_EQ_U64(fci_lang_from_name("rust"), FCI_LANG_RUST);
@@ -9058,6 +9116,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_link_cache_missing_blob);
     RUN_TEST(test_scheduler_statcache_mtime_preserved);
     RUN_TEST(test_stats_log_rollover);
+    RUN_TEST(test_statcache_flush_merge);
     RUN_TEST(test_atomic_write_cross_process);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);

@@ -701,6 +701,32 @@ void fci_statcache_stats(fci_statcache_t *sc, fci_statcache_stats_t *out) {
     fci_mutex_unlock(sc->mu);
 }
 
+/* Best-effort merge of entries another process flushed after this instance
+ * loaded. Keep our entry when both describe the same path; a later run
+ * revalidates identity anyway. Without this, concurrent flushes overwrite
+ * each other's hashes (last writer wins) and the statcache loses its value. */
+static void sc_merge_disk_entries(fci_statcache_t *sc) {
+    if (sc->file_path[0] == '\0') {
+        return;
+    }
+    fci_statcache_t *disk = fci_statcache_open(sc->file_path);
+    if (disk == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < disk->cap; ++i) {
+        const sc_slot_t *d = &disk->slots[i];
+        if (d->path == NULL) {
+            continue;
+        }
+        if (sc_find_slot(sc, d->path, d->path_len, d->path_hash) == NULL) {
+            (void)sc_upsert_unlocked(sc, d->path, d->path_len, d->size, d->mtime_ns,
+                                     d->ctime_ns, d->inode_id, d->change_id,
+                                     d->sample_crc32c, d->flags, &d->digest);
+        }
+    }
+    fci_statcache_close(disk);
+}
+
 fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
     if (sc == NULL || sc->file_path[0] == '\0') {
         return FCI_OK;
@@ -710,6 +736,7 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
         fci_mutex_unlock(sc->mu);
         return FCI_OK;
     }
+    sc_merge_disk_entries(sc);
 
     size_t total = SC_HEADER_SIZE;
     for (size_t i = 0; i < sc->cap; ++i) {
