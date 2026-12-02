@@ -1451,10 +1451,12 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
     } else if (fci_path_join(full, sizeof(full), root, rel) != FCI_OK) {
         return fci_err_set(err, FCI_ERR_LIMIT, "walk path too long");
     }
+    char full_w[FCI_MAX_PATH + 8U];
+    const char *full_use = fci_path_long(full, full_w, sizeof(full_w));
 
 #if defined(FCI_OS_WINDOWS)
     char pattern[FCI_MAX_PATH];
-    int  n = snprintf(pattern, sizeof(pattern), "%s\\*", full);
+    int  n = snprintf(pattern, sizeof(pattern), "%s\\*", full_use);
     if (n < 0 || (size_t)n >= sizeof(pattern)) {
         return fci_err_set(err, FCI_ERR_LIMIT, "walk pattern too long");
     }
@@ -1490,7 +1492,9 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                 FindClose(h);
                 return fci_err_set(err, FCI_ERR_LIMIT, "walk path too long");
             }
-            HANDLE th = CreateFileA(next_full, 0,
+            char next_w[FCI_MAX_PATH + 8U];
+            const char *next_use = fci_path_long(next_full, next_w, sizeof(next_w));
+            HANDLE th = CreateFileA(next_use, 0,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                     NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
             if (th == INVALID_HANDLE_VALUE) {
@@ -1544,7 +1548,7 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
     } while (FindNextFileA(h, &fd));
     FindClose(h);
 #else
-    DIR *d = opendir(full);
+    DIR *d = opendir(full_use);
     if (d == NULL) {
         return FCI_OK;
     }
