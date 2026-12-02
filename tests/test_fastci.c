@@ -8709,6 +8709,64 @@ static void test_clang_config_env_not_cached(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Platform/toolchain env vars that change code generation must invalidate the
+ * key even when the compiler's probed include dirs stay the same. */
+static void test_deployment_target_env_cache_key(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_deploy_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+#if defined(_MSC_VER)
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+#endif
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int fci_deploy(void) { return 3; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+
+    test_env_slot_t slot[1];
+    slot[0].name = "MACOSX_DEPLOYMENT_TARGET";
+    test_env_save_all(slot, 1U);
+    test_env_set_var("MACOSX_DEPLOYMENT_TARGET", "10.15");
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st;
+#if defined(_MSC_VER)
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[5] = {FASTCI_TEST_CC, "/O2", "/c", src, fo};
+    size_t argc = 5U;
+#else
+    const char *argv[6] = {FASTCI_TEST_CC, "-O2", "-c", src, "-o", obj};
+    size_t argc = 6U;
+#endif
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cacheable && !st.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+
+    test_env_set_var("MACOSX_DEPLOYMENT_TARGET", "11.0");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_TRUE(!st.cache_hit);
+
+    test_env_set_var("MACOSX_DEPLOYMENT_TARGET", "10.15");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+
+    test_env_restore_all(slot, 1U);
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 22b. DEPENDENCIES_OUTPUT / SUNPRO_DEPENDENCIES write dep files ---- */
 static void test_dependencies_output_not_cached(void) {
     const char *cc = fci_getenv("CC");
@@ -11449,6 +11507,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_dependencies_output_not_cached);
     RUN_TEST(test_locale_env_cache_key);
     RUN_TEST(test_clang_config_env_not_cached);
+    RUN_TEST(test_deployment_target_env_cache_key);
     RUN_TEST(test_msvc_cl_env_not_cached);
     RUN_TEST(test_rust_cargo_env_not_stale);
     RUN_TEST(test_rust_cache_cross_process_gc);

@@ -4627,6 +4627,21 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             hash_str(&h, ev);
         }
     }
+    /* Toolchain/platform variables that change code generation or compiler
+     * selection without necessarily changing the probed include dirs. */
+    static const char *const k_codegen_env[] = {
+        "GCC_COMPARE_DEBUG", "I_MPI_CC", "I_MPI_CXX", "CCC_OVERRIDE_OPTIONS",
+        "MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR", "SDKROOT"
+    };
+    for (size_t i = 0; i < sizeof(k_codegen_env) / sizeof(k_codegen_env[0]); ++i) {
+        const char *ev      = fci_getenv(k_codegen_env[i]);
+        uint8_t     present = (ev != NULL) ? 1U : 0U;
+        hash_str(&h, k_codegen_env[i]);
+        fci_blake3_update(&h, &present, 1U);
+        if (ev != NULL) {
+            hash_str(&h, ev);
+        }
+    }
     if (dep_file != NULL) {
         /* The cached depfile embeds the requested object target. */
         hash_str(&h, "with_dep");
