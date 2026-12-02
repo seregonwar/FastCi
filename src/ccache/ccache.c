@@ -3875,6 +3875,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     bool        no_std_inc_pp = false;
     const char *src_file      = NULL;
     const char *obj_file      = NULL;
+    char        implicit_obj[FCI_MAX_PATH];
     const char *dep_file      = NULL;
     const char *mj_file       = NULL;
     bool        wants_dep     = false;
@@ -4118,6 +4119,38 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             }
         } else {
             norm_flags[flag_count++] = a;
+        }
+    }
+
+    /* Both gcc/clang and cl write the object into the current directory using
+     * the source basename when -o is omitted. Derive it so the common
+     * "cc -c foo.c" invocation is cacheable instead of falling back to
+     * run_direct. The compiler itself is left untouched; only the expected
+     * output path is recorded. */
+    if (!bail && compile_only && obj_file == NULL && src_file != NULL) {
+        const char *base = src_file;
+        for (const char *p = src_file; *p != '\0'; ++p) {
+            if (*p == '/' || *p == '\\') {
+                base = p + 1;
+            }
+        }
+        size_t blen = strlen(base);
+        size_t stem = 0U;
+        for (size_t k = blen; k > 0U; --k) {
+            if (base[k - 1U] == '.') {
+                stem = k - 1U;
+                break;
+            }
+        }
+        if (stem == 0U) {
+            stem = blen; /* no extension or dotfile: keep the whole name */
+        }
+        const char *ext  = is_msvc ? ".obj" : ".o";
+        size_t      elen = strlen(ext);
+        if (stem + elen + 1U <= sizeof(implicit_obj)) {
+            memcpy(implicit_obj, base, stem);
+            memcpy(implicit_obj + stem, ext, elen + 1U);
+            obj_file = implicit_obj;
         }
     }
 

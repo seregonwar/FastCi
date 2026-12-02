@@ -844,6 +844,100 @@ static void test_ccache_wrapper(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* gcc/clang and cl write the object to the cwd using the source basename
+ * when -o is omitted. That common invocation must be cached, not treated as
+ * an uncacheable pass-through. */
+static void test_implicit_object_output_cached(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], work[FCI_MAX_PATH], src_dir[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_impobj_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(work, sizeof(work), root, "work"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src_dir, sizeof(src_dir), work, "src"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), src_dir, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(src_dir, NULL), FCI_OK);
+
+    char obj[FCI_MAX_PATH];
+#if defined(_MSC_VER)
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), work, "unit.obj"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), work, "unit.o"), FCI_OK);
+#endif
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *s1 = "int fci_implicit_obj(void) { return 7; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, s1, strlen(s1), 0644U, &err), FCI_OK);
+
+    fci_env_kv_t env[1];
+    env[0].key = "FASTCI_CACHE_DIR";
+    env[0].val = cache;
+    const char *argv[5] = {FASTCI_TEST_BIN, "cc", FASTCI_TEST_CC, "-c", "src/unit.c"};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 5U;
+    spec.cwd              = work;
+    spec.env              = env;
+    spec.env_count        = 1U;
+    spec.timeout_ms       = 180000U;
+    spec.max_output_bytes = 256U * 1024U;
+
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    EXPECT_EQ_U64(res.exit_code, 0);
+    fci_proc_result_free(&res);
+    EXPECT_TRUE(fci_file_exists(obj));
+
+    uint8_t *obj1 = NULL;
+    size_t   obj1_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(obj, 16U * 1024U * 1024U, &obj1, &obj1_len, &err), FCI_OK);
+    EXPECT_TRUE(obj1 != NULL && obj1_len > 0U);
+
+    fci_ccache_summary_t before, after;
+    memset(&before, 0, sizeof(before));
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &before, &err), FCI_OK);
+    EXPECT_EQ_U64(before.misses, 1U);
+    EXPECT_EQ_U64(before.hits, 0U);
+
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    EXPECT_EQ_U64(res.exit_code, 0);
+    fci_proc_result_free(&res);
+    EXPECT_TRUE(fci_file_exists(obj));
+    memset(&after, 0, sizeof(after));
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &after, &err), FCI_OK);
+    EXPECT_EQ_U64(after.hits, 1U);
+
+    uint8_t *obj2 = NULL;
+    size_t   obj2_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(obj, 16U * 1024U * 1024U, &obj2, &obj2_len, &err), FCI_OK);
+    EXPECT_EQ_U64(obj2_len, obj1_len);
+    EXPECT_TRUE(obj2 != NULL && memcmp(obj1, obj2, obj1_len) == 0);
+    free(obj1);
+    free(obj2);
+
+    /* A content change must miss and produce a different object. */
+    const char *s2 = "int fci_implicit_obj(void) { return 8; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, s2, strlen(s2), 0644U, &err), FCI_OK);
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    EXPECT_EQ_U64(res.exit_code, 0);
+    fci_proc_result_free(&res);
+    memset(&after, 0, sizeof(after));
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &after, &err), FCI_OK);
+    EXPECT_EQ_U64(after.misses, 2U);
+    EXPECT_EQ_U64(after.hits, 1U);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 8b. Compiler parity: the `fastci` launcher must be indistinguishable from the compiler ----
  * Runs the real binary (FASTCI_TEST_BIN) as a launcher and compares, for a miss and a hit, the
  * exit code, stdout, stderr, object and depfile with a direct compiler run. POSIX hosts with cc. */
@@ -9699,15 +9793,15 @@ static void test_windows_relative_path_with_long_cwd(void) {
     (void)snprintf(root, sizeof(root), ".fastci_t_longcwd_%llu",
                    (unsigned long long)fci_now_ns());
     EXPECT_EQ_U64(fci_path_join(dir, sizeof(dir), cwd, root), FCI_OK);
-    while (strlen(dir) < 240U) {
-        char part[24];
-        memset(part, 'w', sizeof(part) - 1U);
-        part[sizeof(part) - 1U] = '\0';
-        if (strlen(dir) + strlen(part) + 2U > 250U) {
-            break;
+    if (strlen(dir) < 240U) {
+        size_t need = 244U - strlen(dir) - 1U;
+        if (need < 200U) {
+            char pad[201];
+            memset(pad, 'w', need);
+            pad[need] = '\0';
+            size_t off = strlen(dir);
+            (void)snprintf(dir + off, sizeof(dir) - off, "/%s", pad);
         }
-        size_t off = strlen(dir);
-        (void)snprintf(dir + off, sizeof(dir) - off, "/%s", part);
     }
     EXPECT_TRUE(strlen(dir) >= 240U && strlen(dir) < 251U);
     fci_err_t err;
@@ -10923,6 +11017,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_cas_concurrent_same_key);
     RUN_TEST(test_e2e_parallel_dag_and_cache);
     RUN_TEST(test_ccache_wrapper);
+    RUN_TEST(test_implicit_object_output_cached);
     RUN_TEST(test_compiler_parity);
     RUN_TEST(test_time_macro_header_not_cached);
     RUN_TEST(test_time_macro_from_define_not_cached);
