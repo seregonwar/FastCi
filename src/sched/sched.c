@@ -935,11 +935,16 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
             if (ctx->remote_cas != NULL) {
                 fci_remote_cas_push_action(ctx->remote_cas, &ctx->cas, &run->action_key);
             }
-        } else if (job->outputs_count > 0) {
-            /* Declared output was missing -> fail job so build artifacts are strictly verified */
+        } else if (job->outputs_count > 0 && cerr.code == FCI_ERR_NOTFOUND) {
+            /* Declared output missing -> fail the job: build artifacts must exist. */
             run->state = FCI_JOB_FAILED;
             (void)snprintf(run->error_msg, sizeof(run->error_msg),
                            "CAS store failed: %s", cerr.msg);
+        } else if (ctx->opts->verbose) {
+            /* A transient store error (lock, AV, disk) must not fail a job whose
+             * command succeeded and whose output exists. It only skips caching. */
+            fprintf(stderr, "[fastci] warning: cache store failed for '%s': %s\n",
+                    job->id, cerr.msg);
         }
     }
 }

@@ -4743,6 +4743,113 @@ static void test_scheduler_statcache_mtime_preserved(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* A cache-store failure must not turn a successful job into a failed one.
+ * Only a missing declared output is a build error. Break the CAS objects dir
+ * from the job itself, so the output exists and the store must fail with I/O. */
+static void test_action_store_error_does_not_fail_job(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], ws[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char script[FCI_MAX_PATH], man[FCI_MAX_PATH], out[FCI_MAX_PATH];
+    char report[FCI_MAX_PATH], ws2[FCI_MAX_PATH], cache2[FCI_MAX_PATH];
+    char man2[FCI_MAX_PATH], report2[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_serr_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(script, sizeof(script), ws, "break.sh"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(man, sizeof(man), ws, "fastci.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out, sizeof(out), ws, "out.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(report, sizeof(report), ws, "r.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(ws, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+#if defined(FCI_OS_WINDOWS)
+    char break_bat[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(break_bat, sizeof(break_bat), ws, "break.bat"), FCI_OK);
+    char win_cache[FCI_MAX_PATH];
+    (void)snprintf(win_cache, sizeof(win_cache), "%s", cache);
+    for (char *p = win_cache; *p != '\0'; ++p) {
+        if (*p == '/') *p = '\\';
+    }
+    char body[1024];
+    int  n = snprintf(body, sizeof(body),
+                      "@echo off\r\necho payload>out.txt\r\n"
+                      "rmdir /s /q \"%s\\objects\"\r\necho x>\"%s\\objects\"\r\n",
+                      win_cache, win_cache);
+    EXPECT_TRUE(n > 0 && (size_t)n < sizeof(body));
+    EXPECT_EQ_U64(fci_write_file_atomic(break_bat, body, (size_t)n, 0644U, &err), FCI_OK);
+    const char *manifest =
+        "{\"version\":\"1\",\"name\":\"store-error\",\"jobs\":[{\"id\":\"job\","
+        "\"shell\":\"cmd /c break.bat\",\"outputs\":[\"out.txt\"]}]}";
+#else
+    char body[1024];
+    int  n = snprintf(body, sizeof(body),
+                      "#!/bin/sh\nprintf payload > out.txt\n"
+                      "rm -rf '%s/objects'\nprintf x > '%s/objects'\n", cache, cache);
+    EXPECT_TRUE(n > 0 && (size_t)n < sizeof(body));
+    EXPECT_EQ_U64(fci_write_file_atomic(script, body, (size_t)n, 0644U, &err), FCI_OK);
+    const char *manifest =
+        "{\"version\":\"1\",\"name\":\"store-error\",\"jobs\":[{\"id\":\"job\","
+        "\"shell\":\"sh break.sh\",\"outputs\":[\"out.txt\"]}]}";
+#endif
+    EXPECT_EQ_U64(fci_write_file_atomic(man, manifest, strlen(manifest), 0644U, &err), FCI_OK);
+
+    const char *argv[9] = {FASTCI_TEST_BIN, "run", "-f", "fastci.json",
+                           "--cache-dir", cache, "--report", "r.json", NULL};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 8U;
+    spec.cwd              = ws;
+    spec.timeout_ms       = 120000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ran = fci_proc_run(&spec, &res, &err) == FCI_OK && !res.timed_out;
+    EXPECT_TRUE(ran);
+    EXPECT_EQ_U64(res.exit_code, 0);
+    fci_proc_result_free(&res);
+    EXPECT_TRUE(fci_file_exists(out));
+    EXPECT_EQ_U64((uint64_t)statcache_test_report_field(report, "jobs_passed"), 1U);
+    EXPECT_EQ_U64((uint64_t)statcache_test_report_field(report, "jobs_failed"), 0U);
+
+    /* A declared output that never appears is still a hard error. */
+    EXPECT_EQ_U64(fci_path_join(ws2, sizeof(ws2), root, "ws2"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache2, sizeof(cache2), root, "cache2"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(man2, sizeof(man2), ws2, "fastci.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(report2, sizeof(report2), ws2, "r.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(ws2, NULL), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    const char *missing_manifest =
+        "{\"version\":\"1\",\"name\":\"missing-output\",\"jobs\":[{\"id\":\"job\","
+        "\"shell\":\"cmd /c exit /b 0\",\"outputs\":[\"out.txt\"]}]}";
+#else
+    const char *missing_manifest =
+        "{\"version\":\"1\",\"name\":\"missing-output\",\"jobs\":[{\"id\":\"job\","
+        "\"shell\":\"true\",\"outputs\":[\"out.txt\"]}]}";
+#endif
+    EXPECT_EQ_U64(fci_write_file_atomic(man2, missing_manifest, strlen(missing_manifest),
+                                        0644U, &err), FCI_OK);
+    const char *argv2[9] = {FASTCI_TEST_BIN, "run", "-f", "fastci.json",
+                            "--cache-dir", cache2, "--report", "r.json", NULL};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv2;
+    spec.argc             = 8U;
+    spec.cwd              = ws2;
+    spec.timeout_ms       = 120000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    memset(&res, 0, sizeof(res));
+    ran = fci_proc_run(&spec, &res, &err) == FCI_OK && !res.timed_out;
+    EXPECT_TRUE(ran);
+    EXPECT_TRUE(res.exit_code != 0);
+    fci_proc_result_free(&res);
+    EXPECT_EQ_U64((uint64_t)statcache_test_report_field(report2, "jobs_failed"), 1U);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* stats.log is append-only and bounded by FCI_STATS_MAX_BYTES; the summary
  * reads at most that many bytes. Once the file grows past the cap, appends keep
  * growing it and the newest lines are never read. A rollover must reset it
@@ -5988,6 +6095,100 @@ static void test_remote_cas_mt_keepalive_and_ping(void) {
     (void)pthread_join(sth, NULL);
 #endif
     EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* The remote prune walks the whole storage dir and evicts by mtime. It must
+ * never delete an in-flight staging file (*.part / *.tmp.*): a concurrent PUT
+ * would lose its temp and fail its rename. Simulate an old staging file and
+ * force pruning with two large PUTs under a small cap. */
+static void test_remote_cas_prune_preserves_staging(void) {
+    char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH], stale[FCI_MAX_PATH];
+    char cas_a_dir[FCI_MAX_PATH], cas_b_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rpr_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(stale, sizeof(stale), srv_dir, "inflight.part"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_a_dir, sizeof(cas_a_dir), root, "ca"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_b_dir, sizeof(cas_b_dir), root, "cb"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(srv_dir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_write_file_atomic(stale, "PART", 4U, 0644U, &err), FCI_OK);
+    int64_t old_mtime_ms = fci_wall_time_ms() - 48LL * 60LL * 60LL * 1000LL;
+    EXPECT_TRUE(test_overwrite_preserve_mtime(stale, 0U, (uint8_t)'P',
+                                              old_mtime_ms * 1000000LL));
+
+    const size_t blob_size = 700U * 1024U;
+    uint8_t *buf = (uint8_t *)malloc(blob_size);
+    EXPECT_TRUE(buf != NULL);
+    if (buf == NULL) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+    fci_cas_t cas_a, cas_b;
+    EXPECT_EQ_U64(fci_cas_open(&cas_a, cas_a_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_b, cas_b_dir, 1U, &err), FCI_OK);
+
+    for (size_t i = 0U; i < blob_size; ++i) buf[i] = (uint8_t)(i & 0xFFU);
+    fci_digest_t k1;
+    fci_blake3(buf, blob_size, &k1);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_a, &k1, buf, blob_size, &err), FCI_OK);
+    for (size_t i = 0U; i < blob_size; ++i) buf[i] = (uint8_t)((i * 7U + 3U) & 0xFFU);
+    fci_digest_t k2;
+    fci_blake3(buf, blob_size, &k2);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_b, &k2, buf, blob_size, &err), FCI_OK);
+    free(buf);
+
+    uint16_t       bound_port = 0;
+    volatile int   ready      = 0;
+    test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.workers        = 2U;
+    srv_arg.opts.max_mb         = 1U;
+    srv_arg.opts.max_requests   = 2U; /* the two PUTs */
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+#else
+    pthread_t sth;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&sth, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+    for (uint32_t w = 0; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    char url[128];
+    (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)bound_port);
+    fci_remote_cas_opts_t ropts;
+    memset(&ropts, 0, sizeof(ropts));
+    ropts.url        = url;
+    ropts.timeout_ms = 5000U;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+    EXPECT_TRUE(rc != NULL);
+    if (rc != NULL) {
+        fci_remote_cas_push_blob(rc, &cas_a, &k1);
+        fci_remote_cas_push_blob(rc, &cas_b, &k2);
+        fci_remote_cas_close(rc);
+    }
+
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)sth, 5000U);
+    CloseHandle((HANDLE)sth);
+#else
+    (void)pthread_join(sth, NULL);
+#endif
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+    EXPECT_TRUE(fci_file_exists(stale));
+
     (void)fci_remove_tree(root, NULL);
 }
 
@@ -9115,6 +9316,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_link_cache_cross_process_gc);
     RUN_TEST(test_link_cache_missing_blob);
     RUN_TEST(test_scheduler_statcache_mtime_preserved);
+    RUN_TEST(test_action_store_error_does_not_fail_job);
     RUN_TEST(test_stats_log_rollover);
     RUN_TEST(test_statcache_flush_merge);
     RUN_TEST(test_atomic_write_cross_process);
@@ -9131,6 +9333,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_http_server_and_integrity);
     RUN_TEST(test_ccache_rsp_and_toolchain_fingerprint);
     RUN_TEST(test_remote_cas_mt_keepalive_and_ping);
+    RUN_TEST(test_remote_cas_prune_preserves_staging);
     RUN_TEST(test_remote_cas_http_concurrent_consistency);
     RUN_TEST(test_globs_exclusions_and_toolchain_cmd);
     RUN_TEST(test_security_route_and_exclusion_guards);

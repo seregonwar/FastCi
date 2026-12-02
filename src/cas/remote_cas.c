@@ -1535,6 +1535,22 @@ static int cmp_srv_file_ent(const void *a, const void *b) {
     return 0;
 }
 
+/* In-flight PUTs stage as *.part / *.tmp.* and are renamed on commit. Pruning
+ * one of those would make a concurrent upload fail its rename. */
+static bool srv_is_staging_name(const char *rel_path) {
+    const char *base = rel_path;
+    for (const char *p = rel_path; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    if (strstr(base, ".tmp.") != NULL) {
+        return true;
+    }
+    size_t n = strlen(base);
+    return n >= 5U && strcmp(base + n - 5U, ".part") == 0;
+}
+
 static uint64_t srv_scan_storage_bytes(const char *storage_dir) {
     fci_str_list_t files;
     memset(&files, 0, sizeof(files));
@@ -1543,6 +1559,9 @@ static uint64_t srv_scan_storage_bytes(const char *storage_dir) {
     }
     uint64_t total = 0;
     for (size_t i = 0; i < files.count; ++i) {
+        if (srv_is_staging_name(files.paths[i])) {
+            continue;
+        }
         char fp[FCI_MAX_PATH];
         if (fci_path_join(fp, sizeof(fp), storage_dir, files.paths[i]) == FCI_OK) {
             fci_stat_t fst;
@@ -1610,6 +1629,9 @@ static void srv_maybe_prune(srv_ctx_t *ctx) {
         uint64_t        sum  = 0;
         if (ents != NULL) {
             for (size_t i = 0; i < files.count; ++i) {
+                if (srv_is_staging_name(files.paths[i])) {
+                    continue;
+                }
                 char fp[FCI_MAX_PATH];
                 if (fci_path_join(fp, sizeof(fp), ctx->opts->storage_dir, files.paths[i]) == FCI_OK) {
                     fci_stat_t fst;
