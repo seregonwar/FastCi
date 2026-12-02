@@ -129,6 +129,7 @@ set(FASTCI_LIB_SOURCES
   src/cas/remote_cas.c
   src/sched/sched.c
   src/ccache/ccache.c
+  src/dist/dist_sched.c
   src/report/report.c
   src/bench/bench.c
 )
@@ -252,6 +253,17 @@ if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
     target_compile_options(fastci_mutations PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
   endif()
   add_test(NAME fastci_mutation_engine COMMAND fastci_mutations)
+
+  # Distributed scheduler state machine: deterministic time, capability and
+  # timeout tests without sockets.
+  add_executable(fastci_dist_tests tests/test_dist.c)
+  target_link_libraries(fastci_dist_tests PRIVATE fastci_core)
+  if(MSVC)
+    target_compile_options(fastci_dist_tests PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+  else()
+    target_compile_options(fastci_dist_tests PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+  endif()
+  add_test(NAME fastci_dist_scheduler COMMAND fastci_dist_tests)
 endif()
 
 # ---- libFuzzer Harnesses (Clang + ASan/UBSan) ----

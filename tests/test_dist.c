@@ -1,0 +1,369 @@
+/* FastCi - unit tests for the distributed scheduler state machine. */
+#include "fastci/dist_sched.h"
+#include "fastci/err.h"
+#include "fastci/os.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static int g_failures = 0;
+
+#define EXPECT_TRUE(cond)                                                        \
+    do {                                                                         \
+        if (!(cond)) {                                                           \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+            g_failures++;                                                        \
+        }                                                                        \
+    } while (0)
+
+#define EXPECT_EQ_U64(a, b) EXPECT_TRUE((uint64_t)(a) == (uint64_t)(b))
+#define EXPECT_RC(call, expected) EXPECT_EQ_U64((uint64_t)(call), (uint64_t)(expected))
+
+static void make_caps(fci_dist_caps_t *caps, const char *os, const char *arch,
+                      const char *compiler_id) {
+    memset(caps, 0, sizeof(*caps));
+    (void)snprintf(caps->os, sizeof(caps->os), "%s", os);
+    (void)snprintf(caps->arch, sizeof(caps->arch), "%s", arch);
+    (void)snprintf(caps->compiler_id, sizeof(caps->compiler_id), "%s", compiler_id);
+}
+
+static void make_key(char out[FCI_DIST_KEY_CAP], char c) {
+    memset(out, c, 64U);
+    out[64] = '\0';
+}
+
+static fci_dist_sched_t *make_sched(uint32_t jobs, uint32_t workers,
+                                    uint64_t job_ttl, uint64_t worker_ttl) {
+    fci_dist_sched_t *s = NULL;
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64((uint64_t)fci_dist_sched_create(jobs, workers, job_ttl, worker_ttl,
+                                                 &s, &err),
+                  (uint64_t)FCI_OK);
+    return s;
+}
+
+static void test_lifecycle(void) {
+    fci_dist_sched_t *s = make_sched(8U, 4U, 10000U, 5000U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t caps;
+    make_caps(&caps, "linux", "x86_64", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP], obj[FCI_DIST_KEY_CAP];
+    make_key(req, '1');
+    make_key(in, '2');
+    make_key(obj, '3');
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &caps, 1U, 0), FCI_DIST_OK);
+    uint64_t id = 0;
+    EXPECT_RC(fci_dist_sched_submit(s, &caps, req, in, 1000U, 0, &id), FCI_DIST_OK);
+    EXPECT_TRUE(id != 0U);
+    fci_dist_job_view_t view;
+    EXPECT_RC(fci_dist_sched_get(s, id, 0, &view), FCI_DIST_OK);
+    EXPECT_EQ_U64(view.state, FCI_DIST_JOB_PENDING);
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 1, &view), FCI_DIST_OK);
+    EXPECT_EQ_U64(view.id, id);
+    EXPECT_EQ_U64(view.state, FCI_DIST_JOB_RUNNING);
+    EXPECT_RC(fci_dist_sched_complete(s, "w1", id, obj, 0, 2), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_get(s, id, 2, &view), FCI_DIST_OK);
+    EXPECT_EQ_U64(view.state, FCI_DIST_JOB_DONE);
+    EXPECT_EQ_U64(view.exit_code, 0U);
+    EXPECT_TRUE(strcmp(view.object_key, obj) == 0);
+    EXPECT_RC(fci_dist_sched_complete(s, "w1", id, obj, 0, 3), FCI_DIST_DUPLICATE);
+    fci_dist_job_view_t none;
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 3, &none), FCI_DIST_NO_JOB);
+    EXPECT_EQ_U64(fci_dist_sched_job_count(s), 1U);
+    uint32_t je = 0U, we = 0U;
+    EXPECT_RC(fci_dist_sched_reap(s, 10000U + 11000U, &je, &we), FCI_DIST_OK);
+    EXPECT_EQ_U64(fci_dist_sched_job_count(s), 0U);
+    EXPECT_TRUE(je <= 1U);
+    fci_dist_sched_destroy(s);
+}
+
+static void test_capability_mismatch(void) {
+    fci_dist_sched_t *s = make_sched(4U, 2U, 0U, 0U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t a, b;
+    make_caps(&a, "linux", "x86_64", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    make_caps(&b, "linux", "aarch64", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP];
+    make_key(req, 'a');
+    make_key(in, 'b');
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &a, 1U, 0), FCI_DIST_OK);
+    uint64_t id = 0;
+    EXPECT_RC(fci_dist_sched_submit(s, &b, req, in, 1000U, 0, &id), FCI_DIST_OK);
+    fci_dist_job_view_t view;
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 1, &view), FCI_DIST_NO_JOB);
+    fci_dist_sched_destroy(s);
+}
+
+static void test_slots_and_fifo(void) {
+    fci_dist_sched_t *s = make_sched(8U, 2U, 0U, 0U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t c;
+    make_caps(&c, "linux", "x86_64", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    char r1[FCI_DIST_KEY_CAP], r2[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP];
+    make_key(r1, '1');
+    make_key(r2, '2');
+    make_key(in, '3');
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c, 1U, 0), FCI_DIST_OK);
+    uint64_t id1 = 0, id2 = 0;
+    EXPECT_RC(fci_dist_sched_submit(s, &c, r1, in, 5000U, 0, &id1), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_submit(s, &c, r2, in, 5000U, 0, &id2), FCI_DIST_OK);
+    EXPECT_TRUE(id1 < id2);
+    fci_dist_job_view_t v;
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 1, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.id, id1);
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 1, &v), FCI_DIST_NO_JOB);
+    char obj[FCI_DIST_KEY_CAP];
+    make_key(obj, '4');
+    EXPECT_RC(fci_dist_sched_complete(s, "w1", id1, obj, 0, 2), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 3, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.id, id2);
+    fci_dist_sched_destroy(s);
+}
+
+static void test_idempotent_submit(void) {
+    fci_dist_sched_t *s = make_sched(4U, 1U, 0U, 0U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t c;
+    make_caps(&c, "linux", "x86_64", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+    char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP];
+    make_key(req, '5');
+    make_key(in, '6');
+    uint64_t a = 0, b = 0;
+    EXPECT_RC(fci_dist_sched_submit(s, &c, req, in, 1000U, 0, &a), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_submit(s, &c, req, in, 1000U, 0, &b), FCI_DIST_OK);
+    EXPECT_EQ_U64(a, b);
+    EXPECT_EQ_U64(fci_dist_sched_job_count(s), 1U);
+    fci_dist_sched_destroy(s);
+}
+
+static void test_queue_full_and_invalid(void) {
+    fci_dist_sched_t *s = make_sched(1U, 1U, 0U, 0U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t c, bad;
+    make_caps(&c, "linux", "x86_64", "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+    make_caps(&bad, "", "x86_64", "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
+    char r1[FCI_DIST_KEY_CAP], r2[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP];
+    make_key(r1, '7');
+    make_key(r2, '8');
+    make_key(in, '9');
+    uint64_t id = 0;
+    EXPECT_RC(fci_dist_sched_submit(s, &bad, r1, in, 1000U, 0, &id), FCI_DIST_INVAL);
+    EXPECT_RC(fci_dist_sched_submit(s, &c, "short", in, 1000U, 0, &id), FCI_DIST_INVAL);
+    EXPECT_RC(fci_dist_sched_submit(s, &c, r1, in, 1000U, 0, &id), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_submit(s, &c, r2, in, 1000U, 0, &id), FCI_DIST_QUEUE_FULL);
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c, 1U, 0), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c, 0U, 0), FCI_DIST_INVAL);
+    EXPECT_RC(fci_dist_sched_register_worker(s, "", &c, 1U, 0), FCI_DIST_INVAL);
+    fci_dist_sched_destroy(s);
+}
+
+static void test_expiry(void) {
+    fci_dist_sched_t *s = make_sched(4U, 2U, 10000U, 1000U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t c;
+    make_caps(&c, "linux", "x86_64", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+    char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP], obj[FCI_DIST_KEY_CAP];
+    make_key(req, 'a');
+    make_key(in, 'b');
+    make_key(obj, 'c');
+    uint64_t id = 0;
+    EXPECT_RC(fci_dist_sched_submit(s, &c, req, in, 100U, 0, &id), FCI_DIST_OK);
+    uint32_t je = 0U, we = 0U;
+    EXPECT_RC(fci_dist_sched_reap(s, 101, &je, &we), FCI_DIST_OK);
+    EXPECT_EQ_U64(je, 1U);
+    fci_dist_job_view_t v;
+    EXPECT_RC(fci_dist_sched_get(s, id, 101, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.state, FCI_DIST_JOB_EXPIRED);
+
+    make_key(req, 'd');
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c, 1U, 0), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_submit(s, &c, req, in, 100U, 200, &id), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 201, &v), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_reap(s, 302, &je, &we), FCI_DIST_OK);
+    EXPECT_EQ_U64(je, 1U);
+    EXPECT_RC(fci_dist_sched_complete(s, "w1", id, obj, 0, 303), FCI_DIST_EXPIRED);
+    fci_dist_sched_destroy(s);
+}
+
+static void test_worker_loss(void) {
+    fci_dist_sched_t *s = make_sched(4U, 2U, 10000U, 100U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t c;
+    make_caps(&c, "linux", "x86_64", "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP], obj[FCI_DIST_KEY_CAP];
+    make_key(req, 'e');
+    make_key(in, 'f');
+    make_key(obj, '0');
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c, 1U, 0), FCI_DIST_OK);
+    uint64_t id = 0;
+    EXPECT_RC(fci_dist_sched_submit(s, &c, req, in, 5000U, 0, &id), FCI_DIST_OK);
+    fci_dist_job_view_t v;
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 1, &v), FCI_DIST_OK);
+    uint32_t je = 0U, we = 0U;
+    EXPECT_RC(fci_dist_sched_reap(s, 200, &je, &we), FCI_DIST_OK);
+    EXPECT_EQ_U64(we, 1U);
+    EXPECT_EQ_U64(je, 1U);
+    EXPECT_RC(fci_dist_sched_get(s, id, 200, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.state, FCI_DIST_JOB_FAILED);
+    EXPECT_RC(fci_dist_sched_complete(s, "w1", id, obj, 0, 201), FCI_DIST_BAD_STATE);
+    EXPECT_EQ_U64(fci_dist_sched_worker_count(s), 0U);
+    fci_dist_sched_destroy(s);
+}
+
+typedef struct {
+    fci_dist_sched_t *s;
+    fci_dist_caps_t   caps;
+    unsigned          base;
+    unsigned          count;
+    bool              ok;
+} dist_submit_arg_t;
+
+static void dist_unique_key(char out[FCI_DIST_KEY_CAP], unsigned a, unsigned b) {
+    (void)snprintf(out, FCI_DIST_KEY_CAP, "%016llx%016llx%016llx%016llx",
+                   (unsigned long long)a, (unsigned long long)b,
+                   (unsigned long long)(a ^ 0x9e3779b9U),
+                   (unsigned long long)(b ^ 0x7f4a7c15U));
+}
+
+static void dist_submit_thread(void *arg) {
+    dist_submit_arg_t *a = (dist_submit_arg_t *)arg;
+    a->ok = true;
+    for (unsigned i = 0U; i < a->count; ++i) {
+        char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP];
+        dist_unique_key(req, a->base, i);
+        dist_unique_key(in, a->base + 1000U, i);
+        uint64_t id = 0;
+        if (fci_dist_sched_submit(a->s, &a->caps, req, in, 100000U, 1000,
+                                  &id) != FCI_DIST_OK ||
+            id == 0U) {
+            a->ok = false;
+            return;
+        }
+    }
+}
+
+typedef struct {
+    fci_dist_sched_t *s;
+    fci_dist_caps_t   caps;
+    char              id[32];
+    unsigned          completed;
+    bool              ok;
+} dist_worker_arg_t;
+
+static void dist_worker_thread(void *arg) {
+    dist_worker_arg_t *a = (dist_worker_arg_t *)arg;
+    a->ok = true;
+    for (;;) {
+        fci_dist_job_view_t v;
+        fci_dist_rc_t rc = fci_dist_sched_next_job(a->s, a->id, 2000, &v);
+        if (rc == FCI_DIST_NO_JOB) break;
+        if (rc != FCI_DIST_OK) {
+            a->ok = false;
+            break;
+        }
+        char obj[FCI_DIST_KEY_CAP];
+        dist_unique_key(obj, 42U, (unsigned)v.id);
+        if (fci_dist_sched_complete(a->s, a->id, v.id, obj, 0, 2001) != FCI_DIST_OK) {
+            a->ok = false;
+            break;
+        }
+        a->completed++;
+    }
+}
+
+static void test_concurrent_submit_and_workers(void) {
+    enum { THREADS = 4, JOBS = 50, WORKERS = 4 };
+    fci_dist_sched_t *s = make_sched(512U, 8U, 60000U, 30000U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t caps;
+    make_caps(&caps, "linux", "x86_64", "2222222222222222222222222222222222222222222222222222222222222222");
+    static dist_submit_arg_t sub[THREADS];
+    fci_thread_t *st[THREADS];
+    for (unsigned i = 0U; i < THREADS; ++i) {
+        memset(&sub[i], 0, sizeof(sub[i]));
+        sub[i].s     = s;
+        sub[i].caps  = caps;
+        sub[i].base  = i * 100000U;
+        sub[i].count = JOBS;
+        st[i] = fci_thread_create(dist_submit_thread, &sub[i]);
+        EXPECT_TRUE(st[i] != NULL);
+    }
+    for (unsigned i = 0U; i < THREADS; ++i) {
+        fci_thread_join(st[i]);
+        EXPECT_TRUE(sub[i].ok);
+    }
+    EXPECT_EQ_U64(fci_dist_sched_job_count(s), THREADS * JOBS);
+
+    static dist_worker_arg_t wk[WORKERS];
+    fci_thread_t *wt[WORKERS];
+    for (unsigned i = 0U; i < WORKERS; ++i) {
+        memset(&wk[i], 0, sizeof(wk[i]));
+        wk[i].s    = s;
+        wk[i].caps = caps;
+        (void)snprintf(wk[i].id, sizeof(wk[i].id), "w%u", i);
+        EXPECT_RC(fci_dist_sched_register_worker(s, wk[i].id, &caps, 8U, 1500),
+                  FCI_DIST_OK);
+        wt[i] = fci_thread_create(dist_worker_thread, &wk[i]);
+        EXPECT_TRUE(wt[i] != NULL);
+    }
+    unsigned done = 0U;
+    for (unsigned i = 0U; i < WORKERS; ++i) {
+        fci_thread_join(wt[i]);
+        EXPECT_TRUE(wk[i].ok);
+        done += wk[i].completed;
+    }
+    EXPECT_EQ_U64(done, THREADS * JOBS);
+    for (uint64_t id = 1U; id <= (uint64_t)(THREADS * JOBS); ++id) {
+        fci_dist_job_view_t v;
+        EXPECT_RC(fci_dist_sched_get(s, id, 3000, &v), FCI_DIST_OK);
+        EXPECT_EQ_U64(v.state, FCI_DIST_JOB_DONE);
+    }
+    fci_dist_sched_destroy(s);
+}
+
+static void test_result_for_wrong_worker(void) {    fci_dist_sched_t *s = make_sched(4U, 2U, 0U, 0U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t c;
+    make_caps(&c, "linux", "x86_64", "1111111111111111111111111111111111111111111111111111111111111111");
+    char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP], obj[FCI_DIST_KEY_CAP];
+    make_key(req, '1');
+    make_key(in, '2');
+    make_key(obj, '3');
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c, 1U, 0), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w2", &c, 1U, 0), FCI_DIST_OK);
+    uint64_t id = 0;
+    EXPECT_RC(fci_dist_sched_submit(s, &c, req, in, 1000U, 0, &id), FCI_DIST_OK);
+    fci_dist_job_view_t v;
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 1, &v), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_complete(s, "w2", id, obj, 0, 2), FCI_DIST_BAD_STATE);
+    EXPECT_RC(fci_dist_sched_complete(s, "w1", id, obj, 0, 2), FCI_DIST_OK);
+    fci_dist_sched_destroy(s);
+}
+
+int main(void) {
+    test_lifecycle();
+    test_capability_mismatch();
+    test_slots_and_fifo();
+    test_idempotent_submit();
+    test_queue_full_and_invalid();
+    test_expiry();
+    test_worker_loss();
+    test_concurrent_submit_and_workers();
+    test_result_for_wrong_worker();
+    if (g_failures != 0) {
+        fprintf(stderr, "dist scheduler tests: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    puts("dist scheduler tests: all passed");
+    return 0;
+}
