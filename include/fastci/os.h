@@ -36,6 +36,7 @@ typedef struct {
     int64_t  mtime_ns;
     int64_t  ctime_ns;
     uint64_t inode_id;
+    uint64_t change_id; /* monotonic per-file change counter (NTFS USN) */
     uint32_t mode;
 } fci_stat_t;
 

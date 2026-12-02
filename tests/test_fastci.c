@@ -3041,6 +3041,81 @@ static void test_statcache_and_fast_io(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- 9b. Atomic writes remain whole under concurrent processes ---- */
+static char g_test_self[FCI_MAX_PATH];
+
+typedef struct {
+    const char *self;
+    const char *path;
+    const char *text;
+    bool        ok;
+} atomic_writer_arg_t;
+
+static void atomic_writer_worker(void *arg) {
+    atomic_writer_arg_t *a = (atomic_writer_arg_t *)arg;
+    const char *argv[4] = {a->self, "--atomic-writer", a->path, a->text};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv       = argv;
+    spec.argc       = 4U;
+    spec.timeout_ms = 60000U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    a->ok = fci_proc_run(&spec, &res, NULL) == FCI_OK && res.exit_code == 0;
+    fci_proc_result_free(&res);
+}
+
+static void test_atomic_write_cross_process(void) {
+    if (g_test_self[0] == '\0') {
+        return;
+    }
+    char root[FCI_MAX_PATH], path[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_atomic_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(path, sizeof(path), root, "target.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    const size_t len = 8192U;
+    char *a_text = (char *)malloc(len + 1U);
+    char *b_text = (char *)malloc(len + 1U);
+    EXPECT_TRUE(a_text != NULL && b_text != NULL);
+    if (a_text == NULL || b_text == NULL) {
+        free(a_text);
+        free(b_text);
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+    memset(a_text, 'A', len);
+    memset(b_text, 'B', len);
+    a_text[len] = '\0';
+    b_text[len] = '\0';
+
+    fci_err_t err;
+    for (unsigned round = 0U; round < 12U; ++round) {
+        atomic_writer_arg_t a1 = {g_test_self, path, a_text, false};
+        atomic_writer_arg_t a2 = {g_test_self, path, b_text, false};
+        fci_thread_t *t1 = fci_thread_create(atomic_writer_worker, &a1);
+        fci_thread_t *t2 = fci_thread_create(atomic_writer_worker, &a2);
+        EXPECT_TRUE(t1 != NULL && t2 != NULL);
+        if (t1 != NULL) fci_thread_join(t1);
+        if (t2 != NULL) fci_thread_join(t2);
+        EXPECT_TRUE(a1.ok && a2.ok);
+
+        uint8_t *got_data = NULL;
+        size_t   got_len  = 0U;
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_read_file(path, len + 1U, &got_data, &got_len, &err), FCI_OK);
+        EXPECT_EQ_U64(got_len, len);
+        bool is_a = (got_data != NULL && memcmp(got_data, a_text, len) == 0);
+        bool is_b = (got_data != NULL && memcmp(got_data, b_text, len) == 0);
+        EXPECT_TRUE(is_a || is_b);
+        free(got_data);
+    }
+    free(a_text);
+    free(b_text);
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 10. Multi-language SIMD dependency scanner (all 10 language families) ---- */
 static void test_multilang_dep_scanner(void) {
     EXPECT_EQ_U64(fci_lang_from_name("rust"), FCI_LANG_RUST);
@@ -3442,7 +3517,7 @@ static void test_statcache_v2_tamper_and_critical_inputs(void) {
     EXPECT_TRUE(fci_digest_eq(&d4, &expected_mut));
 
     /* A second same-size/same-mtime in-place rewrite: FAST must detect it via
-     * ctime/inode (NTFS change time on Windows), never serve the old digest. */
+     * ctime/inode (NTFS USN on Windows), never serve the old digest. */
     uint8_t mut_byte2 = (uint8_t)(buf[16385U] ^ 0x33U);
     buf[16385U] = mut_byte2;
     fci_digest_t expected_mut2;
@@ -6902,7 +6977,20 @@ static void test_forced_includes_import_include_next_and_macro_include(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 4 && strcmp(argv[1], "--atomic-writer") == 0) {
+        size_t len = strlen(argv[3]);
+        for (unsigned i = 0U; i < 200U; ++i) {
+            if (fci_write_file_atomic(argv[2], argv[3], len, 0644U, NULL) != FCI_OK) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (argc > 0 && argv[0] != NULL) {
+        (void)snprintf(g_test_self, sizeof(g_test_self), "%s", argv[0]);
+    }
+
     printf("Running FastCi %s test suite (%s | %s | ASM=%s)\n",
            FCI_VERSION_STR, fci_os_host_name(),
            FCI_IS_FILC ? "Fil-C" : "Native",
@@ -6952,6 +7040,7 @@ int main(void) {
     RUN_TEST(test_cpp_modules_not_cached);
     RUN_TEST(test_toolchain_prefix_not_stale);
     RUN_TEST(test_statcache_and_fast_io);
+    RUN_TEST(test_atomic_write_cross_process);
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_direct_spawn_and_statcache_sched);
 #if defined(FCI_OS_WINDOWS)

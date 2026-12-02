@@ -26,6 +26,7 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  include <winioctl.h>
 #  include <direct.h>
 #  include <io.h>
 #  include <psapi.h>
@@ -451,12 +452,7 @@ fci_status_t fci_stat_exact(const char *path, fci_stat_t *out) {
         return st; /* identity_exact stays false: never trust a FAST hit */
     }
     BY_HANDLE_FILE_INFORMATION bhfi;
-    FILE_BASIC_INFO            bi;
-    memset(&bi, 0, sizeof(bi));
     bool ok = GetFileInformationByHandle(h, &bhfi) != 0;
-    if (ok) {
-        ok = GetFileInformationByHandleEx(h, FileBasicInfo, &bi, sizeof(bi)) != 0;
-    }
     if (ok) {
         const uint64_t epoch_diff = 116444736000000000ULL;
         ULARGE_INTEGER sz, mt;
@@ -467,13 +463,23 @@ fci_status_t fci_stat_exact(const char *path, fci_stat_t *out) {
         out->size     = (uint64_t)sz.QuadPart;
         out->mtime_ns = (mt.QuadPart > epoch_diff)
                         ? (int64_t)((mt.QuadPart - epoch_diff) * 100ULL) : 0;
-        LONGLONG ctime = bi.ChangeTime.QuadPart;
-        out->ctime_ns  = ((uint64_t)ctime > epoch_diff)
-                         ? (int64_t)(((uint64_t)ctime - epoch_diff) * 100ULL) : 0;
-        out->inode_id  = (((uint64_t)bhfi.dwVolumeSerialNumber) << 32) ^
-                         ((((uint64_t)bhfi.nFileIndexHigh) << 32) |
-                          (uint64_t)bhfi.nFileIndexLow);
-        out->identity_exact = true;
+        out->inode_id = (((uint64_t)bhfi.dwVolumeSerialNumber) << 32) ^
+                        ((((uint64_t)bhfi.nFileIndexHigh) << 32) |
+                         (uint64_t)bhfi.nFileIndexLow);
+
+        /* NTFS/USN is a monotonic per-file change counter. Unlike the change
+         * time it is not limited by the ~15.6 ms system clock tick, so two
+         * same-size/same-mtime rewrites in the same tick still differ. */
+        unsigned char usn_buf[1024];
+        DWORD         usn_bytes = 0;
+        if (DeviceIoControl(h, FSCTL_READ_FILE_USN_DATA, NULL, 0U,
+                            usn_buf, (DWORD)sizeof(usn_buf), &usn_bytes, NULL) &&
+            usn_bytes >= 32U) {
+            uint64_t usn = 0U;
+            memcpy(&usn, usn_buf + 24U, 8U);
+            out->change_id      = usn;
+            out->identity_exact = true;
+        }
     }
     CloseHandle(h);
     return st;
@@ -701,10 +707,33 @@ static volatile LONG64 g_tmp_seq = 1;
 static uint64_t next_tmp_seq(void) {
     return (uint64_t)InterlockedIncrement64(&g_tmp_seq);
 }
+static unsigned long tmp_pid(void) {
+    return (unsigned long)GetCurrentProcessId();
+}
 #else
 static uint64_t g_tmp_seq = 1;
 static uint64_t next_tmp_seq(void) {
     return __atomic_fetch_add(&g_tmp_seq, 1ULL, __ATOMIC_RELAXED);
+}
+static unsigned long tmp_pid(void) {
+    return (unsigned long)getpid();
+}
+#endif
+
+#if defined(FCI_OS_WINDOWS)
+static bool win_move_replace_retry(const char *src, const char *dst) {
+    for (unsigned attempt = 0U; attempt < 80U; ++attempt) {
+        if (MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING)) {
+            return true;
+        }
+        DWORD e = GetLastError();
+        if (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION &&
+            e != ERROR_LOCK_VIOLATION && e != ERROR_USER_MAPPED_FILE) {
+            return false;
+        }
+        Sleep(attempt < 40U ? 1U : 3U);
+    }
+    return false;
 }
 #endif
 
@@ -721,8 +750,9 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
     char tmp_path[FCI_MAX_PATH];
     uint64_t seq = next_tmp_seq();
     uint64_t ts  = fci_now_ns();
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%llu.%llu",
-                     path, (unsigned long long)ts, (unsigned long long)seq);
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%lu.%llu.%llu",
+                     path, tmp_pid(), (unsigned long long)ts,
+                     (unsigned long long)seq);
     if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
         return fci_err_set(err, FCI_ERR_LIMIT, "atomic temp path too long");
     }
@@ -746,7 +776,7 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
 #if defined(FCI_OS_WINDOWS)
     (void)mode;
     /* Omit MOVEFILE_WRITE_THROUGH: atomic NTFS rename without synchronous flush stall */
-    if (!MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING)) {
+    if (!win_move_replace_retry(tmp_path, path)) {
         (void)remove(tmp_path);
         return fci_err_set(err, FCI_ERR_IO, "atomic rename failed: %s -> %s", tmp_path, path);
     }
@@ -879,11 +909,12 @@ fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
     char tmp_path[FCI_MAX_PATH];
     uint64_t seq = next_tmp_seq();
     uint64_t ts  = fci_now_ns();
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.cp.%llu.%llu",
-                     dst, (unsigned long long)ts, (unsigned long long)seq);
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.cp.%lu.%llu.%llu",
+                     dst, tmp_pid(), (unsigned long long)ts,
+                     (unsigned long long)seq);
     if (n > 0 && (size_t)n < sizeof(tmp_path)) {
         if (CopyFileA(src, tmp_path, FALSE)) {
-            if (MoveFileExA(tmp_path, dst, MOVEFILE_REPLACE_EXISTING)) {
+            if (win_move_replace_retry(tmp_path, dst)) {
                 return FCI_OK;
             }
             (void)remove(tmp_path);
@@ -898,8 +929,9 @@ fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
     char     tmp_path[FCI_MAX_PATH];
     uint64_t seq = next_tmp_seq();
     uint64_t ts  = fci_now_ns();
-    int      n   = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%llu.%llu",
-                            dst, (unsigned long long)ts, (unsigned long long)seq);
+    int      n   = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%lu.%llu.%llu",
+                            dst, tmp_pid(), (unsigned long long)ts,
+                            (unsigned long long)seq);
     if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
         return fci_err_set(err, FCI_ERR_LIMIT, "atomic copy temp path too long");
     }
@@ -1021,7 +1053,7 @@ fci_status_t fci_move_file(const char *src, const char *dst, fci_err_t *err) {
         return rc;
     }
 #if defined(FCI_OS_WINDOWS)
-    if (MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING)) {
+    if (win_move_replace_retry(src, dst)) {
         return FCI_OK;
     }
 #else

@@ -23,9 +23,9 @@
 
 enum {
     SC_MAGIC          = 0x32534346U, /* "FCS2" */
-    SC_VERSION        = 3U,
+    SC_VERSION        = 4U,
     SC_HEADER_SIZE    = 16U,
-    SC_RECORD_FIXED   = 76U, /* plen(4)+size(8)+mt(8)+ct(8)+ino(8)+scrc(4)+flags(4)+dig(32) */
+    SC_RECORD_FIXED   = 84U, /* plen(4)+size(8)+mt(8)+ct(8)+ino(8)+chg(8)+scrc(4)+flags(4)+dig(32) */
     SC_FLAG_HAS_CRC   = 1U,
     SC_FLAG_EXACT_META = 2U,
     SC_SAMPLE_SLICE   = 4096U,
@@ -45,6 +45,7 @@ typedef struct {
     int64_t      mtime_ns;
     int64_t      ctime_ns;
     uint64_t     inode_id;
+    uint64_t     change_id;
     uint32_t     sample_crc32c;
     uint32_t     flags;
     fci_digest_t digest;
@@ -248,7 +249,8 @@ static sc_slot_t *sc_find_slot(const fci_statcache_t *sc, const char *path,
 
 static bool sc_upsert_unlocked(fci_statcache_t *sc, const char *path, uint32_t path_len,
                                uint64_t size, int64_t mtime_ns, int64_t ctime_ns,
-                               uint64_t inode_id, uint32_t sample_crc, uint32_t flags,
+                               uint64_t inode_id, uint64_t change_id,
+                               uint32_t sample_crc, uint32_t flags,
                                const fci_digest_t *digest) {
     uint64_t   h = fci_mix64(path, path_len, SC_HASH_SEED);
     sc_slot_t *s = sc_find_slot(sc, path, path_len, h);
@@ -257,6 +259,7 @@ static bool sc_upsert_unlocked(fci_statcache_t *sc, const char *path, uint32_t p
         s->mtime_ns      = mtime_ns;
         s->ctime_ns      = ctime_ns;
         s->inode_id      = inode_id;
+        s->change_id     = change_id;
         s->sample_crc32c = sample_crc;
         s->flags         = flags;
         s->digest        = *digest;
@@ -289,6 +292,7 @@ static bool sc_upsert_unlocked(fci_statcache_t *sc, const char *path, uint32_t p
     sc->slots[pos].mtime_ns      = mtime_ns;
     sc->slots[pos].ctime_ns      = ctime_ns;
     sc->slots[pos].inode_id      = inode_id;
+    sc->slots[pos].change_id     = change_id;
     sc->slots[pos].sample_crc32c = sample_crc;
     sc->slots[pos].flags         = flags;
     sc->slots[pos].digest        = *digest;
@@ -342,16 +346,17 @@ static void sc_load_file(fci_statcache_t *sc) {
         int64_t  mt    = (int64_t)fci_load_le64(data + off + 12U);
         int64_t  ct    = (int64_t)fci_load_le64(data + off + 20U);
         uint64_t ino   = fci_load_le64(data + off + 28U);
-        uint32_t scrc  = fci_load_le32(data + off + 36U);
-        uint32_t flags = fci_load_le32(data + off + 40U);
+        uint64_t chg   = fci_load_le64(data + off + 36U);
+        uint32_t scrc  = fci_load_le32(data + off + 44U);
+        uint32_t flags = fci_load_le32(data + off + 48U);
         fci_digest_t dig;
-        memcpy(dig.bytes, data + off + 44U, 32U);
+        memcpy(dig.bytes, data + off + 52U, 32U);
         off += SC_RECORD_FIXED;
         if (plen == 0 || plen >= FCI_MAX_PATH || off + (size_t)plen > len) {
             break;
         }
         (void)sc_upsert_unlocked(sc, (const char *)(data + off), plen,
-                                 sz, mt, ct, ino, scrc, flags, &dig);
+                                 sz, mt, ct, ino, chg, scrc, flags, &dig);
         off += (size_t)plen;
     }
     free(data);
@@ -432,7 +437,10 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
 
             bool full_meta_ok = meta_same_mt &&
                                 slot->ctime_ns == fst.ctime_ns &&
-                                slot->inode_id == fst.inode_id;
+                                slot->inode_id == fst.inode_id &&
+                                slot->change_id == fst.change_id &&
+                                (slot->flags & SC_FLAG_EXACT_META) != 0U &&
+                                fst.identity_exact;
 
             if (verify == FCI_STATCACHE_FAST && full_meta_ok) {
                 *out = slot->digest;
@@ -504,7 +512,7 @@ do_rehash:
                                   (fst.identity_exact ? SC_FLAG_EXACT_META : 0U);
             if (sc_upsert_unlocked(sc, file_path, (uint32_t)plen_sz,
                                    nb, fst.mtime_ns, fst.ctime_ns, fst.inode_id,
-                                   sample_crc, meta_flags, &dig)) {
+                                   fst.change_id, sample_crc, meta_flags, &dig)) {
                 sc->dirty = true;
             }
             fci_mutex_unlock(sc->mu);
@@ -583,6 +591,7 @@ void fci_statcache_hash_buffer(fci_statcache_t *sc,
         bool full_meta_ok = meta_same_mt &&
                             slot->ctime_ns == fst.ctime_ns &&
                             slot->inode_id == fst.inode_id &&
+                            slot->change_id == fst.change_id &&
                             (slot->flags & SC_FLAG_EXACT_META) != 0U &&
                             fst.identity_exact;
 
@@ -650,7 +659,7 @@ do_hash:
                               (fst.identity_exact ? SC_FLAG_EXACT_META : 0U);
         if (sc_upsert_unlocked(sc, file_path, plen,
                                fst.size, fst.mtime_ns, fst.ctime_ns, fst.inode_id,
-                               sample_crc, meta_flags, &dig)) {
+                               fst.change_id, sample_crc, meta_flags, &dig)) {
             sc->dirty = true;
         }
         fci_mutex_unlock(sc->mu);
@@ -715,9 +724,10 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
         fci_store_le64(buf + off + 12U, (uint64_t)s->mtime_ns);
         fci_store_le64(buf + off + 20U, (uint64_t)s->ctime_ns);
         fci_store_le64(buf + off + 28U, s->inode_id);
-        fci_store_le32(buf + off + 36U, s->sample_crc32c);
-        fci_store_le32(buf + off + 40U, s->flags);
-        memcpy(buf + off + 44U, s->digest.bytes, 32U);
+        fci_store_le64(buf + off + 36U, s->change_id);
+        fci_store_le32(buf + off + 44U, s->sample_crc32c);
+        fci_store_le32(buf + off + 48U, s->flags);
+        memcpy(buf + off + 52U, s->digest.bytes, 32U);
         memcpy(buf + off + SC_RECORD_FIXED, s->path, s->path_len);
         off += SC_RECORD_FIXED + (size_t)s->path_len;
         written++;
