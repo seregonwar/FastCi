@@ -48,6 +48,7 @@ static bool cc_flag_reads_unmodeled_file(const char *a) {
         "-specs", "--specs", "-fplugin", "-fauto-profile", "-wrapper",
         "-fprofile-instr-use", "-fprofile-sample-use",
         "-fprofile-remapping-file", "-fprofile-list",
+        "-fbranch-probabilities", "-fvpt",
         "-fsanitize-blacklist", "-fsanitize-ignorelist", "--config"
     };
     static const char *const k_prefix[] = {

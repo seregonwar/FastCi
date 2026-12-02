@@ -1338,6 +1338,15 @@ static void test_profile_use_flag_not_cached(void) {
     EXPECT_EQ_U64(st2.exit_code, 0);
     EXPECT_TRUE(!st2.cache_hit && fci_file_exists(obj));
 
+    /* Older profile flag without an =value: it reads .gcda/.gcno implicitly. */
+    const char *bp_argv[7] = {cc, "-fbranch-probabilities", "-O2", "-c", src, "-o", obj};
+    if (link_test_run(bp_argv, 7U)) {
+        fci_ccache_stats_t st3;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, bp_argv, 7U, &st3, &err), FCI_OK);
+        EXPECT_TRUE(!st3.cacheable);
+        EXPECT_TRUE(strstr(st3.reason, "-fbranch-probabilities") != NULL);
+    }
+
     (void)fci_remove_tree(root, NULL);
 #endif
 }
