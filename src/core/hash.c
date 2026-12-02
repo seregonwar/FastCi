@@ -526,9 +526,12 @@ void fci_blake3_update(fci_blake3_t *self, const void *input, size_t input_len) 
 #if FCI_HAS_ASM_KERNELS
         /* 4-way SIMD batch path: when at a clean chunk boundary and strictly more than
          * 4 full chunks remain (guaranteeing at least 1 trailing byte so none of these
-         * 4 chunks can be the sole root chunk), compress 4 chunks (4096 B) in parallel. */
+         * 4 chunks can be the sole root chunk), compress 4 chunks (4096 B) in parallel.
+         * The vector kernel requires an aligned input pointer; arbitrary callers may
+         * hash a slice starting mid-buffer, so fall back to the scalar path for those. */
         while (b3_chunk_len(&self->chunk) == 0U &&
                input_len > 4U * FCI_BLAKE3_CHUNK_LEN &&
+               ((uintptr_t)in & 7U) == 0U &&
                (uint32_t)(self->chunk.chunk_counter & 0xFFFFFFFFULL) <= 0xFFFFFFFCU) {
             uint32_t params[12];
             uint32_t cvs[32];

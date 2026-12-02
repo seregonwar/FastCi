@@ -145,6 +145,32 @@ static void test_blake3_vectors(void) {
     free(buf);
 }
 
+/* ---- 1b. BLAKE3 accepts unaligned input (SIMD batch path must fall back) ---- */
+static void test_blake3_unaligned_input(void) {
+    enum { N = 32768 };
+    uint8_t *buf = (uint8_t *)malloc((size_t)N + 16U);
+    uint8_t *aligned = (uint8_t *)malloc(N);
+    EXPECT_TRUE(buf != NULL && aligned != NULL);
+    if (buf == NULL || aligned == NULL) {
+        free(buf);
+        free(aligned);
+        return;
+    }
+    for (size_t i = 0U; i < (size_t)N + 16U; ++i) {
+        buf[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
+    }
+    for (size_t off = 1U; off <= 7U; ++off) {
+        size_t len = 16384U;
+        fci_digest_t d1, d2;
+        memcpy(aligned, buf + off, len);
+        fci_blake3(aligned, len, &d1);
+        fci_blake3(buf + off, len, &d2);
+        EXPECT_TRUE(fci_digest_eq(&d1, &d2));
+    }
+    free(buf);
+    free(aligned);
+}
+
 /* ---- 2. Official CRC32C vectors + Differential ASM vs C kernel tests ---- */
 static void test_asm_differential_kernels(void) {
     /* RFC 3720 Castagnoli CRC32C check value */
@@ -7598,6 +7624,7 @@ int main(int argc, char **argv) {
            FCI_HAS_ASM_KERNELS ? "on" : "off");
 
     RUN_TEST(test_blake3_vectors);
+    RUN_TEST(test_blake3_unaligned_input);
     RUN_TEST(test_asm_differential_kernels);
     RUN_TEST(test_arena_and_safety);
     RUN_TEST(test_manifest_and_dag);
