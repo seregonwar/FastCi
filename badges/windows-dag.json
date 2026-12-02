@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
   "label": "Windows MASM64 DAG",
-  "message": "35.6 ms (10x vs cold)",
+  "message": "22.3 ms (17x vs cold)",
   "color": "brightgreen"
 }
