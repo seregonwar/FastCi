@@ -223,6 +223,15 @@ fci_status_t fci_cas_open(fci_cas_t *cas, const char *root_dir, uint32_t threads
     if (cas == NULL || root_dir == NULL || root_dir[0] == '\0') {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_open arguments");
     }
+#if defined(FCI_OS_WINDOWS)
+    /* '?' and '*' cannot appear in a Windows path. Seeing them at this point
+     * normally means the CRT converted a non-ACP Unicode path to '?'; reject
+     * before creating a literal "??" directory. */
+    if (strpbrk(root_dir, "?*") != NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL,
+                           "invalid character in CAS root (non-ACP cache path?)");
+    }
+#endif
     memset(cas, 0, sizeof(*cas));
     size_t len = strlen(root_dir);
     if (len >= sizeof(cas->root_dir) - 64U) {

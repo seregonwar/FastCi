@@ -10181,6 +10181,23 @@ static void test_windows_remove_tree_retries_transient_locks(void) {
     EXPECT_EQ_U64(arg.status, FCI_OK);
     EXPECT_TRUE(GetFileAttributesA(root) == INVALID_FILE_ATTRIBUTES);
 }
+/* A non-ACP Unicode cache path reaches the ANSI layer as '?'. Reject it
+ * before a literal "??" directory is created. */
+static void test_windows_non_ansi_cache_path_rejected(void) {
+    char root[FCI_MAX_PATH], bad[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_badpath_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(bad, sizeof(bad), root, "bad?dir"), FCI_OK);
+    fci_cas_t cas;
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_status_t rc = fci_cas_open(&cas, bad, 1U, &err);
+    EXPECT_EQ_U64((uint64_t)rc, (uint64_t)FCI_ERR_INVAL);
+    EXPECT_TRUE(!fci_is_dir(bad));
+    EXPECT_TRUE(strstr(err.msg, "non-ACP") != NULL);
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* A short relative path can still exceed MAX_PATH once the (legal, <260)
  * current directory is prepended. The long-path helper must resolve relative
  * paths before deciding whether the \\?\ prefix is needed. */
@@ -11480,6 +11497,7 @@ int main(int argc, char **argv) {
 #if defined(FCI_OS_WINDOWS)
     RUN_TEST(test_windows_child_path_resolution);
     RUN_TEST(test_windows_remove_tree_retries_transient_locks);
+    RUN_TEST(test_windows_non_ansi_cache_path_rejected);
     RUN_TEST(test_windows_relative_path_with_long_cwd);
 #endif
     RUN_TEST(test_job_timeout_background_children);
