@@ -64,8 +64,7 @@ const char *fci_dist_client_lang(const char *compiler, const char *src_file) {
                         strcmp(src_file + n - 4U, ".c++") == 0)) {
             return "c++";
         }
-        // lgtm[cpp/user-controlled-bypass] -- source extension selects the
-        // compiler language; it is not an authentication decision.
+        // lgtm[cpp/user-controlled-bypass] -- language selection, not authentication
         if (n >= 3U && (strcmp(src_file + n - 3U, ".cc") == 0 ||
                         strcmp(src_file + n - 3U, ".CC") == 0 ||
                         strcmp(src_file + n - 3U, ".cp") == 0 ||

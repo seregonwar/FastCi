@@ -959,8 +959,7 @@ fci_status_t fci_dist_http_client_init(fci_dist_http_client_t *client,
         return fci_err_set(err, FCI_ERR_INVAL, "dist http: invalid client");
     }
     memset(client, 0, sizeof(*client));
-    // lgtm[cpp/user-controlled-bypass] -- scheme validation chooses the
-    // transport, not an authentication principal.
+    // lgtm[cpp/user-controlled-bypass] -- transport choice, not authentication
     if (strncmp(url, "http://", 7U) != 0) {
         return fci_err_set(err, FCI_ERR_INVAL, "dist http: only http:// is supported");
     }
