@@ -1029,7 +1029,6 @@ static bool link_test_run(const char *const *argv, size_t argc) {
     return ok;
 }
 
-#if defined(__x86_64__) || defined(__amd64__)
 static bool link_test_exit(const char *const *argv, size_t argc, int *code) {
     fci_proc_spec_t spec;
     memset(&spec, 0, sizeof(spec));
@@ -1045,7 +1044,6 @@ static bool link_test_exit(const char *const *argv, size_t argc, int *code) {
     fci_proc_result_free(&res);
     return ok;
 }
-#endif
 #endif
 
 static void test_link_cache(void) {
@@ -2835,6 +2833,96 @@ static void test_link_implicit_startfile_not_stale(void) {
     EXPECT_EQ_U64(st3.exit_code, 0);
     EXPECT_TRUE(st3.cache_hit);
     EXPECT_TRUE(link_test_exit(run_app, 1U, &dcode) && dcode == 43);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 8ad. GCC implicit header.gch (PCH) is part of the compile key ---- */
+static void test_implicit_gch_not_stale(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    if (!link_test_run(probe, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], foo[FCI_MAX_PATH], gch[FCI_MAX_PATH];
+    char orig[FCI_MAX_PATH], alt[FCI_MAX_PATH], altgch[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], app[FCI_MAX_PATH], direct[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_gch_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(foo, sizeof(foo), root, "foo.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(gch, sizeof(gch), root, "foo.h.gch"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(orig, sizeof(orig), root, "orig.gch"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(alt, sizeof(alt), root, "alt.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(altgch, sizeof(altgch), root, "alt.h.gch"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct, sizeof(direct), root, "direct"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *foo_text = "#define VAL 1\n";
+    const char *alt_text = "#define VAL 2\n";
+    const char *src_text = "#include \"foo.h\"\nint main(void) { return VAL; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(foo, foo_text, strlen(foo_text), 0644U, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(alt, alt_text, strlen(alt_text), 0644U, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_text, strlen(src_text), 0644U, &err),
+                  FCI_OK);
+
+    const char *pch1[6] = {cc, "-x", "c-header", foo, "-o", gch};
+    if (!link_test_run(pch1, 6U)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+    EXPECT_EQ_U64(fci_copy_file(gch, orig, &err), FCI_OK);
+    const char *pch2[6] = {cc, "-x", "c-header", alt, "-o", altgch};
+    if (!link_test_run(pch2, 6U)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    /* Only run the cache assertion if this compiler really consumes the
+     * implicit PCH when the header is unchanged. */
+    EXPECT_EQ_U64(fci_copy_file(altgch, gch, &err), FCI_OK);
+    const char *direct_cc[4] = {cc, src, "-o", direct};
+    int dcode = 0;
+    const char *run_direct[1] = {direct};
+    if (!link_test_run(direct_cc, 4U) ||
+        !link_test_exit(run_direct, 1U, &dcode) || dcode != 2) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    EXPECT_EQ_U64(fci_copy_file(orig, gch, &err), FCI_OK);
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *compile[5] = {cc, "-c", src, "-o", obj};
+    const char *link[4]     = {cc, obj, "-o", app};
+    const char *run_app[1]  = {app};
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, compile, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(link_test_run(link, 4U));
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &dcode) && dcode == 1);
+
+    /* Same header bytes and mtime, different PCH content -> must miss. */
+    EXPECT_EQ_U64(fci_copy_file(altgch, gch, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, compile, 5U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(!st2.cache_hit);
+    EXPECT_TRUE(link_test_run(link, 4U));
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &dcode) && dcode == 2);
 
     (void)fci_remove_tree(root, NULL);
 #endif
@@ -7016,6 +7104,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_link_sanitizer_not_cached);
     RUN_TEST(test_link_script_attached_not_cached);
     RUN_TEST(test_link_implicit_startfile_not_stale);
+    RUN_TEST(test_implicit_gch_not_stale);
     RUN_TEST(test_framework_include_resolution);
     RUN_TEST(test_framework_include_cache);
     RUN_TEST(test_specs_file_change_not_cached);

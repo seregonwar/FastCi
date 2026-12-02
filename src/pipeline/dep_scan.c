@@ -2917,6 +2917,74 @@ static void dep_detect_entry_c_dialects(const char *const *entry_files, size_t e
     }
 }
 
+/* GCC automatically prefers <header>.gch (a PCH file, or a directory of
+ * flag-specific PCHs) when it resolves an include. The header bytes alone do
+ * not describe the compiled result, so hash the implicit PCH tree as part of
+ * the dependency set. */
+static fci_status_t dep_hash_implicit_gch(fci_statcache_t *sc, const char *path,
+                                          dep_set_t *seen,
+                                          fci_dep_scan_result_t *out,
+                                          fci_err_t *err) {
+    char gch[FCI_MAX_PATH];
+    int  n = snprintf(gch, sizeof(gch), "%s.gch", path);
+    if (n <= 0 || (size_t)n >= sizeof(gch)) {
+        return FCI_OK;
+    }
+    fci_stat_t st;
+    if (fci_stat(gch, &st) != FCI_OK || !st.exists) {
+        return FCI_OK;
+    }
+
+    fci_digest_t dig;
+    uint64_t     bytes = 0U;
+    if (st.is_dir) {
+        fci_str_list_t files;
+        memset(&files, 0, sizeof(files));
+        fci_status_t ws = fci_walk_files(gch, true, &files, err);
+        if (ws != FCI_OK) {
+            return ws;
+        }
+        fci_blake3_t acc;
+        fci_blake3_init(&acc);
+        for (size_t i = 0U; i < files.count; ++i) {
+            char full[FCI_MAX_PATH];
+            if (fci_path_join(full, sizeof(full), gch, files.paths[i]) != FCI_OK) {
+                continue;
+            }
+            fci_digest_t fd;
+            uint64_t     fb = 0U;
+            if (fci_statcache_hash_file(sc, full, &fd, &fb, NULL, err) != FCI_OK) {
+                fci_str_list_free(&files);
+                return FCI_ERR_IO;
+            }
+            uint64_t rl = (uint64_t)strlen(files.paths[i]);
+            uint8_t  le[8];
+            fci_store_le64(le, rl);
+            fci_blake3_update(&acc, le, 8U);
+            fci_blake3_update(&acc, files.paths[i], (size_t)rl);
+            fci_blake3_update(&acc, fd.bytes, 32U);
+            bytes += fb;
+        }
+        fci_str_list_free(&files);
+        fci_blake3_final(&acc, &dig);
+    } else {
+        if (fci_statcache_hash_file(sc, gch, &dig, &bytes, NULL, err) != FCI_OK) {
+            return FCI_ERR_IO;
+        }
+    }
+
+    uint64_t gh = fci_mix64(gch, strlen(gch), 0x9E3779B97F4A7C15ULL);
+    if (dep_set_contains(seen, gch, gh)) {
+        return FCI_OK;
+    }
+    if (!dep_set_insert(seen, gch, gh, &dig)) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM inserting implicit PCH node");
+    }
+    out->files_scanned++;
+    out->bytes_scanned += bytes;
+    return FCI_OK;
+}
+
 fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                              const char *workspace_root,
                              const char *const *entry_files, size_t entry_count,
@@ -3156,6 +3224,17 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
 
         out->files_scanned++;
         out->bytes_scanned += (uint64_t)len;
+
+        fci_status_t gch_st = dep_hash_implicit_gch(statcache, path, &seen, out, err);
+        if (gch_st != FCI_OK) {
+            free(data);
+            free(path);
+            pq_free(&q);
+            dep_set_free(&visited_dirs);
+            dep_set_free(&seen);
+            dep_dir_vec_free(&eff_dirs);
+            return gch_st;
+        }
 
         /* Auto-detect per-file language unless caller forced a specific scanner;
          * non-code embedded assets (e.g. .bin/.png/.json) are hashed without parsing imports. */
