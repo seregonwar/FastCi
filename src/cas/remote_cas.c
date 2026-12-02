@@ -1555,6 +1555,44 @@ static uint64_t srv_scan_storage_bytes(const char *storage_dir) {
     return total;
 }
 
+/* Hash a file through the already-open stream and report the exact number of
+ * bytes hashed. The body is later sent from the same descriptor, so a
+ * concurrent PUT (atomic rename) cannot make X-FastCi-Blake3/Content-Length
+ * describe a different version than the bytes on the wire. */
+static bool http_stream_hash(FILE *fp, uint64_t *size_out, char hex_out[65]) {
+    if (fp == NULL || size_out == NULL || hex_out == NULL) {
+        return false;
+    }
+    fci_blake3_t h;
+    fci_blake3_init(&h);
+    uint8_t *chunk = (uint8_t *)malloc(RC_IO_CHUNK);
+    if (chunk == NULL) {
+        return false;
+    }
+    uint64_t total = 0U;
+    bool     ok    = true;
+    for (;;) {
+        size_t n = fread(chunk, 1U, RC_IO_CHUNK, fp);
+        if (n == 0) {
+            if (ferror(fp) != 0) {
+                ok = false;
+            }
+            break;
+        }
+        fci_blake3_update(&h, chunk, n);
+        total += (uint64_t)n;
+    }
+    free(chunk);
+    if (!ok || fseek(fp, 0L, SEEK_SET) != 0) {
+        return false;
+    }
+    fci_digest_t dig;
+    fci_blake3_final(&h, &dig);
+    fci_digest_to_hex(&dig, hex_out);
+    *size_out = total;
+    return true;
+}
+
 static void srv_maybe_prune(srv_ctx_t *ctx) {
     if (ctx->opts->max_mb == 0U) return;
     uint64_t limit_bytes = ctx->opts->max_mb * 1024ULL * 1024ULL;
@@ -2138,11 +2176,30 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 hlen = rem;
                 continue;
             }
-            fci_digest_t fdig;
-            char         fhex[65];
+            FILE *fp = fopen(fs_path, "rb");
+            if (fp == NULL) {
+                fci_mutex_lock(ctx->mu);
+                ctx->misses++;
+                fci_mutex_unlock(ctx->mu);
+                srv_send_simple(c, 404, "Not Found", "{\"error\":\"not found\"}", keep_alive);
+                size_t rem = hlen - hdr_end;
+                if (!keep_alive) return;
+                if (rem > 0) memmove(hbuf, hbuf + hdr_end, rem);
+                hlen = rem;
+                continue;
+            }
+
+            /* Hash and send the same open file; no re-open between metadata
+             * and body. */
+            uint64_t fsize = 0U;
+            char     fhex[65];
             fhex[0] = '\0';
-            if (fci_blake3_file(fs_path, &fdig, NULL, NULL) == FCI_OK) {
-                fci_digest_to_hex(&fdig, fhex);
+            if (!http_stream_hash(fp, &fsize, fhex)) {
+                (void)fclose(fp);
+                srv_count_error(ctx);
+                srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"read failed\"}",
+                                false);
+                return;
             }
 
             char hdr[512];
@@ -2151,40 +2208,43 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                                "Server: FastCi/%s\r\n"
                                "Content-Type: application/octet-stream\r\n"
                                "Content-Length: %llu\r\n"
-                               "%s%s%s"
+                               "X-FastCi-Blake3: %s\r\n"
                                "Connection: %s\r\n\r\n",
-                               FCI_VERSION_STR, (unsigned long long)fst.size,
-                               (fhex[0] != '\0') ? "X-FastCi-Blake3: " : "",
-                               fhex,
-                               (fhex[0] != '\0') ? "\r\n" : "",
+                               FCI_VERSION_STR, (unsigned long long)fsize, fhex,
                                keep_alive ? "keep-alive" : "close");
             if (hn <= 0 || (size_t)hn >= sizeof(hdr) ||
                 !sock_send_all(c, (const uint8_t *)hdr, (size_t)hn)) {
+                (void)fclose(fp);
                 return;
             }
 
             uint64_t tx_bytes = 0;
             bool     tx_ok    = true;
             if (strcmp(method, "HEAD") != 0) {
-                FILE *fp = fopen(fs_path, "rb");
-                if (fp == NULL) return;
                 uint8_t *chunk = (uint8_t *)malloc(RC_IO_CHUNK);
                 if (chunk == NULL) {
                     (void)fclose(fp);
                     return;
                 }
-                for (;;) {
-                    size_t n = fread(chunk, 1U, RC_IO_CHUNK, fp);
-                    if (n == 0) break;
+                uint64_t remaining = fsize;
+                while (remaining > 0U) {
+                    size_t want = (remaining < (uint64_t)RC_IO_CHUNK)
+                                  ? (size_t)remaining : (size_t)RC_IO_CHUNK;
+                    size_t n = fread(chunk, 1U, want, fp);
+                    if (n == 0) {
+                        tx_ok = false;
+                        break;
+                    }
                     if (!sock_send_all(c, chunk, n)) {
                         tx_ok = false;
                         break;
                     }
                     tx_bytes += (uint64_t)n;
+                    remaining -= (uint64_t)n;
                 }
                 free(chunk);
-                (void)fclose(fp);
             }
+            (void)fclose(fp);
             if (!tx_ok) return;
 
             fci_mutex_lock(ctx->mu);

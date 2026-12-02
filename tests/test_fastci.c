@@ -39,6 +39,8 @@
 #  include <errno.h>
 #  include <fcntl.h>
 #  include <netdb.h>
+#  include <netinet/in.h>
+#  include <arpa/inet.h>
 #  include <pthread.h>
 #  include <sys/socket.h>
 #  include <sys/stat.h>
@@ -5244,6 +5246,288 @@ static void test_remote_cas_http_framing_security(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- 22a. Concurrent PUT/GET: headers must match the body version ---- */
+static bool test_http_ieq_n(const char *a, const char *b, size_t n) {
+    for (size_t i = 0U; i < n; ++i) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static int test_http_status(const char *resp, size_t len) {
+    if (len < 12U || memcmp(resp, "HTTP/1.1 ", 9U) != 0) {
+        return -1;
+    }
+    return atoi(resp + 9);
+}
+
+static bool test_http_header(const char *hdr, size_t len, const char *name,
+                             char *out, size_t cap) {
+    out[0] = '\0';
+    size_t nlen = strlen(name);
+    const char *p = hdr;
+    size_t rem = len;
+    while (rem > 0U) {
+        const char *nl = (const char *)memchr(p, '\n', rem);
+        size_t ll = (nl != NULL) ? (size_t)(nl - p) : rem;
+        size_t l  = ll;
+        if (l > 0U && p[l - 1U] == '\r') l--;
+        if (l == 0U) break;
+        if (l > nlen && p[nlen] == ':' && test_http_ieq_n(p, name, nlen)) {
+            const char *v = p + nlen + 1U;
+            const char *end = p + l;
+            while (v < end && (*v == ' ' || *v == '\t')) v++;
+            while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
+            size_t vlen = (size_t)(end - v);
+            if (vlen + 1U > cap) return false;
+            memcpy(out, v, vlen);
+            out[vlen] = '\0';
+            return true;
+        }
+        if (nl == NULL) break;
+        rem -= ll + 1U;
+        p = nl + 1;
+    }
+    return false;
+}
+
+static bool test_http_raw_put(uint16_t port, const char *hexkey,
+                              const char *data, size_t len, const char *hash_hex,
+                              int *status_out) {
+    char hdr[512];
+    int  hn = snprintf(hdr, sizeof(hdr),
+                       "PUT /blobs/%s HTTP/1.1\r\n"
+                       "Host: 127.0.0.1\r\n"
+                       "Content-Length: %llu\r\n"
+                       "X-FastCi-Blake3: %s\r\n"
+                       "Connection: close\r\n\r\n",
+                       hexkey, (unsigned long long)len, hash_hex);
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr)) return false;
+    size_t req_len = (size_t)hn + len;
+    char  *req = (char *)malloc(req_len);
+    if (req == NULL) return false;
+    memcpy(req, hdr, (size_t)hn);
+    memcpy(req + hn, data, len);
+    char   resp[2048];
+    size_t rlen = 0;
+    bool ok = test_raw_http_exchange(port, req, req_len, resp, sizeof(resp), &rlen);
+    free(req);
+    if (!ok || status_out == NULL) return ok;
+    *status_out = test_http_status(resp, rlen);
+    return true;
+}
+
+static bool test_http_raw_get(uint16_t port, const char *hexkey,
+                              char *resp, size_t cap, size_t *rlen) {
+    char req[256];
+    int  rn = snprintf(req, sizeof(req),
+                       "GET /blobs/%s HTTP/1.1\r\n"
+                       "Host: 127.0.0.1\r\n"
+                       "Connection: close\r\n\r\n", hexkey);
+    if (rn <= 0 || (size_t)rn >= sizeof(req)) return false;
+    return test_raw_http_exchange(port, req, (size_t)rn, resp, cap, rlen);
+}
+
+typedef struct {
+    uint16_t port;
+    const char *hexkey;
+    const char *data;
+    size_t      len;
+    const char *hash_hex;
+    unsigned    iters;
+    unsigned    ok;
+} http_put_arg_t;
+
+static void http_put_worker(void *arg) {
+    http_put_arg_t *a = (http_put_arg_t *)arg;
+    for (unsigned i = 0U; i < a->iters; ++i) {
+        int st = 0;
+        if (test_http_raw_put(a->port, a->hexkey, a->data, a->len, a->hash_hex, &st) &&
+            st == 201) {
+            a->ok++;
+        }
+    }
+}
+
+typedef struct {
+    uint16_t port;
+    const char *hexkey;
+    const char *hash_a;
+    const char *hash_b;
+    unsigned    iters;
+    unsigned    ok;
+    unsigned    mismatch;
+    unsigned    missed;
+} http_get_arg_t;
+
+static void http_get_worker(void *arg) {
+    http_get_arg_t *a = (http_get_arg_t *)arg;
+    const size_t cap = 1024U * 1024U;
+    char *resp = (char *)malloc(cap);
+    if (resp == NULL) return;
+    for (unsigned i = 0U; i < a->iters; ++i) {
+        size_t rlen = 0;
+        if (!test_http_raw_get(a->port, a->hexkey, resp, cap, &rlen)) {
+            a->missed++;
+            continue;
+        }
+        int st = test_http_status(resp, rlen);
+        if (st != 200) {
+            a->missed++;
+            continue;
+        }
+        const char *sep = strstr(resp, "\r\n\r\n");
+        if (sep == NULL) {
+            a->mismatch++;
+            continue;
+        }
+        size_t hlen = (size_t)(sep - resp) + 4U;
+        if (hlen > rlen) {
+            a->mismatch++;
+            continue;
+        }
+        size_t blen = rlen - hlen;
+        char   clv[32];
+        char   hv[65];
+        bool   has_cl = test_http_header(resp, hlen - 4U, "content-length", clv, sizeof(clv));
+        bool   has_h  = test_http_header(resp, hlen - 4U, "x-fastci-blake3", hv, sizeof(hv));
+        unsigned long long cl = has_cl ? strtoull(clv, NULL, 10) : 0ULL;
+        fci_digest_t dig;
+        char         body_hex[65];
+        fci_blake3(resp + hlen, blen, &dig);
+        fci_digest_to_hex(&dig, body_hex);
+        if (!has_cl || !has_h || cl != (unsigned long long)blen ||
+            strcmp(hv, body_hex) != 0 ||
+            (strcmp(body_hex, a->hash_a) != 0 && strcmp(body_hex, a->hash_b) != 0)) {
+            a->mismatch++;
+            continue;
+        }
+        a->ok++;
+    }
+    free(resp);
+}
+
+static void test_remote_cas_http_concurrent_consistency(void) {
+    char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_cget_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+
+    uint16_t     bound_port = 0;
+    volatile int ready      = 0;
+    test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.workers        = 8U;
+    srv_arg.opts.max_mb         = 64U;
+    /* 1 initial PUT + 4*40 GET + 2*40 PUT = 241 attempted; stop a little early
+     * so the server thread joins even if a client socket fails. */
+    srv_arg.opts.max_requests   = 230U;
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+#else
+    pthread_t sth;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&sth, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+    for (uint32_t w = 0; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    const size_t blob_len = 512U * 1024U;
+    char *a_data = (char *)malloc(blob_len);
+    char *b_data = (char *)malloc(blob_len);
+    EXPECT_TRUE(a_data != NULL && b_data != NULL);
+    if (a_data == NULL || b_data == NULL) {
+        free(a_data);
+        free(b_data);
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+    memset(a_data, 'A', blob_len);
+    memset(b_data, 'B', blob_len);
+    fci_digest_t da, db, key;
+    char         ha[65], hb[65], hk[65];
+    fci_blake3(a_data, blob_len, &da);
+    fci_blake3(b_data, blob_len, &db);
+    fci_blake3("http-consistency-key", 20U, &key);
+    fci_digest_to_hex(&da, ha);
+    fci_digest_to_hex(&db, hb);
+    fci_digest_to_hex(&key, hk);
+
+    int st = 0;
+    EXPECT_TRUE(test_http_raw_put(bound_port, hk, a_data, blob_len, ha, &st) && st == 201);
+
+    enum { GET_THREADS = 4, GET_ITERS = 40, PUT_THREADS = 2, PUT_ITERS = 40 };
+    http_get_arg_t gets[GET_THREADS];
+    http_put_arg_t puts[PUT_THREADS];
+    fci_thread_t *gt[GET_THREADS];
+    fci_thread_t *pt[PUT_THREADS];
+    memset(gets, 0, sizeof(gets));
+    memset(puts, 0, sizeof(puts));
+    memset(gt, 0, sizeof(gt));
+    memset(pt, 0, sizeof(pt));
+    for (unsigned i = 0U; i < GET_THREADS; ++i) {
+        gets[i].port   = bound_port;
+        gets[i].hexkey = hk;
+        gets[i].hash_a = ha;
+        gets[i].hash_b = hb;
+        gets[i].iters  = GET_ITERS;
+        gt[i]          = fci_thread_create(http_get_worker, &gets[i]);
+        EXPECT_TRUE(gt[i] != NULL);
+    }
+    for (unsigned i = 0U; i < PUT_THREADS; ++i) {
+        puts[i].port     = bound_port;
+        puts[i].hexkey   = hk;
+        puts[i].data     = (i % 2U == 0U) ? b_data : a_data;
+        puts[i].len      = blob_len;
+        puts[i].hash_hex = (i % 2U == 0U) ? hb : ha;
+        puts[i].iters    = PUT_ITERS;
+        pt[i]            = fci_thread_create(http_put_worker, &puts[i]);
+        EXPECT_TRUE(pt[i] != NULL);
+    }
+
+    unsigned get_ok = 0U, mismatch = 0U, put_ok = 0U;
+    for (unsigned i = 0U; i < GET_THREADS; ++i) {
+        fci_thread_join(gt[i]);
+        get_ok    += gets[i].ok;
+        mismatch  += gets[i].mismatch;
+    }
+    for (unsigned i = 0U; i < PUT_THREADS; ++i) {
+        fci_thread_join(pt[i]);
+        put_ok += puts[i].ok;
+    }
+
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)sth, 15000U);
+    (void)CloseHandle((HANDLE)sth);
+#else
+    (void)pthread_join(sth, NULL);
+#endif
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+
+    /* Every received 200 must have matching CL/hash/body. A missing response
+     * during shutdown is a miss, not a mismatch. */
+    EXPECT_EQ_U64(mismatch, 0U);
+    EXPECT_TRUE(get_ok >= 20U);
+    EXPECT_TRUE(put_ok >= 10U);
+
+    free(a_data);
+    free(b_data);
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 23. Environment include paths in dep_scan & C/C++ ccache regression (#1) ---- */
 typedef struct {
     const char *name;
@@ -7374,6 +7658,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_http_server_and_integrity);
     RUN_TEST(test_ccache_rsp_and_toolchain_fingerprint);
     RUN_TEST(test_remote_cas_mt_keepalive_and_ping);
+    RUN_TEST(test_remote_cas_http_concurrent_consistency);
     RUN_TEST(test_globs_exclusions_and_toolchain_cmd);
     RUN_TEST(test_security_route_and_exclusion_guards);
     RUN_TEST(test_blake3_hash4_and_multichunk);
