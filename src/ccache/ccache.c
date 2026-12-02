@@ -4605,6 +4605,20 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             hash_str(&h, ev);
         }
     }
+    /* Diagnostics language/colours are replayed from the cache, and MSVC's
+     * /showIncludes prefix follows VSLANG. ccache treats these as inputs. */
+    static const char *const k_diag_env[] = {
+        "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "GCC_COLORS", "VSLANG"
+    };
+    for (size_t i = 0; i < sizeof(k_diag_env) / sizeof(k_diag_env[0]); ++i) {
+        const char *ev      = fci_getenv(k_diag_env[i]);
+        uint8_t     present = (ev != NULL) ? 1U : 0U;
+        hash_str(&h, k_diag_env[i]);
+        fci_blake3_update(&h, &present, 1U);
+        if (ev != NULL) {
+            hash_str(&h, ev);
+        }
+    }
     if (dep_file != NULL) {
         /* The cached depfile embeds the requested object target. */
         hash_str(&h, "with_dep");

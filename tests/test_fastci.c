@@ -8587,6 +8587,70 @@ static void test_env_restore_all(test_env_slot_t *slots, size_t n) {
     }
 }
 
+/* Locale/diagnostic environment is part of the key because cached stderr and
+ * MSVC /showIncludes are replayed. Changing LANG must miss, restoring it must
+ * hit the original entry. */
+static void test_locale_env_cache_key(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_locale_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+#if defined(_MSC_VER)
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+#endif
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int fci_locale(void) { return 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+
+    test_env_slot_t slot[2];
+    slot[0].name = "LANG";
+    slot[1].name = "LC_ALL";
+    test_env_save_all(slot, 2U);
+    test_env_set_var("LANG", "C");
+    test_env_set_var("LC_ALL", "C");
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st;
+#if defined(_MSC_VER)
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[5] = {FASTCI_TEST_CC, "/O2", "/c", src, fo};
+    size_t argc = 5U;
+#else
+    const char *argv[6] = {FASTCI_TEST_CC, "-O2", "-c", src, "-o", obj};
+    size_t argc = 6U;
+#endif
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(st.cacheable);
+    EXPECT_TRUE(!st.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+
+    test_env_set_var("LANG", "it_IT.UTF-8");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0);
+    EXPECT_TRUE(!st.cache_hit);
+
+    test_env_set_var("LANG", "C");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+
+    test_env_restore_all(slot, 2U);
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 22b. DEPENDENCIES_OUTPUT / SUNPRO_DEPENDENCIES write dep files ---- */
 static void test_dependencies_output_not_cached(void) {
     const char *cc = fci_getenv("CC");
@@ -11325,6 +11389,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_http_framing_security);
     RUN_TEST(test_env_include_paths_depscan_and_ccache);
     RUN_TEST(test_dependencies_output_not_cached);
+    RUN_TEST(test_locale_env_cache_key);
     RUN_TEST(test_msvc_cl_env_not_cached);
     RUN_TEST(test_rust_cargo_env_not_stale);
     RUN_TEST(test_rust_cache_cross_process_gc);
