@@ -3535,6 +3535,39 @@ static void test_windows_long_cache_path(void) {
     EXPECT_TRUE(st2.cache_hit);
     EXPECT_TRUE(fci_file_exists(obj));
 
+    /* Action CAS through the same long root: pack/get a nested output. slibz
+     * cannot open \\?\ paths, so this must stage through the short temp dir. */
+    char ws[FCI_MAX_PATH], nested[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), srcroot, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(nested, sizeof(nested), ws, "nested/dir/out.txt"), FCI_OK);
+    char nested_parent[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(nested_parent, sizeof(nested_parent), ws, "nested/dir"),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(nested_parent, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(nested, "nested-payload", 14U, 0644U, &err), FCI_OK);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, root, 1U, &err), FCI_OK);
+    fci_digest_t akey;
+    fci_blake3("long-cas-key", 12U, &akey);
+    const char *outs[1] = {"nested/dir/out.txt"};
+    EXPECT_EQ_U64(fci_cas_put(&cas, &akey, "j", ws, outs, 1U, 0, 1U,
+                              "", 0U, "", 0U, NULL, &err), FCI_OK);
+    {
+        char nested_tree[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(nested_tree, sizeof(nested_tree), ws, "nested"), FCI_OK);
+        EXPECT_EQ_U64(fci_remove_tree(nested_tree, &err), FCI_OK);
+    }
+    fci_cas_restore_t rest;
+    EXPECT_EQ_U64(fci_cas_get(&cas, &akey, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit && rest.unpacked_files == 1U);
+    fci_cas_restore_free(&rest);
+    uint8_t *nd = NULL;
+    size_t   nl = 0U;
+    EXPECT_EQ_U64(fci_read_file(nested, 64U, &nd, &nl, &err), FCI_OK);
+    EXPECT_EQ_U64(nl, 14U);
+    EXPECT_TRUE(nd != NULL && memcmp(nd, "nested-payload", 14U) == 0);
+    free(nd);
+
     fci_err_t rm_err;
     fci_err_clear(&rm_err);
     EXPECT_EQ_U64(fci_remove_tree(root, &rm_err), FCI_OK);

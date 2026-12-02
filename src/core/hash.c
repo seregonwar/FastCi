@@ -605,6 +605,8 @@ fci_status_t fci_blake3_file(const char *path, fci_digest_t *out, uint64_t *byte
     uint64_t total = 0;
 
 #if defined(FCI_OS_WINDOWS)
+    char wbuf[FCI_MAX_PATH + 8U];
+    path = fci_path_long(path, wbuf, sizeof(wbuf));
     HANDLE h = CreateFileA(path, GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING,
