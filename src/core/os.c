@@ -102,6 +102,21 @@ int64_t fci_wall_time_ms(void) {
 #endif
 }
 
+void fci_sleep_ms(uint32_t ms) {
+    if (ms == 0U) return;
+#if defined(FCI_OS_WINDOWS)
+    Sleep(ms);
+#else
+    struct timespec req;
+    req.tv_sec  = (time_t)(ms / 1000U);
+    req.tv_nsec = (long)((ms % 1000U) * 1000000U);
+    struct timespec rem;
+    while (nanosleep(&req, &rem) != 0 && errno == EINTR) {
+        req = rem;
+    }
+#endif
+}
+
 uint32_t fci_os_cpu_count(void) {
 #if defined(FCI_OS_WINDOWS)
     SYSTEM_INFO si;

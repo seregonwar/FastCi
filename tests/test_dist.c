@@ -138,6 +138,14 @@ static void test_idempotent_submit(void) {
     EXPECT_RC(fci_dist_sched_submit(s, &c, req, in, 1000U, 0, &b), FCI_DIST_OK);
     EXPECT_EQ_U64(a, b);
     EXPECT_EQ_U64(fci_dist_sched_job_count(s), 1U);
+
+    char in2[FCI_DIST_KEY_CAP];
+    make_key(in2, '7');
+    EXPECT_RC(fci_dist_sched_submit(s, &c, req, in2, 1000U, 0, &b), FCI_DIST_INVAL);
+    fci_dist_caps_t c2;
+    make_caps(&c2, "linux", "aarch64", "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
+    EXPECT_RC(fci_dist_sched_submit(s, &c2, req, in, 1000U, 0, &b), FCI_DIST_INVAL);
+    EXPECT_EQ_U64(fci_dist_sched_job_count(s), 1U);
     fci_dist_sched_destroy(s);
 }
 

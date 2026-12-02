@@ -130,6 +130,8 @@ set(FASTCI_LIB_SOURCES
   src/sched/sched.c
   src/ccache/ccache.c
   src/dist/dist_sched.c
+  src/dist/dist_http.c
+  src/dist/dist_service.c
   src/report/report.c
   src/bench/bench.c
 )
@@ -264,11 +266,21 @@ if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
     target_compile_options(fastci_dist_tests PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
   endif()
   add_test(NAME fastci_dist_scheduler COMMAND fastci_dist_tests)
+
+  # Distributed HTTP transport + scheduler service (loopback, real sockets).
+  add_executable(fastci_dist_http_tests tests/test_dist_http.c)
+  target_link_libraries(fastci_dist_http_tests PRIVATE fastci_core)
+  if(MSVC)
+    target_compile_options(fastci_dist_http_tests PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+  else()
+    target_compile_options(fastci_dist_http_tests PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+  endif()
+  add_test(NAME fastci_dist_http COMMAND fastci_dist_http_tests)
 endif()
 
 # ---- libFuzzer Harnesses (Clang + ASan/UBSan) ----
 if(FASTCI_FUZZ AND NOT MSVC AND NOT FASTCI_IS_FILC)
-  foreach(_fuzz_name manifest statcache dep_scan http_route)
+  foreach(_fuzz_name manifest statcache dep_scan http_route dist_http)
     add_executable(fuzz_${_fuzz_name} fuzz/fuzz_${_fuzz_name}.c)
     target_link_libraries(fuzz_${_fuzz_name} PRIVATE fastci_core)
     target_compile_options(fuzz_${_fuzz_name} PRIVATE

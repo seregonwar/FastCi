@@ -1,7 +1,9 @@
 # Distributed compilation
 
-Status: design + phased implementation plan. The existing Remote CAS remains the
-artifact transport; this document adds remote execution (scheduler + workers).
+Status: scheduler core and authenticated HTTP service implemented on
+`feat/distributed-scheduler` (phase 1a/1b). Worker execution and the `fastci cc`
+client hook are the next phase; the normal build path is unchanged until they
+land.
 
 ## Goals
 
@@ -75,22 +77,66 @@ preprocessing) and the normal output keys.
 
 ## Protocol (HTTP/1.1, bearer token)
 
-All endpoints require `Authorization: Bearer <token>`.
+All endpoints except `GET /healthz` require `Authorization: Bearer <token>`.
+The service is implemented by `fci_dist_service_serve` over the bounded
+transport in `src/dist/dist_http.c`. Connections are short-lived: one request
+per connection, `Connection: close`, strict Content-Length framing, no chunked
+transfer encoding. This removes request-smuggling state at the cost of a new
+TCP connection per poll; phase 1 workers poll with a short sleep and a future
+revision can add keep-alive behind the same handler.
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/healthz` | liveness, no auth |
 | POST | `/dist/register` | worker id, capabilities, slots |
-| POST | `/dist/jobs` | submit job, returns `{id}` |
-| GET | `/dist/jobs/next?worker_id=…` | long-poll (≤25 s), 204 if none |
-| POST | `/dist/jobs/<id>/result` | status, object key, exit, stdout/stderr |
-| GET | `/dist/jobs/<id>` | client poll: pending/running/done/error |
+| POST | `/dist/jobs` | submit job, returns `{job_id}` |
+| GET | `/dist/jobs/next?worker_id=…` | claim one matching job, `204` if none |
+| POST | `/dist/heartbeat` | refresh a worker lease while compiling |
+| POST | `/dist/jobs/<id>/result` | success (`object_key`, `exit_code: 0`) or failure (`error` / non-zero exit) |
+| GET | `/dist/jobs/<id>` | client poll: pending/running/done/failed/expired |
+
+Submit body:
+
+```json
+{
+  "os": "linux", "arch": "x86_64", "compiler_id": "<blake3>",
+  "request_key": "<blake3>", "input_key": "<blake3>",
+  "timeout_ms": 120000
+}
+```
+
+The idempotency check is strict: reusing `request_key` with a different
+capability or `input_key` is rejected instead of returning the existing job.
+A matching retry returns the same `job_id`, including for completed jobs until
+their TTL expires.
 
 Scheduler state:
 
-- `pending` → `running` (assigned to a matching worker) → `done|error`.
+- `pending` → `running` (assigned to a matching worker) → `done|failed|expired`.
 - Job timeout and worker heartbeat TTL mark jobs failed; clients fall back.
 - Queue and result buffers are bounded (jobs, input/output bytes, TTL).
 - Workers never receive a job for a capability they did not register.
+- A result is accepted only from the worker that owns a running job, before the
+  job deadline; duplicate, late and wrong-worker results are rejected.
+
+HTTP limits: 32 KiB request head, 256 KiB service JSON body, 1 MiB transport
+body, 64 headers, 4096 jobs, 256 workers, 5 s absolute request deadline. The
+scheduler reaper runs every 250 ms by default. Tokens are compared in constant
+time; token bytes are restricted to visible ASCII.
+
+Implementation and tests:
+
+- `src/dist/dist_sched.c` — transport-independent state machine (capability
+  matching, slots, leases, idempotency, deadlines, expiry).
+- `src/dist/dist_http.c` — strict bounded HTTP/1.1 server and client with
+  short-lived connections, absolute read deadlines and non-blocking connect.
+- `src/dist/dist_service.c` — authenticated JSON adapter over the scheduler.
+- `tests/test_dist.c` — deterministic and randomized state-machine tests.
+- `tests/test_dist_http.c` — loopback tests: token/auth, malformed bodies,
+  idempotency conflicts, wrong-worker/duplicate/late results, worker loss,
+  job expiry, and concurrent submitters/workers.
+- `fuzz/fuzz_dist_http.c` — libFuzzer harness for the request-head parser.
+- Sanitizer gates: ASan/UBSan and TSan are clean locally for both test binaries.
 
 ## Transport and integrity
 

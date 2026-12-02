@@ -229,12 +229,19 @@ fci_dist_rc_t fci_dist_sched_submit(fci_dist_sched_t *s, const fci_dist_caps_t *
     }
     fci_mutex_lock(s->mu);
 
-    /* Idempotent retry: a pending/running/completed request returns its id. */
+    /* Idempotent retry: a pending/running/completed request returns its id.
+     * The key must still describe the same capability and input; a collision
+     * with different fields is rejected instead of returning a foreign job. */
     for (uint32_t i = 0U; i < s->max_jobs; ++i) {
         const dist_job_t *j = &s->jobs[i];
         if (j->used && j->state != FCI_DIST_JOB_FAILED &&
             j->state != FCI_DIST_JOB_EXPIRED &&
             strcmp(j->request_key, request_key) == 0) {
+            if (!dist_caps_equal(&j->caps, caps) ||
+                strcmp(j->input_key, input_key) != 0) {
+                fci_mutex_unlock(s->mu);
+                return FCI_DIST_INVAL;
+            }
             if (job_id_out != NULL) *job_id_out = j->id;
             fci_mutex_unlock(s->mu);
             return FCI_DIST_OK;
