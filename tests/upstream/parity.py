@@ -182,6 +182,26 @@ SCENARIOS = [
         "cacheable": True,
     },
     {
+        "name": "warnings as errors (ccache base)",
+        "args": ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 "-c", "../src/unit.c", "-o", "out.o"],
+        "outputs": ["out.o"],
+        "cacheable": True,
+    },
+    {
+        "name": "compile database fragment -MJ (ccache base)",
+        "args": ["-MJ", "out.json", "-c", "../src/unit.c", "-o", "out.o"],
+        "outputs": ["out.o", "out.json"],
+        "cacheable": True,
+    },
+    {
+        "name": "lto object (ccache base)",
+        "args": ["-flto", "-frandom-seed=parity", "-O2",
+                 "-c", "../src/unit.c", "-o", "out.o"],
+        "outputs": ["out.o"],
+        "cacheable": True,
+    },
+    {
         "name": "forced include (ccache direct)",
         "args": ["-include", "../src/forced.h", "-c", "../src/forced_user.c", "-o", "out.o"],
         "outputs": ["out.o"],
