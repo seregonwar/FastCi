@@ -603,7 +603,6 @@ void fci_statcache_hash_buffer_ex(fci_statcache_t *sc,
 
     fci_mutex_lock(sc->mu);
     verify = sc->default_verify;
-    fci_mutex_unlock(sc->mu);
 #if defined(FCI_OS_WINDOWS)
     if (verify == FCI_STATCACHE_FAST) {
         verify = FCI_STATCACHE_SAMPLE;
