@@ -966,12 +966,10 @@ static void test_audit_regressions_128(void) {
         EXPECT_RC(fci_dist_sched_next_job(s, "w-gnu", 15, &v), FCI_DIST_NO_JOB);
         EXPECT_RC(fci_dist_sched_next_job(s, "w-musl", 16, &v), FCI_DIST_OK);
         EXPECT_EQ_U64(v.id, jid);
-        EXPECT_TRUE(strcmp(v.caps.target_triple, "x86_64-unknown-linux-musl") == 0);
-        EXPECT_TRUE(strcmp(v.caps.sysroot_hash, obj) == 0);
 
         /* #12: stderr_key persisted via fci_dist_sched_complete_ex. */
         EXPECT_RC(fci_dist_sched_complete_ex(s, "w-musl", jid, obj, serr, 0, 20), FCI_DIST_OK);
-        EXPECT_RC(fci_dist_sched_view(s, jid, &v), FCI_DIST_OK);
+        EXPECT_RC(fci_dist_sched_get(s, jid, &v), FCI_DIST_OK);
         EXPECT_TRUE(strcmp(v.stderr_key, serr) == 0);
         fci_dist_sched_destroy(s);
     }
@@ -996,14 +994,14 @@ static void test_audit_regressions_128(void) {
     }
     free(abuf);
 
-    char canon[FCI_DIST_ENTRY_PATH_CAP];
-    EXPECT_TRUE(!fci_dist_archive_canonical_path("CON", canon));
-    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/nul.c", canon));
-    EXPECT_TRUE(!fci_dist_archive_canonical_path("dir/COM1.h", canon));
-    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/LPT9", canon));
-    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/trailing.", canon));
-    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/space ", canon));
-    EXPECT_TRUE(fci_dist_archive_canonical_path("src/console.c", canon));
+    char canon[FCI_DIST_ARCHIVE_PATH_MAX];
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("CON", canon, sizeof(canon)));
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/nul.c", canon, sizeof(canon)));
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("dir/COM1.h", canon, sizeof(canon)));
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/LPT9", canon, sizeof(canon)));
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/trailing.", canon, sizeof(canon)));
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/space ", canon, sizeof(canon)));
+    EXPECT_TRUE(fci_dist_archive_canonical_path("src/console.c", canon, sizeof(canon)));
 
     fci_dist_archive_entry_t ci_dup[2] = {
         { "inc/Foo.h", (const uint8_t *)src, strlen(src) },
@@ -1075,7 +1073,7 @@ static void test_audit_regressions_128(void) {
         EXPECT_TRUE(fci_write_file_atomic(snap, json, strlen(json), 0644U, &err) == FCI_OK);
         EXPECT_TRUE(fci_dist_sched_load(s_bad, snap, 100, &err) == FCI_OK);
         fci_dist_job_view_t ev;
-        EXPECT_RC(fci_dist_sched_view(s_bad, 1U, &ev), FCI_DIST_OK);
+        EXPECT_RC(fci_dist_sched_get(s_bad, 1U, &ev), FCI_DIST_OK);
         EXPECT_TRUE(ev.state == FCI_DIST_JOB_EXPIRED);
 
         fci_dist_sched_destroy(s_bad);

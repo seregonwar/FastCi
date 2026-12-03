@@ -13421,9 +13421,9 @@ static void test_audit_regressions_128_core(void) {
                                true, &deps, &err), FCI_OK);
     bool saw_bar = false, saw_baz = false, saw_real = false;
     for (size_t i = 0U; i < deps.resolved_files.count; ++i) {
-        if (strstr(deps.resolved_files.items[i], "bar.rs") != NULL)  saw_bar = true;
-        if (strstr(deps.resolved_files.items[i], "mod.rs") != NULL)  saw_baz = true;
-        if (strstr(deps.resolved_files.items[i], "real.rs") != NULL) saw_real = true;
+        if (strstr(deps.resolved_files.paths[i], "bar.rs") != NULL)  saw_bar = true;
+        if (strstr(deps.resolved_files.paths[i], "mod.rs") != NULL)  saw_baz = true;
+        if (strstr(deps.resolved_files.paths[i], "real.rs") != NULL) saw_real = true;
     }
     EXPECT_TRUE(saw_bar && saw_baz && saw_real);
     EXPECT_EQ_U64(deps.files_scanned, 4U);
