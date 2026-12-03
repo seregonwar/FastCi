@@ -1538,10 +1538,17 @@ static bool dw_scan_rust_source(const uint8_t *buf, size_t len) {
                     if (isalpha(ac) || ac == '_') {
                         size_t s = pos;
                         while (pos < len && (isalnum(buf[pos]) || buf[pos] == '_')) pos++;
-                        if (pos - s == 4U && memcmp(buf + s, "path", 4U) == 0) {
+                        size_t alen = pos - s;
+                        if (alen == 4U && memcmp(buf + s, "path", 4U) == 0) {
                             size_t probe = pos;
                             if (!dw_rs_skip_ws_comments(buf, len, &probe)) return false;
                             if (probe < len && buf[probe] == '=') return false;
+                        }
+                        if ((alen == 4U && memcmp(buf + s, "link", 4U) == 0) ||
+                            (alen == 10U && memcmp(buf + s, "proc_macro", 10U) == 0) ||
+                            (alen == 17U && memcmp(buf + s, "proc_macro_derive", 17U) == 0) ||
+                            (alen == 20U && memcmp(buf + s, "proc_macro_attribute", 20U) == 0)) {
+                            return false;
                         }
                         continue;
                     }

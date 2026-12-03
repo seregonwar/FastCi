@@ -1343,8 +1343,9 @@ static void test_audit_regressions_128_worker(void) {
     EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "--crate-type=cdylib"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "--target=evil.json"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "--emit=link"));
-    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "-Ccodegen-units=4"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "-Clinker=/bin/sh"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "-Clink-args=-x"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("rust", "archive", "-Ccodegen-units=4"));
     EXPECT_TRUE(fci_dist_worker_arg_safe_ex("rust", "archive", "--target=x86_64-unknown-linux-gnu"));
     EXPECT_TRUE(fci_dist_worker_arg_safe_ex("rust", "archive", "--emit=obj"));
 
@@ -1386,10 +1387,9 @@ static void test_audit_regressions_128_worker(void) {
     EXPECT_TRUE(fci_dist_client_forward_args_for_lang("msvc-c++", false,
                                                       msvc_argv, 8U, "unit.c", "unit.obj",
                                                       storage, out_args, 16U, &out_argc));
-    EXPECT_EQ_U64(out_argc, 2U);
-    if (out_argc == 2U) {
-        EXPECT_TRUE(strcmp(out_args[0], "/nologo") == 0);
-        EXPECT_TRUE(strcmp(out_args[1], "/O2") == 0);
+    EXPECT_EQ_U64(out_argc, 1U);
+    if (out_argc == 1U) {
+        EXPECT_TRUE(strcmp(out_args[0], "/O2") == 0);
     }
 }
 

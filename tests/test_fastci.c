@@ -13414,7 +13414,7 @@ static void test_audit_regressions_128_core(void) {
     EXPECT_EQ_U64(fci_write_file_atomic(rs_baz_mod, stub_rs, strlen(stub_rs), 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(rs_real, stub_rs, strlen(stub_rs), 0644U, &err), FCI_OK);
 
-    const char *entries[1] = { rs_foo };
+    const char *entries[1] = { "foo.rs" };
     fci_dep_scan_result_t deps;
     memset(&deps, 0, sizeof(deps));
     EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, rs_root, entries, 1U, NULL, 0U, NULL,

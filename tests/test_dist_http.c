@@ -958,10 +958,19 @@ static void test_audit_regressions_128_http(void) {
     make_compiler(comp);
     make_key(sys_a, 11U);
     make_key(sys_b, 22U);
-    make_key(rk, 33U);
     make_key(ik, 44U);
     make_object(ok, 55U);
     make_key(sk, 66U);
+
+    fci_dist_caps_t c_musl;
+    memset(&c_musl, 0, sizeof(c_musl));
+    (void)snprintf(c_musl.os, sizeof(c_musl.os), "linux");
+    (void)snprintf(c_musl.arch, sizeof(c_musl.arch), "x86_64");
+    (void)snprintf(c_musl.compiler_id, sizeof(c_musl.compiler_id), "%s", comp);
+    (void)snprintf(c_musl.target_triple, sizeof(c_musl.target_triple),
+                   "x86_64-unknown-linux-musl");
+    (void)snprintf(c_musl.sysroot_hash, sizeof(c_musl.sysroot_hash), "%s", sys_b);
+    fci_dist_request_key(&c_musl, "c", ik, NULL, 0U, rk);
 
     char body[1024];
     char *resp = NULL;
@@ -970,7 +979,7 @@ static void test_audit_regressions_128_http(void) {
                    "{\"worker_id\":\"w1\",\"os\":\"linux\",\"arch\":\"x86_64\","
                    "\"compiler_id\":\"%s\",\"target_triple\":\"x86_64-unknown-linux-gnu\","
                    "\"sysroot_hash\":\"%s\",\"slots\":2}", comp, sys_a);
-    EXPECT_STATUS(call_http(&c, "POST", "/dist/workers/register", body, &resp), 200);
+    EXPECT_STATUS(call_http(&c, "POST", "/dist/register", body, &resp), 200);
     free(resp);
 
     (void)snprintf(body, sizeof(body),
@@ -978,16 +987,15 @@ static void test_audit_regressions_128_http(void) {
                    "\"compiler_id\":\"%s\",\"target_triple\":\"x86_64-unknown-linux-musl\","
                    "\"sysroot_hash\":\"%s\",\"slots\":3}", comp, sys_b);
     resp = NULL;
-    EXPECT_STATUS(call_http(&c, "POST", "/dist/workers/register", body, &resp), 200);
+    EXPECT_STATUS(call_http(&c, "POST", "/dist/register", body, &resp), 200);
     free(resp);
 
     /* #19a: 204 No Content MUST omit Content-Length (RFC 9110 §8.6). */
     char raw_req[512], raw_resp[2048];
     (void)snprintf(raw_req, sizeof(raw_req),
-                   "POST /dist/workers/w1/next HTTP/1.1\r\n"
+                   "GET /dist/jobs/next?worker_id=w1 HTTP/1.1\r\n"
                    "Host: 127.0.0.1\r\n"
                    "Authorization: Bearer test-token-0123456789\r\n"
-                   "Content-Length: 0\r\n"
                    "Connection: close\r\n\r\n");
     EXPECT_TRUE(raw_http_send(fci_dist_http_ctl_port(f.ctl), raw_req,
                               raw_resp, sizeof(raw_resp)));
@@ -998,15 +1006,15 @@ static void test_audit_regressions_128_http(void) {
     resp = NULL;
     EXPECT_STATUS(call_http(&c, "GET", "/dist/metrics", NULL, &resp), 200);
     if (resp != NULL) {
-        const char *h_slots = strstr(resp, "# HELP fastci_dist_worker_slots ");
-        const char *h_busy  = strstr(resp, "# HELP fastci_dist_worker_busy ");
+        const char *t_slots = strstr(resp, "# TYPE fastci_dist_worker_slots ");
+        const char *t_used  = strstr(resp, "# TYPE fastci_dist_worker_used_slots ");
         const char *m_w1    = strstr(resp, "fastci_dist_worker_slots{worker_id=\"w1\"");
         const char *m_w2    = strstr(resp, "fastci_dist_worker_slots{worker_id=\"w2\"");
-        EXPECT_TRUE(h_slots != NULL && h_busy != NULL && m_w1 != NULL && m_w2 != NULL);
-        if (h_slots != NULL && h_busy != NULL && m_w1 != NULL && m_w2 != NULL) {
-            EXPECT_TRUE(strstr(h_slots + 1, "# HELP fastci_dist_worker_slots ") == NULL);
-            EXPECT_TRUE(m_w1 > h_slots && m_w1 < h_busy);
-            EXPECT_TRUE(m_w2 > h_slots && m_w2 < h_busy);
+        EXPECT_TRUE(t_slots != NULL && t_used != NULL && m_w1 != NULL && m_w2 != NULL);
+        if (t_slots != NULL && t_used != NULL && m_w1 != NULL && m_w2 != NULL) {
+            EXPECT_TRUE(strstr(t_slots + 1, "# TYPE fastci_dist_worker_slots ") == NULL);
+            EXPECT_TRUE(m_w1 > t_slots && m_w1 < t_used);
+            EXPECT_TRUE(m_w2 > t_slots && m_w2 < t_used);
         }
     }
     free(resp);

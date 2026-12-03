@@ -820,9 +820,8 @@ static fci_status_t dc_pack_archive(const char *lang, const char *root_dir,
         size_t flen = strlen(fpath);
         /* Skip host precompiled headers (.gch/.pch) and directories (GCC .gch
          * directories); remote workers compile cleanly from the source headers. */
-        if ((flen >= 4U && (strcmp(fpath + flen - 4U, ".gch") == 0 ||
-                            strcmp(fpath + flen - 4U, ".pch") == 0)) ||
-            !fci_is_regular_file(fpath)) {
+        if (flen >= 4U && (strcmp(fpath + flen - 4U, ".gch") == 0 ||
+                           strcmp(fpath + flen - 4U, ".pch") == 0)) {
             continue;
         }
         char rp[FCI_DIST_ARCHIVE_PATH_MAX];
@@ -832,6 +831,11 @@ static fci_status_t dc_pack_archive(const char *lang, const char *root_dir,
             fci_dep_scan_result_free(&scan);
             return fci_err_set(err, FCI_ERR_UNSUP,
                                "dist client: dependency outside archive root");
+        }
+        char abs_p[FCI_MAX_PATH];
+        if (fci_path_join(abs_p, sizeof(abs_p), root_dir, rp) != FCI_OK ||
+            !fci_is_regular_file(abs_p)) {
+            continue;
         }
         bool dup = false;
         for (size_t j = 0U; j < rel_count; ++j) {

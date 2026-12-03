@@ -928,10 +928,12 @@ static void test_v3_keys_quotas_stats_and_persistence(void) {
 
 static void test_audit_regressions_128(void) {
     /* 1. #9: ABI target_triple + sysroot_hash matching & key separation. */
+    static const char k_comp_id[] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     fci_dist_caps_t c_gnu, c_musl, c_sys2;
-    make_caps(&c_gnu, "linux", "x86_64", "cc-1");
-    make_caps(&c_musl, "linux", "x86_64", "cc-1");
-    make_caps(&c_sys2, "linux", "x86_64", "cc-1");
+    make_caps(&c_gnu, "linux", "x86_64", k_comp_id);
+    make_caps(&c_musl, "linux", "x86_64", k_comp_id);
+    make_caps(&c_sys2, "linux", "x86_64", k_comp_id);
     char in_key[FCI_DIST_KEY_CAP], obj[FCI_DIST_KEY_CAP], serr[FCI_DIST_KEY_CAP];
     make_key(in_key, '1');
     make_key(obj, '2');
@@ -1032,44 +1034,53 @@ static void test_audit_regressions_128(void) {
         /* DONE job with empty object_key must be rejected. */
         (void)snprintf(json, sizeof(json),
             "{\"version\":1,\"next_job_id\":2,\"jobs\":[{"
-            "\"id\":1,\"state\":2,\"request_key\":\"%s\",\"input_key\":\"%s\","
-            "\"input_mode\":\"preproc\",\"os\":\"linux\",\"arch\":\"x86_64\","
-            "\"compiler_id\":\"%s\",\"lang\":\"c\",\"timeout_ms\":5000,"
-            "\"rem_ms\":1000,\"object_key\":\"\"}]}",
-            k_base, in_key, c_gnu.compiler_id);
+            "\"id\":1,\"state\":\"done\",\"os\":\"linux\",\"arch\":\"x86_64\","
+            "\"compiler_id\":\"%s\",\"request_key\":\"%s\",\"input_key\":\"%s\","
+            "\"object_key\":\"\",\"lang\":\"c\",\"input_mode\":\"preproc\","
+            "\"entry_path\":\"\",\"args\":[],\"exit_code\":0,\"error\":\"\","
+            "\"timeout_ms\":5000,\"remaining_ms\":1000,\"age_ms\":0}]}",
+            k_comp_id, k_base, in_key);
         EXPECT_TRUE(fci_write_file_atomic(snap, json, strlen(json), 0644U, &err) == FCI_OK);
         EXPECT_TRUE(fci_dist_sched_load(s_bad, snap, 100, &err) != FCI_OK);
 
         /* Duplicate active request_key must be rejected. */
         (void)snprintf(json, sizeof(json),
             "{\"version\":1,\"next_job_id\":3,\"jobs\":["
-            "{\"id\":1,\"state\":0,\"request_key\":\"%s\",\"input_key\":\"%s\","
-            "\"input_mode\":\"preproc\",\"os\":\"linux\",\"arch\":\"x86_64\","
-            "\"compiler_id\":\"%s\",\"lang\":\"c\",\"timeout_ms\":5000,\"rem_ms\":1000},"
-            "{\"id\":2,\"state\":0,\"request_key\":\"%s\",\"input_key\":\"%s\","
-            "\"input_mode\":\"preproc\",\"os\":\"linux\",\"arch\":\"x86_64\","
-            "\"compiler_id\":\"%s\",\"lang\":\"c\",\"timeout_ms\":5000,\"rem_ms\":1000}]}",
-            k_base, in_key, c_gnu.compiler_id, k_base, in_key, c_gnu.compiler_id);
+            "{\"id\":1,\"state\":\"pending\",\"os\":\"linux\",\"arch\":\"x86_64\","
+            "\"compiler_id\":\"%s\",\"request_key\":\"%s\",\"input_key\":\"%s\","
+            "\"object_key\":\"\",\"lang\":\"c\",\"input_mode\":\"preproc\","
+            "\"entry_path\":\"\",\"args\":[],\"exit_code\":0,\"error\":\"\","
+            "\"timeout_ms\":5000,\"remaining_ms\":1000,\"age_ms\":0},"
+            "{\"id\":2,\"state\":\"pending\",\"os\":\"linux\",\"arch\":\"x86_64\","
+            "\"compiler_id\":\"%s\",\"request_key\":\"%s\",\"input_key\":\"%s\","
+            "\"object_key\":\"\",\"lang\":\"c\",\"input_mode\":\"preproc\","
+            "\"entry_path\":\"\",\"args\":[],\"exit_code\":0,\"error\":\"\","
+            "\"timeout_ms\":5000,\"remaining_ms\":1000,\"age_ms\":0}]}",
+            k_comp_id, k_base, in_key, k_comp_id, k_base, in_key);
         EXPECT_TRUE(fci_write_file_atomic(snap, json, strlen(json), 0644U, &err) == FCI_OK);
         EXPECT_TRUE(fci_dist_sched_load(s_bad, snap, 100, &err) != FCI_OK);
 
-        /* rem_ms > timeout_ms must be rejected. */
+        /* remaining_ms > timeout_ms must be rejected. */
         (void)snprintf(json, sizeof(json),
             "{\"version\":1,\"next_job_id\":2,\"jobs\":[{"
-            "\"id\":1,\"state\":0,\"request_key\":\"%s\",\"input_key\":\"%s\","
-            "\"input_mode\":\"preproc\",\"os\":\"linux\",\"arch\":\"x86_64\","
-            "\"compiler_id\":\"%s\",\"lang\":\"c\",\"timeout_ms\":1000,\"rem_ms\":9999}]}",
-            k_base, in_key, c_gnu.compiler_id);
+            "\"id\":1,\"state\":\"pending\",\"os\":\"linux\",\"arch\":\"x86_64\","
+            "\"compiler_id\":\"%s\",\"request_key\":\"%s\",\"input_key\":\"%s\","
+            "\"object_key\":\"\",\"lang\":\"c\",\"input_mode\":\"preproc\","
+            "\"entry_path\":\"\",\"args\":[],\"exit_code\":0,\"error\":\"\","
+            "\"timeout_ms\":1000,\"remaining_ms\":9999,\"age_ms\":0}]}",
+            k_comp_id, k_base, in_key);
         EXPECT_TRUE(fci_write_file_atomic(snap, json, strlen(json), 0644U, &err) == FCI_OK);
         EXPECT_TRUE(fci_dist_sched_load(s_bad, snap, 100, &err) != FCI_OK);
 
         /* Downtime elapsed via saved_wall_ms causes pending job to expire on load. */
         (void)snprintf(json, sizeof(json),
             "{\"version\":1,\"next_job_id\":2,\"saved_wall_ms\":1000,\"jobs\":[{"
-            "\"id\":1,\"state\":0,\"request_key\":\"%s\",\"input_key\":\"%s\","
-            "\"input_mode\":\"preproc\",\"os\":\"linux\",\"arch\":\"x86_64\","
-            "\"compiler_id\":\"%s\",\"lang\":\"c\",\"timeout_ms\":5000,\"rem_ms\":500}]}",
-            k_base, in_key, c_gnu.compiler_id);
+            "\"id\":1,\"state\":\"pending\",\"os\":\"linux\",\"arch\":\"x86_64\","
+            "\"compiler_id\":\"%s\",\"request_key\":\"%s\",\"input_key\":\"%s\","
+            "\"object_key\":\"\",\"lang\":\"c\",\"input_mode\":\"preproc\","
+            "\"entry_path\":\"\",\"args\":[],\"exit_code\":0,\"error\":\"\","
+            "\"timeout_ms\":5000,\"remaining_ms\":500,\"age_ms\":0}]}",
+            k_comp_id, k_base, in_key);
         EXPECT_TRUE(fci_write_file_atomic(snap, json, strlen(json), 0644U, &err) == FCI_OK);
         EXPECT_TRUE(fci_dist_sched_load(s_bad, snap, 100, &err) == FCI_OK);
         fci_dist_job_view_t ev;
