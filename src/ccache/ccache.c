@@ -4576,12 +4576,19 @@ static bool cc_norm_abs_path(const char *cwd, const char *path, char *out, size_
             return false;
         }
     }
-    size_t len = strlen(tmp);
+    char norm[FCI_MAX_PATH];
+    if (fci_path_normalize(tmp, norm, sizeof(norm)) != FCI_OK) {
+        return false;
+    }
+    if (strstr(norm, "..") != NULL) {
+        return false;
+    }
+    size_t len = strlen(norm);
     if (len >= cap) {
         return false;
     }
     for (size_t i = 0U; i < len; ++i) {
-        out[i] = (tmp[i] == '\\') ? '/' : tmp[i];
+        out[i] = (norm[i] == '\\') ? '/' : norm[i];
     }
     out[len] = '\0';
     while (len > 1U && out[len - 1U] == '/') {
@@ -4819,6 +4826,10 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
         memcpy(pbuf, data + off, (size_t)plen);
         pbuf[plen] = '\0';
         off += (size_t)plen;
+        if (strstr(pbuf, "..") != NULL) {
+            free(data);
+            return false;
+        }
 
         fci_stat_t dst;
         memset(&dst, 0, sizeof(dst));
@@ -4869,6 +4880,10 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
         memcpy(pbuf, data + off, (size_t)plen);
         pbuf[plen] = '\0';
         off += (size_t)plen;
+        if (strstr(pbuf, "..") != NULL) {
+            free(data);
+            return false;
+        }
 
         fci_digest_t cur_dig;
         if (fci_statcache_hash_file_ex(sc, pbuf, verify_mode, &cur_dig,
@@ -5038,7 +5053,7 @@ static void cc_dep_manifest_save(const char *man_path,
     for (size_t i = 0U; i < dres->resolved_files.count && ok; ++i) {
         const char *fp   = dres->resolved_files.paths[i];
         size_t      plen = strlen(fp);
-        if (plen == 0U || plen >= FCI_MAX_PATH) {
+        if (plen == 0U || plen >= FCI_MAX_PATH || strstr(fp, "..") != NULL) {
             ok = false;
             break;
         }
