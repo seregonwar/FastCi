@@ -98,6 +98,16 @@ int main(int argc, char **argv) {
     char  *data = NULL;
     size_t len  = 0U;
     if (!read_all(in, &data, &len)) return 4;
+    if (strstr(data, "/*FASTCI_CHECK_NO_SECRET_ENV*/") != NULL) {
+        if (getenv("FASTCI_DIST_TOKEN") != NULL ||
+            getenv("FASTCI_DIST_CAS_TOKEN") != NULL ||
+            getenv("FASTCI_REMOTE_TOKEN") != NULL ||
+            getenv("FASTCI_TEST_SECRET") != NULL) {
+            (void)fprintf(stderr, "fake_cc: secret env leaked to compiler child\n");
+            free(data);
+            return 77;
+        }
+    }
     FILE *fp = fopen(out, "wb");
     if (fp == NULL) {
         free(data);

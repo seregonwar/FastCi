@@ -122,6 +122,7 @@ typedef struct {
     const char        *cwd;
     const fci_env_kv_t *env;
     size_t             env_count;
+    bool               clear_env;        /* true = pass ONLY `env`, do not inherit parent env */
     uint64_t           timeout_ms;       /* 0 = no timeout */
     size_t             max_output_bytes; /* 0 = FCI_MAX_LOG_BYTES */
     bool               merge_stderr;

@@ -45,9 +45,16 @@ fci_status_t fci_dist_compiler_id(const char *compiler_path,
                                   char out[FCI_DIST_COMPILER_ID_CAP],
                                   fci_err_t *err);
 
-/* Defense-in-depth check for forwarded code-generation flags. Returns false
- * for flags that would change preprocessing, inputs, outputs, plugins or
- * response files. Exposed for tests. */
+/* Defense-in-depth strict allowlist for forwarded code-generation flags.
+ * Returns false for any flag not explicitly permitted (blocking response files,
+ * driver-mode switches, plugins, sidecar outputs, and preprocessor/linker flags).
+ * Exposed for tests. */
 bool fci_dist_worker_arg_safe(const char *arg);
+
+/* Defense-in-depth scanner for preprocessed source (`input.i`). Rejects raw
+ * `#include`/`#embed`/`#import` directives and inline assembly templates that
+ * invoke `.incbin`, `.include`, `.macro`, `.altmacro`, or non-literal `asm(...)`
+ * expressions. Exposed for tests. */
+bool fci_dist_worker_input_safe(const uint8_t *buf, size_t len);
 
 #endif /* FCI_DIST_WORKER_H */

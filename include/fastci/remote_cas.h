@@ -60,7 +60,7 @@ void fci_remote_cas_push_action(fci_remote_cas_t *rc,
                                 const fci_cas_t *local_cas,
                                 const fci_digest_t *action_key);
 
-/* Pull/push single compiler-cache blobs (`fastci wrap` / `RUSTC_WRAPPER`). */
+/* Pull/push single content-addressed blobs (where key == BLAKE3(payload)). */
 fci_status_t fci_remote_cas_fetch_blob(fci_remote_cas_t *rc,
                                        const fci_cas_t *local_cas,
                                        const fci_digest_t *key,
@@ -75,6 +75,30 @@ void fci_remote_cas_push_blob(fci_remote_cas_t *rc,
 fci_status_t fci_remote_cas_push_blob_checked(fci_remote_cas_t *rc,
                                               const fci_cas_t *local_cas,
                                               const fci_digest_t *key);
+
+/* Pull/push compiler-cache action entries (`fastci cc` / `wrap` / `RUSTC_WRAPPER`).
+ * Stores a small JSON manifest under `/ac/<cc_ac_key>` referencing content-addressed
+ * payloads under `/blobs/<content_blake3>`, preserving strict BLAKE3-vs-key integrity
+ * on every downloaded blob while keying actions by their compiler action digest. */
+fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
+                                            const fci_cas_t *local_cas,
+                                            const fci_digest_t *action_key,
+                                            const fci_digest_t *out_keys,
+                                            size_t out_count,
+                                            const bool *optional_outputs,
+                                            const fci_digest_t *stdout_key,
+                                            const fci_digest_t *stderr_key,
+                                            bool *out_present,
+                                            bool *hit_out);
+
+void fci_remote_cas_push_cc_action(fci_remote_cas_t *rc,
+                                   const fci_cas_t *local_cas,
+                                   const fci_digest_t *action_key,
+                                   const fci_digest_t *out_keys,
+                                   const bool *out_present,
+                                   size_t out_count,
+                                   const fci_digest_t *stdout_key,
+                                   const fci_digest_t *stderr_key);
 
 /* Thread-safe telemetry snapshot. */
 void fci_remote_cas_stats(fci_remote_cas_t *rc, fci_remote_cas_stats_t *out);

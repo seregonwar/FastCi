@@ -12625,6 +12625,308 @@ static void test_sched_remote_report_bench_audit(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- Regression (#127): remote compiler cache action manifests (file:// + HTTP) ---- */
+static void test_ccache_remote_cache_hit_and_integrity(void) {
+    char root[FCI_MAX_PATH], cas_a_dir[FCI_MAX_PATH], cas_b_dir[FCI_MAX_PATH];
+    char cas_c_dir[FCI_MAX_PATH], cas_d_dir[FCI_MAX_PATH];
+    char rem_file_dir[FCI_MAX_PATH], rem_file_url[FCI_MAX_PATH + 16U];
+    char srv_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_ccrem_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cas_a_dir,    sizeof(cas_a_dir),    root, "cas_a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_b_dir,    sizeof(cas_b_dir),    root, "cas_b"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_c_dir,    sizeof(cas_c_dir),    root, "cas_c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_d_dir,    sizeof(cas_d_dir),    root, "cas_d"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rem_file_dir, sizeof(rem_file_dir), root, "rem_file"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(srv_dir,      sizeof(srv_dir),      root, "srv"), FCI_OK);
+    (void)snprintf(rem_file_url, sizeof(rem_file_url), "file://%s", rem_file_dir);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas_a, cas_b, cas_c, cas_d;
+    EXPECT_EQ_U64(fci_cas_open(&cas_a, cas_a_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_b, cas_b_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_c, cas_c_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_d, cas_d_dir, 1U, &err), FCI_OK);
+
+    /* Action keys are deliberately NOT equal to BLAKE3(payload) (just like ccache). */
+    fci_digest_t base_key, out_keys[2], stdout_key, stderr_key;
+    fci_blake3("cc-action-base-key", 18U, &base_key);
+    out_keys[0] = base_key;
+    fci_blake3("cc-action-opt-key-1", 19U, &out_keys[1]);
+    fci_blake3("cc-action-stdout-key", 20U, &stdout_key);
+    fci_blake3("cc-action-stderr-key", 20U, &stderr_key);
+
+    static const char k_obj[]    = "ELF-FAKE-COMPILED-OBJECT-BYTES-0123456789";
+    static const char k_stderr[] = "unit.c:1: warning: test diagnostic\n";
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_a, &out_keys[0], k_obj, sizeof(k_obj) - 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_a, &stdout_key, "", 0U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_a, &stderr_key, k_stderr, sizeof(k_stderr) - 1U, &err), FCI_OK);
+
+    bool out_opt[2]     = {false, true};
+    bool out_present[2] = {true, false};
+
+    /* 1. file:// backend: push -> cold fetch HIT + optional-output preservation */
+    fci_remote_cas_opts_t fopts;
+    memset(&fopts, 0, sizeof(fopts));
+    fopts.url = rem_file_url;
+    fci_remote_cas_t *rc_file = fci_remote_cas_open(&fopts, &err);
+    EXPECT_TRUE(rc_file != NULL);
+    fci_remote_cas_push_cc_action(rc_file, &cas_a, &base_key,
+                                  out_keys, out_present, 2U,
+                                  &stdout_key, &stderr_key);
+    bool got_present[2] = {false, true};
+    bool hit = false;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_cc_action(rc_file, &cas_b, &base_key,
+                                                 out_keys, 2U, out_opt,
+                                                 &stdout_key, &stderr_key,
+                                                 got_present, &hit), FCI_OK);
+    EXPECT_TRUE(hit);
+    EXPECT_TRUE(got_present[0]);
+    EXPECT_TRUE(!got_present[1]);
+
+    uint8_t *buf = NULL;
+    size_t   len = 0U;
+    bool     bhit = false;
+    EXPECT_EQ_U64(fci_cas_read_blob(&cas_b, &out_keys[0], 4096U, &buf, &len, &bhit, &err), FCI_OK);
+    EXPECT_TRUE(bhit && buf != NULL && len == sizeof(k_obj) - 1U &&
+                memcmp(buf, k_obj, len) == 0);
+    free(buf);
+    buf = NULL; len = 0U; bhit = false;
+    EXPECT_EQ_U64(fci_cas_read_blob(&cas_b, &stderr_key, 4096U, &buf, &len, &bhit, &err), FCI_OK);
+    EXPECT_TRUE(bhit && buf != NULL && len == sizeof(k_stderr) - 1U &&
+                memcmp(buf, k_stderr, len) == 0);
+    free(buf);
+
+    /* 2. Corrupt content-addressed blob on remote -> BLAKE3 check MUST reject hit */
+    fci_digest_t obj_content_d;
+    char obj_content_hex[65];
+    char poisoned_path[FCI_MAX_PATH + 96U];
+    fci_blake3(k_obj, sizeof(k_obj) - 1U, &obj_content_d);
+    fci_digest_to_hex(&obj_content_d, obj_content_hex);
+    (void)snprintf(poisoned_path, sizeof(poisoned_path), "%s/blobs/%.2s/%s.blob",
+                   rem_file_dir, obj_content_hex, obj_content_hex);
+    EXPECT_TRUE(fci_file_exists(poisoned_path));
+    EXPECT_EQ_U64(fci_write_file_atomic(poisoned_path, "TAMPERED-OBJECT", 15U, 0644U, &err), FCI_OK);
+    hit = true;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_cc_action(rc_file, &cas_c, &base_key,
+                                                 out_keys, 2U, out_opt,
+                                                 &stdout_key, &stderr_key,
+                                                 got_present, &hit), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_TRUE(!fci_cas_has_blob(&cas_c, &out_keys[0]));
+    fci_remote_cas_close(rc_file);
+
+    /* 3. HTTP backend (`fci_remote_cas_serve`): push (4 PUTs) + fetch (4 GETs) = 8 requests */
+    uint16_t     bound_port = 0U;
+    volatile int ready      = 0;
+    test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.bearer_token   = "cc-remote-test-token";
+    srv_arg.opts.read_only      = false;
+    srv_arg.opts.max_requests   = 8U;
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t th = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(th != 0U);
+#else
+    pthread_t th;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&th, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+    for (uint32_t w = 0U; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    char http_url[128];
+    (void)snprintf(http_url, sizeof(http_url), "http://127.0.0.1:%u", (unsigned)bound_port);
+    fci_remote_cas_opts_t hopts;
+    memset(&hopts, 0, sizeof(hopts));
+    hopts.url          = http_url;
+    hopts.bearer_token = "cc-remote-test-token";
+    hopts.timeout_ms   = 5000U;
+    fci_remote_cas_t *rc_http = fci_remote_cas_open(&hopts, &err);
+    EXPECT_TRUE(rc_http != NULL);
+
+    fci_remote_cas_push_cc_action(rc_http, &cas_a, &base_key,
+                                  out_keys, out_present, 2U,
+                                  &stdout_key, &stderr_key);
+    memset(got_present, 0, sizeof(got_present));
+    hit = false;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_cc_action(rc_http, &cas_d, &base_key,
+                                                 out_keys, 2U, out_opt,
+                                                 &stdout_key, &stderr_key,
+                                                 got_present, &hit), FCI_OK);
+    EXPECT_TRUE(hit);
+    EXPECT_TRUE(got_present[0]);
+    EXPECT_TRUE(!got_present[1]);
+    buf = NULL; len = 0U; bhit = false;
+    EXPECT_EQ_U64(fci_cas_read_blob(&cas_d, &out_keys[0], 4096U, &buf, &len, &bhit, &err), FCI_OK);
+    EXPECT_TRUE(bhit && buf != NULL && len == sizeof(k_obj) - 1U &&
+                memcmp(buf, k_obj, len) == 0);
+    free(buf);
+    fci_remote_cas_close(rc_http);
+
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)th, 5000U);
+    CloseHandle((HANDLE)th);
+#else
+    (void)pthread_join(th, NULL);
+#endif
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+
+    /* 4. End-to-end `fci_ccache_exec` push -> cold local cache remote_hit on real compiler */
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') {
+#if defined(FCI_OS_WINDOWS)
+        cc = "gcc";
+#else
+        cc = "cc";
+#endif
+    }
+    const char *probe_argv[2] = {cc, "--version"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe_argv;
+    pspec.argc = 2U;
+    fci_proc_result_t pres;
+    bool have_cc = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+
+    if (have_cc) {
+        char cc_cas1[FCI_MAX_PATH], cc_cas2[FCI_MAX_PATH], cc_rem[FCI_MAX_PATH];
+        char cc_rem_url[FCI_MAX_PATH + 16U], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(cc_cas1, sizeof(cc_cas1), root, "cc_cas1"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cc_cas2, sizeof(cc_cas2), root, "cc_cas2"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cc_rem,  sizeof(cc_rem),  root, "cc_rem"),  FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(src,     sizeof(src),     root, "rem_unit.c"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(obj,     sizeof(obj),     root, "rem_unit.o"), FCI_OK);
+        (void)snprintf(cc_rem_url, sizeof(cc_rem_url), "file://%s", cc_rem);
+
+        const char *c_src = "int fci_remote_ccache_fn(int x) { return x * 3 + 1; }\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(src, c_src, strlen(c_src), 0644U, &err), FCI_OK);
+
+        const char *cc_argv[6] = {cc, "-O2", "-c", src, "-o", obj};
+        fci_ccache_opts_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.cache_dir  = cc_cas1;
+        copts.remote_url = cc_rem_url;
+
+        fci_ccache_stats_t st1, st2;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 6U, &st1, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)st1.exit_code, 0U);
+        EXPECT_TRUE(st1.cacheable && !st1.cache_hit && !st1.remote_hit);
+        EXPECT_TRUE(fci_file_exists(obj));
+
+        uint8_t *obj1 = NULL;
+        size_t   obj1_len = 0U;
+        EXPECT_EQ_U64(fci_read_file(obj, 1024U * 1024U, &obj1, &obj1_len, &err), FCI_OK);
+        EXPECT_TRUE(obj1 != NULL && obj1_len > 0U);
+
+        /* Cold local cache (cc_cas2) + same remote_url MUST hit remotely! */
+        EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+        copts.cache_dir = cc_cas2;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 6U, &st2, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)st2.exit_code, 0U);
+        EXPECT_TRUE(st2.cacheable && st2.cache_hit && st2.remote_hit);
+        EXPECT_TRUE(fci_file_exists(obj));
+
+        uint8_t *obj2 = NULL;
+        size_t   obj2_len = 0U;
+        EXPECT_EQ_U64(fci_read_file(obj, 1024U * 1024U, &obj2, &obj2_len, &err), FCI_OK);
+        EXPECT_EQ_U64(obj2_len, obj1_len);
+        if (obj1 != NULL && obj2 != NULL && obj2_len == obj1_len) {
+            EXPECT_TRUE(memcmp(obj1, obj2, obj1_len) == 0);
+        }
+        free(obj1);
+        free(obj2);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- Regression (#127): fci_proc_spec_t.clear_env scrubs parent secrets ---- */
+static void test_proc_clear_env(void) {
+#if defined(FCI_OS_WINDOWS)
+    EXPECT_EQ_U64((uint64_t)_putenv_s("FCI_CLEAR_ENV_SECRET", "top-secret-42"), 0U);
+#else
+    EXPECT_EQ_U64((uint64_t)setenv("FCI_CLEAR_ENV_SECRET", "top-secret-42", 1), 0U);
+#endif
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    fci_env_kv_t kvs[6];
+    size_t nkv = 0U;
+    const char *path_v = fci_getenv("PATH");
+    if (path_v != NULL) { kvs[nkv].key = "PATH"; kvs[nkv].val = path_v; nkv++; }
+#if defined(FCI_OS_WINDOWS)
+    const char *sr = fci_getenv("SYSTEMROOT");
+    if (sr != NULL) { kvs[nkv].key = "SYSTEMROOT"; kvs[nkv].val = sr; nkv++; }
+    const char *cs = fci_getenv("COMSPEC");
+    if (cs != NULL) { kvs[nkv].key = "COMSPEC"; kvs[nkv].val = cs; nkv++; }
+#endif
+    kvs[nkv].key = "FCI_CLEAR_ENV_KEEP";
+    kvs[nkv].val = "yes";
+    nkv++;
+
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.env        = kvs;
+    spec.env_count  = nkv;
+    spec.clear_env  = true;
+    spec.timeout_ms = 10000U;
+#if defined(FCI_OS_WINDOWS)
+    const char *argv_clear[3] = {
+        "cmd.exe", "/c",
+        "if defined FCI_CLEAR_ENV_SECRET (exit /b 11) else if [%FCI_CLEAR_ENV_KEEP%]==[yes] (exit /b 0) else (exit /b 12)"
+    };
+#else
+    const char *argv_clear[3] = {
+        "/bin/sh", "-c",
+        "test -z \"$FCI_CLEAR_ENV_SECRET\" && test \"$FCI_CLEAR_ENV_KEEP\" = \"yes\""
+    };
+#endif
+    spec.argv = argv_clear;
+    spec.argc = 3U;
+
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    fci_proc_result_free(&res);
+
+    /* Control check: clear_env == false still inherits parent env. */
+    spec.clear_env = false;
+#if defined(FCI_OS_WINDOWS)
+    const char *argv_keep[3] = {
+        "cmd.exe", "/c",
+        "if [%FCI_CLEAR_ENV_SECRET%]==[top-secret-42] (exit /b 0) else (exit /b 13)"
+    };
+#else
+    const char *argv_keep[3] = {
+        "/bin/sh", "-c",
+        "test \"$FCI_CLEAR_ENV_SECRET\" = \"top-secret-42\""
+    };
+#endif
+    spec.argv = argv_keep;
+    spec.argc = 3U;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    fci_proc_result_free(&res);
+
+#if defined(FCI_OS_WINDOWS)
+    (void)_putenv_s("FCI_CLEAR_ENV_SECRET", "");
+#else
+    (void)unsetenv("FCI_CLEAR_ENV_SECRET");
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && strcmp(argv[1], "--atomic-writer") == 0) {
         size_t len = strlen(argv[3]);
@@ -12915,6 +13217,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_dep_scan_audit_regressions);
     RUN_TEST(test_ccache_audit_regressions);
     RUN_TEST(test_sched_remote_report_bench_audit);
+    RUN_TEST(test_ccache_remote_cache_hit_and_integrity);
+    RUN_TEST(test_proc_clear_env);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

@@ -2595,46 +2595,48 @@ static win_cmd_resolve_t win_resolve_child_command(const fci_env_kv_t *env, size
     return WIN_CMD_NOT_FOUND;
 }
 
-static char *build_win_env_block(const fci_env_kv_t *overrides, size_t count) {
-    if (overrides == NULL || count == 0) {
-        return NULL;
-    }
-    char *cur = GetEnvironmentStringsA();
-    if (cur == NULL) {
+static char *build_win_env_block(const fci_env_kv_t *overrides, size_t count, bool clear_env) {
+    if (!clear_env && (overrides == NULL || count == 0)) {
         return NULL;
     }
     size_t cap = 4096U;
     size_t len = 0;
     char  *out = (char *)malloc(cap);
     if (out == NULL) {
-        FreeEnvironmentStringsA(cur);
         return NULL;
     }
-    for (const char *p = cur; *p != '\0'; p += strlen(p) + 1U) {
-        const char *eq   = strchr(p, '=');
-        bool        skip = false;
-        if (eq != NULL && eq > p) {
-            size_t klen = (size_t)(eq - p);
-            for (size_t i = 0; i < count; ++i) {
-                if (strlen(overrides[i].key) == klen && _strnicmp(p, overrides[i].key, klen) == 0) {
-                    skip = true;
-                    break;
+    if (!clear_env) {
+        char *cur = GetEnvironmentStringsA();
+        if (cur == NULL) {
+            free(out);
+            return NULL;
+        }
+        for (const char *p = cur; *p != '\0'; p += strlen(p) + 1U) {
+            const char *eq   = strchr(p, '=');
+            bool        skip = false;
+            if (eq != NULL && eq > p) {
+                size_t klen = (size_t)(eq - p);
+                for (size_t i = 0; i < count; ++i) {
+                    if (strlen(overrides[i].key) == klen && _strnicmp(p, overrides[i].key, klen) == 0) {
+                        skip = true;
+                        break;
+                    }
                 }
             }
-        }
-        if (!skip) {
-            size_t elen = strlen(p) + 1U;
-            while (len + elen + 2U > cap) {
-                cap *= 2U;
-                char *nb = (char *)realloc(out, cap);
-                if (nb == NULL) { free(out); FreeEnvironmentStringsA(cur); return NULL; }
-                out = nb;
+            if (!skip) {
+                size_t elen = strlen(p) + 1U;
+                while (len + elen + 2U > cap) {
+                    cap *= 2U;
+                    char *nb = (char *)realloc(out, cap);
+                    if (nb == NULL) { free(out); FreeEnvironmentStringsA(cur); return NULL; }
+                    out = nb;
+                }
+                memcpy(out + len, p, elen);
+                len += elen;
             }
-            memcpy(out + len, p, elen);
-            len += elen;
         }
+        FreeEnvironmentStringsA(cur);
     }
-    FreeEnvironmentStringsA(cur);
 
     for (size_t i = 0; i < count; ++i) {
         bool shadowed = false;
@@ -2659,7 +2661,12 @@ static char *build_win_env_block(const fci_env_kv_t *overrides, size_t count) {
             len += (size_t)w + 1U;
         }
     }
-    out[len] = '\0';
+    if (len == 0U) {
+        out[0] = '\0';
+        out[1] = '\0';
+    } else {
+        out[len] = '\0';
+    }
     return out;
 }
 
@@ -2691,8 +2698,8 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         }
     }
 
-    char *env_block = build_win_env_block(spec->env, spec->env_count);
-    if (spec->env != NULL && spec->env_count > 0U && env_block == NULL) {
+    char *env_block = build_win_env_block(spec->env, spec->env_count, spec->clear_env);
+    if ((spec->clear_env || (spec->env != NULL && spec->env_count > 0U)) && env_block == NULL) {
         free(cmdline);
         return fci_err_set(err, FCI_ERR_NOMEM, "out of memory building child environment");
     }
@@ -3010,9 +3017,10 @@ static bool resolve_executable(const char *cmd, const char *cwd,
     return false;
 }
 
-static char **build_posix_env(const fci_env_kv_t *overrides, size_t count, const char **path_out) {
+static char **build_posix_env(const fci_env_kv_t *overrides, size_t count,
+                              bool clear_env, const char **path_out) {
     size_t base_n = 0;
-    if (environ != NULL) {
+    if (!clear_env && environ != NULL) {
         while (environ[base_n] != NULL) {
             base_n++;
         }
@@ -3022,7 +3030,7 @@ static char **build_posix_env(const fci_env_kv_t *overrides, size_t count, const
         return NULL;
     }
     size_t idx = 0;
-    if (environ != NULL) {
+    if (!clear_env && environ != NULL) {
         for (size_t i = 0; i < base_n; ++i) {
             const char *entry = environ[i];
             const char *eq    = strchr(entry, '=');
@@ -3122,7 +3130,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     uint64_t t0 = fci_now_ns();
 
     const char *path_env = NULL;
-    char **child_env     = build_posix_env(spec->env, spec->env_count, &path_env);
+    char **child_env     = build_posix_env(spec->env, spec->env_count, spec->clear_env, &path_env);
     if (child_env == NULL) {
         return fci_err_set(err, FCI_ERR_NOMEM, "out of memory building child environment");
     }

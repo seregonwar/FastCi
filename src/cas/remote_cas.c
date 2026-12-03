@@ -1546,6 +1546,531 @@ fci_status_t fci_remote_cas_push_blob_checked(fci_remote_cas_t *rc,
     return push_blob_internal(rc, local_cas, key) ? FCI_OK : FCI_ERR_IO;
 }
 
+static void cc_action_remote_key(const fci_digest_t *action_key, fci_digest_t *out) {
+    static const char k_dom[] = "fastci-cc-ac-v1";
+    fci_blake3_t h;
+    fci_blake3_init(&h);
+    fci_blake3_update(&h, k_dom, sizeof(k_dom));
+    fci_blake3_update(&h, action_key->bytes, 32U);
+    fci_blake3_final(&h, out);
+}
+
+static bool cc_fetch_content_blob_staged(fci_remote_cas_t *rc,
+                                         const fci_cas_t *local_cas,
+                                         const char content_hex[65],
+                                         const fci_digest_t *dest_key,
+                                         char tmp_out[FCI_MAX_PATH + 128U],
+                                         char dst_out[FCI_MAX_PATH + 128U],
+                                         bool *needs_move_out,
+                                         uint64_t *rx_out,
+                                         bool *was_error) {
+    tmp_out[0]      = '\0';
+    dst_out[0]      = '\0';
+    *needs_move_out = false;
+    *rx_out         = 0;
+    *was_error      = false;
+
+    char dest_hex[65];
+    fci_digest_to_hex(dest_key, dest_hex);
+    if (local_blob_path(local_cas, dest_hex, dst_out, FCI_MAX_PATH + 128U) != FCI_OK) {
+        *was_error = true;
+        return false;
+    }
+    if (fci_file_exists(dst_out)) {
+        fci_digest_t ldig;
+        if (fci_blake3_file(dst_out, &ldig, NULL, NULL) == FCI_OK) {
+            char lhex[65];
+            fci_digest_to_hex(&ldig, lhex);
+            if (strcmp(lhex, content_hex) == 0) {
+                return true;
+            }
+        }
+    }
+
+    if (make_tmp_file_path(local_cas, "ccblob", tmp_out, FCI_MAX_PATH + 128U) != FCI_OK) {
+        *was_error = true;
+        return false;
+    }
+
+    char exp_b3[65];
+    bool had_err = false;
+    if (!remote_get_file(rc, local_cas, "blobs", content_hex, ".blob", tmp_out,
+                         exp_b3, rx_out, &had_err)) {
+        (void)fci_remove_file(tmp_out);
+        tmp_out[0] = '\0';
+        *was_error = had_err;
+        return false;
+    }
+
+    fci_digest_t got;
+    if (fci_blake3_file(tmp_out, &got, NULL, NULL) != FCI_OK) {
+        (void)fci_remove_file(tmp_out);
+        tmp_out[0] = '\0';
+        *was_error = true;
+        return false;
+    }
+    char got_hex[65];
+    fci_digest_to_hex(&got, got_hex);
+    if (strcmp(got_hex, content_hex) != 0 ||
+        (exp_b3[0] != '\0' && strcmp(got_hex, exp_b3) != 0)) {
+        (void)fci_remove_file(tmp_out);
+        tmp_out[0] = '\0';
+        *was_error = true;
+        return false;
+    }
+
+    *needs_move_out = true;
+    return true;
+}
+
+fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
+                                            const fci_cas_t *local_cas,
+                                            const fci_digest_t *action_key,
+                                            const fci_digest_t *out_keys,
+                                            size_t out_count,
+                                            const bool *optional_outputs,
+                                            const fci_digest_t *stdout_key,
+                                            const fci_digest_t *stderr_key,
+                                            bool *out_present,
+                                            bool *hit_out) {
+    if (hit_out != NULL) *hit_out = false;
+    if (rc == NULL || local_cas == NULL || action_key == NULL ||
+        out_keys == NULL || out_count == 0U || out_count > 4U) {
+        return FCI_OK;
+    }
+
+    fci_digest_t ac_key;
+    cc_action_remote_key(action_key, &ac_key);
+    char ac_hex[65];
+    fci_digest_to_hex(&ac_key, ac_hex);
+
+    char tmp_meta[FCI_MAX_PATH + 128U];
+    if (make_tmp_file_path(local_cas, "ccac", tmp_meta, sizeof(tmp_meta)) != FCI_OK) {
+        return FCI_OK;
+    }
+
+    uint64_t meta_rx = 0;
+    bool     had_err = false;
+    char     exp_meta_b3[65];
+    if (!remote_get_file(rc, local_cas, "ac", ac_hex, ".json", tmp_meta,
+                         exp_meta_b3, &meta_rx, &had_err)) {
+        (void)fci_remove_file(tmp_meta);
+        fci_mutex_lock(rc->mu);
+        rc->stats.misses++;
+        if (had_err) rc->stats.errors++;
+        fci_mutex_unlock(rc->mu);
+        return FCI_OK;
+    }
+
+    if (exp_meta_b3[0] != '\0') {
+        fci_digest_t mdig;
+        char         mhex[65];
+        if (fci_blake3_file(tmp_meta, &mdig, NULL, NULL) != FCI_OK) {
+            (void)fci_remove_file(tmp_meta);
+            fci_mutex_lock(rc->mu);
+            rc->stats.errors++;
+            fci_mutex_unlock(rc->mu);
+            return FCI_OK;
+        }
+        fci_digest_to_hex(&mdig, mhex);
+        if (strcmp(mhex, exp_meta_b3) != 0) {
+            (void)fci_remove_file(tmp_meta);
+            fci_mutex_lock(rc->mu);
+            rc->stats.errors++;
+            fci_mutex_unlock(rc->mu);
+            return FCI_OK;
+        }
+    }
+
+    uint8_t *mdata = NULL;
+    size_t   mlen  = 0;
+    if (fci_read_file(tmp_meta, 64U * 1024U, &mdata, &mlen, NULL) != FCI_OK) {
+        (void)fci_remove_file(tmp_meta);
+        fci_mutex_lock(rc->mu);
+        rc->stats.errors++;
+        fci_mutex_unlock(rc->mu);
+        return FCI_OK;
+    }
+    (void)fci_remove_file(tmp_meta);
+
+    JsonArena *ja   = json_arena_create(NULL, mlen * 2U + 4096U);
+    JsonError  jerr = JSON_OK;
+    JsonValue *root = (ja != NULL) ? json_parse(ja, (const char *)mdata, mlen, &jerr) : NULL;
+    if (ja == NULL || root == NULL || !json_is_object(root)) {
+        free(mdata);
+        if (ja != NULL) json_arena_destroy(ja);
+        fci_mutex_lock(rc->mu);
+        rc->stats.errors++;
+        fci_mutex_unlock(rc->mu);
+        return FCI_OK;
+    }
+
+    bool     parse_ok        = false;
+    bool     clean_miss      = false;
+    bool     rem_present[4]  = { false, false, false, false };
+    char     rem_out_hex[4][65];
+    bool     rem_has_stdout  = false;
+    char     rem_stdout_hex[65];
+    bool     rem_has_stderr  = false;
+    char     rem_stderr_hex[65];
+    memset(rem_out_hex, 0, sizeof(rem_out_hex));
+    rem_stdout_hex[0] = '\0';
+    rem_stderr_hex[0] = '\0';
+
+    JsonValue  *v        = NULL;
+    int64_t     schema   = 0;
+    int64_t     rem_cnt  = 0;
+    const char *kind_str = NULL;
+    uint32_t    kind_len = 0;
+
+    if (json_obj_get(root, "schema", &v) == JSON_OK && json_get_int(v, &schema) == JSON_OK &&
+        schema == 1 &&
+        json_obj_get(root, "kind", &v) == JSON_OK && json_is_string(v) &&
+        json_get_string(v, &kind_str, &kind_len) == JSON_OK &&
+        kind_len == 12U && memcmp(kind_str, "cc-action-v1", 12U) == 0 &&
+        json_obj_get(root, "out_count", &v) == JSON_OK && json_get_int(v, &rem_cnt) == JSON_OK &&
+        rem_cnt == (int64_t)out_count &&
+        json_obj_get(root, "outputs", &v) == JSON_OK && json_is_array(v)) {
+        uint32_t arr_n = 0;
+        if (json_get_arr_len(v, &arr_n) == JSON_OK && arr_n == (uint32_t)out_count) {
+            parse_ok = true;
+            for (size_t i = 0; i < out_count; ++i) {
+                JsonValue *elem = NULL;
+                JsonValue *pv   = NULL;
+                JsonValue *bv   = NULL;
+                bool       pres = false;
+                if (json_arr_get(v, (uint32_t)i, &elem) != JSON_OK || !json_is_object(elem) ||
+                    json_obj_get(elem, "present", &pv) != JSON_OK ||
+                    json_get_bool(pv, &pres) != JSON_OK) {
+                    parse_ok = false;
+                    break;
+                }
+                rem_present[i] = pres;
+                if (pres) {
+                    const char *bs = NULL;
+                    uint32_t    bl = 0;
+                    if (json_obj_get(elem, "blake3", &bv) != JSON_OK || !json_is_string(bv) ||
+                        json_get_string(bv, &bs, &bl) != JSON_OK || bl != 64U) {
+                        parse_ok = false;
+                        break;
+                    }
+                    memcpy(rem_out_hex[i], bs, 64U);
+                    rem_out_hex[i][64] = '\0';
+                    if (!is_valid_hex64(rem_out_hex[i])) {
+                        parse_ok = false;
+                        break;
+                    }
+                } else if (optional_outputs == NULL || !optional_outputs[i]) {
+                    parse_ok = false;
+                    break;
+                }
+            }
+            if (parse_ok && json_obj_get(root, "has_stdout", &v) == JSON_OK) {
+                (void)json_get_bool(v, &rem_has_stdout);
+            }
+            if (parse_ok && rem_has_stdout) {
+                const char *ss = NULL;
+                uint32_t    sl = 0;
+                if (json_obj_get(root, "stdout_blake3", &v) != JSON_OK || !json_is_string(v) ||
+                    json_get_string(v, &ss, &sl) != JSON_OK || sl != 64U) {
+                    parse_ok = false;
+                } else {
+                    memcpy(rem_stdout_hex, ss, 64U);
+                    rem_stdout_hex[64] = '\0';
+                    if (!is_valid_hex64(rem_stdout_hex)) parse_ok = false;
+                }
+            }
+            if (parse_ok && json_obj_get(root, "has_stderr", &v) == JSON_OK) {
+                (void)json_get_bool(v, &rem_has_stderr);
+            }
+            if (parse_ok && rem_has_stderr) {
+                const char *es = NULL;
+                uint32_t    el = 0;
+                if (json_obj_get(root, "stderr_blake3", &v) != JSON_OK || !json_is_string(v) ||
+                    json_get_string(v, &es, &el) != JSON_OK || el != 64U) {
+                    parse_ok = false;
+                } else {
+                    memcpy(rem_stderr_hex, es, 64U);
+                    rem_stderr_hex[64] = '\0';
+                    if (!is_valid_hex64(rem_stderr_hex)) parse_ok = false;
+                }
+            }
+            if (parse_ok &&
+                ((stdout_key != NULL && !rem_has_stdout) ||
+                 (stderr_key != NULL && !rem_has_stderr))) {
+                clean_miss = true;
+            }
+        }
+    }
+
+    free(mdata);
+    json_arena_destroy(ja);
+
+    if (!parse_ok || clean_miss) {
+        fci_mutex_lock(rc->mu);
+        if (clean_miss) {
+            rc->stats.misses++;
+        } else {
+            rc->stats.errors++;
+        }
+        fci_mutex_unlock(rc->mu);
+        return FCI_OK;
+    }
+
+    /* Stage and cryptographically verify every required content blob before
+     * committing any entry into local CAS. */
+    char     staged_tmp[6][FCI_MAX_PATH + 128U];
+    char     staged_dst[6][FCI_MAX_PATH + 128U];
+    bool     staged_move[6];
+    size_t   staged_n     = 0;
+    uint64_t total_rx     = meta_rx;
+    uint64_t verified_cnt = 0;
+    bool     blob_ok      = true;
+    bool     blob_err     = false;
+
+    for (size_t i = 0; i < out_count && blob_ok; ++i) {
+        if (!rem_present[i]) continue;
+        uint64_t rx  = 0;
+        bool     err = false;
+        if (!cc_fetch_content_blob_staged(rc, local_cas, rem_out_hex[i], &out_keys[i],
+                                          staged_tmp[staged_n], staged_dst[staged_n],
+                                          &staged_move[staged_n], &rx, &err)) {
+            blob_ok  = false;
+            blob_err = err;
+            break;
+        }
+        total_rx += rx;
+        if (staged_move[staged_n]) verified_cnt++;
+        staged_n++;
+    }
+    if (blob_ok && stdout_key != NULL) {
+        uint64_t rx  = 0;
+        bool     err = false;
+        if (!cc_fetch_content_blob_staged(rc, local_cas, rem_stdout_hex, stdout_key,
+                                          staged_tmp[staged_n], staged_dst[staged_n],
+                                          &staged_move[staged_n], &rx, &err)) {
+            blob_ok  = false;
+            blob_err = err;
+        } else {
+            total_rx += rx;
+            if (staged_move[staged_n]) verified_cnt++;
+            staged_n++;
+        }
+    }
+    if (blob_ok && stderr_key != NULL) {
+        uint64_t rx  = 0;
+        bool     err = false;
+        if (!cc_fetch_content_blob_staged(rc, local_cas, rem_stderr_hex, stderr_key,
+                                          staged_tmp[staged_n], staged_dst[staged_n],
+                                          &staged_move[staged_n], &rx, &err)) {
+            blob_ok  = false;
+            blob_err = err;
+        } else {
+            total_rx += rx;
+            if (staged_move[staged_n]) verified_cnt++;
+            staged_n++;
+        }
+    }
+
+    if (!blob_ok) {
+        for (size_t i = 0; i < staged_n; ++i) {
+            if (staged_move[i] && staged_tmp[i][0] != '\0') {
+                (void)fci_remove_file(staged_tmp[i]);
+            }
+        }
+        fci_mutex_lock(rc->mu);
+        if (blob_err) {
+            rc->stats.errors++;
+        } else {
+            rc->stats.misses++;
+        }
+        fci_mutex_unlock(rc->mu);
+        return FCI_OK;
+    }
+
+    for (size_t i = 0; i < staged_n; ++i) {
+        if (!staged_move[i]) continue;
+        if (ensure_parent_dir(staged_dst[i]) != FCI_OK ||
+            fci_move_file(staged_tmp[i], staged_dst[i], NULL) != FCI_OK) {
+            for (size_t j = i; j < staged_n; ++j) {
+                if (staged_move[j] && staged_tmp[j][0] != '\0') {
+                    (void)fci_remove_file(staged_tmp[j]);
+                }
+            }
+            fci_mutex_lock(rc->mu);
+            rc->stats.errors++;
+            fci_mutex_unlock(rc->mu);
+            return FCI_OK;
+        }
+    }
+
+    if (out_present != NULL) {
+        for (size_t i = 0; i < out_count; ++i) {
+            out_present[i] = rem_present[i];
+        }
+    }
+
+    fci_mutex_lock(rc->mu);
+    rc->stats.hits++;
+    rc->stats.verified_downloads += verified_cnt;
+    rc->stats.bytes_rx += total_rx;
+    fci_mutex_unlock(rc->mu);
+
+    if (hit_out != NULL) *hit_out = true;
+    return FCI_OK;
+}
+
+static bool cc_push_local_blob_as_content(fci_remote_cas_t *rc,
+                                          const fci_cas_t *local_cas,
+                                          const fci_digest_t *local_key,
+                                          const char *skip_if_hex,
+                                          char content_hex_out[65],
+                                          uint64_t *tx_out) {
+    content_hex_out[0] = '\0';
+    *tx_out            = 0;
+
+    char lhex[65];
+    fci_digest_to_hex(local_key, lhex);
+    char lpath[FCI_MAX_PATH + 128U];
+    if (local_blob_path(local_cas, lhex, lpath, sizeof(lpath)) != FCI_OK ||
+        !fci_file_exists(lpath)) {
+        return false;
+    }
+
+    fci_digest_t cdig;
+    if (fci_blake3_file(lpath, &cdig, NULL, NULL) != FCI_OK) {
+        return false;
+    }
+    fci_digest_to_hex(&cdig, content_hex_out);
+    if (skip_if_hex != NULL && skip_if_hex[0] != '\0' &&
+        strcmp(content_hex_out, skip_if_hex) == 0) {
+        return true;
+    }
+
+    return remote_put_file(rc, local_cas, "blobs", content_hex_out, ".blob", lpath,
+                           "application/octet-stream", content_hex_out, tx_out);
+}
+
+void fci_remote_cas_push_cc_action(fci_remote_cas_t *rc,
+                                   const fci_cas_t *local_cas,
+                                   const fci_digest_t *action_key,
+                                   const fci_digest_t *out_keys,
+                                   const bool *out_present,
+                                   size_t out_count,
+                                   const fci_digest_t *stdout_key,
+                                   const fci_digest_t *stderr_key) {
+    if (rc == NULL || rc->read_only || local_cas == NULL || action_key == NULL ||
+        out_keys == NULL || out_count == 0U || out_count > 4U) {
+        return;
+    }
+
+    bool     present[4] = { false, false, false, false };
+    char     out_hex[4][65];
+    char     stdout_hex[65];
+    char     stderr_hex[65];
+    memset(out_hex, 0, sizeof(out_hex));
+    stdout_hex[0] = '\0';
+    stderr_hex[0] = '\0';
+
+    uint64_t total_tx = 0;
+
+    /* Upload all content-addressed blobs FIRST so no reader ever observes a
+     * dangling action manifest. */
+    for (size_t i = 0; i < out_count; ++i) {
+        present[i] = (out_present == NULL) ? true : out_present[i];
+        if (!present[i]) continue;
+        uint64_t tx = 0;
+        if (!cc_push_local_blob_as_content(rc, local_cas, &out_keys[i], NULL,
+                                           out_hex[i], &tx)) {
+            fci_mutex_lock(rc->mu);
+            rc->stats.errors++;
+            fci_mutex_unlock(rc->mu);
+            return;
+        }
+        total_tx += tx;
+    }
+    if (stdout_key != NULL) {
+        uint64_t tx = 0;
+        if (!cc_push_local_blob_as_content(rc, local_cas, stdout_key, NULL,
+                                           stdout_hex, &tx)) {
+            fci_mutex_lock(rc->mu);
+            rc->stats.errors++;
+            fci_mutex_unlock(rc->mu);
+            return;
+        }
+        total_tx += tx;
+    }
+    if (stderr_key != NULL) {
+        uint64_t tx = 0;
+        if (!cc_push_local_blob_as_content(rc, local_cas, stderr_key, stdout_hex,
+                                           stderr_hex, &tx)) {
+            fci_mutex_lock(rc->mu);
+            rc->stats.errors++;
+            fci_mutex_unlock(rc->mu);
+            return;
+        }
+        total_tx += tx;
+    }
+
+    char   json_buf[1536];
+    size_t pos = 0;
+    int    w   = snprintf(json_buf, sizeof(json_buf),
+                          "{\"schema\":1,\"kind\":\"cc-action-v1\",\"out_count\":%zu,\"outputs\":[",
+                          out_count);
+    if (w < 0 || (size_t)w >= sizeof(json_buf)) return;
+    pos = (size_t)w;
+
+    for (size_t i = 0; i < out_count; ++i) {
+        w = snprintf(json_buf + pos, sizeof(json_buf) - pos,
+                     "%s{\"present\":%s,\"blake3\":\"%s\"}",
+                     i == 0 ? "" : ",",
+                     present[i] ? "true" : "false",
+                     present[i] ? out_hex[i] : "");
+        if (w < 0 || pos + (size_t)w >= sizeof(json_buf)) return;
+        pos += (size_t)w;
+    }
+    w = snprintf(json_buf + pos, sizeof(json_buf) - pos,
+                 "],\"has_stdout\":%s,\"stdout_blake3\":\"%s\","
+                 "\"has_stderr\":%s,\"stderr_blake3\":\"%s\"}\n",
+                 stdout_key != NULL ? "true" : "false", stdout_hex,
+                 stderr_key != NULL ? "true" : "false", stderr_hex);
+    if (w < 0 || pos + (size_t)w >= sizeof(json_buf)) return;
+    pos += (size_t)w;
+
+    char tmp_meta[FCI_MAX_PATH + 128U];
+    if (make_tmp_file_path(local_cas, "ccacput", tmp_meta, sizeof(tmp_meta)) != FCI_OK) {
+        return;
+    }
+    if (fci_write_file_atomic(tmp_meta, json_buf, pos, 0644U, NULL) != FCI_OK) {
+        (void)fci_remove_file(tmp_meta);
+        return;
+    }
+
+    fci_digest_t mdig;
+    fci_blake3_buf(json_buf, pos, &mdig);
+    char mhex[65];
+    fci_digest_to_hex(&mdig, mhex);
+
+    fci_digest_t ac_key;
+    cc_action_remote_key(action_key, &ac_key);
+    char ac_hex[65];
+    fci_digest_to_hex(&ac_key, ac_hex);
+
+    uint64_t mtx = 0;
+    bool     ok  = remote_put_file(rc, local_cas, "ac", ac_hex, ".json", tmp_meta,
+                                   "application/json", mhex, &mtx);
+    (void)fci_remove_file(tmp_meta);
+
+    fci_mutex_lock(rc->mu);
+    if (ok) {
+        rc->stats.uploads++;
+        rc->stats.bytes_tx += total_tx + mtx;
+    } else {
+        rc->stats.errors++;
+    }
+    fci_mutex_unlock(rc->mu);
+}
+
 /* ============================================================================
  * Public Reachability Check & Pure Route Validator
  * ============================================================================ */

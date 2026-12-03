@@ -1,4 +1,7 @@
 /* FastCi - end-to-end tests for the distributed worker. */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
 #include "fastci/cas.h"
 #include "fastci/ccache.h"
 #include "fastci/dist_http.h"
@@ -382,6 +385,86 @@ static void test_arg_safety(void) {
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-fuse-ld=lld"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-embed-dir=."));
     EXPECT_TRUE(!fci_dist_worker_arg_safe("-specs=evil.specs"));
+
+    /* Regression (#127): strict allowlist blocks driver-mode, clang-cl outputs,
+     * offload/diagnostics/profiling file-I/O flags, and path injection. */
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-O0"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-O3"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-Os"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-g0"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-fvisibility=hidden"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-fno-omit-frame-pointer"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-fno-strict-aliasing"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-m64"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-mavx2"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-mno-red-zone"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-std=c++20"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-std=iso9899:1999"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-Werror=return-type"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-Wno-unused-parameter"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("--driver-mode=cl"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-clang:-fplugin=evil.so"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-clang:-o/tmp/pwn"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-Fo/tmp/pwn"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-Fa/tmp/pwn"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-Fi/tmp/pwn"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-Fd/tmp/pwn"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-fembed-offload-object=/etc/passwd"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-fdiagnostics-add-output=text:file=/tmp/pwn"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("--dependency-file=/tmp/pwn"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("--serialize-diagnostics=/tmp/pwn"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-foptimization-record-file=/tmp/pwn"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("--resource-dir=/tmp/evil"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("--gcc-install-dir=/tmp/evil"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-iplugindir=/tmp/evil"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-fprofile-generate=/tmp/evil"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-fdump-tree-all"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-ftime-trace=/tmp/evil"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-save-temps"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-mllvm"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-Wa,-I/tmp"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-Wl,--script=/etc/passwd"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-Wp,-include,/etc/passwd"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-fvisibility=/etc/passwd"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-fsanitize=address,/etc/passwd"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-march=../evil"));
+}
+
+static bool input_str_safe(const char *s) {
+    return fci_dist_worker_input_safe((const uint8_t *)s, strlen(s));
+}
+
+static void test_input_safety(void) {
+    /* Benign preprocessed C/C++ with linemarkers, digit separators, normal strings,
+     * comments, and harmless inline assembly must be accepted. */
+    EXPECT_TRUE(input_str_safe(
+        "# 1 \"unit.c\"\n"
+        "#pragma once\n"
+        "int million = 1'000'000;\n"
+        "const char *doc = \".incbin \\\"/etc/passwd\\\"\";\n"
+        "/* .incbin \"/etc/passwd\" */\n"
+        "void f(void) { __asm__ volatile(\"nop\" : : : \"memory\"); }\n"
+        "int g(void) { register int r asm(\"rax\"); return r; }\n"));
+
+    /* Inline assembly file-read & macro obfuscation directives must be rejected. */
+    EXPECT_TRUE(!input_str_safe("__asm__(\".incbin \\\"/etc/passwd\\\"\");\n"));
+    EXPECT_TRUE(!input_str_safe("asm(\".INCBIN \\\"/proc/self/environ\\\"\");\n"));
+    EXPECT_TRUE(!input_str_safe("__asm__(\".inc\" \"bin \\\"/etc/passwd\\\"\");\n"));
+    EXPECT_TRUE(!input_str_safe("__asm__(\"\\x2e\\x69\\x6e\\x63\\x62\\x69\\x6e \\\"/etc/passwd\\\"\");\n"));
+    EXPECT_TRUE(!input_str_safe("__asm__(\"\\056include \\\"/etc/passwd\\\"\");\n"));
+    EXPECT_TRUE(!input_str_safe("__asm__(\"\\u002eincbin \\\"/etc/passwd\\\"\");\n"));
+    EXPECT_TRUE(!input_str_safe("asm(R\"(.incbin \"/etc/passwd\")\");\n"));
+    EXPECT_TRUE(!input_str_safe("__asm__(\".inc\\\nbin \\\"/etc/passwd\\\"\");\n"));
+    EXPECT_TRUE(!input_str_safe("__asm__(\".macro m a,b\\n\\\\a\\\\b \\\"/etc/passwd\\\"\\n.endm\");\n"));
+    EXPECT_TRUE(!input_str_safe("__asm__(\".altmacro\\n\");\n"));
+    EXPECT_TRUE(!input_str_safe("asm(make_asm_str());\n"));
+    EXPECT_TRUE(!input_str_safe("void f(void) { __asm { .incbin \"/etc/passwd\" } }\n"));
+
+    /* Raw preprocessor file-include directives in preprocessed input must be rejected. */
+    EXPECT_TRUE(!input_str_safe("#include \"/etc/passwd\"\n"));
+    EXPECT_TRUE(!input_str_safe("#include_next <stdio.h>\n"));
+    EXPECT_TRUE(!input_str_safe("#import \"/etc/passwd\"\n"));
+    EXPECT_TRUE(!input_str_safe("#embed \"/etc/passwd\"\n"));
 }
 
 static void test_compiler_id(void) {
@@ -599,6 +682,55 @@ static void test_ccache_hook(const char *url) {
     EXPECT_TRUE(!stats.distributed);
     EXPECT_TRUE(fci_file_exists(obj));
 
+    /* Regression (#127): distributed result pushed to remote CAS must yield a
+     * verified remote_hit on a fresh cold local cache. */
+    char src_rem[FCI_MAX_PATH], obj_rem[FCI_MAX_PATH];
+    char cache_r1[FCI_MAX_PATH], cache_r2[FCI_MAX_PATH];
+    EXPECT_TRUE(fci_path_join(src_rem,  sizeof(src_rem),  g_root, "hook_rem_src.c") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(obj_rem,  sizeof(obj_rem),  g_root, "hook_rem_obj.o") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(cache_r1, sizeof(cache_r1), g_root, "ccache_r1") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(cache_r2, sizeof(cache_r2), g_root, "ccache_r2") == FCI_OK);
+    const char *text_rem = "int hook_remote_value = 42;\n";
+    EXPECT_TRUE(fci_write_file_atomic(src_rem, text_rem, strlen(text_rem), 0644U, &err) == FCI_OK);
+    (void)fci_remove_file(obj_rem);
+    const char *argv_rem[6] = {FASTCI_FAKE_CC, "-O2", "-c", src_rem, "-o", obj_rem};
+
+    fci_ccache_opts_t ropts;
+    memset(&ropts, 0, sizeof(ropts));
+    ropts.cache_dir        = cache_r1;
+    ropts.remote_url       = g_remote_url;
+    ropts.dist_url         = url;
+    ropts.dist_token       = "worker-test-token";
+    ropts.dist_cas_url     = g_remote_url;
+    ropts.dist_compiler_id = g_compiler_id;
+    ropts.dist_timeout_ms  = 5000U;
+    memset(&stats, 0, sizeof(stats));
+    fci_err_clear(&err);
+    st = fci_ccache_exec(&ropts, argv_rem, 6U, &stats, &err);
+    EXPECT_TRUE(st == FCI_OK);
+    EXPECT_EQ_U64(stats.exit_code, 0U);
+    EXPECT_TRUE(stats.distributed);
+
+    /* Cold local cache (cache_r2) must hit the remote CAS entry pushed above! */
+    (void)fci_remove_file(obj_rem);
+    ropts.cache_dir = cache_r2;
+    ropts.dist_url  = NULL;
+    memset(&stats, 0, sizeof(stats));
+    fci_err_clear(&err);
+    st = fci_ccache_exec(&ropts, argv_rem, 6U, &stats, &err);
+    EXPECT_TRUE(st == FCI_OK);
+    EXPECT_EQ_U64(stats.exit_code, 0U);
+    EXPECT_TRUE(stats.cache_hit);
+    EXPECT_TRUE(stats.remote_hit);
+    EXPECT_TRUE(!stats.distributed);
+    data = NULL;
+    len  = 0U;
+    EXPECT_TRUE(fci_read_file(obj_rem, 1024U, &data, &len, &err) == FCI_OK);
+    const char *expect_rem = "FAKEOBJ\nint hook_remote_value = 42;\n";
+    EXPECT_EQ_U64(len, strlen(expect_rem));
+    if (data != NULL) EXPECT_TRUE(memcmp(data, expect_rem, len) == 0);
+    free(data);
+
     /* Distributed failure (bad token) must still produce the object locally. */
     char src2[FCI_MAX_PATH];
     char obj2[FCI_MAX_PATH];
@@ -700,6 +832,36 @@ static void test_worker_flow(svc_fixture_t *svc, worker_fixture_t *worker) {
     EXPECT_TRUE(json_has(done, "invalid job payload"));
     free(done);
 
+    /* Regression (#127): driver-mode & clang-cl escape flags are rejected end-to-end. */
+    char input5b[FCI_DIST_KEY_CAP];
+    EXPECT_TRUE(upload_input("int value = 55;\n", input5b));
+    const char *escape_args[1] = {"--driver-mode=cl"};
+    uint64_t id5b = 0U;
+    EXPECT_STATUS(submit_job(svc, &c, input5b, "c", escape_args, 1U, 5000U, &id5b), 200);
+    done = wait_state(&c, id5b, "failed", 30000U);
+    EXPECT_TRUE(done != NULL);
+    EXPECT_TRUE(json_has(done, "invalid job payload"));
+    free(done);
+
+    /* Regression (#127): .incbin inline assembly file-read is rejected before spawn. */
+    char input6[FCI_DIST_KEY_CAP];
+    EXPECT_TRUE(upload_input("__asm__(\".incbin \\\"/etc/passwd\\\"\");\n", input6));
+    uint64_t id6 = 0U;
+    EXPECT_STATUS(submit_job(svc, &c, input6, "c", NULL, 0U, 5000U, &id6), 200);
+    done = wait_state(&c, id6, "failed", 30000U);
+    EXPECT_TRUE(done != NULL);
+    EXPECT_TRUE(json_has(done, "disallowed directive"));
+    free(done);
+
+    /* Regression (#127): worker secrets in parent env must NOT leak to compiler child. */
+    char input7[FCI_DIST_KEY_CAP];
+    EXPECT_TRUE(upload_input("/*FASTCI_CHECK_NO_SECRET_ENV*/\nint clean_env = 1;\n", input7));
+    uint64_t id7 = 0U;
+    EXPECT_STATUS(submit_job(svc, &c, input7, "c", NULL, 0U, 10000U, &id7), 200);
+    done = wait_state(&c, id7, "done", 30000U);
+    EXPECT_TRUE(done != NULL);
+    free(done);
+
     /* Both worker slots can execute concurrently; objects stay distinct. */
     uint64_t conc_ids[4];
     char     conc_inputs[4][FCI_DIST_KEY_CAP];
@@ -719,8 +881,21 @@ static void test_worker_flow(svc_fixture_t *svc, worker_fixture_t *worker) {
     (void)worker;
 }
 
+static void test_set_env_var(const char *k, const char *v) {
+#if defined(_WIN32)
+    (void)_putenv_s(k, v != NULL ? v : "");
+#else
+    if (v != NULL) {
+        (void)setenv(k, v, 1);
+    } else {
+        (void)unsetenv(k);
+    }
+#endif
+}
+
 int main(void) {
     test_arg_safety();
+    test_input_safety();
     test_client_args();
     if (!setup_environment()) {
         fprintf(stderr, "dist worker tests: environment setup failed\n");
@@ -728,6 +903,13 @@ int main(void) {
         return 1;
     }
     test_compiler_id();
+
+    /* Inject sensitive env vars BEFORE spawning worker threads so we can verify
+     * end-to-end that dw_execute() scrubs them from compiler subprocesses. */
+    test_set_env_var("FASTCI_DIST_TOKEN",     "secret-dist-token-must-not-leak");
+    test_set_env_var("FASTCI_DIST_CAS_TOKEN", "secret-cas-token-must-not-leak");
+    test_set_env_var("FASTCI_REMOTE_TOKEN",   "secret-remote-token-must-not-leak");
+    test_set_env_var("FASTCI_TEST_SECRET",    "secret-ambient-value-must-not-leak");
 
     svc_fixture_t svc;
     worker_fixture_t worker;
@@ -751,6 +933,10 @@ int main(void) {
     test_ccache_hook(url);
     stop_worker(&worker);
     stop_service(&svc);
+    test_set_env_var("FASTCI_DIST_TOKEN",     NULL);
+    test_set_env_var("FASTCI_DIST_CAS_TOKEN", NULL);
+    test_set_env_var("FASTCI_REMOTE_TOKEN",   NULL);
+    test_set_env_var("FASTCI_TEST_SECRET",    NULL);
     teardown_environment();
 
     if (g_failures != 0) {

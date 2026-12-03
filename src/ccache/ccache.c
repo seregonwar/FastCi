@@ -1187,17 +1187,11 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
     fci_err_t cerr;
 
     /* Preflight EVERY required output blob + captured stdout/stderr BEFORE writing
-     * any file to disk, so a partial cache hit never corrupts existing build outputs. */
+     * any file to disk, so a partial cache hit never corrupts existing build outputs.
+     * Check local CAS first; on any miss, pull the content-addressed compiler action
+     * manifest and its BLAKE3-verified blobs from Remote CAS in one coherent step. */
     for (size_t i = 0; i < out_count; ++i) {
         bool have = fci_cas_has_blob(cas, &keys[i]);
-        if (!have && rc != NULL) {
-            bool rhit = false;
-            (void)fci_remote_cas_fetch_blob(rc, cas, &keys[i], &rhit);
-            if (rhit && fci_cas_has_blob(cas, &keys[i])) {
-                have     = true;
-                from_rem = true;
-            }
-        }
         blob_present[i] = have;
         if (!have) {
             if (optional_outputs != NULL && optional_outputs[i]) {
@@ -1205,6 +1199,28 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
             }
             all_hit = false;
             break;
+        }
+    }
+    if (all_hit && replay_stdout && !fci_cas_has_blob(cas, &stdout_key)) {
+        all_hit = false;
+    }
+    if (all_hit && replay_stderr && !fci_cas_has_blob(cas, &stderr_key)) {
+        all_hit = false;
+    }
+    if (!all_hit && rc != NULL) {
+        bool rhit = false;
+        bool rem_present[4] = { false, false, false, false };
+        (void)fci_remote_cas_fetch_cc_action(rc, cas, base_key, keys, out_count,
+                                             optional_outputs,
+                                             replay_stdout ? &stdout_key : NULL,
+                                             replay_stderr ? &stderr_key : NULL,
+                                             rem_present, &rhit);
+        if (rhit) {
+            for (size_t i = 0; i < out_count; ++i) {
+                blob_present[i] = rem_present[i];
+            }
+            all_hit  = true;
+            from_rem = true;
         }
     }
 
@@ -1218,20 +1234,6 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
         fci_err_clear(&cerr);
         if (fci_cas_read_blob(cas, &stdout_key, 4U * 1024U * 1024U,
                               &sbuf, &slen, &shit, &cerr) != FCI_OK || !shit) {
-            if (rc != NULL) {
-                bool rhit = false;
-                (void)fci_remote_cas_fetch_blob(rc, cas, &stdout_key, &rhit);
-                if (rhit) {
-                    fci_err_clear(&cerr);
-                    (void)fci_cas_read_blob(cas, &stdout_key, 4U * 1024U * 1024U,
-                                            &sbuf, &slen, &shit, &cerr);
-                    if (shit) {
-                        from_rem = true;
-                    }
-                }
-            }
-        }
-        if (!shit) {
             all_hit = false;
             free(sbuf);
             sbuf = NULL;
@@ -1244,20 +1246,6 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
         fci_err_clear(&cerr);
         if (fci_cas_read_blob(cas, &stderr_key, 4U * 1024U * 1024U,
                               &ebuf, &elen, &ehit, &cerr) != FCI_OK || !ehit) {
-            if (rc != NULL) {
-                bool rhit = false;
-                (void)fci_remote_cas_fetch_blob(rc, cas, &stderr_key, &rhit);
-                if (rhit) {
-                    fci_err_clear(&cerr);
-                    (void)fci_cas_read_blob(cas, &stderr_key, 4U * 1024U * 1024U,
-                                            &ebuf, &elen, &ehit, &cerr);
-                    if (ehit) {
-                        from_rem = true;
-                    }
-                }
-            }
-        }
-        if (!ehit) {
             all_hit = false;
             free(sbuf);
             free(ebuf);
@@ -1327,16 +1315,16 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
         cc_try_distributed(opts, argv, argc, src_file, out_paths[0], base_key,
                            st_local, t_total)) {
         /* The remote compile produced no captured diagnostics. Store empty
-         * replay blobs so the next invocation is a complete local hit. */
-        if (replay_stdout &&
-            fci_cas_put_blob_mem(cas, &stdout_key, "", 0U, NULL) == FCI_OK &&
-            rc != NULL) {
-            fci_remote_cas_push_blob(rc, cas, &stdout_key);
-        }
-        if (replay_stderr &&
-            fci_cas_put_blob_mem(cas, &stderr_key, "", 0U, NULL) == FCI_OK &&
-            rc != NULL) {
-            fci_remote_cas_push_blob(rc, cas, &stderr_key);
+         * replay blobs so the next invocation is a complete local/remote hit. */
+        bool ok_stdout = !replay_stdout ||
+                         fci_cas_put_blob_mem(cas, &stdout_key, "", 0U, NULL) == FCI_OK;
+        bool ok_stderr = !replay_stderr ||
+                         fci_cas_put_blob_mem(cas, &stderr_key, "", 0U, NULL) == FCI_OK;
+        if (rc != NULL && ok_stdout && ok_stderr && fci_cas_has_blob(cas, &keys[0])) {
+            bool dist_present[1] = { true };
+            fci_remote_cas_push_cc_action(rc, cas, base_key, keys, dist_present, 1U,
+                                          replay_stdout ? &stdout_key : NULL,
+                                          replay_stderr ? &stderr_key : NULL);
         }
         fci_remote_cas_close(rc);
         return FCI_OK;
@@ -1398,26 +1386,34 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
                 }
             }
             if (all_exist) {
+                bool stored_present[4] = { false, false, false, false };
+                bool all_stored        = true;
                 if (replay_stdout) {
                     const char *sptr = (res.stdout_buf != NULL) ? res.stdout_buf : "";
-                    if (fci_cas_put_blob_mem(cas, &stdout_key, sptr, res.stdout_len, NULL) == FCI_OK &&
-                        rc != NULL) {
-                        fci_remote_cas_push_blob(rc, cas, &stdout_key);
+                    if (fci_cas_put_blob_mem(cas, &stdout_key, sptr, res.stdout_len, NULL) != FCI_OK) {
+                        all_stored = false;
                     }
                 }
                 if (replay_stderr) {
                     const char *eptr = (res.stderr_buf != NULL) ? res.stderr_buf : "";
-                    if (fci_cas_put_blob_mem(cas, &stderr_key, eptr, res.stderr_len, NULL) == FCI_OK &&
-                        rc != NULL) {
-                        fci_remote_cas_push_blob(rc, cas, &stderr_key);
+                    if (fci_cas_put_blob_mem(cas, &stderr_key, eptr, res.stderr_len, NULL) != FCI_OK) {
+                        all_stored = false;
                     }
                 }
                 for (size_t i = 0; i < out_count; ++i) {
-                    if (fci_file_exists(out_paths[i]) &&
-                        fci_cas_put_blob(cas, &keys[i], out_paths[i], NULL) == FCI_OK &&
-                        rc != NULL) {
-                        fci_remote_cas_push_blob(rc, cas, &keys[i]);
+                    if (fci_file_exists(out_paths[i])) {
+                        if (fci_cas_put_blob(cas, &keys[i], out_paths[i], NULL) == FCI_OK) {
+                            stored_present[i] = true;
+                        } else {
+                            all_stored = false;
+                        }
                     }
+                }
+                if (rc != NULL && all_stored) {
+                    fci_remote_cas_push_cc_action(rc, cas, base_key, keys, stored_present,
+                                                  out_count,
+                                                  replay_stdout ? &stdout_key : NULL,
+                                                  replay_stderr ? &stderr_key : NULL);
                 }
             }
         }
@@ -1434,12 +1430,20 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
                 }
             }
             if (all_exist) {
+                bool stored_present[4] = { false, false, false, false };
+                bool all_stored        = true;
                 for (size_t i = 0; i < out_count; ++i) {
-                    if (fci_file_exists(out_paths[i]) &&
-                        fci_cas_put_blob(cas, &keys[i], out_paths[i], NULL) == FCI_OK &&
-                        rc != NULL) {
-                        fci_remote_cas_push_blob(rc, cas, &keys[i]);
+                    if (fci_file_exists(out_paths[i])) {
+                        if (fci_cas_put_blob(cas, &keys[i], out_paths[i], NULL) == FCI_OK) {
+                            stored_present[i] = true;
+                        } else {
+                            all_stored = false;
+                        }
                     }
+                }
+                if (rc != NULL && all_stored) {
+                    fci_remote_cas_push_cc_action(rc, cas, base_key, keys, stored_present,
+                                                  out_count, NULL, NULL);
                 }
             }
         }

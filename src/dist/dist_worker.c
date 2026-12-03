@@ -95,63 +95,829 @@ static bool dw_lang_ok(const char *s) {
     return s != NULL && (strcmp(s, "c") == 0 || strcmp(s, "c++") == 0);
 }
 
+static bool dw_str_in_list(const char *s, const char *const *list, size_t count) {
+    for (size_t i = 0U; i < count; ++i) {
+        if (strcmp(s, list[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool dw_chars_ok(const char *s, const char *extra) {
+    if (s == NULL || s[0] == '\0') return false;
+    if (strstr(s, "..") != NULL) return false;
+    for (const char *p = s; *p != '\0'; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c)) continue;
+        if (extra != NULL && strchr(extra, (int)c) != NULL) continue;
+        return false;
+    }
+    return true;
+}
+
+static bool dw_digits_ok(const char *s, bool allow_comma) {
+    if (s == NULL || s[0] == '\0') return false;
+    for (const char *p = s; *p != '\0'; ++p) {
+        if (*p >= '0' && *p <= '9') continue;
+        if (allow_comma && *p == ',') continue;
+        return false;
+    }
+    return true;
+}
+
 bool fci_dist_worker_arg_safe(const char *arg) {
     if (arg == NULL) return false;
     size_t n = strlen(arg);
     if (n < 2U || n >= (size_t)FCI_DIST_ARG_CAP || arg[0] != '-') return false;
     for (size_t i = 0U; i < n; ++i) {
         unsigned char c = (unsigned char)arg[i];
-        if (c < 0x20U || c == 0x7FU) return false;
+        if (c <= 0x20U || c >= 0x7FU) return false;
+        if (c == '/' || c == '\\' || c == '@' || c == '\'' || c == '"' ||
+            c == '`' || c == '$' || c == ';' || c == '|' || c == '&' ||
+            c == '<' || c == '>' || c == '*' || c == '?') {
+            return false;
+        }
+        if (c == ':' && !(strncmp(arg, "-std=iso9899:", 13U) == 0 && i == 12U)) {
+            return false;
+        }
     }
-    if (arg[1] == '@') return false;
-    static const char *const exact[] = {
-        "--", "-###", "-o", "-c", "-S", "-E", "-x", "-M", "-MM", "-MD", "-MMD",
-        "-MG", "-MP", "-MF", "-MT", "-MQ", "-include", "-imacros", "-I", "-D",
-        "-U", "-F", "-L", "-l", "-T", "-u", "-e", "-z", "-G", "-Xclang",
-        "-Xlinker", "-Xassembler", "-Xpreprocessor", "-Wa", "-Wl", "-Wp",
-        "-mllvm", "-load", "-save-temps", "-save-stats", "-fplugin",
-        "-fpass-plugin", "-specs", "-B", "-wrapper", "--wrapper", "--config",
-        "-pipe", "-target", "--target", "-arch", "-param", "--param",
-        "-fsyntax-only", "-emit-llvm", "-emit-ast", "-emit-pch",
-        "-gsplit-dwarf", "-gdwarf-fission"
+
+    /* 1. Optimization levels, debug-off, and safe single-token toggles. */
+    static const char *const k_exact[] = {
+        "-O", "-O0", "-O1", "-O2", "-O3", "-Os", "-Oz", "-Og", "-Ofast",
+        "-g0", "-w", "-ansi", "-pedantic", "-pedantic-errors",
+        "-pthread", "-pthreads", "-Qunused-arguments",
+        "-nostdinc", "-nostdinc++"
     };
-    for (size_t i = 0U; i < sizeof(exact) / sizeof(exact[0]); ++i) {
-        if (strcmp(arg, exact[i]) == 0) return false;
+    if (dw_str_in_list(arg, k_exact, sizeof(k_exact) / sizeof(k_exact[0]))) {
+        return true;
     }
-    static const char *const prefixes[] = {
-        "-o", "--output", "-MF", "-MT", "-MQ", "-I", "-D", "-U",
-        "-include", "--include", "-imacros", "--imacros",
-        "--define-macro", "--undefine-macro", "--preprocess", "--assemble",
-        "--compile", "-idirafter", "-iquote", "-isystem", "-isysroot",
-        "--sysroot", "-F", "-iframework", "-iprefix", "-iwithprefix",
-        "-embed-dir", "--embed-dir", "-ivfsoverlay", "-working-directory",
-        "-Wp,", "-Wa,", "-Wl,", "-specs=", "--specs", "-fplugin",
-        "-fpass-plugin", "-load", "-B", "--prefix", "-wrapper", "--wrapper",
-        "-mllvm", "-save-temps", "-save-stats", "-fmodules", "-fmodule",
-        "-include-pch", "-Winvalid-pch", "-fprofile-use", "-fprofile-instr-use",
-        "-fauto-profile", "-fbranch-probabilities", "-fdump", "-dumpdir",
-        "-dumpbase", "-auxbase", "-aux-info", "-fstack-usage",
-        "-fcallgraph-info", "-fprofile-generate", "-fcs-profile-generate",
-        "-fmemory-profile", "-fprofile-dir", "-fopt-info",
-        "-fsave-optimization-record", "-MJ", "-serialize-diagnostics",
-        "-Xclang", "-Xpreprocessor", "-Xassembler", "-Xlinker",
-        "-Xarch_", "-Xcuda-", "-Xopenmp-", "-x", "-fprofile", "-fcoverage",
-        "-ftest-coverage", "--coverage", "-ftime-trace",
-        "-fcrash-diagnostics-dir", "--config", "-fsanitize-ignorelist",
-        "-fsanitize-blacklist", "-fsanitize-system-ignorelist",
-        "-fbuild-session-file", "-fdeps-file", "-fdepfile-entry",
-        "-gsplit-dwarf", "-gdwarf-fission", "-gcc-toolchain",
-        "--gcc-toolchain", "-resource-dir", "--dyld-prefix", "-fuse-ld",
-        "--ld-path", "-fproc-stat-report", "-fthinlto-index", "-flto",
-        "-L", "-l", "-T", "-u", "-e", "-z", "-G", "-target", "--target",
-        "-arch", "-param", "--param"
+
+    /* 2. Language standard (-std=<name>). */
+    if (strncmp(arg, "-std=", 5U) == 0) {
+        const char *val = arg + 5U;
+        if (strncmp(val, "iso9899:", 8U) == 0) {
+            return dw_digits_ok(val + 8U, false);
+        }
+        return dw_chars_ok(val, "+_.-");
+    }
+
+    /* 3. Diagnostic warning flags (-W<name>, excluding -Wa/-Wl/-Wp and -Winvalid-pch). */
+    if (arg[1] == 'W' && n >= 3U) {
+        if (strcmp(arg, "-Wa") == 0 || strcmp(arg, "-Wl") == 0 ||
+            strcmp(arg, "-Wp") == 0 || strcmp(arg, "-Winvalid-pch") == 0) {
+            return false;
+        }
+        return dw_chars_ok(arg + 2U, "_=-");
+    }
+
+    /* 4. Target-tuning / ISA / ABI flags (-m*, strictly excluding -mllvm). */
+    if (arg[1] == 'm') {
+        static const char *const k_m_exact[] = {
+            "-m32", "-m64", "-mx32", "-mthumb", "-marm",
+            "-mred-zone", "-mno-red-zone",
+            "-msoft-float", "-mhard-float",
+            "-momit-leaf-frame-pointer", "-mno-omit-leaf-frame-pointer",
+            "-mgeneral-regs-only", "-mpush-args", "-maccumulate-outgoing-args",
+            "-mstackrealign", "-moutline-atomics", "-mno-outline-atomics",
+            "-mretpoline", "-mindirect-branch-register",
+            "-malign-double", "-m128bit-long-double", "-m96bit-long-double",
+            "-mlong-double-64", "-mlong-double-80", "-mlong-double-128",
+            "-mfix-cortex-a53-835769", "-mfix-cortex-a53-843419"
+        };
+        if (dw_str_in_list(arg, k_m_exact, sizeof(k_m_exact) / sizeof(k_m_exact[0]))) {
+            return true;
+        }
+
+        const char *isa = (strncmp(arg, "-mno-", 5U) == 0) ? (arg + 5U) : (arg + 2U);
+        static const char *const k_m_isa[] = {
+            "mmx", "3dnow", "sse", "sse2", "sse3", "ssse3", "sse4", "sse4a",
+            "sse4.1", "sse4.2", "avx", "avx2", "avx512f", "avx512cd",
+            "avx512bw", "avx512dq", "avx512vl", "avx512ifma", "avx512vbmi",
+            "avx512vbmi2", "avx512vnni", "avx512bitalg", "avx512vpopcntdq",
+            "avx512bf16", "avx512fp16", "avxvnni", "fma", "fma4", "bmi", "bmi2",
+            "lzcnt", "popcnt", "tbm", "aes", "vaes", "pclmul", "vpclmulqdq",
+            "sha", "gfni", "crc32", "rdseed", "rdrnd", "adx", "f16c", "movbe",
+            "xsave", "xsaveopt", "xsavec", "xsaves", "clflushopt", "clwb",
+            "fsgsbase", "prfchw", "sahf", "cx16", "abm", "neon", "crypto",
+            "fp16", "sve", "sve2", "lse", "dotprod", "bf16", "i8mm", "crc",
+            "altivec", "vsx"
+        };
+        if (dw_str_in_list(isa, k_m_isa, sizeof(k_m_isa) / sizeof(k_m_isa[0]))) {
+            return true;
+        }
+
+        static const char *const k_m_kv[] = {
+            "-march=", "-mtune=", "-mcpu=", "-mfpu=", "-mabi=", "-mfloat-abi=",
+            "-mcmodel=", "-mfpmath=", "-mstack-alignment=",
+            "-mpreferred-stack-boundary=", "-mincoming-stack-boundary=",
+            "-mtls-model=", "-mbranch-protection=", "-mfunction-return=",
+            "-mindirect-branch=", "-msign-return-address=",
+            "-mprefer-vector-width=", "-mmacosx-version-min=",
+            "-mios-version-min="
+        };
+        for (size_t i = 0U; i < sizeof(k_m_kv) / sizeof(k_m_kv[0]); ++i) {
+            size_t plen = strlen(k_m_kv[i]);
+            if (strncmp(arg, k_m_kv[i], plen) == 0) {
+                return dw_chars_ok(arg + plen, "._+,-");
+            }
+        }
+        return false;
+    }
+
+    /* 5. Pure codegen / optimization / sanitizer / ABI flags (-f* / -fno-*). */
+    if (arg[1] == 'f') {
+        const char *fname = (strncmp(arg, "-fno-", 5U) == 0) ? (arg + 5U) : (arg + 2U);
+        static const char *const k_f_bool[] = {
+            "PIC", "pic", "PIE", "pie", "common",
+            "data-sections", "function-sections",
+            "merge-all-constants", "merge-constants",
+            "plt", "semantic-interposition", "unique-section-names",
+            "zero-initialized-in-bss", "direct-access-external-data",
+            "emulated-tls", "jump-tables",
+            "strict-aliasing", "strict-overflow", "wrapv", "trapv",
+            "omit-frame-pointer", "optimize-sibling-calls",
+            "inline", "inline-functions", "inline-small-functions",
+            "unroll-loops", "unroll-all-loops",
+            "tree-vectorize", "vectorize", "slp-vectorize", "loop-vectorize",
+            "fast-math", "unsafe-math-optimizations", "finite-math-only",
+            "math-errno", "trapping-math", "signed-zeros",
+            "associative-math", "reciprocal-math", "rounding-math",
+            "expensive-optimizations", "gcse", "ipa-cp", "ipa-sra",
+            "peephole2", "reorder-blocks", "reorder-functions",
+            "schedule-insns", "schedule-insns2", "thread-jumps",
+            "tree-pre", "tree-vrp", "devirtualize", "devirtualize-speculatively",
+            "keep-inline-functions", "keep-static-consts",
+            "ident", "asynchronous-unwind-tables", "unwind-tables",
+            "exceptions", "rtti", "threadsafe-statics", "sized-deallocation",
+            "aligned-new", "coroutines", "concepts", "operator-names",
+            "short-enums", "short-wchar", "packed-struct",
+            "signed-char", "unsigned-char", "signed-bitfields", "unsigned-bitfields",
+            "builtin", "asm", "gnu-keywords", "gnu89-inline",
+            "ms-extensions", "blocks", "objc-arc", "objc-exceptions",
+            "delete-null-pointer-checks", "isolate-erroneous-paths-dereference",
+            "strict-vtable-pointers", "assume-sane-operator-new",
+            "elide-constructors", "use-cxa-atexit", "extern-tls-init",
+            "openmp", "openmp-simd", "split-stack",
+            "stack-protector", "stack-protector-strong", "stack-protector-all",
+            "stack-protector-explicit", "stack-clash-protection",
+            "cf-protection", "strict-flex-arrays",
+            "ret-thunk", "indirect-branch-cs-prefix",
+            "sanitize-recover", "sanitize-trap",
+            "sanitize-address-use-after-scope", "sanitize-memory-track-origins",
+            "sanitize-undefined-trap-on-error",
+            "address-sanitizer", "thread-sanitizer",
+            "color-diagnostics", "diagnostics-color", "caret-diagnostics",
+            "show-column", "diagnostics-show-option", "diagnostics-show-caret",
+            "standalone-debug", "debug-types-section", "record-gcc-switches",
+            "visibility-inlines-hidden",
+            "dist-fail", "dist-hang"
+        };
+        if (dw_str_in_list(fname, k_f_bool, sizeof(k_f_bool) / sizeof(k_f_bool[0]))) {
+            return true;
+        }
+
+        if (strncmp(fname, "builtin-", 8U) == 0) {
+            return dw_chars_ok(fname + 8U, "_");
+        }
+
+        if (strncmp(arg, "-fvisibility=", 13U) == 0) {
+            static const char *const k_vis[] = { "default", "hidden", "internal", "protected" };
+            return dw_str_in_list(arg + 13U, k_vis, sizeof(k_vis) / sizeof(k_vis[0]));
+        }
+        if (strncmp(arg, "-fsanitize=", 11U) == 0 ||
+            strncmp(arg, "-fno-sanitize=", 14U) == 0 ||
+            strncmp(arg, "-fsanitize-recover=", 19U) == 0 ||
+            strncmp(arg, "-fno-sanitize-recover=", 22U) == 0 ||
+            strncmp(arg, "-fsanitize-trap=", 16U) == 0 ||
+            strncmp(arg, "-fno-sanitize-trap=", 19U) == 0) {
+            const char *eq = strchr(arg, '=');
+            return eq != NULL && dw_chars_ok(eq + 1U, "_,-");
+        }
+        if (strncmp(arg, "-fdiagnostics-color=", 20U) == 0) {
+            static const char *const k_col[] = { "always", "never", "auto" };
+            return dw_str_in_list(arg + 20U, k_col, sizeof(k_col) / sizeof(k_col[0]));
+        }
+        if (strncmp(arg, "-fdiagnostics-format=", 21U) == 0) {
+            static const char *const k_fmt[] = { "clang", "msvc", "vi", "text" };
+            return dw_str_in_list(arg + 21U, k_fmt, sizeof(k_fmt) / sizeof(k_fmt[0]));
+        }
+        if (strncmp(arg, "-ffp-contract=", 14U) == 0) {
+            static const char *const k_fpc[] = { "off", "on", "fast" };
+            return dw_str_in_list(arg + 14U, k_fpc, sizeof(k_fpc) / sizeof(k_fpc[0]));
+        }
+        if (strncmp(arg, "-ffp-model=", 11U) == 0) {
+            static const char *const k_fpm[] = { "precise", "strict", "fast" };
+            return dw_str_in_list(arg + 11U, k_fpm, sizeof(k_fpm) / sizeof(k_fpm[0]));
+        }
+        if (strncmp(arg, "-fexcess-precision=", 19U) == 0) {
+            static const char *const k_ep[] = { "fast", "standard", "16" };
+            return dw_str_in_list(arg + 19U, k_ep, sizeof(k_ep) / sizeof(k_ep[0]));
+        }
+        if (strncmp(arg, "-fcf-protection=", 16U) == 0) {
+            static const char *const k_cfp[] = { "full", "branch", "return", "none", "check" };
+            return dw_str_in_list(arg + 16U, k_cfp, sizeof(k_cfp) / sizeof(k_cfp[0]));
+        }
+        if (strncmp(arg, "-ftrivial-auto-var-init=", 24U) == 0) {
+            static const char *const k_tav[] = { "uninitialized", "pattern", "zero" };
+            return dw_str_in_list(arg + 24U, k_tav, sizeof(k_tav) / sizeof(k_tav[0]));
+        }
+        if (strncmp(arg, "-fzero-call-used-regs=", 22U) == 0) {
+            return dw_chars_ok(arg + 22U, "-");
+        }
+        if (strncmp(arg, "-fstrict-flex-arrays=", 21U) == 0) {
+            static const char *const k_sfa[] = { "0", "1", "2", "3" };
+            return dw_str_in_list(arg + 21U, k_sfa, sizeof(k_sfa) / sizeof(k_sfa[0]));
+        }
+        if (strncmp(arg, "-ftls-model=", 12U) == 0) {
+            static const char *const k_tls[] = {
+                "global-dynamic", "local-dynamic", "initial-exec", "local-exec"
+            };
+            return dw_str_in_list(arg + 12U, k_tls, sizeof(k_tls) / sizeof(k_tls[0]));
+        }
+        if (strncmp(arg, "-fveclib=", 9U) == 0) {
+            static const char *const k_vl[] = {
+                "Accelerate", "libmvec", "MASSV", "SVML", "SLEEF",
+                "Darwin_libsystem_m", "ArmPL", "none"
+            };
+            return dw_str_in_list(arg + 9U, k_vl, sizeof(k_vl) / sizeof(k_vl[0]));
+        }
+        static const char *const k_f_align[] = {
+            "-falign-functions=", "-falign-loops=", "-falign-jumps=", "-falign-labels="
+        };
+        for (size_t i = 0U; i < sizeof(k_f_align) / sizeof(k_f_align[0]); ++i) {
+            size_t plen = strlen(k_f_align[i]);
+            if (strncmp(arg, k_f_align[i], plen) == 0) {
+                return dw_digits_ok(arg + plen, true);
+            }
+        }
+        static const char *const k_f_num[] = {
+            "-fpack-struct=", "-fconstexpr-depth=", "-fconstexpr-steps=",
+            "-ftemplate-depth=", "-ftemplate-backtrace-limit=",
+            "-ferror-limit=", "-fmax-errors=", "-fbracket-depth=",
+            "-fmessage-length=", "-fmacro-backtrace-limit="
+        };
+        for (size_t i = 0U; i < sizeof(k_f_num) / sizeof(k_f_num[0]); ++i) {
+            size_t plen = strlen(k_f_num[i]);
+            if (strncmp(arg, k_f_num[i], plen) == 0) {
+                return dw_digits_ok(arg + plen, false);
+            }
+        }
+        if (strncmp(arg, "-finput-charset=", 16U) == 0 ||
+            strncmp(arg, "-fexec-charset=", 15U) == 0) {
+            const char *eq = strchr(arg, '=');
+            return eq != NULL && dw_chars_ok(eq + 1U, "._-");
+        }
+        return false;
+    }
+
+    return false;
+}
+
+/* ============================================================================
+ * Defense-in-depth Preprocessed Input Scanner (blocks .incbin/.include/#embed)
+ * ============================================================================ */
+
+typedef struct {
+    const uint8_t *buf;
+    size_t         len;
+    size_t         pos;
+} dw_scan_t;
+
+static void dw_skip_splices(dw_scan_t *sc) {
+    while (sc->pos < sc->len && sc->buf[sc->pos] == '\\') {
+        if (sc->pos + 1U < sc->len && sc->buf[sc->pos + 1U] == '\n') {
+            sc->pos += 2U;
+        } else if (sc->pos + 2U < sc->len && sc->buf[sc->pos + 1U] == '\r' &&
+                   sc->buf[sc->pos + 2U] == '\n') {
+            sc->pos += 3U;
+        } else {
+            break;
+        }
+    }
+}
+
+static int dw_peek(dw_scan_t *sc) {
+    dw_skip_splices(sc);
+    if (sc->pos >= sc->len) return -1;
+    return (int)sc->buf[sc->pos];
+}
+
+static int dw_peek_at(const dw_scan_t *sc, size_t offset) {
+    dw_scan_t tmp = *sc;
+    for (size_t k = 0U; k <= offset; ++k) {
+        dw_skip_splices(&tmp);
+        if (tmp.pos >= tmp.len) return -1;
+        int ch = (int)tmp.buf[tmp.pos];
+        if (k == offset) return ch;
+        tmp.pos++;
+    }
+    return -1;
+}
+
+static int dw_next(dw_scan_t *sc) {
+    dw_skip_splices(sc);
+    if (sc->pos >= sc->len) return -1;
+    return (int)sc->buf[sc->pos++];
+}
+
+static bool dw_is_ident_start(int ch) {
+    return ch >= 0 && (isalpha((unsigned char)ch) || ch == '_' || ch == '$');
+}
+
+static bool dw_is_ident_cont(int ch) {
+    return ch >= 0 && (isalnum((unsigned char)ch) || ch == '_' || ch == '$');
+}
+
+static int dw_hex_val(int ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+    return -1;
+}
+
+typedef struct {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+    bool     oom;
+} dw_buf_t;
+
+static void dw_buf_push(dw_buf_t *b, uint8_t ch) {
+    if (b->oom) return;
+    if (b->len + 1U > b->cap) {
+        size_t ncap = b->cap == 0U ? 256U : b->cap * 2U;
+        uint8_t *nd = (uint8_t *)realloc(b->data, ncap);
+        if (nd == NULL) {
+            b->oom = true;
+            return;
+        }
+        b->data = nd;
+        b->cap  = ncap;
+    }
+    b->data[b->len++] = ch;
+}
+
+static bool dw_asm_template_has_forbidden_dir(const uint8_t *data, size_t len) {
+    static const char *const k_bad[] = { "incbin", "include", "macro", "altmacro" };
+    for (size_t i = 0U; i < len; ++i) {
+        if (data[i] != '.') continue;
+        if (i > 0U && (isalnum(data[i - 1U]) || data[i - 1U] == '_')) continue;
+        for (size_t k = 0U; k < sizeof(k_bad) / sizeof(k_bad[0]); ++k) {
+            size_t dlen = strlen(k_bad[k]);
+            if (i + 1U + dlen > len) continue;
+            bool match = true;
+            for (size_t j = 0U; j < dlen; ++j) {
+                unsigned char a = data[i + 1U + j];
+                if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + 32U);
+                if (a != (unsigned char)k_bad[k][j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                size_t after = i + 1U + dlen;
+                if (after >= len || !(isalnum(data[after]) || data[after] == '_')) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool dw_skip_ws_and_comments(dw_scan_t *sc, bool stop_at_nl) {
+    for (;;) {
+        int ch = dw_peek(sc);
+        if (ch < 0) return true;
+        if (ch == ' ' || ch == '\t' || ch == '\v' || ch == '\f' || ch == '\r') {
+            (void)dw_next(sc);
+            continue;
+        }
+        if (ch == '\n') {
+            if (stop_at_nl) return true;
+            (void)dw_next(sc);
+            continue;
+        }
+        if (ch == '/') {
+            int ch2 = dw_peek_at(sc, 1U);
+            if (ch2 == '/') {
+                (void)dw_next(sc);
+                (void)dw_next(sc);
+                while ((ch = dw_peek(sc)) >= 0 && ch != '\n') (void)dw_next(sc);
+                continue;
+            }
+            if (ch2 == '*') {
+                (void)dw_next(sc);
+                (void)dw_next(sc);
+                for (;;) {
+                    ch = dw_next(sc);
+                    if (ch < 0) return false;
+                    if (ch == '*' && dw_peek(sc) == '/') {
+                        (void)dw_next(sc);
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        return true;
+    }
+}
+
+/* Detects whether current position begins a C/C++ string literal (including
+ * L/u/U/u8/R prefixes) and consumes the prefix up to the opening quote `"`. */
+static bool dw_match_str_prefix(dw_scan_t *sc, bool *is_raw_out) {
+    *is_raw_out = false;
+    int c0 = dw_peek(sc);
+    if (c0 == '"') return true;
+    if (c0 == 'R' && dw_peek_at(sc, 1U) == '"') {
+        (void)dw_next(sc);
+        *is_raw_out = true;
+        return true;
+    }
+    if (c0 == 'L' || c0 == 'U') {
+        int c1 = dw_peek_at(sc, 1U);
+        if (c1 == '"') {
+            (void)dw_next(sc);
+            return true;
+        }
+        if (c1 == 'R' && dw_peek_at(sc, 2U) == '"') {
+            (void)dw_next(sc);
+            (void)dw_next(sc);
+            *is_raw_out = true;
+            return true;
+        }
+    }
+    if (c0 == 'u') {
+        int c1 = dw_peek_at(sc, 1U);
+        if (c1 == '"') {
+            (void)dw_next(sc);
+            return true;
+        }
+        if (c1 == 'R' && dw_peek_at(sc, 2U) == '"') {
+            (void)dw_next(sc);
+            (void)dw_next(sc);
+            *is_raw_out = true;
+            return true;
+        }
+        if (c1 == '8') {
+            int c2 = dw_peek_at(sc, 2U);
+            if (c2 == '"') {
+                (void)dw_next(sc);
+                (void)dw_next(sc);
+                return true;
+            }
+            if (c2 == 'R' && dw_peek_at(sc, 3U) == '"') {
+                (void)dw_next(sc);
+                (void)dw_next(sc);
+                (void)dw_next(sc);
+                *is_raw_out = true;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool dw_decode_string_literal(dw_scan_t *sc, bool is_raw, dw_buf_t *out) {
+    if (dw_next(sc) != '"') return false;
+    if (is_raw) {
+        /* Raw string literal: R"delim(content)delim" (no line splicing inside raw strings). */
+        char   delim[32];
+        size_t dlen = 0U;
+        while (sc->pos < sc->len && sc->buf[sc->pos] != '(') {
+            uint8_t ch = sc->buf[sc->pos++];
+            if (dlen + 1U >= sizeof(delim) || ch == ' ' || ch == '\\' ||
+                ch == ')' || ch == '\n' || ch == '\r' || ch == '\t') {
+                return false;
+            }
+            delim[dlen++] = (char)ch;
+        }
+        if (sc->pos >= sc->len || sc->buf[sc->pos] != '(') return false;
+        sc->pos++; /* consume '(' */
+        while (sc->pos < sc->len) {
+            if (sc->buf[sc->pos] == ')' &&
+                sc->pos + 1U + dlen < sc->len &&
+                memcmp(sc->buf + sc->pos + 1U, delim, dlen) == 0 &&
+                sc->buf[sc->pos + 1U + dlen] == '"') {
+                sc->pos += 2U + dlen;
+                return out == NULL || !out->oom;
+            }
+            if (out != NULL) dw_buf_push(out, sc->buf[sc->pos]);
+            sc->pos++;
+        }
+        return false;
+    }
+
+    for (;;) {
+        int ch = dw_next(sc);
+        if (ch < 0 || ch == '\n') return false;
+        if (ch == '"') return out == NULL || !out->oom;
+        if (ch != '\\') {
+            if (out != NULL) dw_buf_push(out, (uint8_t)ch);
+            continue;
+        }
+        int esc = dw_next(sc);
+        if (esc < 0) return false;
+        uint8_t decoded = 0U;
+        if (esc == 'n') decoded = '\n';
+        else if (esc == 'r') decoded = '\r';
+        else if (esc == 't') decoded = '\t';
+        else if (esc == 'a') decoded = '\a';
+        else if (esc == 'b') decoded = '\b';
+        else if (esc == 'f') decoded = '\f';
+        else if (esc == 'v') decoded = '\v';
+        else if (esc == '\\' || esc == '\'' || esc == '"' || esc == '?') decoded = (uint8_t)esc;
+        else if (esc == 'x') {
+            unsigned val = 0U;
+            int      hv  = dw_hex_val(dw_peek(sc));
+            if (hv < 0) return false;
+            while ((hv = dw_hex_val(dw_peek(sc))) >= 0) {
+                (void)dw_next(sc);
+                val = ((val << 4U) | (unsigned)hv) & 0xFFU;
+            }
+            decoded = (uint8_t)val;
+        } else if (esc >= '0' && esc <= '7') {
+            unsigned val = (unsigned)(esc - '0');
+            for (int k = 0; k < 2; ++k) {
+                int o = dw_peek(sc);
+                if (o >= '0' && o <= '7') {
+                    (void)dw_next(sc);
+                    val = ((val << 3U) | (unsigned)(o - '0')) & 0xFFU;
+                } else {
+                    break;
+                }
+            }
+            decoded = (uint8_t)val;
+        } else if (esc == 'u' || esc == 'U') {
+            int      ndig = (esc == 'u') ? 4 : 8;
+            uint32_t cp   = 0U;
+            for (int k = 0; k < ndig; ++k) {
+                int hv = dw_hex_val(dw_next(sc));
+                if (hv < 0) return false;
+                cp = (cp << 4U) | (uint32_t)hv;
+            }
+            decoded = (cp <= 0x7FU) ? (uint8_t)cp : (uint8_t)'?';
+        } else {
+            decoded = (uint8_t)esc;
+        }
+        if (out != NULL) dw_buf_push(out, decoded);
+    }
+}
+
+static bool dw_skip_char_literal(dw_scan_t *sc) {
+    if (dw_next(sc) != '\'') return false;
+    for (;;) {
+        int ch = dw_next(sc);
+        if (ch < 0 || ch == '\n') return false;
+        if (ch == '\'') return true;
+        if (ch == '\\') {
+            if (dw_next(sc) < 0) return false;
+        }
+    }
+}
+
+static size_t dw_read_ident(dw_scan_t *sc, char *out, size_t cap) {
+    size_t n = 0U;
+    while (dw_is_ident_cont(dw_peek(sc))) {
+        int ch = dw_next(sc);
+        if (n + 1U < cap) out[n] = (char)ch;
+        n++;
+    }
+    if (cap > 0U) out[n < cap ? n : cap - 1U] = '\0';
+    return n;
+}
+
+bool fci_dist_worker_input_safe(const uint8_t *buf, size_t len) {
+    if (buf == NULL) return len == 0U;
+    dw_scan_t sc = { buf, len, 0U };
+    bool at_line_start = true;
+
+    for (;;) {
+        int ch = dw_peek(&sc);
+        if (ch < 0) return true;
+
+        if (ch == ' ' || ch == '\t' || ch == '\v' || ch == '\f' || ch == '\r') {
+            (void)dw_next(&sc);
+            continue;
+        }
+        if (ch == '\n') {
+            (void)dw_next(&sc);
+            at_line_start = true;
+            continue;
+        }
+        if (ch == '/') {
+            int ch2 = dw_peek_at(&sc, 1U);
+            if (ch2 == '/' || ch2 == '*') {
+                if (!dw_skip_ws_and_comments(&sc, true)) return false;
+                continue;
+            }
+        }
+
+        /* Preprocessor directives in preprocessed output: allow linemarkers
+         * (`# 123 "file"`) and `#pragma`/`#line`/`#ident`, reject file inclusion. */
+        if (at_line_start && ch == '#') {
+            (void)dw_next(&sc);
+            if (!dw_skip_ws_and_comments(&sc, true)) return false;
+            int dch = dw_peek(&sc);
+            if (dw_is_ident_start(dch)) {
+                char dir[32];
+                size_t dlen = dw_read_ident(&sc, dir, sizeof(dir));
+                if (dlen < sizeof(dir) &&
+                    (strcmp(dir, "include") == 0 ||
+                     strcmp(dir, "include_next") == 0 ||
+                     strcmp(dir, "import") == 0 ||
+                     strcmp(dir, "embed") == 0)) {
+                    return false;
+                }
+            }
+            while ((ch = dw_peek(&sc)) >= 0 && ch != '\n') (void)dw_next(&sc);
+            continue;
+        }
+        at_line_start = false;
+
+        /* Skip C/C++ pp-numbers (including C++14/C23 digit separators like 1'000). */
+        if (isdigit((unsigned char)ch) ||
+            (ch == '.' && dw_peek_at(&sc, 1U) >= 0 && isdigit((unsigned char)dw_peek_at(&sc, 1U)))) {
+            (void)dw_next(&sc);
+            for (;;) {
+                int nc = dw_peek(&sc);
+                if (nc < 0) break;
+                if (nc == '\'') {
+                    int after = dw_peek_at(&sc, 1U);
+                    if (after >= 0 && (isalnum((unsigned char)after) || after == '_')) {
+                        (void)dw_next(&sc);
+                        (void)dw_next(&sc);
+                        continue;
+                    }
+                    break;
+                }
+                if (nc == 'e' || nc == 'E' || nc == 'p' || nc == 'P') {
+                    (void)dw_next(&sc);
+                    int sign = dw_peek(&sc);
+                    if (sign == '+' || sign == '-') (void)dw_next(&sc);
+                    continue;
+                }
+                if (isalnum((unsigned char)nc) || nc == '_' || nc == '.') {
+                    (void)dw_next(&sc);
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+
+        if (ch == '\'') {
+            if (!dw_skip_char_literal(&sc)) return false;
+            continue;
+        }
+        bool is_raw = false;
+        if (dw_match_str_prefix(&sc, &is_raw)) {
+            if (!dw_decode_string_literal(&sc, is_raw, NULL)) return false;
+            continue;
+        }
+
+        if (dw_is_ident_start(ch)) {
+            char   ident[32];
+            size_t ilen = dw_read_ident(&sc, ident, sizeof(ident));
+            if (ilen < sizeof(ident) &&
+                (strcmp(ident, "asm") == 0 ||
+                 strcmp(ident, "__asm") == 0 ||
+                 strcmp(ident, "__asm__") == 0)) {
+                /* Skip optional qualifiers (volatile, inline, goto) and comments. */
+                for (;;) {
+                    if (!dw_skip_ws_and_comments(&sc, false)) return false;
+                    if (!dw_is_ident_start(dw_peek(&sc))) break;
+                    dw_scan_t saved = sc;
+                    char      qual[32];
+                    size_t    qlen = dw_read_ident(&sc, qual, sizeof(qual));
+                    if (qlen < sizeof(qual) &&
+                        (strcmp(qual, "volatile") == 0 ||
+                         strcmp(qual, "__volatile") == 0 ||
+                         strcmp(qual, "__volatile__") == 0 ||
+                         strcmp(qual, "inline") == 0 ||
+                         strcmp(qual, "__inline") == 0 ||
+                         strcmp(qual, "__inline__") == 0 ||
+                         strcmp(qual, "goto") == 0)) {
+                        continue;
+                    }
+                    sc = saved;
+                    break;
+                }
+
+                int next_ch = dw_peek(&sc);
+                if (next_ch == '{') {
+                    /* MS-style __asm { ... }: reject any forbidden directive inside block. */
+                    (void)dw_next(&sc);
+                    dw_buf_t blk = { NULL, 0U, 0U, false };
+                    int depth = 1;
+                    while (depth > 0) {
+                        int bc = dw_next(&sc);
+                        if (bc < 0) { free(blk.data); return false; }
+                        if (bc == '{') depth++;
+                        else if (bc == '}') {
+                            depth--;
+                            if (depth == 0) break;
+                        }
+                        dw_buf_push(&blk, (uint8_t)bc);
+                    }
+                    bool bad = blk.oom || dw_asm_template_has_forbidden_dir(blk.data, blk.len);
+                    free(blk.data);
+                    if (bad) return false;
+                    continue;
+                }
+                if (next_ch == '(') {
+                    (void)dw_next(&sc); /* consume '(' */
+                    dw_buf_t tpl = { NULL, 0U, 0U, false };
+                    size_t   str_cnt = 0U;
+                    for (;;) {
+                        if (!dw_skip_ws_and_comments(&sc, false)) {
+                            free(tpl.data);
+                            return false;
+                        }
+                        int tc = dw_peek(&sc);
+                        if (tc == ')' || tc == ':') break;
+                        bool raw_s = false;
+                        if (!dw_match_str_prefix(&sc, &raw_s)) {
+                            /* Non-string-literal template (e.g. C++26 computed asm(expr)). */
+                            free(tpl.data);
+                            return false;
+                        }
+                        if (!dw_decode_string_literal(&sc, raw_s, &tpl)) {
+                            free(tpl.data);
+                            return false;
+                        }
+                        str_cnt++;
+                    }
+                    bool bad = (str_cnt == 0U) || tpl.oom ||
+                               dw_asm_template_has_forbidden_dir(tpl.data, tpl.len);
+                    free(tpl.data);
+                    if (bad) return false;
+
+                    /* Skip the remainder of asm(...), respecting parens/strings/comments. */
+                    int depth = 1;
+                    while (depth > 0) {
+                        if (!dw_skip_ws_and_comments(&sc, false)) return false;
+                        int rc = dw_peek(&sc);
+                        if (rc < 0) return false;
+                        if (rc == '\'') {
+                            if (!dw_skip_char_literal(&sc)) return false;
+                            continue;
+                        }
+                        bool raw_r = false;
+                        if (dw_match_str_prefix(&sc, &raw_r)) {
+                            if (!dw_decode_string_literal(&sc, raw_r, NULL)) return false;
+                            continue;
+                        }
+                        (void)dw_next(&sc);
+                        if (rc == '(') depth++;
+                        else if (rc == ')') depth--;
+                    }
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        (void)dw_next(&sc);
+    }
+}
+
+static size_t dw_build_clean_env(const char *tmp_dir, fci_env_kv_t *out, size_t cap) {
+    static const char *const k_pass[] = {
+        "PATH", "HOME", "USERPROFILE",
+        "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT",
+        "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+        "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
+        "SDKROOT", "DEVELOPER_DIR"
     };
-    for (size_t i = 0U; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
-        size_t plen = strlen(prefixes[i]);
-        if (strncmp(arg, prefixes[i], plen) == 0) return false;
+    size_t n = 0U;
+    for (size_t i = 0U; i < sizeof(k_pass) / sizeof(k_pass[0]) && n < cap; ++i) {
+        const char *v = fci_getenv(k_pass[i]);
+        if (v == NULL || v[0] == '\0') continue;
+        bool dup = false;
+        for (size_t j = 0U; j < n; ++j) {
+#if defined(FCI_OS_WINDOWS)
+            if (_stricmp(out[j].key, k_pass[i]) == 0) { dup = true; break; }
+#else
+            if (strcmp(out[j].key, k_pass[i]) == 0) { dup = true; break; }
+#endif
+        }
+        if (!dup) {
+            out[n].key = k_pass[i];
+            out[n].val = v;
+            n++;
+        }
     }
-    if (arg[1] == 'M') return false; /* -M* dependency/preprocessing family */
-    return true;
+    if (tmp_dir != NULL && tmp_dir[0] != '\0') {
+        static const char *const k_tmp[] = { "TMPDIR", "TEMP", "TMP" };
+        for (size_t i = 0U; i < sizeof(k_tmp) / sizeof(k_tmp[0]) && n < cap; ++i) {
+            out[n].key = k_tmp[i];
+            out[n].val = tmp_dir;
+            n++;
+        }
+    }
+    return n;
 }
 
 static bool dw_str_field(const JsonValue *obj, const char *key, char *out,
@@ -406,6 +1172,7 @@ static bool dw_build_argv(const dw_ctx_t *ctx, const dw_job_t *job,
 
 static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     char job_dir[FCI_MAX_PATH];
+    char job_tmp[FCI_MAX_PATH];
     char in_path[FCI_MAX_PATH];
     char out_path[FCI_MAX_PATH];
     int  n = snprintf(job_dir, sizeof(job_dir), "%s/jobs/%llu", ctx->work_root,
@@ -421,8 +1188,10 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
         dw_report(ctx, job->id, false, NULL, 0, "job directory failed");
         return;
     }
-    if (fci_path_join(in_path, sizeof(in_path), job_dir, "input.i") != FCI_OK ||
-        fci_path_join(out_path, sizeof(out_path), job_dir, "output.o") != FCI_OK) {
+    if (fci_path_join(job_tmp, sizeof(job_tmp), job_dir, "tmp") != FCI_OK ||
+        fci_path_join(in_path, sizeof(in_path), job_dir, "input.i") != FCI_OK ||
+        fci_path_join(out_path, sizeof(out_path), job_dir, "output.o") != FCI_OK ||
+        fci_mkdir_p(job_tmp, &err) != FCI_OK) {
         dw_report(ctx, job->id, false, NULL, 0, "job path too long");
         (void)fci_remove_tree(job_dir, NULL);
         return;
@@ -434,6 +1203,17 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
         return;
     }
 
+    uint8_t *in_buf = NULL;
+    size_t   in_len = 0U;
+    if (fci_read_file(in_path, (size_t)ctx->max_input, &in_buf, &in_len, &err) != FCI_OK ||
+        !fci_dist_worker_input_safe(in_buf, in_len)) {
+        free(in_buf);
+        dw_report(ctx, job->id, false, NULL, 0, "input contains disallowed directive");
+        (void)fci_remove_tree(job_dir, NULL);
+        return;
+    }
+    free(in_buf);
+
     const char *argv[FCI_DIST_MAX_ARGS + 8U];
     size_t      argv_count = 0U;
     if (!dw_build_argv(ctx, job, in_path, out_path, argv,
@@ -443,11 +1223,18 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
         return;
     }
 
+    fci_env_kv_t clean_env[24];
+    size_t       clean_env_n = dw_build_clean_env(job_tmp, clean_env,
+                                                  sizeof(clean_env) / sizeof(clean_env[0]));
+
     fci_proc_spec_t spec;
     memset(&spec, 0, sizeof(spec));
     spec.argv             = argv;
     spec.argc             = argv_count;
     spec.cwd              = job_dir;
+    spec.env              = clean_env;
+    spec.env_count        = clean_env_n;
+    spec.clear_env        = true;
     /* Leave headroom so a killed compiler can still report before the
      * scheduler's end-to-end deadline expires. */
     spec.timeout_ms       = job->timeout_ms > 1000U ? job->timeout_ms - 500U
