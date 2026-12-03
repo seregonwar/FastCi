@@ -322,8 +322,8 @@ fci_status_t fci_dist_archive_pack_files(const char *root_dir,
         }
         char full[FCI_MAX_PATH];
         st = fci_path_join(full, sizeof(full), root_dir, canon_paths[i]);
-        if (st != FCI_OK) {
-            (void)fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: path too long");
+        if (st != FCI_OK || strstr(full, "..") != NULL) {
+            st = fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: invalid path");
             break;
         }
         fci_stat_t fst;

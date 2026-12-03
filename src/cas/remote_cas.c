@@ -2393,6 +2393,13 @@ static int cmp_hex65(const void *a, const void *b) {
 }
 
 static void srv_hex_set_collect_json(const char *path, srv_hex_set_t *set) {
+    if (path == NULL || path[0] == '\0' || strstr(path, "..") != NULL) {
+        return;
+    }
+    fci_stat_t st;
+    if (fci_stat(path, &st) != FCI_OK || !st.exists || st.is_dir || st.is_symlink) {
+        return;
+    }
     uint8_t *data = NULL;
     size_t   len  = 0U;
     if (fci_read_file(path, 256U * 1024U, &data, &len, NULL) != FCI_OK || data == NULL) {
