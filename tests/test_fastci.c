@@ -12952,7 +12952,7 @@ static void proc_leak_slow_worker(void *arg) {
     memset(&res, 0, sizeof(res));
     fci_status_t st = fci_proc_run(&spec, &res, NULL);
     a->ok = (st == FCI_OK && !res.timed_out && res.exit_code == 0 &&
-             res.out != NULL && strstr(res.out, "slow") != NULL);
+             res.stdout_buf != NULL && strstr(res.stdout_buf, "slow") != NULL);
     fci_proc_result_free(&res);
 }
 
@@ -12978,7 +12978,7 @@ static void proc_leak_fast_worker(void *arg) {
         memset(&res, 0, sizeof(res));
         if (fci_proc_run(&spec, &res, NULL) == FCI_OK &&
             !res.timed_out && res.exit_code == 0 &&
-            res.out != NULL && strstr(res.out, tag) != NULL) {
+            res.stdout_buf != NULL && strstr(res.stdout_buf, tag) != NULL) {
             a->ok_count++;
         }
         fci_proc_result_free(&res);
@@ -13343,7 +13343,7 @@ static void test_remote_cas_blob_integrity_immutability_and_keepalive(void) {
     fci_remote_cas_t *rc_closed = fci_remote_cas_open(&ropts, &err);
     EXPECT_TRUE(rc_closed != NULL);
     if (rc_closed != NULL) {
-        EXPECT_TRUE(!fci_remote_cas_ping(rc_closed));
+        EXPECT_TRUE(fci_remote_cas_ping(rc_closed, NULL, NULL, 0U) != FCI_OK);
         fci_remote_cas_close(rc_closed);
     }
 

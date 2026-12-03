@@ -586,10 +586,11 @@ static void test_terminal_slot_reclamation(void) {
     int64_t  now = 10;
 
     /* Submit and finish 10 jobs (> max_jobs=3) without calling reap(). */
+    static const char k_hex[17] = "0123456789abcdef";
     for (size_t i = 0U; i < 10U; ++i) {
         char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP];
-        make_key(req, (char)('0' + (int)i));
-        make_key(in,  (char)('a' + (int)i));
+        make_key(req, k_hex[i]);
+        make_key(in,  k_hex[15U - i]);
         ids[i] = 0U;
         EXPECT_RC(fci_dist_sched_submit(s, &c, req, in, 5000U, now, &ids[i]), FCI_DIST_OK);
         fci_dist_job_view_t v;
