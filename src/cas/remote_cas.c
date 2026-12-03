@@ -2047,7 +2047,7 @@ void fci_remote_cas_push_cc_action(fci_remote_cas_t *rc,
     }
 
     fci_digest_t mdig;
-    fci_blake3_buf(json_buf, pos, &mdig);
+    fci_blake3(json_buf, pos, &mdig);
     char mhex[65];
     fci_digest_to_hex(&mdig, mhex);
 
