@@ -31,6 +31,10 @@
 
 FastCi is a standalone, minimal-resource execution engine written in strict **C11 + Assembly** designed to slash build latency and runner costs through **DAG scheduling**, **local & remote content-addressable caching (CAS)**, **tamper-aware persistent stat caching**, **native compiler integration**, and **platform-specific SIMD/hardware kernels**.
 
+> [!WARNING]
+> **Early Stage — Not Ready for Production (Pre-v1.0.0)**  
+> FastCi is currently in early development. Interfaces, cache formats, and CLI flags may still change while stability and security hardening are in progress. Please wait until **v1.0.0** before using FastCi in production environments.
+
 > [!NOTE]
 > **FastCi does not replace GitHub Actions, GitLab CI, or LocalCI — it makes them faster and cheaper.**  
 > Drop it into existing workflows as a DAG runner, a `CMAKE_C_COMPILER_LAUNCHER` / `RUSTC_WRAPPER` compiler cache, or a shared Remote CAS backend.
