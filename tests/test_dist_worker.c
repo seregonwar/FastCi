@@ -959,7 +959,7 @@ static int submit_archive_job(const svc_fixture_t *f,
     char *resp = NULL;
     int st = call_http(client, "POST", "/dist/jobs", body, &resp);
     if (st == 200 && id_out != NULL) {
-        *id_out = json_u64_field(resp, "id");
+        *id_out = json_u64_field(resp, "job_id");
     }
     free(resp);
     return st;

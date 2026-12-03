@@ -46,7 +46,13 @@ static bool dc_is_hex64(const char *s) {
 }
 
 static bool dc_starts(const char *s, const char *pfx) {
-    return strncmp(s, pfx, strlen(pfx)) == 0;
+    if (s == NULL || pfx == NULL) return false;
+    while (*pfx != '\0') {
+        if (*s != *pfx) return false;
+        ++s;
+        ++pfx;
+    }
+    return true;
 }
 
 static void dc_base_lower(const char *path, char out[64]) {
@@ -78,6 +84,7 @@ static bool dc_is_cpp_driver(const char *path) {
 }
 
 static bool dc_is_msvc_driver(const char *path) {
+    if (path == NULL || path[0] == '\0') return false;
     char low[64];
     dc_base_lower(path, low);
     return strcmp(low, "cl") == 0 || strcmp(low, "clang-cl") == 0 ||
@@ -85,6 +92,7 @@ static bool dc_is_msvc_driver(const char *path) {
 }
 
 static bool dc_is_rustc_driver(const char *path) {
+    if (path == NULL || path[0] == '\0') return false;
     char low[64];
     dc_base_lower(path, low);
     return strcmp(low, "rustc") == 0 || dc_starts(low, "fake_rustc");
