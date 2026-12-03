@@ -969,7 +969,7 @@ static void test_audit_regressions_128(void) {
 
         /* #12: stderr_key persisted via fci_dist_sched_complete_ex. */
         EXPECT_RC(fci_dist_sched_complete_ex(s, "w-musl", jid, obj, serr, 0, 20), FCI_DIST_OK);
-        EXPECT_RC(fci_dist_sched_get(s, jid, &v), FCI_DIST_OK);
+        EXPECT_RC(fci_dist_sched_get(s, jid, 21, &v), FCI_DIST_OK);
         EXPECT_TRUE(strcmp(v.stderr_key, serr) == 0);
         fci_dist_sched_destroy(s);
     }
@@ -1073,7 +1073,7 @@ static void test_audit_regressions_128(void) {
         EXPECT_TRUE(fci_write_file_atomic(snap, json, strlen(json), 0644U, &err) == FCI_OK);
         EXPECT_TRUE(fci_dist_sched_load(s_bad, snap, 100, &err) == FCI_OK);
         fci_dist_job_view_t ev;
-        EXPECT_RC(fci_dist_sched_get(s_bad, 1U, &ev), FCI_DIST_OK);
+        EXPECT_RC(fci_dist_sched_get(s_bad, 1U, 101, &ev), FCI_DIST_OK);
         EXPECT_TRUE(ev.state == FCI_DIST_JOB_EXPIRED);
 
         fci_dist_sched_destroy(s_bad);
