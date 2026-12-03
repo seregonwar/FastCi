@@ -32,6 +32,8 @@ typedef struct {
     const char *toolchain_tag;       /* optional extra capability tag */
     bool        include_binary_hash; /* fold compiler binary BLAKE3 into ID */
     bool        use_archive;         /* pack CAS archive instead of local -E */
+    const char *target_triple;       /* optional target triple capability */
+    const char *sysroot_hash;        /* optional 64-hex sysroot/SDK hash */
 } fci_dist_client_opts_t;
 
 typedef struct {
@@ -45,6 +47,10 @@ typedef struct {
     const fci_digest_t *cache_key;
     /* Optional project root for archive mode (defaults to current working dir). */
     const char *archive_root;
+    /* Optional output buffers to receive remote compiler stderr warnings
+     * (caller owns *stderr_out and frees it). */
+    uint8_t **stderr_out;
+    size_t   *stderr_len_out;
 } fci_dist_client_req_t;
 
 /* Returns FCI_OK only when obj_file was installed and verified. */

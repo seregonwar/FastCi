@@ -5,6 +5,19 @@
 #include "fastci/err.h"
 #include "fastci/os.h"
 
+#if defined(FCI_OS_WINDOWS)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -874,6 +887,165 @@ static void test_phase3_stats_metrics_quotas_and_persistence(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+static bool raw_http_send(uint16_t port, const char *req, char *out, size_t cap) {
+    out[0] = '\0';
+#if defined(FCI_OS_WINDOWS)
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return false;
+#else
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return false;
+#endif
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(port);
+#if defined(FCI_OS_WINDOWS)
+    int addrlen = (int)sizeof(addr);
+#else
+    socklen_t addrlen = (socklen_t)sizeof(addr);
+#endif
+    if (inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1 ||
+        connect(s, (struct sockaddr *)&addr, addrlen) != 0) {
+#if defined(FCI_OS_WINDOWS)
+        closesocket(s);
+#else
+        close(s);
+#endif
+        return false;
+    }
+    size_t rlen = strlen(req);
+    size_t sent = 0U;
+    while (sent < rlen) {
+#if defined(FCI_OS_WINDOWS)
+        int n = send(s, req + sent, (int)(rlen - sent), 0);
+#else
+        ssize_t n = send(s, req + sent, rlen - sent, 0);
+#endif
+        if (n <= 0) break;
+        sent += (size_t)n;
+    }
+    size_t got = 0U;
+    while (got + 1U < cap) {
+#if defined(FCI_OS_WINDOWS)
+        int n = recv(s, out + got, (int)(cap - 1U - got), 0);
+#else
+        ssize_t n = recv(s, out + got, cap - 1U - got, 0);
+#endif
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    out[got] = '\0';
+#if defined(FCI_OS_WINDOWS)
+    closesocket(s);
+#else
+    close(s);
+#endif
+    return got > 0U;
+}
+
+static void test_audit_regressions_128_http(void) {
+    svc_fixture_t f;
+    EXPECT_TRUE(start_service(&f, 30000U, 50U));
+    if (f.thread == NULL) return;
+
+    fci_dist_http_client_t c;
+    EXPECT_TRUE(make_client(&f, "test-token-0123456789", &c));
+    char comp[FCI_DIST_COMPILER_ID_CAP], sys_a[FCI_DIST_KEY_CAP], sys_b[FCI_DIST_KEY_CAP];
+    char rk[FCI_DIST_KEY_CAP], ik[FCI_DIST_KEY_CAP], ok[FCI_DIST_KEY_CAP], sk[FCI_DIST_KEY_CAP];
+    make_compiler(comp);
+    make_key(sys_a, 11U);
+    make_key(sys_b, 22U);
+    make_key(rk, 33U);
+    make_key(ik, 44U);
+    make_object(ok, 55U);
+    make_key(sk, 66U);
+
+    char body[1024];
+    char *resp = NULL;
+    /* #9: Register two workers with distinct target_triple + sysroot_hash. */
+    (void)snprintf(body, sizeof(body),
+                   "{\"worker_id\":\"w1\",\"os\":\"linux\",\"arch\":\"x86_64\","
+                   "\"compiler_id\":\"%s\",\"target_triple\":\"x86_64-unknown-linux-gnu\","
+                   "\"sysroot_hash\":\"%s\",\"slots\":2}", comp, sys_a);
+    EXPECT_STATUS(call_http(&c, "POST", "/dist/workers/register", body, &resp), 200);
+    free(resp);
+
+    (void)snprintf(body, sizeof(body),
+                   "{\"worker_id\":\"w2\",\"os\":\"linux\",\"arch\":\"x86_64\","
+                   "\"compiler_id\":\"%s\",\"target_triple\":\"x86_64-unknown-linux-musl\","
+                   "\"sysroot_hash\":\"%s\",\"slots\":3}", comp, sys_b);
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "POST", "/dist/workers/register", body, &resp), 200);
+    free(resp);
+
+    /* #19a: 204 No Content MUST omit Content-Length (RFC 9110 §8.6). */
+    char raw_req[512], raw_resp[2048];
+    (void)snprintf(raw_req, sizeof(raw_req),
+                   "POST /dist/workers/w1/next HTTP/1.1\r\n"
+                   "Host: 127.0.0.1\r\n"
+                   "Authorization: Bearer test-token-0123456789\r\n"
+                   "Content-Length: 0\r\n"
+                   "Connection: close\r\n\r\n");
+    EXPECT_TRUE(raw_http_send(fci_dist_http_ctl_port(f.ctl), raw_req,
+                              raw_resp, sizeof(raw_resp)));
+    EXPECT_TRUE(strstr(raw_resp, "204 No Content") != NULL);
+    EXPECT_TRUE(strstr(raw_resp, "Content-Length:") == NULL);
+
+    /* #19b: Prometheus /dist/metrics must emit each worker metric family contiguously. */
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "GET", "/dist/metrics", NULL, &resp), 200);
+    if (resp != NULL) {
+        const char *h_slots = strstr(resp, "# HELP fastci_dist_worker_slots ");
+        const char *h_busy  = strstr(resp, "# HELP fastci_dist_worker_busy ");
+        const char *m_w1    = strstr(resp, "fastci_dist_worker_slots{worker_id=\"w1\"");
+        const char *m_w2    = strstr(resp, "fastci_dist_worker_slots{worker_id=\"w2\"");
+        EXPECT_TRUE(h_slots != NULL && h_busy != NULL && m_w1 != NULL && m_w2 != NULL);
+        if (h_slots != NULL && h_busy != NULL && m_w1 != NULL && m_w2 != NULL) {
+            EXPECT_TRUE(strstr(h_slots + 1, "# HELP fastci_dist_worker_slots ") == NULL);
+            EXPECT_TRUE(m_w1 > h_slots && m_w1 < h_busy);
+            EXPECT_TRUE(m_w2 > h_slots && m_w2 < h_busy);
+        }
+    }
+    free(resp);
+
+    /* #9 + #12: Submit musl job; w1 cannot claim, w2 claims & completes with stderr_key. */
+    (void)snprintf(body, sizeof(body),
+                   "{\"request_key\":\"%s\",\"input_key\":\"%s\","
+                   "\"os\":\"linux\",\"arch\":\"x86_64\",\"compiler_id\":\"%s\","
+                   "\"target_triple\":\"x86_64-unknown-linux-musl\","
+                   "\"sysroot_hash\":\"%s\",\"lang\":\"c\",\"timeout_ms\":10000}",
+                   rk, ik, comp, sys_b);
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "POST", "/dist/jobs", body, &resp), 200);
+    uint64_t jid = (resp != NULL) ? json_u64_field(resp, "job_id") : 0U;
+    free(resp);
+    EXPECT_TRUE(jid != 0U);
+
+    uint64_t got = 0U;
+    EXPECT_STATUS(next_job(&c, "w1", &got, NULL, 0U), 204);
+    EXPECT_STATUS(next_job(&c, "w2", &got, NULL, 0U), 200);
+    EXPECT_EQ_U64(got, jid);
+
+    char rpath[64];
+    (void)snprintf(rpath, sizeof(rpath), "/dist/jobs/%llu/result", (unsigned long long)jid);
+    (void)snprintf(body, sizeof(body),
+                   "{\"worker_id\":\"w2\",\"object_key\":\"%s\",\"stderr_key\":\"%s\","
+                   "\"exit_code\":0}", ok, sk);
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "POST", rpath, body, &resp), 200);
+    free(resp);
+
+    resp = NULL;
+    EXPECT_STATUS(get_job(&c, jid, &resp), 200);
+    EXPECT_TRUE(json_has(resp, sk));
+    free(resp);
+
+    stop_service(&f);
+}
+
 int main(void) {
     test_parse_head();
 
@@ -894,6 +1066,7 @@ int main(void) {
     }
 
     test_phase3_stats_metrics_quotas_and_persistence();
+    test_audit_regressions_128_http();
 
     if (g_failures != 0) {
         fprintf(stderr, "dist http tests: %d failure(s)\n", g_failures);

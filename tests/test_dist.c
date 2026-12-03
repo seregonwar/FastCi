@@ -926,6 +926,163 @@ static void test_v3_keys_quotas_stats_and_persistence(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+static void test_audit_regressions_128(void) {
+    /* 1. #9: ABI target_triple + sysroot_hash matching & key separation. */
+    fci_dist_caps_t c_gnu, c_musl, c_sys2;
+    make_caps(&c_gnu, "linux", "x86_64", "cc-1");
+    make_caps(&c_musl, "linux", "x86_64", "cc-1");
+    make_caps(&c_sys2, "linux", "x86_64", "cc-1");
+    char in_key[FCI_DIST_KEY_CAP], obj[FCI_DIST_KEY_CAP], serr[FCI_DIST_KEY_CAP];
+    make_key(in_key, '1');
+    make_key(obj, '2');
+    make_key(serr, '3');
+
+    char k_base[FCI_DIST_KEY_CAP], k_gnu[FCI_DIST_KEY_CAP], k_musl[FCI_DIST_KEY_CAP];
+    char k_sys2[FCI_DIST_KEY_CAP];
+    fci_dist_request_key(&c_gnu, "c", in_key, NULL, 0U, k_base);
+    (void)snprintf(c_gnu.target_triple, sizeof(c_gnu.target_triple), "%s", "x86_64-unknown-linux-gnu");
+    (void)snprintf(c_gnu.sysroot_hash, sizeof(c_gnu.sysroot_hash), "%s", obj);
+    (void)snprintf(c_musl.target_triple, sizeof(c_musl.target_triple), "%s", "x86_64-unknown-linux-musl");
+    (void)snprintf(c_musl.sysroot_hash, sizeof(c_musl.sysroot_hash), "%s", obj);
+    (void)snprintf(c_sys2.target_triple, sizeof(c_sys2.target_triple), "%s", "x86_64-unknown-linux-gnu");
+    (void)snprintf(c_sys2.sysroot_hash, sizeof(c_sys2.sysroot_hash), "%s", serr);
+
+    fci_dist_request_key(&c_gnu, "c", in_key, NULL, 0U, k_gnu);
+    fci_dist_request_key(&c_musl, "c", in_key, NULL, 0U, k_musl);
+    fci_dist_request_key(&c_sys2, "c", in_key, NULL, 0U, k_sys2);
+    EXPECT_TRUE(strcmp(k_base, k_gnu) != 0);
+    EXPECT_TRUE(strcmp(k_gnu, k_musl) != 0);
+    EXPECT_TRUE(strcmp(k_gnu, k_sys2) != 0);
+
+    fci_dist_sched_t *s = make_sched(8U, 4U, 60000U, 60000U);
+    EXPECT_TRUE(s != NULL);
+    if (s != NULL) {
+        EXPECT_RC(fci_dist_sched_register_worker(s, "w-gnu", &c_gnu, 2U, 0), FCI_DIST_OK);
+        EXPECT_RC(fci_dist_sched_register_worker(s, "w-musl", &c_musl, 2U, 0), FCI_DIST_OK);
+        uint64_t jid = 0U;
+        EXPECT_RC(fci_dist_sched_submit_v2(s, &c_musl, "c", "preproc", NULL, k_musl, in_key,
+                                           NULL, 0U, 10000U, 10, &jid), FCI_DIST_OK);
+        fci_dist_job_view_t v;
+        EXPECT_RC(fci_dist_sched_next_job(s, "w-gnu", 15, &v), FCI_DIST_NO_JOB);
+        EXPECT_RC(fci_dist_sched_next_job(s, "w-musl", 16, &v), FCI_DIST_OK);
+        EXPECT_EQ_U64(v.id, jid);
+        EXPECT_TRUE(strcmp(v.caps.target_triple, "x86_64-unknown-linux-musl") == 0);
+        EXPECT_TRUE(strcmp(v.caps.sysroot_hash, obj) == 0);
+
+        /* #12: stderr_key persisted via fci_dist_sched_complete_ex. */
+        EXPECT_RC(fci_dist_sched_complete_ex(s, "w-musl", jid, obj, serr, 0, 20), FCI_DIST_OK);
+        EXPECT_RC(fci_dist_sched_view(s, jid, &v), FCI_DIST_OK);
+        EXPECT_TRUE(strcmp(v.stderr_key, serr) == 0);
+        fci_dist_sched_destroy(s);
+    }
+
+    /* 2. #15 & #20a: archive flags check in visit + Windows reserved/collision paths. */
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *src = "int a = 1;\n";
+    fci_dist_archive_entry_t ok_ent[1] = {{ "src/a.c", (const uint8_t *)src, strlen(src) }};
+    uint8_t *abuf = NULL;
+    size_t   alen = 0U;
+    EXPECT_TRUE(fci_dist_archive_pack(ok_ent, 1U, 4096U, &abuf, &alen, &err) == FCI_OK);
+    if (abuf != NULL && alen >= 16U) {
+        size_t visited = 0U;
+        abuf[12] = 1U; /* non-zero u32 flags at header offset 12 */
+        EXPECT_TRUE(fci_dist_archive_visit(abuf, alen, 4096U, archive_visit_count,
+                                           &visited, &err) != FCI_OK);
+        abuf[12] = 0U;
+        EXPECT_TRUE(fci_dist_archive_visit(abuf, alen, 4096U, archive_visit_count,
+                                           &visited, &err) == FCI_OK);
+        EXPECT_EQ_U64(visited, 1U);
+    }
+    free(abuf);
+
+    char canon[FCI_DIST_ENTRY_PATH_CAP];
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("CON", canon));
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/nul.c", canon));
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("dir/COM1.h", canon));
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/LPT9", canon));
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/trailing.", canon));
+    EXPECT_TRUE(!fci_dist_archive_canonical_path("src/space ", canon));
+    EXPECT_TRUE(fci_dist_archive_canonical_path("src/console.c", canon));
+
+    fci_dist_archive_entry_t ci_dup[2] = {
+        { "inc/Foo.h", (const uint8_t *)src, strlen(src) },
+        { "inc/foo.h", (const uint8_t *)src, strlen(src) }
+    };
+    uint8_t *bad_buf = NULL;
+    size_t   bad_len = 0U;
+    EXPECT_TRUE(fci_dist_archive_pack(ci_dup, 2U, 4096U, &bad_buf, &bad_len, &err) != FCI_OK);
+
+    fci_dist_archive_entry_t fd_col[3] = {
+        { "a",     (const uint8_t *)src, strlen(src) },
+        { "a.h",   (const uint8_t *)src, strlen(src) },
+        { "a/b.h", (const uint8_t *)src, strlen(src) }
+    };
+    EXPECT_TRUE(fci_dist_archive_pack(fd_col, 3U, 4096U, &bad_buf, &bad_len, &err) != FCI_OK);
+
+    /* 3. #18: Snapshot validation rejects corrupt invariants & subtracts downtime. */
+    char root[FCI_MAX_PATH], snap[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_snap128_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_TRUE(fci_mkdir_p(root, &err) == FCI_OK);
+    EXPECT_TRUE(fci_path_join(snap, sizeof(snap), root, "snap.json") == FCI_OK);
+
+    fci_dist_sched_t *s_bad = make_sched(8U, 4U, 60000U, 60000U);
+    EXPECT_TRUE(s_bad != NULL);
+    if (s_bad != NULL) {
+        char json[2048];
+        /* DONE job with empty object_key must be rejected. */
+        (void)snprintf(json, sizeof(json),
+            "{\"version\":1,\"next_job_id\":2,\"jobs\":[{"
+            "\"id\":1,\"state\":2,\"request_key\":\"%s\",\"input_key\":\"%s\","
+            "\"input_mode\":\"preproc\",\"os\":\"linux\",\"arch\":\"x86_64\","
+            "\"compiler_id\":\"%s\",\"lang\":\"c\",\"timeout_ms\":5000,"
+            "\"rem_ms\":1000,\"object_key\":\"\"}]}",
+            k_base, in_key, c_gnu.compiler_id);
+        EXPECT_TRUE(fci_write_file_atomic(snap, json, strlen(json), 0644U, &err) == FCI_OK);
+        EXPECT_TRUE(fci_dist_sched_load(s_bad, snap, 100, &err) != FCI_OK);
+
+        /* Duplicate active request_key must be rejected. */
+        (void)snprintf(json, sizeof(json),
+            "{\"version\":1,\"next_job_id\":3,\"jobs\":["
+            "{\"id\":1,\"state\":0,\"request_key\":\"%s\",\"input_key\":\"%s\","
+            "\"input_mode\":\"preproc\",\"os\":\"linux\",\"arch\":\"x86_64\","
+            "\"compiler_id\":\"%s\",\"lang\":\"c\",\"timeout_ms\":5000,\"rem_ms\":1000},"
+            "{\"id\":2,\"state\":0,\"request_key\":\"%s\",\"input_key\":\"%s\","
+            "\"input_mode\":\"preproc\",\"os\":\"linux\",\"arch\":\"x86_64\","
+            "\"compiler_id\":\"%s\",\"lang\":\"c\",\"timeout_ms\":5000,\"rem_ms\":1000}]}",
+            k_base, in_key, c_gnu.compiler_id, k_base, in_key, c_gnu.compiler_id);
+        EXPECT_TRUE(fci_write_file_atomic(snap, json, strlen(json), 0644U, &err) == FCI_OK);
+        EXPECT_TRUE(fci_dist_sched_load(s_bad, snap, 100, &err) != FCI_OK);
+
+        /* rem_ms > timeout_ms must be rejected. */
+        (void)snprintf(json, sizeof(json),
+            "{\"version\":1,\"next_job_id\":2,\"jobs\":[{"
+            "\"id\":1,\"state\":0,\"request_key\":\"%s\",\"input_key\":\"%s\","
+            "\"input_mode\":\"preproc\",\"os\":\"linux\",\"arch\":\"x86_64\","
+            "\"compiler_id\":\"%s\",\"lang\":\"c\",\"timeout_ms\":1000,\"rem_ms\":9999}]}",
+            k_base, in_key, c_gnu.compiler_id);
+        EXPECT_TRUE(fci_write_file_atomic(snap, json, strlen(json), 0644U, &err) == FCI_OK);
+        EXPECT_TRUE(fci_dist_sched_load(s_bad, snap, 100, &err) != FCI_OK);
+
+        /* Downtime elapsed via saved_wall_ms causes pending job to expire on load. */
+        (void)snprintf(json, sizeof(json),
+            "{\"version\":1,\"next_job_id\":2,\"saved_wall_ms\":1000,\"jobs\":[{"
+            "\"id\":1,\"state\":0,\"request_key\":\"%s\",\"input_key\":\"%s\","
+            "\"input_mode\":\"preproc\",\"os\":\"linux\",\"arch\":\"x86_64\","
+            "\"compiler_id\":\"%s\",\"lang\":\"c\",\"timeout_ms\":5000,\"rem_ms\":500}]}",
+            k_base, in_key, c_gnu.compiler_id);
+        EXPECT_TRUE(fci_write_file_atomic(snap, json, strlen(json), 0644U, &err) == FCI_OK);
+        EXPECT_TRUE(fci_dist_sched_load(s_bad, snap, 100, &err) == FCI_OK);
+        fci_dist_job_view_t ev;
+        EXPECT_RC(fci_dist_sched_view(s_bad, 1U, &ev), FCI_DIST_OK);
+        EXPECT_TRUE(ev.state == FCI_DIST_JOB_EXPIRED);
+
+        fci_dist_sched_destroy(s_bad);
+    }
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(void) {
     test_lifecycle();
     test_capability_mismatch();
@@ -943,6 +1100,7 @@ int main(void) {
     test_terminal_slot_reclamation();
     test_dist_archive();
     test_v3_keys_quotas_stats_and_persistence();
+    test_audit_regressions_128();
     if (g_failures != 0) {
         fprintf(stderr, "dist scheduler tests: %d failure(s)\n", g_failures);
         return 1;

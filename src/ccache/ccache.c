@@ -1044,8 +1044,11 @@ static bool cc_try_distributed(const fci_ccache_opts_t *opts,
                                const char *const *argv, size_t argc,
                                const char *src_file, const char *obj_file,
                                const fci_digest_t *key,
+                               uint8_t **stderr_out, size_t *stderr_len_out,
                                fci_ccache_stats_t *st_local,
                                uint64_t t_total) {
+    if (stderr_out != NULL) *stderr_out = NULL;
+    if (stderr_len_out != NULL) *stderr_len_out = 0U;
     if (opts == NULL || opts->disabled || argv == NULL || argc == 0U ||
         src_file == NULL || obj_file == NULL) {
         return false;
@@ -1063,12 +1066,30 @@ static bool cc_try_distributed(const fci_ccache_opts_t *opts,
     if (cas_url == NULL) cas_url = fci_getenv("FASTCI_REMOTE_CACHE");
     if (url == NULL || token == NULL || cas_url == NULL) return false;
 
-    const char *lang = fci_dist_client_lang(argv[0], src_file);
-    if (lang == NULL) return false;
+    rsp_vec_t dist_rsp;
+    memset(&dist_rsp, 0, sizeof(dist_rsp));
+    const char *const *dist_argv = argv;
+    size_t             dist_argc = argc;
+    if (has_rsp_arg(argv, argc)) {
+        if (!expand_rsp_argv(argv, argc, &dist_rsp)) {
+            return false;
+        }
+        dist_argv = (const char *const *)dist_rsp.items;
+        dist_argc = dist_rsp.count;
+    }
+
+    const char *lang = fci_dist_client_lang(dist_argv[0], src_file);
+    if (lang == NULL) {
+        rsp_vec_free(&dist_rsp);
+        return false;
+    }
 
     char work_root[FCI_MAX_PATH];
     const char *cdir = resolve_cache_dir(opts);
-    if (cdir == NULL || strlen(cdir) >= sizeof(work_root)) return false;
+    if (cdir == NULL || strlen(cdir) >= sizeof(work_root)) {
+        rsp_vec_free(&dist_rsp);
+        return false;
+    }
     (void)snprintf(work_root, sizeof(work_root), "%s", cdir);
 
     fci_dist_client_opts_t dopts;
@@ -1079,9 +1100,11 @@ static bool cc_try_distributed(const fci_ccache_opts_t *opts,
     dopts.cas_token       = cc_dist_first(opts->dist_cas_token, opts->remote_token,
                                           "FASTCI_DIST_CAS_TOKEN");
     if (dopts.cas_token == NULL) dopts.cas_token = fci_getenv("FASTCI_REMOTE_TOKEN");
-    dopts.compiler_path   = argv[0];
+    dopts.compiler_path   = dist_argv[0];
     dopts.compiler_id     = cc_dist_first(opts->dist_compiler_id, NULL,
                                           "FASTCI_DIST_COMPILER_ID");
+    dopts.target_triple   = fci_getenv("FASTCI_DIST_TARGET_TRIPLE");
+    dopts.sysroot_hash    = fci_getenv("FASTCI_DIST_SYSROOT_HASH");
     dopts.work_root       = work_root;
     dopts.timeout_ms      = cc_dist_timeout(opts);
     dopts.job_timeout_ms  = dopts.timeout_ms;
@@ -1097,18 +1120,27 @@ static bool cc_try_distributed(const fci_ccache_opts_t *opts,
 
     fci_dist_client_req_t req;
     memset(&req, 0, sizeof(req));
-    req.argv     = argv;
-    req.argc     = argc;
-    req.src_file = src_file;
-    req.obj_file = obj_file;
-    req.lang     = lang;
-    req.cache_key = key;
+    req.argv           = dist_argv;
+    req.argc           = dist_argc;
+    req.src_file       = src_file;
+    req.obj_file       = obj_file;
+    req.lang           = lang;
+    req.cache_key      = key;
+    req.archive_root   = fci_getenv("FASTCI_DIST_ARCHIVE_ROOT");
+    req.stderr_out     = stderr_out;
+    req.stderr_len_out = stderr_len_out;
 
     uint64_t t0 = fci_now_ns();
     fci_err_t derr;
     fci_err_clear(&derr);
     fci_status_t dst = fci_dist_client_compile(&dopts, &req, &derr);
+    rsp_vec_free(&dist_rsp);
     if (dst != FCI_OK) {
+        if (stderr_out != NULL) {
+            free(*stderr_out);
+            *stderr_out = NULL;
+        }
+        if (stderr_len_out != NULL) *stderr_len_out = 0U;
         if (opts->verbose) {
             fprintf(stderr, "[fastci %s] DIST-FALLBACK %s: %s\n", st_local->tool_kind,
                     src_file, derr.msg[0] != '\0' ? derr.msg : "unavailable");
@@ -1315,26 +1347,50 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
     }
 
     /* Cache miss: a configured distributed backend gets one bounded attempt.
+     * Skip when stdout replay is required (e.g. MSVC /showIncludes) since
+     * remote execution does not capture stdout dependency streams.
      * Any failure falls through to the local compiler. */
+    uint8_t *dist_stderr     = NULL;
+    size_t   dist_stderr_len = 0U;
     if ((strcmp(tool_kind, "cc") == 0 || strcmp(tool_kind, "rustc") == 0) &&
-        out_count == 1U &&
+        out_count == 1U && !replay_stdout &&
         cc_try_distributed(opts, argv, argc, src_file, out_paths[0], base_key,
+                           replay_stderr ? &dist_stderr : NULL,
+                           replay_stderr ? &dist_stderr_len : NULL,
                            st_local, t_total)) {
-        /* The remote compile produced no captured diagnostics. Store empty
-         * replay blobs so the next invocation is a complete local/remote hit. */
-        bool ok_stdout = !replay_stdout ||
-                         fci_cas_put_blob_mem(cas, &stdout_key, "", 0U, NULL) == FCI_OK;
+        if (replay_stderr && dist_stderr != NULL && dist_stderr_len > 0U) {
+            size_t print_len = dist_stderr_len;
+            if (strip_color) {
+                uint8_t *tmp = (uint8_t *)malloc(dist_stderr_len);
+                if (tmp != NULL) {
+                    memcpy(tmp, dist_stderr, dist_stderr_len);
+                    print_len = strip_ansi_csi(tmp, dist_stderr_len);
+                    (void)fwrite(tmp, 1U, print_len, stderr);
+                    free(tmp);
+                } else {
+                    (void)fwrite(dist_stderr, 1U, dist_stderr_len, stderr);
+                }
+            } else {
+                (void)fwrite(dist_stderr, 1U, print_len, stderr);
+            }
+            (void)fflush(stderr);
+        }
         bool ok_stderr = !replay_stderr ||
-                         fci_cas_put_blob_mem(cas, &stderr_key, "", 0U, NULL) == FCI_OK;
-        if (rc != NULL && ok_stdout && ok_stderr && fci_cas_has_blob(cas, &keys[0])) {
+                         fci_cas_put_blob_mem(cas, &stderr_key,
+                                              dist_stderr != NULL ? (const void *)dist_stderr : (const void *)"",
+                                              dist_stderr != NULL ? dist_stderr_len : 0U,
+                                              NULL) == FCI_OK;
+        free(dist_stderr);
+        if (rc != NULL && ok_stderr && fci_cas_has_blob(cas, &keys[0])) {
             bool dist_present[1] = { true };
             fci_remote_cas_push_cc_action(rc, cas, base_key, keys, dist_present, 1U,
-                                          replay_stdout ? &stdout_key : NULL,
+                                          NULL,
                                           replay_stderr ? &stderr_key : NULL);
         }
         fci_remote_cas_close(rc);
         return FCI_OK;
     }
+    free(dist_stderr);
 
     /* Cache miss: execute compiler directly (capturing stdio if replay is requested) */
     fci_status_t st = FCI_OK;

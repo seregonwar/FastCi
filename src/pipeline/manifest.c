@@ -997,6 +997,112 @@ static fci_status_t resolve_and_analyze_dag(fci_pipeline_t *p, fci_err_t *err) {
         p->jobs[u].critical_path_weight = (sum > UINT32_MAX) ? UINT32_MAX : (uint32_t)sum;
     }
 
+    /* Detect overlapping declared outputs across unordered (potentially concurrent)
+     * jobs to prevent parallel workspace corruption and poisoned CAS entries. */
+    size_t jobs_with_outputs = 0U;
+    for (size_t i = 0; i < n; ++i) {
+        if (p->jobs[i].outputs_count > 0U) jobs_with_outputs++;
+    }
+    if (jobs_with_outputs > 1U) {
+        size_t    words = (n + 63U) / 64U;
+        uint64_t *reach = (uint64_t *)calloc(n * words, sizeof(uint64_t));
+        if (reach == NULL) {
+            for (size_t u = 0; u < n; ++u) free(children[u]);
+            free(children);
+            free(child_pos);
+            free(indeg);
+            free(out_counts);
+            free(queue);
+            return fci_err_set(err, FCI_ERR_NOMEM, "OOM checking DAG output overlap");
+        }
+        for (size_t r = n; r > 0; --r) {
+            uint32_t  u    = p->topo_order[r - 1U];
+            uint64_t *ru   = reach + ((size_t)u * words);
+            for (uint32_t c = 0; c < out_counts[u]; ++c) {
+                uint32_t  v  = children[u][c];
+                uint64_t *rv = reach + ((size_t)v * words);
+                ru[v / 64U] |= (1ULL << (v % 64U));
+                for (size_t w = 0; w < words; ++w) {
+                    ru[w] |= rv[w];
+                }
+            }
+        }
+
+        for (size_t i = 0; i < n; ++i) {
+            if (p->jobs[i].outputs_count == 0U) continue;
+            const uint64_t *ri = reach + (i * words);
+            for (size_t j = i + 1U; j < n; ++j) {
+                if (p->jobs[j].outputs_count == 0U) continue;
+                const uint64_t *rj = reach + (j * words);
+                bool ordered = ((ri[j / 64U] & (1ULL << (j % 64U))) != 0ULL) ||
+                               ((rj[i / 64U] & (1ULL << (i % 64U))) != 0ULL);
+                if (ordered) continue;
+                for (size_t oi = 0; oi < p->jobs[i].outputs_count; ++oi) {
+                    for (size_t oj = 0; oj < p->jobs[j].outputs_count; ++oj) {
+                        const char *pa = p->jobs[i].outputs[oi];
+                        const char *pb = p->jobs[j].outputs[oj];
+                        if (pa == NULL || pb == NULL) continue;
+                        while (pa[0] == '.' && (pa[1] == '/' || pa[1] == '\\')) pa += 2U;
+                        while (pb[0] == '.' && (pb[1] == '/' || pb[1] == '\\')) pb += 2U;
+                        size_t la = strlen(pa);
+                        size_t lb = strlen(pb);
+                        while (la > 0U && (pa[la - 1U] == '/' || pa[la - 1U] == '\\')) la--;
+                        while (lb > 0U && (pb[lb - 1U] == '/' || pb[lb - 1U] == '\\')) lb--;
+                        bool overlap = false;
+                        if ((la == 0U || (la == 1U && pa[0] == '.')) ||
+                            (lb == 0U || (lb == 1U && pb[0] == '.'))) {
+                            overlap = true;
+                        } else {
+                            size_t mlen = la < lb ? la : lb;
+                            bool   pfx  = true;
+                            for (size_t k = 0; k < mlen; ++k) {
+                                unsigned char ca = (unsigned char)pa[k];
+                                unsigned char cb = (unsigned char)pb[k];
+                                if (ca == '\\') ca = '/';
+                                if (cb == '\\') cb = '/';
+#if defined(FCI_OS_WINDOWS) || defined(FCI_OS_MACOS)
+                                ca = (unsigned char)tolower(ca);
+                                cb = (unsigned char)tolower(cb);
+#endif
+                                if (ca != cb) {
+                                    pfx = false;
+                                    break;
+                                }
+                            }
+                            if (pfx) {
+                                if (la == lb) {
+                                    overlap = true;
+                                } else if (la < lb && (pb[la] == '/' || pb[la] == '\\')) {
+                                    overlap = true;
+                                } else if (lb < la && (pa[lb] == '/' || pa[lb] == '\\')) {
+                                    overlap = true;
+                                }
+                            }
+                        }
+                        if (overlap) {
+                            const char *id_a = p->jobs[i].id;
+                            const char *id_b = p->jobs[j].id;
+                            const char *oa   = p->jobs[i].outputs[oi];
+                            const char *ob   = p->jobs[j].outputs[oj];
+                            free(reach);
+                            for (size_t u = 0; u < n; ++u) free(children[u]);
+                            free(children);
+                            free(child_pos);
+                            free(indeg);
+                            free(out_counts);
+                            free(queue);
+                            return fci_err_set(
+                                err, FCI_ERR_INVAL,
+                                "concurrent jobs '%s' and '%s' have overlapping outputs ('%s' vs '%s'); add a 'needs' dependency",
+                                id_a, id_b, oa, ob);
+                        }
+                    }
+                }
+            }
+        }
+        free(reach);
+    }
+
     for (size_t u = 0; u < n; ++u) {
         free(children[u]);
     }

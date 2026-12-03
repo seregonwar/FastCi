@@ -48,6 +48,8 @@ typedef struct {
     uint32_t                sandbox_max_procs; /* 0 = default (64 on Windows Job) */
     const char             *toolchain_tag;     /* optional extra capability tag */
     bool                    include_binary_hash; /* include compiler binary BLAKE3 */
+    const char             *target_triple;     /* optional target triple (e.g. x86_64-linux-gnu) */
+    const char             *sysroot_hash;      /* optional 64-hex sysroot/SDK hash */
 } fci_dist_worker_opts_t;
 
 /* Blocking worker loop. Registers, starts `slots` job threads and a heartbeat

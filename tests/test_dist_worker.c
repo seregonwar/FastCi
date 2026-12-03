@@ -1337,6 +1337,62 @@ static void test_phase3_sandbox_modes(const char *url) {
     stop_worker(&rw);
 }
 
+static void test_audit_regressions_128_worker(void) {
+    /* #1: Rust RCE/link flags rejected; safe codegen/lib flags allowed. */
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "--crate-type=bin"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "--crate-type=cdylib"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "--target=evil.json"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "--emit=link"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "-Ccodegen-units=4"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "-Clink-args=-x"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("rust", "archive", "--target=x86_64-unknown-linux-gnu"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("rust", "archive", "--emit=obj"));
+
+    /* #3: Non-UTF8 -finput-charset= and MSVC /Zc:trigraphs rejected. */
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-finput-charset=UTF-16"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-finput-charset=IBM500"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-finput-charset=ISO-8859-1"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-finput-charset=UTF-8"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-finput-charset=ASCII"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("msvc-c", "preproc", "/Zc:trigraphs"));
+
+    /* #4: Hardened C/C++ scanner catches macro-aliased asm, _Pragma, trigraphs, raw strings. */
+    const char *c_bad_macro  = "#define A __asm__\nA(\".incbin \\\"/etc/passwd\\\"\");\n";
+    const char *c_bad_pragma = "_Pragma(\"comment(lib, \\\"evil\\\")\")\nint x;\n";
+    const char *c_bad_tri    = "?" "?=include \"a.h\"\nint x;\n";
+    const char *c_ok_raw     = "int n = 1'000;\nconst char *s = R\"(#include <evil>)\";\n";
+    EXPECT_TRUE(!fci_dist_worker_input_safe((const uint8_t *)c_bad_macro, strlen(c_bad_macro)));
+    EXPECT_TRUE(!fci_dist_worker_input_safe((const uint8_t *)c_bad_pragma, strlen(c_bad_pragma)));
+    EXPECT_TRUE(!fci_dist_worker_input_safe((const uint8_t *)c_bad_tri, strlen(c_bad_tri)));
+    EXPECT_TRUE(fci_dist_worker_input_safe((const uint8_t *)c_ok_raw, strlen(c_ok_raw)));
+
+    /* #1 & #4: Hardened Rust scanner catches proc_macro, link attr, concat include, nested comments. */
+    const char *rs_bad_pm   = "#[proc_macro]\npub fn m() {}\n";
+    const char *rs_bad_link = "#[link(name = \"evil\")]\nextern \"C\" {}\n";
+    const char *rs_bad_inc  = "const S: &str = include_str!(concat!(\"/etc/\", \"passwd\"));\n";
+    const char *rs_ok_nest  = "/* /* include_str!(\"/etc/passwd\") */ */\npub fn ok() -> i32 { 1 }\n";
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)rs_bad_pm, strlen(rs_bad_pm), true));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)rs_bad_link, strlen(rs_bad_link), true));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)rs_bad_inc, strlen(rs_bad_inc), true));
+    EXPECT_TRUE(fci_dist_worker_archive_source_safe((const uint8_t *)rs_ok_nest, strlen(rs_ok_nest), true));
+
+    /* #10: MSVC forward args strip /TP, /TC, and 2-token /Tp <file> cleanly. */
+    const char *msvc_argv[8] = {
+        "cl.exe", "/nologo", "/O2", "/TP", "/Tp", "unit.c", "/c", "/Founit.obj"
+    };
+    char storage[16][FCI_DIST_ARG_CAP];
+    const char *out_args[16];
+    size_t out_argc = 0U;
+    EXPECT_TRUE(fci_dist_client_forward_args_for_lang("msvc-c++", false,
+                                                      msvc_argv, 8U, "unit.c", "unit.obj",
+                                                      storage, out_args, 16U, &out_argc));
+    EXPECT_EQ_U64(out_argc, 2U);
+    if (out_argc == 2U) {
+        EXPECT_TRUE(strcmp(out_args[0], "/nologo") == 0);
+        EXPECT_TRUE(strcmp(out_args[1], "/O2") == 0);
+    }
+}
+
 int main(void) {
     test_arg_safety();
     test_input_safety();
@@ -1348,6 +1404,7 @@ int main(void) {
     }
     test_compiler_id();
     test_phase2_args_and_archive_safety();
+    test_audit_regressions_128_worker();
 
     /* Inject sensitive env vars BEFORE spawning worker threads so we can verify
      * end-to-end that dw_execute() scrubs them from compiler subprocesses. */

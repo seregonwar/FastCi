@@ -41,13 +41,14 @@ typedef int dh_sock_t;
 #endif
 
 enum {
-    DH_QUEUE_CAP        = 128U,
-    DH_MAX_WORKERS      = 32U,
-    DH_DEFAULT_WORKERS  = 4U,
-    DH_IO_CHUNK         = 65536U,
-    DH_CONN_TIMEOUT_MS  = 5000U,
-    DH_DEFAULT_TIMEOUT  = 10000U,
-    DH_MAX_HEADERS      = 64U
+    DH_QUEUE_CAP         = 128U,
+    DH_MAX_WORKERS       = 64U,
+    DH_DEFAULT_WORKERS   = 16U,
+    DH_IO_CHUNK          = 65536U,
+    DH_HEADER_TIMEOUT_MS = 2500U,
+    DH_CONN_TIMEOUT_MS   = 5000U,
+    DH_DEFAULT_TIMEOUT   = 10000U,
+    DH_MAX_HEADERS       = 64U
 };
 
 /* ============================================================================
@@ -564,14 +565,61 @@ static const char *dh_reason(int status) {
     }
 }
 
+static int dh_wait_readable(dh_sock_t s, uint32_t wait_ms) {
+#if defined(FCI_OS_WINDOWS)
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(s, &rfds);
+    struct timeval tv;
+    tv.tv_sec  = (long)(wait_ms / 1000U);
+    tv.tv_usec = (long)((wait_ms % 1000U) * 1000U);
+    return select(0, &rfds, NULL, NULL, &tv);
+#else
+    struct pollfd pfd;
+    pfd.fd      = s;
+    pfd.events  = POLLIN;
+    pfd.revents = 0;
+    for (;;) {
+        int r = poll(&pfd, 1, (int)wait_ms);
+        if (r < 0 && errno == EINTR) continue;
+        return r;
+    }
+#endif
+}
+
+/* Read bytes with strict total wall-clock deadline (defeating Slowloris trickle)
+ * and early wake on server stop. Returns >0 bytes, 0 on EOF, -1 on error/stop,
+ * -2 on deadline expiry. */
+static int64_t dh_recv_deadline(dh_sock_t s, uint8_t *buf, size_t cap,
+                                uint64_t deadline_ns, fci_dist_http_ctl_t *ctl) {
+    for (;;) {
+        if (ctl != NULL && fci_dist_http_ctl_stopping(ctl)) {
+            return -1;
+        }
+        uint64_t now_ns = fci_now_ns();
+        if (now_ns >= deadline_ns) {
+            return -2;
+        }
+        uint64_t rem_ms = (deadline_ns - now_ns + 999999ULL) / 1000000ULL;
+        uint32_t slice  = (rem_ms > 200ULL) ? 200U : (uint32_t)rem_ms;
+        if (slice == 0U) slice = 1U;
+        int r = dh_wait_readable(s, slice);
+        if (r < 0) return -1;
+        if (r == 0) continue;
+        return dh_recv_some(s, buf, cap);
+    }
+}
+
 static void dh_send_response(dh_sock_t c, const fci_dist_http_resp_t *resp) {
     int status = (resp->status == 0) ? 200 : resp->status;
     if (status < 200 || status > 599) status = 500;
+    bool no_body = (status == 204 || status == 304);
     size_t blen = 0U;
-    if (status != 204 && resp->body != NULL) blen = resp->body_len;
+    if (!no_body && resp->body != NULL) blen = resp->body_len;
     if (blen > (size_t)FCI_DIST_HTTP_RESP_CAP) {
-        status = 500;
-        blen   = 0U;
+        status  = 500;
+        no_body = false;
+        blen    = 0U;
     }
 
     const char *ctype = (resp->content_type != NULL && resp->content_type[0] != '\0')
@@ -579,7 +627,14 @@ static void dh_send_response(dh_sock_t c, const fci_dist_http_resp_t *resp) {
                         : "application/json";
     char hdr[512];
     int  n;
-    if (resp->allow != NULL && resp->allow[0] != '\0' && status == 405) {
+    if (no_body) {
+        /* RFC 9110 §8.6: 204/304 responses MUST NOT include Content-Length. */
+        n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 %d %s\r\n"
+                     "Server: FastCi/%s\r\n"
+                     "Connection: close\r\n\r\n",
+                     status, dh_reason(status), FCI_VERSION_STR);
+    } else if (resp->allow != NULL && resp->allow[0] != '\0' && status == 405) {
         n = snprintf(hdr, sizeof(hdr),
                      "HTTP/1.1 405 %s\r\n"
                      "Server: FastCi/%s\r\n"
@@ -614,21 +669,24 @@ static void dh_server_stop(dh_server_t *srv) {
 static void dh_handle_connection(dh_server_t *srv, dh_sock_t c) {
     dh_sock_set_timeouts(c, DH_CONN_TIMEOUT_MS);
     dh_sock_set_nodelay(c);
-    uint64_t began_ns = fci_now_ns();
-    const uint64_t deadline_ns = (uint64_t)DH_CONN_TIMEOUT_MS * 1000000ULL;
+    uint64_t began_ns       = fci_now_ns();
+    uint64_t hdr_deadline   = began_ns + (uint64_t)DH_HEADER_TIMEOUT_MS * 1000000ULL;
+    uint64_t total_deadline = began_ns + (uint64_t)DH_CONN_TIMEOUT_MS * 1000000ULL;
+    fci_dist_http_ctl_t *ctl = srv->opts->ctl;
 
     uint8_t hdr[FCI_DIST_HTTP_HEAD_CAP];
     size_t  hlen    = 0U;
     size_t  hdr_end = 0U;
     while (hdr_end == 0U && hlen < sizeof(hdr)) {
-        if (fci_now_ns() - began_ns > deadline_ns) {
+        int64_t n = dh_recv_deadline(c, hdr + hlen, sizeof(hdr) - hlen,
+                                     hdr_deadline, ctl);
+        if (n == -2) {
             fci_dist_http_resp_t resp;
             memset(&resp, 0, sizeof(resp));
             resp.status = 408;
             dh_send_response(c, &resp);
             return;
         }
-        int64_t n = dh_recv_some(c, hdr + hlen, sizeof(hdr) - hlen);
         if (n <= 0) return;
         hlen += (size_t)n;
         for (size_t i = 0U; i + 4U <= hlen; ++i) {
@@ -695,7 +753,9 @@ static void dh_handle_connection(dh_server_t *srv, dh_sock_t c) {
         if (extra > 0U) memcpy(body, hdr + hdr_end, extra);
         size_t got = extra;
         while (got < body_len) {
-            if (fci_now_ns() - began_ns > deadline_ns) {
+            int64_t n = dh_recv_deadline(c, (uint8_t *)body + got,
+                                         body_len - got, total_deadline, ctl);
+            if (n == -2) {
                 free(body);
                 fci_dist_http_resp_t resp;
                 memset(&resp, 0, sizeof(resp));
@@ -703,7 +763,6 @@ static void dh_handle_connection(dh_server_t *srv, dh_sock_t c) {
                 dh_send_response(c, &resp);
                 return;
             }
-            int64_t n = dh_recv_some(c, (uint8_t *)body + got, body_len - got);
             if (n <= 0) {
                 free(body);
                 return;

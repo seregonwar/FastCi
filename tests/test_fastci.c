@@ -13350,6 +13350,89 @@ static void test_remote_cas_blob_integrity_immutability_and_keepalive(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- 128. Audit regressions: DAG overlapping outputs, Rust dep_scan, remote CAS prune ---- */
+static void test_audit_regressions_128_core(void) {
+    fci_err_t err;
+    fci_err_clear(&err);
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_audit128_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+
+    /* #8: Overlapping outputs between concurrent jobs rejected; ordered jobs allowed. */
+    const char *m_overlap =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"echo\",\"1\"],\"outputs\":[\"build/out.o\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"echo\",\"2\"],\"outputs\":[\"build/out.o\"]}"
+        "]}";
+    fci_pipeline_t man;
+    memset(&man, 0, sizeof(man));
+    EXPECT_TRUE(fci_manifest_parse_mem(m_overlap, strlen(m_overlap), root, &man, &err) != FCI_OK);
+    fci_pipeline_destroy(&man);
+
+    const char *m_prefix =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"echo\",\"1\"],\"outputs\":[\"build\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"echo\",\"2\"],\"outputs\":[\"build/sub/out.o\"]}"
+        "]}";
+    memset(&man, 0, sizeof(man));
+    EXPECT_TRUE(fci_manifest_parse_mem(m_prefix, strlen(m_prefix), root, &man, &err) != FCI_OK);
+    fci_pipeline_destroy(&man);
+
+    const char *m_ordered =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"echo\",\"1\"],\"outputs\":[\"build/out.o\"]},"
+        "{\"id\":\"b\",\"needs\":[\"a\"],\"cmd\":[\"echo\",\"2\"],\"outputs\":[\"build/out.o\"]}"
+        "]}";
+    memset(&man, 0, sizeof(man));
+    EXPECT_EQ_U64(fci_manifest_parse_mem(m_ordered, strlen(m_ordered), root, &man, &err), FCI_OK);
+    fci_pipeline_destroy(&man);
+
+    /* #11: Rust dep_scan handles nested block comments, #[path], and non-root foo/bar.rs. */
+    char rs_root[FCI_MAX_PATH], rs_sub[FCI_MAX_PATH], rs_baz[FCI_MAX_PATH], rs_cust[FCI_MAX_PATH];
+    char rs_foo[FCI_MAX_PATH], rs_bar[FCI_MAX_PATH], rs_baz_mod[FCI_MAX_PATH], rs_real[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(rs_root, sizeof(rs_root), root, "rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_sub, sizeof(rs_sub), rs_root, "foo"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_baz, sizeof(rs_baz), rs_sub, "baz"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_cust, sizeof(rs_cust), rs_root, "custom"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(rs_baz, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(rs_cust, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_foo, sizeof(rs_foo), rs_root, "foo.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_bar, sizeof(rs_bar), rs_sub, "bar.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_baz_mod, sizeof(rs_baz_mod), rs_baz, "mod.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rs_real, sizeof(rs_real), rs_cust, "real.rs"), FCI_OK);
+
+    const char *foo_txt =
+        "/* outer /* inner mod ghost; */ mod ghost2; */\n"
+        "mod bar;\n"
+        "mod baz;\n"
+        "#[path = \"custom/real.rs\"]\n"
+        "mod aliased;\n";
+    const char *stub_rs = "pub fn ok() -> i32 { 1 }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_foo, foo_txt, strlen(foo_txt), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_bar, stub_rs, strlen(stub_rs), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_baz_mod, stub_rs, strlen(stub_rs), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_real, stub_rs, strlen(stub_rs), 0644U, &err), FCI_OK);
+
+    const char *entries[1] = { rs_foo };
+    fci_dep_scan_result_t deps;
+    memset(&deps, 0, sizeof(deps));
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, rs_root, entries, 1U, NULL, 0U, NULL,
+                               true, &deps, &err), FCI_OK);
+    bool saw_bar = false, saw_baz = false, saw_real = false;
+    for (size_t i = 0U; i < deps.resolved_files.count; ++i) {
+        if (strstr(deps.resolved_files.items[i], "bar.rs") != NULL)  saw_bar = true;
+        if (strstr(deps.resolved_files.items[i], "mod.rs") != NULL)  saw_baz = true;
+        if (strstr(deps.resolved_files.items[i], "real.rs") != NULL) saw_real = true;
+    }
+    EXPECT_TRUE(saw_bar && saw_baz && saw_real);
+    EXPECT_EQ_U64(deps.files_scanned, 4U);
+    EXPECT_EQ_U64(deps.unresolved_system_includes, 0U);
+    fci_dep_scan_result_free(&deps);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -13658,6 +13741,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_proc_clear_env);
     RUN_TEST(test_proc_run_concurrent_no_pipe_leak);
     RUN_TEST(test_remote_cas_blob_integrity_immutability_and_keepalive);
+    RUN_TEST(test_audit_regressions_128_core);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

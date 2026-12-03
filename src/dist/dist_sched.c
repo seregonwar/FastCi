@@ -15,9 +15,14 @@
 #include <string.h>
 
 static bool dist_is_hex64(const char *s);
+static bool dist_triple_ok(const char *s);
 static bool dist_caps_valid(const fci_dist_caps_t *c);
 static bool dist_lang_ok(const char *lang);
 static bool dist_input_mode_ok(const char *lang, const char *mode, const char *entry_path);
+
+static bool dist_caps_has_abi(const fci_dist_caps_t *c) {
+    return c != NULL && (c->target_triple[0] != '\0' || c->sysroot_hash[0] != '\0');
+}
 
 void fci_dist_request_key(const fci_dist_caps_t *caps, const char *lang,
                           const char *input_key, const char *const *args,
@@ -33,10 +38,15 @@ void fci_dist_request_key(const fci_dist_caps_t *caps, const char *lang,
     }
     fci_blake3_t h;
     fci_blake3_init(&h);
-    const char *tag = "fastci-dist-request-v2";
+    bool has_abi = dist_caps_has_abi(caps);
+    const char *tag = has_abi ? "fastci-dist-request-v2-abi" : "fastci-dist-request-v2";
     fci_blake3_update(&h, tag, strlen(tag));
-    const char *parts[5] = {caps->os, caps->arch, caps->compiler_id, lang, input_key};
-    for (size_t i = 0U; i < 5U; ++i) {
+    const char *parts[7] = {
+        caps->os, caps->arch, caps->compiler_id, lang, input_key,
+        caps->target_triple, caps->sysroot_hash
+    };
+    size_t nparts = has_abi ? 7U : 5U;
+    for (size_t i = 0U; i < nparts; ++i) {
         uint64_t len = (uint64_t)strlen(parts[i]);
         uint8_t  le[8];
         fci_store_le64(le, len);
@@ -80,13 +90,16 @@ void fci_dist_request_key_v3(const fci_dist_caps_t *caps, const char *lang,
     }
     fci_blake3_t h;
     fci_blake3_init(&h);
-    const char *tag = "fastci-dist-request-v3";
+    bool has_abi = dist_caps_has_abi(caps);
+    const char *tag = has_abi ? "fastci-dist-request-v4" : "fastci-dist-request-v3";
     fci_blake3_update(&h, tag, strlen(tag));
-    const char *parts[7] = {
-        caps->os, caps->arch, caps->compiler_id, lang, mode, entry, input_key
+    const char *parts[9] = {
+        caps->os, caps->arch, caps->compiler_id, lang, mode, entry, input_key,
+        caps->target_triple, caps->sysroot_hash
     };
+    size_t nparts = has_abi ? 9U : 7U;
     uint8_t le[8];
-    for (size_t i = 0U; i < 7U; ++i) {
+    for (size_t i = 0U; i < nparts; ++i) {
         uint64_t len = (uint64_t)strlen(parts[i]);
         fci_store_le64(le, len);
         fci_blake3_update(&h, le, 8U);
@@ -128,6 +141,7 @@ typedef struct {
     char                 request_key[FCI_DIST_KEY_CAP];
     char                 input_key[FCI_DIST_KEY_CAP];
     char                 object_key[FCI_DIST_KEY_CAP];
+    char                 stderr_key[FCI_DIST_KEY_CAP];
     char                 lang[FCI_DIST_LANG_CAP];
     char                 input_mode[FCI_DIST_INPUT_MODE_CAP];
     char                 entry_path[FCI_DIST_ENTRY_CAP];
@@ -187,15 +201,33 @@ static bool dist_str_ok(const char *s, size_t cap) {
     return n > 0U && n < cap;
 }
 
+static bool dist_triple_ok(const char *s) {
+    if (s == NULL) return false;
+    if (s[0] == '\0') return true;
+    size_t n = strlen(s);
+    if (n >= (size_t)FCI_DIST_TRIPLE_CAP) return false;
+    for (size_t i = 0U; i < n; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 static bool dist_caps_valid(const fci_dist_caps_t *c) {
     return c != NULL && dist_str_ok(c->os, sizeof(c->os)) &&
            dist_str_ok(c->arch, sizeof(c->arch)) &&
-           dist_is_hex64(c->compiler_id);
+           dist_is_hex64(c->compiler_id) &&
+           dist_triple_ok(c->target_triple) &&
+           (c->sysroot_hash[0] == '\0' || dist_is_hex64(c->sysroot_hash));
 }
 
 static bool dist_caps_equal(const fci_dist_caps_t *a, const fci_dist_caps_t *b) {
     return strcmp(a->os, b->os) == 0 && strcmp(a->arch, b->arch) == 0 &&
-           strcmp(a->compiler_id, b->compiler_id) == 0;
+           strcmp(a->compiler_id, b->compiler_id) == 0 &&
+           strcmp(a->target_triple, b->target_triple) == 0 &&
+           strcmp(a->sysroot_hash, b->sysroot_hash) == 0;
 }
 
 static void dist_copy_caps(fci_dist_caps_t *dst, const fci_dist_caps_t *src) {
@@ -203,6 +235,14 @@ static void dist_copy_caps(fci_dist_caps_t *dst, const fci_dist_caps_t *src) {
     (void)snprintf(dst->os, sizeof(dst->os), "%s", src->os);
     (void)snprintf(dst->arch, sizeof(dst->arch), "%s", src->arch);
     (void)snprintf(dst->compiler_id, sizeof(dst->compiler_id), "%s", src->compiler_id);
+    if (src->target_triple[0] != '\0') {
+        (void)snprintf(dst->target_triple, sizeof(dst->target_triple), "%s",
+                       src->target_triple);
+    }
+    if (src->sysroot_hash[0] != '\0') {
+        (void)snprintf(dst->sysroot_hash, sizeof(dst->sysroot_hash), "%s",
+                       src->sysroot_hash);
+    }
 }
 
 static bool dist_lang_ok(const char *lang) {
@@ -325,6 +365,7 @@ static void dist_fill_view(const dist_job_t *j, fci_dist_job_view_t *out) {
     (void)snprintf(out->request_key, sizeof(out->request_key), "%s", j->request_key);
     (void)snprintf(out->input_key, sizeof(out->input_key), "%s", j->input_key);
     (void)snprintf(out->object_key, sizeof(out->object_key), "%s", j->object_key);
+    (void)snprintf(out->stderr_key, sizeof(out->stderr_key), "%s", j->stderr_key);
     (void)snprintf(out->lang, sizeof(out->lang), "%s", j->lang);
     (void)snprintf(out->input_mode, sizeof(out->input_mode), "%s",
                    j->input_mode[0] != '\0' ? j->input_mode : "preproc");
@@ -678,11 +719,13 @@ fci_dist_rc_t fci_dist_sched_next_job(fci_dist_sched_t *s, const char *worker_id
     return FCI_DIST_OK;
 }
 
-fci_dist_rc_t fci_dist_sched_complete(fci_dist_sched_t *s, const char *worker_id,
-                                      uint64_t job_id, const char *object_key,
-                                      int exit_code, int64_t now_ms) {
+fci_dist_rc_t fci_dist_sched_complete_ex(fci_dist_sched_t *s, const char *worker_id,
+                                         uint64_t job_id, const char *object_key,
+                                         const char *stderr_key, int exit_code,
+                                         int64_t now_ms) {
     if (s == NULL || worker_id == NULL || worker_id[0] == '\0' ||
-        !dist_is_hex64(object_key)) {
+        !dist_is_hex64(object_key) ||
+        (stderr_key != NULL && stderr_key[0] != '\0' && !dist_is_hex64(stderr_key))) {
         return FCI_DIST_INVAL;
     }
     fci_mutex_lock(s->mu);
@@ -733,8 +776,20 @@ fci_dist_rc_t fci_dist_sched_complete(fci_dist_sched_t *s, const char *worker_id
     j->finished_ms   = now_ms;
     j->has_finished  = true;
     (void)snprintf(j->object_key, sizeof(j->object_key), "%s", object_key);
+    if (stderr_key != NULL && stderr_key[0] != '\0') {
+        (void)snprintf(j->stderr_key, sizeof(j->stderr_key), "%s", stderr_key);
+    } else {
+        j->stderr_key[0] = '\0';
+    }
     fci_mutex_unlock(s->mu);
     return FCI_DIST_OK;
+}
+
+fci_dist_rc_t fci_dist_sched_complete(fci_dist_sched_t *s, const char *worker_id,
+                                      uint64_t job_id, const char *object_key,
+                                      int exit_code, int64_t now_ms) {
+    return fci_dist_sched_complete_ex(s, worker_id, job_id, object_key, NULL,
+                                      exit_code, now_ms);
 }
 
 fci_dist_rc_t fci_dist_sched_fail(fci_dist_sched_t *s, const char *worker_id,
@@ -985,6 +1040,8 @@ fci_status_t fci_dist_sched_save(const fci_dist_sched_t *s, const char *path,
     JsonValue *tot  = json_make_object(ja);
     bool ok = (root != NULL && jobs != NULL && tot != NULL) &&
               json_obj_setz(root, ja, "version", json_make_int(ja, 1)) == JSON_OK &&
+              json_obj_setz(root, ja, "saved_wall_ms",
+                            json_make_int(ja, fci_wall_time_ms())) == JSON_OK &&
               json_obj_setz(root, ja, "next_job_id",
                             json_make_int(ja, (int64_t)s->next_job_id)) == JSON_OK &&
               json_obj_setz(tot, ja, "submitted",
@@ -1042,9 +1099,12 @@ fci_status_t fci_dist_sched_save(const fci_dist_sched_t *s, const char *path,
              json_obj_setz(jo, ja, "os", json_make_stringz(ja, j->caps.os)) == JSON_OK &&
              json_obj_setz(jo, ja, "arch", json_make_stringz(ja, j->caps.arch)) == JSON_OK &&
              json_obj_setz(jo, ja, "compiler_id", json_make_stringz(ja, j->caps.compiler_id)) == JSON_OK &&
+             json_obj_setz(jo, ja, "target_triple", json_make_stringz(ja, j->caps.target_triple)) == JSON_OK &&
+             json_obj_setz(jo, ja, "sysroot_hash", json_make_stringz(ja, j->caps.sysroot_hash)) == JSON_OK &&
              json_obj_setz(jo, ja, "request_key", json_make_stringz(ja, j->request_key)) == JSON_OK &&
              json_obj_setz(jo, ja, "input_key", json_make_stringz(ja, j->input_key)) == JSON_OK &&
              json_obj_setz(jo, ja, "object_key", json_make_stringz(ja, j->object_key)) == JSON_OK &&
+             json_obj_setz(jo, ja, "stderr_key", json_make_stringz(ja, j->stderr_key)) == JSON_OK &&
              json_obj_setz(jo, ja, "lang", json_make_stringz(ja, j->lang)) == JSON_OK &&
              json_obj_setz(jo, ja, "input_mode", json_make_stringz(ja, imode)) == JSON_OK &&
              json_obj_setz(jo, ja, "entry_path", json_make_stringz(ja, j->entry_path)) == JSON_OK &&
@@ -1131,6 +1191,15 @@ fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
         return fci_err_set(err, FCI_ERR_NOMEM, "dist_sched_load: OOM");
     }
 
+    int64_t saved_wall_ms = 0;
+    int64_t downtime_ms   = 0;
+    if (dist_jget_i64(root, "saved_wall_ms", &saved_wall_ms) && saved_wall_ms > 0) {
+        int64_t cur_wall_ms = fci_wall_time_ms();
+        if (cur_wall_ms > saved_wall_ms) {
+            downtime_ms = cur_wall_ms - saved_wall_ms;
+        }
+    }
+
     uint32_t loaded_count = 0U;
     uint64_t max_seen_id  = (uint64_t)next_id - 1U;
     bool parse_ok = true;
@@ -1147,7 +1216,24 @@ fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
         dist_job_t tmp;
         memset(&tmp, 0, sizeof(tmp));
 
-        bool ok = dist_jget_i64(jo, "id", &id) && id >= 1 &&
+        bool opt_ok = true;
+        JsonValue *opt_v = NULL;
+        if (json_obj_get(jo, "target_triple", &opt_v) == JSON_OK) {
+            opt_ok = dist_jget_str(jo, "target_triple", tmp.caps.target_triple,
+                                   sizeof(tmp.caps.target_triple), true);
+        }
+        if (opt_ok && json_obj_get(jo, "sysroot_hash", &opt_v) == JSON_OK) {
+            opt_ok = dist_jget_str(jo, "sysroot_hash", tmp.caps.sysroot_hash,
+                                   sizeof(tmp.caps.sysroot_hash), true);
+        }
+        if (opt_ok && json_obj_get(jo, "stderr_key", &opt_v) == JSON_OK) {
+            opt_ok = dist_jget_str(jo, "stderr_key", tmp.stderr_key,
+                                   sizeof(tmp.stderr_key), true) &&
+                     (tmp.stderr_key[0] == '\0' || dist_is_hex64(tmp.stderr_key));
+        }
+
+        bool ok = opt_ok &&
+                  dist_jget_i64(jo, "id", &id) && id >= 1 &&
                   dist_jget_str(jo, "state", st_str, sizeof(st_str), false) &&
                   dist_parse_state(st_str, &jst) &&
                   dist_jget_str(jo, "os", tmp.caps.os, sizeof(tmp.caps.os), false) &&
@@ -1164,6 +1250,7 @@ fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
                   dist_jget_str(jo, "object_key", tmp.object_key,
                                 sizeof(tmp.object_key), true) &&
                   (tmp.object_key[0] == '\0' || dist_is_hex64(tmp.object_key)) &&
+                  (jst != FCI_DIST_JOB_DONE || tmp.object_key[0] != '\0') &&
                   dist_jget_str(jo, "lang", tmp.lang, sizeof(tmp.lang), false) &&
                   dist_lang_ok(tmp.lang) &&
                   dist_jget_str(jo, "input_mode", tmp.input_mode,
@@ -1175,12 +1262,27 @@ fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
                   dist_jget_str(jo, "error", tmp.error, sizeof(tmp.error), true) &&
                   dist_jget_i64(jo, "timeout_ms", &timeout_ms) &&
                   timeout_ms >= 1 && timeout_ms <= (int64_t)FCI_DIST_MAX_JOB_TTL_MS &&
-                  dist_jget_i64(jo, "remaining_ms", &rem_ms) && rem_ms >= 0 &&
+                  dist_jget_i64(jo, "remaining_ms", &rem_ms) &&
+                  rem_ms >= 0 && rem_ms <= timeout_ms &&
                   dist_jget_i64(jo, "age_ms", &age_ms) && age_ms >= 0;
 
         if (!ok) {
             parse_ok = false;
             break;
+        }
+        /* Account for wall-clock downtime between save and load so stale jobs
+         * expire rather than getting fresh deadlines after long outages. */
+        if (downtime_ms > 0) {
+            if (rem_ms > downtime_ms) {
+                rem_ms -= downtime_ms;
+            } else {
+                rem_ms = 0;
+            }
+            if (age_ms <= INT64_MAX - downtime_ms) {
+                age_ms += downtime_ms;
+            } else {
+                age_ms = INT64_MAX;
+            }
         }
         if (tmp.entry_path[0] != '\0') {
             char canon[FCI_DIST_ENTRY_CAP];
@@ -1230,8 +1332,20 @@ fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
             break;
         }
 
+        bool tmp_active_key = (jst == FCI_DIST_JOB_PENDING ||
+                               jst == FCI_DIST_JOB_RUNNING ||
+                               jst == FCI_DIST_JOB_DONE);
         for (uint32_t prev = 0U; prev < loaded_count; ++prev) {
             if (loaded[prev].id == (uint64_t)id) {
+                dist_free_job_args(&tmp);
+                parse_ok = false;
+                break;
+            }
+            bool prev_active_key = (loaded[prev].state == FCI_DIST_JOB_PENDING ||
+                                    loaded[prev].state == FCI_DIST_JOB_RUNNING ||
+                                    loaded[prev].state == FCI_DIST_JOB_DONE);
+            if (tmp_active_key && prev_active_key &&
+                strcmp(loaded[prev].request_key, tmp.request_key) == 0) {
                 dist_free_job_args(&tmp);
                 parse_ok = false;
                 break;

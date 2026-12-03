@@ -2745,7 +2745,16 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     HANDLE hjob = NULL;
     if (spec->timeout_ms > 0U || spec->sandbox.enable) {
         hjob = CreateJobObjectA(NULL, NULL);
-        if (hjob != NULL) {
+        if (hjob == NULL) {
+            if (spec->sandbox.enable) {
+                DWORD jerr = GetLastError();
+                free(cmdline);
+                free(env_block);
+                return fci_err_set(err, FCI_ERR_SPAWN,
+                                   "CreateJobObject failed for sandbox (err=%lu)",
+                                   (unsigned long)jerr);
+            }
+        } else {
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
             memset(&jeli, 0, sizeof(jeli));
             jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -2768,7 +2777,16 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             }
             if (!SetInformationJobObject(hjob, JobObjectExtendedLimitInformation,
                                          &jeli, (DWORD)sizeof(jeli))) {
-                /* Fall back to kill-on-close if nested job policies disallow stricter limits. */
+                DWORD jerr = GetLastError();
+                if (spec->sandbox.enable) {
+                    CloseHandle(hjob);
+                    free(cmdline);
+                    free(env_block);
+                    return fci_err_set(err, FCI_ERR_SPAWN,
+                                       "SetInformationJobObject failed for sandbox (err=%lu)",
+                                       (unsigned long)jerr);
+                }
+                /* Best-effort kill-on-close when Job Object is used only for timeouts. */
                 memset(&jeli, 0, sizeof(jeli));
                 jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
                 if (!SetInformationJobObject(hjob, JobObjectExtendedLimitInformation,
@@ -2789,8 +2807,16 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
                                          JOB_OBJECT_UILIMIT_READCLIPBOARD |
                                          JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS |
                                          JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
-                (void)SetInformationJobObject(hjob, JobObjectBasicUIRestrictions,
-                                              &ui, (DWORD)sizeof(ui));
+                if (!SetInformationJobObject(hjob, JobObjectBasicUIRestrictions,
+                                             &ui, (DWORD)sizeof(ui))) {
+                    DWORD jerr = GetLastError();
+                    CloseHandle(hjob);
+                    free(cmdline);
+                    free(env_block);
+                    return fci_err_set(err, FCI_ERR_SPAWN,
+                                       "JobObjectBasicUIRestrictions failed (err=%lu)",
+                                       (unsigned long)jerr);
+                }
             }
 #endif
         }
@@ -2911,6 +2937,19 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
 
     if (hjob != NULL) {
         if (!AssignProcessToJobObject(hjob, pi.hProcess)) {
+            DWORD jerr = GetLastError();
+            if (spec->sandbox.enable) {
+                (void)TerminateProcess(pi.hProcess, 126);
+                (void)WaitForSingleObject(pi.hProcess, 2000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                CloseHandle(hjob);
+                if (out_r != NULL) CloseHandle(out_r);
+                if (err_r != NULL) CloseHandle(err_r);
+                return fci_err_set(err, FCI_ERR_SPAWN,
+                                   "AssignProcessToJobObject failed for sandbox (err=%lu)",
+                                   (unsigned long)jerr);
+            }
             CloseHandle(hjob);
             hjob = NULL;
         }
@@ -3244,6 +3283,65 @@ static int os_pipe_cloexec(int fds[2]) {
 }
 #endif
 
+/* Ensure pipe write-ends live at FD >= 3 so child dup2(..., 1/2) never collides
+ * with an existing stdio descriptor or leaves FD_CLOEXEC set when src == dst. */
+static int os_move_fd_above_stdio(int *fd) {
+    if (*fd < 0 || *fd >= 3) return 0;
+#ifdef F_DUPFD_CLOEXEC
+    int nfd = fcntl(*fd, F_DUPFD_CLOEXEC, 3);
+#else
+    int nfd = fcntl(*fd, F_DUPFD, 3);
+    if (nfd >= 0) {
+        int flags = fcntl(nfd, F_GETFD, 0);
+        if (flags >= 0) (void)fcntl(nfd, F_SETFD, flags | FD_CLOEXEC);
+    }
+#endif
+    if (nfd < 0) return -1;
+    close(*fd);
+    *fd = nfd;
+    return 0;
+}
+
+#if defined(__linux__) && defined(RLIMIT_NPROC)
+static uint64_t os_linux_count_uid_tasks(void) {
+    DIR *dir = opendir("/proc");
+    if (dir == NULL) return 0U;
+    uid_t my_uid = getuid();
+    uint64_t total = 0U;
+    struct dirent *de = NULL;
+    while ((de = readdir(dir)) != NULL) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        char spath[64];
+        int n = snprintf(spath, sizeof(spath), "/proc/%.20s/status", de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(spath)) continue;
+        FILE *fp = fopen(spath, "r");
+        if (fp == NULL) continue;
+        char line[256];
+        bool uid_match = false;
+        uint64_t threads = 1U;
+        while (fgets(line, sizeof(line), fp) != NULL) {
+            if (strncmp(line, "Uid:\t", 5U) == 0) {
+                unsigned long ruid = strtoul(line + 5U, NULL, 10);
+                if ((uid_t)ruid == my_uid) {
+                    uid_match = true;
+                } else {
+                    break;
+                }
+            } else if (strncmp(line, "Threads:\t", 9U) == 0) {
+                unsigned long t = strtoul(line + 9U, NULL, 10);
+                if (t > 0UL) threads = (uint64_t)t;
+            }
+        }
+        fclose(fp);
+        if (uid_match) {
+            total += threads;
+        }
+    }
+    closedir(dir);
+    return total;
+}
+#endif
+
 fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, fci_err_t *err) {
     if (spec == NULL || res == NULL || spec->argv == NULL || spec->argc == 0 || spec->argv[0] == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid subprocess spec");
@@ -3292,6 +3390,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
 
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
+    int sb_pipe[2] = {-1, -1};
 #if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
     /* On platforms without atomic pipe2(O_CLOEXEC) (e.g., macOS), serialize
      * pipe+FD_CLOEXEC+fork across fci_proc_run() threads so concurrent forks
@@ -3299,8 +3398,11 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     (void)pthread_mutex_lock(&g_posix_spawn_mu);
 #endif
     if (!spec->inherit_stdio) {
-        if (os_pipe_cloexec(out_pipe) != 0) {
+        if (os_pipe_cloexec(out_pipe) != 0 ||
+            os_move_fd_above_stdio(&out_pipe[1]) != 0) {
             int saved_errno = errno;
+            if (out_pipe[0] >= 0) close(out_pipe[0]);
+            if (out_pipe[1] >= 0) close(out_pipe[1]);
 #if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
             (void)pthread_mutex_unlock(&g_posix_spawn_mu);
 #endif
@@ -3310,9 +3412,12 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             return fci_err_set(err, FCI_ERR_SPAWN, "pipe stdout failed: %s", strerror(saved_errno));
         }
         if (!spec->merge_stderr) {
-            if (os_pipe_cloexec(err_pipe) != 0) {
+            if (os_pipe_cloexec(err_pipe) != 0 ||
+                os_move_fd_above_stdio(&err_pipe[1]) != 0) {
                 int saved_errno = errno;
                 close(out_pipe[0]); close(out_pipe[1]);
+                if (err_pipe[0] >= 0) close(err_pipe[0]);
+                if (err_pipe[1] >= 0) close(err_pipe[1]);
 #if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
                 (void)pthread_mutex_unlock(&g_posix_spawn_mu);
 #endif
@@ -3323,9 +3428,31 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             }
         }
     }
+    if (spec->sandbox.enable) {
+        if (os_pipe_cloexec(sb_pipe) != 0 ||
+            os_move_fd_above_stdio(&sb_pipe[1]) != 0) {
+            int saved_errno = errno;
+            if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+            if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+            if (sb_pipe[0] >= 0) close(sb_pipe[0]);
+            if (sb_pipe[1] >= 0) close(sb_pipe[1]);
+#if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
+            (void)pthread_mutex_unlock(&g_posix_spawn_mu);
+#endif
+            for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
+            free(child_argv);
+            free_posix_env(child_env);
+            return fci_err_set(err, FCI_ERR_SPAWN, "sandbox pipe failed: %s", strerror(saved_errno));
+        }
+    }
 
     struct rlimit rl_core, rl_fsize, rl_cpu, rl_nofile;
     bool has_rl_core = false, has_rl_fsize = false, has_rl_cpu = false, has_rl_nofile = false;
+#if defined(RLIMIT_NPROC)
+    struct rlimit rl_nproc;
+    bool has_rl_nproc = false;
+    memset(&rl_nproc, 0, sizeof(rl_nproc));
+#endif
 #if defined(RLIMIT_AS) && !FCI_HAS_SANITIZER_OR_FILC
     struct rlimit rl_as;
     bool has_rl_as = false;
@@ -3371,6 +3498,32 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             rl_nofile.rlim_max = (rlim_t)want;
             has_rl_nofile      = true;
         }
+#if defined(RLIMIT_NPROC)
+        if (spec->sandbox.max_procs > 0U && getrlimit(RLIMIT_NPROC, &cur) == 0) {
+            uint64_t want = (uint64_t)spec->sandbox.max_procs;
+#  if defined(__linux__)
+            /* RLIMIT_NPROC on Linux counts all threads of the real UID. Account
+             * for the UID's existing tasks plus a small margin so the limit caps
+             * fork bombs without starving the compiler on busy multi-threaded hosts. */
+            uint64_t existing = os_linux_count_uid_tasks();
+            if (existing > 0U) {
+                want = existing + (uint64_t)spec->sandbox.max_procs + 8U;
+            } else if (want < 512U) {
+                want = 512U;
+            }
+#  else
+            if (want < 512U) {
+                want = 512U;
+            }
+#  endif
+            if (cur.rlim_max != RLIM_INFINITY && want > (uint64_t)cur.rlim_max) {
+                want = (uint64_t)cur.rlim_max;
+            }
+            rl_nproc.rlim_cur = (rlim_t)want;
+            rl_nproc.rlim_max = (rlim_t)want;
+            has_rl_nproc      = true;
+        }
+#endif
 #if defined(RLIMIT_AS) && !FCI_HAS_SANITIZER_OR_FILC
         if (spec->sandbox.max_mem_bytes > 0U && getrlimit(RLIMIT_AS, &cur) == 0) {
             uint64_t want = spec->sandbox.max_mem_bytes;
@@ -3393,39 +3546,63 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     }
 #endif
     if (pid < 0) {
+        int saved_errno = errno;
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+        if (sb_pipe[0] >= 0) { close(sb_pipe[0]); close(sb_pipe[1]); }
         for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
         free(child_argv);
         free_posix_env(child_env);
-        return fci_err_set(err, FCI_ERR_SPAWN, "fork failed: %s", strerror(errno));
+        return fci_err_set(err, FCI_ERR_SPAWN, "fork failed: %s", strerror(saved_errno));
     }
 
     if (pid == 0) {
         /* Async-signal-safe child path only. Put the job in its own process group
          * so a timeout can terminate descendants that inherit stdout/stderr. */
         (void)setpgid(0, 0);
+        if (sb_pipe[0] >= 0) close(sb_pipe[0]);
         if (!spec->inherit_stdio) {
-            (void)dup2(out_pipe[1], STDOUT_FILENO);
+            if (dup2(out_pipe[1], STDOUT_FILENO) < 0) _exit(126);
             if (spec->merge_stderr) {
-                (void)dup2(out_pipe[1], STDERR_FILENO);
+                if (dup2(out_pipe[1], STDERR_FILENO) < 0) _exit(126);
             } else {
-                (void)dup2(err_pipe[1], STDERR_FILENO);
+                if (dup2(err_pipe[1], STDERR_FILENO) < 0) _exit(126);
             }
         }
         if (spec->sandbox.enable) {
-            if (has_rl_core)   (void)setrlimit(RLIMIT_CORE, &rl_core);
-            if (has_rl_fsize)  (void)setrlimit(RLIMIT_FSIZE, &rl_fsize);
-            if (has_rl_cpu)    (void)setrlimit(RLIMIT_CPU, &rl_cpu);
-            if (has_rl_nofile) (void)setrlimit(RLIMIT_NOFILE, &rl_nofile);
-#if defined(RLIMIT_AS) && !FCI_HAS_SANITIZER_OR_FILC
-            if (has_rl_as)     (void)setrlimit(RLIMIT_AS, &rl_as);
-#endif
-#if defined(__linux__) && defined(PR_SET_NO_NEW_PRIVS)
-            if (spec->sandbox.no_new_privs) {
-                (void)prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L);
+            int sb_fail_errno = 0;
+            if (has_rl_core && setrlimit(RLIMIT_CORE, &rl_core) != 0) {
+                sb_fail_errno = errno;
+            } else if (has_rl_fsize && setrlimit(RLIMIT_FSIZE, &rl_fsize) != 0) {
+                sb_fail_errno = errno;
+            } else if (has_rl_cpu && setrlimit(RLIMIT_CPU, &rl_cpu) != 0) {
+                sb_fail_errno = errno;
+            } else if (has_rl_nofile && setrlimit(RLIMIT_NOFILE, &rl_nofile) != 0) {
+                sb_fail_errno = errno;
+            }
+#if defined(RLIMIT_NPROC)
+            else if (has_rl_nproc && setrlimit(RLIMIT_NPROC, &rl_nproc) != 0) {
+                sb_fail_errno = errno;
             }
 #endif
+#if defined(RLIMIT_AS) && !FCI_HAS_SANITIZER_OR_FILC
+            else if (has_rl_as && setrlimit(RLIMIT_AS, &rl_as) != 0) {
+                sb_fail_errno = errno;
+            }
+#endif
+#if defined(__linux__) && defined(PR_SET_NO_NEW_PRIVS)
+            else if (spec->sandbox.no_new_privs &&
+                     prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0) {
+                sb_fail_errno = errno;
+            }
+#endif
+            if (sb_fail_errno != 0) {
+                if (sb_pipe[1] >= 0) {
+                    ssize_t wr = write(sb_pipe[1], &sb_fail_errno, sizeof(sb_fail_errno));
+                    (void)wr;
+                }
+                _exit(126);
+            }
         }
         if (spec->cwd != NULL && spec->cwd[0] != '\0') {
             if (chdir(spec->cwd) != 0) {
@@ -3440,6 +3617,29 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     (void)setpgid(pid, pid);
     if (out_pipe[1] >= 0) { close(out_pipe[1]); out_pipe[1] = -1; }
     if (err_pipe[1] >= 0) { close(err_pipe[1]); err_pipe[1] = -1; }
+    if (sb_pipe[1] >= 0)  { close(sb_pipe[1]);  sb_pipe[1]  = -1; }
+
+    /* Fail closed if sandbox setup failed in child before execve(). */
+    if (sb_pipe[0] >= 0) {
+        int sb_err = 0;
+        ssize_t sr = -1;
+        do {
+            sr = read(sb_pipe[0], &sb_err, sizeof(sb_err));
+        } while (sr < 0 && errno == EINTR);
+        close(sb_pipe[0]);
+        sb_pipe[0] = -1;
+        if (sr == (ssize_t)sizeof(sb_err) && sb_err != 0) {
+            if (out_pipe[0] >= 0) close(out_pipe[0]);
+            if (err_pipe[0] >= 0) close(err_pipe[0]);
+            int sb_status = 0;
+            while (wait4(pid, &sb_status, 0, NULL) < 0 && errno == EINTR) {}
+            for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
+            free(child_argv);
+            free_posix_env(child_env);
+            return fci_err_set(err, FCI_ERR_SPAWN,
+                               "sandbox setup failed: %s", strerror(sb_err));
+        }
+    }
     if (out_pipe[0] >= 0) set_nonblock(out_pipe[0]);
     if (err_pipe[0] >= 0) set_nonblock(err_pipe[0]);
 
@@ -3564,22 +3764,19 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
 
     if (!reaped) {
         if (hard_stop) {
-            pid_t w = wait4(pid, &status, WNOHANG, &ru);
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+        }
+        for (;;) {
+            pid_t w = wait4(pid, &status, 0, &ru);
             if (w == pid) {
                 reaped = true;
-            }
-        } else {
-            for (;;) {
-                pid_t w = wait4(pid, &status, 0, &ru);
-                if (w == pid) {
-                    reaped = true;
-                    break;
-                }
-                if (w < 0 && errno == EINTR) {
-                    continue;
-                }
                 break;
             }
+            if (w < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
         }
     }
 

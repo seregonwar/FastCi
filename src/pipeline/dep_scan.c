@@ -1956,23 +1956,130 @@ static fci_status_t scan_asm_buffer(const uint8_t *buf, size_t len,
     return FCI_OK;
 }
 
-/* Scan Rust sources: mod foo;, include!("..."), include_str!("..."), include_bytes!("...") */
+static void update_rust_comments(const uint8_t *line, size_t line_len,
+                                 size_t *block_depth) {
+    if (*block_depth == 0U && fci_find_byte(line, line_len, '/') >= line_len) {
+        return;
+    }
+    size_t c = 0U;
+    while (c < line_len) {
+        if (*block_depth > 0U) {
+            if (line[c] == '/' && c + 1U < line_len && line[c + 1U] == '*') {
+                (*block_depth)++;
+                c += 2U;
+                continue;
+            }
+            if (line[c] == '*' && c + 1U < line_len && line[c + 1U] == '/') {
+                (*block_depth)--;
+                c += 2U;
+                continue;
+            }
+            c++;
+        } else {
+            uint8_t ch = line[c];
+            if (ch == '"' || ch == '\'') {
+                c = skip_quoted_span(line, line_len, c, false);
+                continue;
+            }
+            if (ch == '/' && c + 1U < line_len) {
+                if (line[c + 1U] == '/') {
+                    break;
+                }
+                if (line[c + 1U] == '*') {
+                    *block_depth = 1U;
+                    c += 2U;
+                    continue;
+                }
+            }
+            c++;
+        }
+    }
+}
+
+static void skip_rust_block_comment(const uint8_t *buf, size_t len,
+                                    size_t *pos, size_t *block_depth) {
+    size_t p = *pos;
+    while (p < len && *block_depth > 0U) {
+        if (buf[p] == '/' && p + 1U < len && buf[p + 1U] == '*') {
+            (*block_depth)++;
+            p += 2U;
+        } else if (buf[p] == '*' && p + 1U < len && buf[p + 1U] == '/') {
+            (*block_depth)--;
+            p += 2U;
+        } else {
+            p++;
+        }
+    }
+    if (*block_depth == 0U && p < len) {
+        size_t nl_off = fci_find_byte(buf + p, len - p, '\n');
+        update_rust_comments(buf + p, nl_off, block_depth);
+        *pos = (p + nl_off < len) ? (p + nl_off + 1U) : len;
+    } else {
+        *pos = len;
+    }
+}
+
+/* Extract `#[path = "..."]` (or `#[..., path = "..."]`) from a Rust attribute line. */
+static bool rust_extract_path_attr(const uint8_t *line, size_t code_len,
+                                   size_t k, char *out, size_t out_cap) {
+    if (k + 2U > code_len || line[k] != '#' || line[k + 1U] != '[') {
+        return false;
+    }
+    size_t p = k + 2U;
+    while (p + 4U < code_len) {
+        if (line[p] == ']') break;
+        if (line[p] == '"') {
+            p = skip_quoted_span(line, code_len, p, false);
+            continue;
+        }
+        if (memcmp(line + p, "path", 4U) == 0 &&
+            (p == k + 2U || !is_ident_char(line[p - 1U])) &&
+            (p + 4U < code_len && !is_ident_char(line[p + 4U]))) {
+            size_t q = p + 4U;
+            while (q < code_len && (line[q] == ' ' || line[q] == '\t')) q++;
+            if (q < code_len && line[q] == '=') {
+                q++;
+                while (q < code_len && (line[q] == ' ' || line[q] == '\t')) q++;
+                if (q < code_len && line[q] == '"') {
+                    size_t s0 = q + 1U;
+                    size_t s1 = s0;
+                    while (s1 < code_len && line[s1] != '"' && line[s1] != '\\') s1++;
+                    if (s1 < code_len && line[s1] == '"' && s1 > s0 &&
+                        (s1 - s0) < out_cap) {
+                        memcpy(out, line + s0, s1 - s0);
+                        out[s1 - s0] = '\0';
+                        return true;
+                    }
+                }
+            }
+        }
+        p++;
+    }
+    return false;
+}
+
+/* Scan Rust sources: mod foo;, #[path = "..."], include!("..."), include_str!("..."), include_bytes!("...") */
 static void scan_rust_buffer(const uint8_t *buf, size_t len,
                              const char *current_file,
                              const char *workspace_root,
                              const char *const *search_dirs, size_t search_dir_count,
                              path_queue_t *queue,
                              size_t *unresolved_sys) {
-    bool   in_block_comment = false;
-    size_t pos              = 0;
+    size_t block_depth = 0U;
+    size_t pos         = 0;
     char   cur_dir[FCI_MAX_PATH];
     char   cur_stem[256];
+    char   pending_path[512];
+    pending_path[0] = '\0';
     dir_of_path(current_file, cur_dir, sizeof(cur_dir));
     file_stem_of(current_file, cur_stem, sizeof(cur_stem));
+    bool is_root_mod = (strcmp(cur_stem, "lib") == 0 ||
+                        strcmp(cur_stem, "main") == 0 ||
+                        strcmp(cur_stem, "mod") == 0);
 
     while (pos < len) {
-        if (in_block_comment) {
-            skip_c_block_comment(buf, len, &pos, &in_block_comment);
+        if (block_depth > 0U) {
+            skip_rust_block_comment(buf, len, &pos, &block_depth);
             continue;
         }
 
@@ -1999,6 +2106,19 @@ static void scan_rust_buffer(const uint8_t *buf, size_t len,
         while (k < code_len && (line[k] == ' ' || line[k] == '\t')) {
             k++;
         }
+
+        if (k < code_len && line[k] == '#' && k + 1U < code_len && line[k + 1U] == '[') {
+            char attr_path[512];
+            if (rust_extract_path_attr(line, code_len, k, attr_path, sizeof(attr_path))) {
+                (void)snprintf(pending_path, sizeof(pending_path), "%s", attr_path);
+            }
+            if (first_slash < line_len) {
+                update_rust_comments(line + first_slash, line_len - first_slash, &block_depth);
+            }
+            pos = (line_end < len) ? (line_end + 1U) : len;
+            continue;
+        }
+
         /* Skip optional `pub`, `pub(crate)`, `pub(super)`, `pub(in ...)` */
         if (k + 3U <= code_len && memcmp(line + k, "pub", 3U) == 0 &&
             (k + 3U == code_len || line[k + 3U] == ' ' || line[k + 3U] == '\t' ||
@@ -2038,30 +2158,65 @@ static void scan_rust_buffer(const uint8_t *buf, size_t len,
                 memcpy(mod_name, line + id_start, id_len);
                 mod_name[id_len] = '\0';
 
-                char rel1[256];
-                char rel2[256];
-                char rel3[512];
-                (void)snprintf(rel1, sizeof(rel1), "%s.rs", mod_name);
-                (void)snprintf(rel2, sizeof(rel2), "%s/mod.rs", mod_name);
-                (void)snprintf(rel3, sizeof(rel3), "%s/%s.rs", cur_stem, mod_name);
-
-                bool found = try_enqueue_file(cur_dir, rel1, queue) ||
-                             try_enqueue_file(cur_dir, rel2, queue);
-                if (!found && strcmp(cur_stem, "lib") != 0 &&
-                    strcmp(cur_stem, "main") != 0 && strcmp(cur_stem, "mod") != 0) {
-                    found = try_enqueue_file(cur_dir, rel3, queue);
+                bool found = false;
+                if (pending_path[0] != '\0') {
+                    if (!is_root_mod) {
+                        char sub_attr[768];
+                        (void)snprintf(sub_attr, sizeof(sub_attr), "%s/%s",
+                                       cur_stem, pending_path);
+                        found = try_enqueue_file(cur_dir, sub_attr, queue);
+                    }
+                    if (!found) {
+                        found = try_enqueue_file(cur_dir, pending_path, queue);
+                    }
+                    if (!found) {
+                        char resolved[FCI_MAX_PATH];
+                        if (resolve_include(current_file, pending_path, true,
+                                            workspace_root, search_dirs, search_dir_count,
+                                            resolved, sizeof(resolved))) {
+                            (void)pq_push(queue, resolved);
+                            found = true;
+                        }
+                    }
+                    pending_path[0] = '\0';
                 }
+
                 if (!found) {
-                    char resolved[FCI_MAX_PATH];
-                    if (resolve_include(current_file, rel1, false,
-                                        workspace_root, search_dirs, search_dir_count,
-                                        resolved, sizeof(resolved))) {
-                        (void)pq_push(queue, resolved);
+                    char rel1[256];
+                    char rel2[256];
+                    char rel3[512];
+                    char rel4[512];
+                    (void)snprintf(rel1, sizeof(rel1), "%s.rs", mod_name);
+                    (void)snprintf(rel2, sizeof(rel2), "%s/mod.rs", mod_name);
+                    (void)snprintf(rel3, sizeof(rel3), "%s/%s.rs", cur_stem, mod_name);
+                    (void)snprintf(rel4, sizeof(rel4), "%s/%s/mod.rs", cur_stem, mod_name);
+
+                    if (!is_root_mod) {
+                        /* Non-root file `foo.rs`: check `foo/bar.rs` and `foo/bar/mod.rs` first. */
+                        found = try_enqueue_file(cur_dir, rel3, queue) ||
+                                try_enqueue_file(cur_dir, rel4, queue) ||
+                                try_enqueue_file(cur_dir, rel1, queue) ||
+                                try_enqueue_file(cur_dir, rel2, queue);
                     } else {
-                        (*unresolved_sys)++;
+                        found = try_enqueue_file(cur_dir, rel1, queue) ||
+                                try_enqueue_file(cur_dir, rel2, queue);
+                    }
+                    if (!found) {
+                        char resolved[FCI_MAX_PATH];
+                        if (resolve_include(current_file, rel1, false,
+                                            workspace_root, search_dirs, search_dir_count,
+                                            resolved, sizeof(resolved))) {
+                            (void)pq_push(queue, resolved);
+                        } else {
+                            (*unresolved_sys)++;
+                        }
                     }
                 }
+            } else {
+                pending_path[0] = '\0';
             }
+        } else if (k < code_len) {
+            pending_path[0] = '\0';
         }
 
         /* Scan for `include!(`, `include_str!(`, `include_bytes!(` anywhere on line */
@@ -2103,7 +2258,7 @@ static void scan_rust_buffer(const uint8_t *buf, size_t len,
         }
 
         if (first_slash < line_len) {
-            update_c_comments(line + first_slash, line_len - first_slash, &in_block_comment);
+            update_rust_comments(line + first_slash, line_len - first_slash, &block_depth);
         }
         pos = (line_end < len) ? (line_end + 1U) : len;
     }

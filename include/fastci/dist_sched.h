@@ -18,6 +18,7 @@
 #define FCI_DIST_MAX_JOB_TTL_MS   (24ULL * 60ULL * 60ULL * 1000ULL)
 #define FCI_DIST_WORKER_ID_CAP    64U
 #define FCI_DIST_PLATFORM_CAP     16U
+#define FCI_DIST_TRIPLE_CAP       64U
 #define FCI_DIST_COMPILER_ID_CAP  65U
 #define FCI_DIST_KEY_CAP          65U
 #define FCI_DIST_ERROR_CAP        160U
@@ -53,6 +54,8 @@ typedef struct {
     char os[FCI_DIST_PLATFORM_CAP];
     char arch[FCI_DIST_PLATFORM_CAP];
     char compiler_id[FCI_DIST_COMPILER_ID_CAP]; /* BLAKE3 hex of toolchain */
+    char target_triple[FCI_DIST_TRIPLE_CAP];    /* optional target triple */
+    char sysroot_hash[FCI_DIST_KEY_CAP];        /* optional 64-hex sysroot/SDK hash */
 } fci_dist_caps_t;
 
 typedef struct {
@@ -61,6 +64,7 @@ typedef struct {
     char request_key[FCI_DIST_KEY_CAP];
     char input_key[FCI_DIST_KEY_CAP];
     char object_key[FCI_DIST_KEY_CAP];
+    char stderr_key[FCI_DIST_KEY_CAP];        /* optional 64-hex remote stderr blob */
     char lang[FCI_DIST_LANG_CAP];
     char input_mode[FCI_DIST_INPUT_MODE_CAP]; /* "preproc" or "archive" */
     char entry_path[FCI_DIST_ENTRY_CAP];      /* safe relative entry for "archive" */
@@ -181,6 +185,10 @@ fci_dist_rc_t fci_dist_sched_next_job(fci_dist_sched_t *s, const char *worker_id
 fci_dist_rc_t fci_dist_sched_complete(fci_dist_sched_t *s, const char *worker_id,
                                       uint64_t job_id, const char *object_key,
                                       int exit_code, int64_t now_ms);
+fci_dist_rc_t fci_dist_sched_complete_ex(fci_dist_sched_t *s, const char *worker_id,
+                                         uint64_t job_id, const char *object_key,
+                                         const char *stderr_key,
+                                         int exit_code, int64_t now_ms);
 fci_dist_rc_t fci_dist_sched_fail(fci_dist_sched_t *s, const char *worker_id,
                                   uint64_t job_id, const char *reason, int64_t now_ms);
 fci_dist_rc_t fci_dist_sched_get(const fci_dist_sched_t *s, uint64_t job_id,

@@ -1022,7 +1022,9 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
         bool     send_ok = true;
         uint64_t sent    = 0;
         while (sent < fst.size) {
-            size_t n = fread(chunk, 1U, RC_IO_CHUNK, fp);
+            uint64_t rem  = fst.size - sent;
+            size_t   want = (rem < (uint64_t)RC_IO_CHUNK) ? (size_t)rem : (size_t)RC_IO_CHUNK;
+            size_t   n    = fread(chunk, 1U, want, fp);
             if (n == 0) {
                 send_ok = false;
                 break;
@@ -2346,10 +2348,109 @@ typedef struct {
 } srv_ctx_t;
 
 typedef struct {
-    char    path[FCI_MAX_PATH];
-    int64_t mtime_ns;
+    char     path[FCI_MAX_PATH];
+    char     hex[65];
+    int64_t  mtime_ns;
     uint64_t size;
+    bool     is_action;
+    bool     is_blob;
+    bool     referenced;
+    bool     removed;
 } srv_file_ent_t;
+
+static bool srv_is_hex_ch(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+static bool srv_extract_blob_hex(const char *path, char hex_out[65]) {
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    size_t n = strlen(base);
+    if (n != 69U || strcmp(base + 64U, ".blob") != 0) return false;
+    for (size_t i = 0U; i < 64U; ++i) {
+        if (!srv_is_hex_ch((unsigned char)base[i])) return false;
+    }
+    memcpy(hex_out, base, 64U);
+    hex_out[64] = '\0';
+    return true;
+}
+
+static bool srv_is_action_json(const char *path) {
+    size_t n = strlen(path);
+    return n > 5U && strcmp(path + n - 5U, ".json") == 0;
+}
+
+typedef struct {
+    char (*items)[65];
+    size_t count;
+    size_t cap;
+} srv_hex_set_t;
+
+static int cmp_hex65(const void *a, const void *b) {
+    return memcmp(a, b, 64U);
+}
+
+static void srv_hex_set_collect_json(const char *path, srv_hex_set_t *set) {
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    if (fci_read_file(path, 256U * 1024U, &data, &len, NULL) != FCI_OK || data == NULL) {
+        free(data);
+        return;
+    }
+    for (size_t i = 0U; i + 66U <= len; ++i) {
+        if (data[i] != '"') continue;
+        bool ok = true;
+        for (size_t j = 0U; j < 64U; ++j) {
+            if (!srv_is_hex_ch(data[i + 1U + j])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && data[i + 65U] == '"') {
+            if (set->count == set->cap) {
+                size_t ncap = (set->cap == 0U) ? 64U : (set->cap * 2U);
+                char (*ni)[65] = (char (*)[65])realloc(set->items, ncap * sizeof(*ni));
+                if (ni == NULL) break;
+                set->items = ni;
+                set->cap   = ncap;
+            }
+            memcpy(set->items[set->count], data + i + 1U, 64U);
+            set->items[set->count][64] = '\0';
+            set->count++;
+            i += 65U;
+        }
+    }
+    free(data);
+}
+
+static bool srv_hex_set_contains(const srv_hex_set_t *set, const char hex[65]) {
+    if (set->count == 0U || set->items == NULL) return false;
+    return bsearch(hex, set->items, set->count, sizeof(set->items[0]), cmp_hex65) != NULL;
+}
+
+static void srv_mark_referenced_blobs(srv_file_ent_t *ents, size_t ecnt) {
+    for (size_t i = 0U; i < ecnt; ++i) {
+        ents[i].referenced = false;
+    }
+    srv_hex_set_t refs;
+    memset(&refs, 0, sizeof(refs));
+    for (size_t i = 0U; i < ecnt; ++i) {
+        if (!ents[i].removed && ents[i].is_action) {
+            srv_hex_set_collect_json(ents[i].path, &refs);
+        }
+    }
+    if (refs.count > 1U) {
+        qsort(refs.items, refs.count, sizeof(refs.items[0]), cmp_hex65);
+    }
+    for (size_t i = 0U; i < ecnt; ++i) {
+        if (!ents[i].removed && ents[i].is_blob && srv_hex_set_contains(&refs, ents[i].hex)) {
+            ents[i].referenced = true;
+        }
+    }
+    free(refs.items);
+}
 
 static int cmp_srv_file_ent(const void *a, const void *b) {
     const srv_file_ent_t *x = (const srv_file_ent_t *)a;
@@ -2436,8 +2537,9 @@ static bool http_stream_hash(FILE *fp, uint64_t *size_out, char hex_out[65]) {
     return true;
 }
 
-static void srv_maybe_prune(srv_ctx_t *ctx) {
+static void srv_maybe_prune(srv_ctx_t *ctx, const char *keep_path) {
     if (ctx->opts->max_mb == 0U) return;
+    if (ctx->opts->max_mb > UINT64_MAX / (1024ULL * 1024ULL)) return;
     uint64_t limit_bytes = ctx->opts->max_mb * 1024ULL * 1024ULL;
     fci_mutex_lock(ctx->mu);
     uint64_t cur = ctx->storage_bytes;
@@ -2461,8 +2563,10 @@ static void srv_maybe_prune(srv_ctx_t *ctx) {
                     fci_stat_t fst;
                     if (fci_stat(fp, &fst) == FCI_OK && fst.exists && !fst.is_dir) {
                         (void)snprintf(ents[ecnt].path, sizeof(ents[ecnt].path), "%s", fp);
-                        ents[ecnt].mtime_ns = fst.mtime_ns;
-                        ents[ecnt].size     = fst.size;
+                        ents[ecnt].mtime_ns  = fst.mtime_ns;
+                        ents[ecnt].size      = fst.size;
+                        ents[ecnt].is_action = srv_is_action_json(fp);
+                        ents[ecnt].is_blob   = srv_extract_blob_hex(fp, ents[ecnt].hex);
                         sum += fst.size;
                         ecnt++;
                     }
@@ -2471,9 +2575,44 @@ static void srv_maybe_prune(srv_ctx_t *ctx) {
             if (sum > limit_bytes && ecnt > 1U) {
                 qsort(ents, ecnt, sizeof(srv_file_ent_t), cmp_srv_file_ent);
                 uint64_t target = (limit_bytes * 85ULL) / 100ULL;
+
+                /* Pass 1: evict oldest unreferenced blobs and misc files while
+                 * preserving every blob referenced by a live action manifest
+                 * as well as the just-committed keep_path. */
+                srv_mark_referenced_blobs(ents, ecnt);
                 for (size_t i = 0; i < ecnt && sum > target; ++i) {
+                    if (ents[i].removed || ents[i].is_action || ents[i].referenced) continue;
+                    if (keep_path != NULL && strcmp(ents[i].path, keep_path) == 0) continue;
                     if (fci_remove_file(ents[i].path) == FCI_OK) {
+                        ents[i].removed = true;
                         sum = (sum >= ents[i].size) ? (sum - ents[i].size) : 0ULL;
+                    }
+                }
+
+                /* Pass 2: if still over target, evict oldest action manifests first
+                 * and then any blobs they no longer reference so live manifests
+                 * never point to missing blobs. */
+                if (sum > target) {
+                    for (size_t i = 0; i < ecnt && sum > target; ++i) {
+                        if (ents[i].removed || !ents[i].is_action) continue;
+                        if (keep_path != NULL && strcmp(ents[i].path, keep_path) == 0) continue;
+                        if (fci_remove_file(ents[i].path) == FCI_OK) {
+                            ents[i].removed = true;
+                            sum = (sum >= ents[i].size) ? (sum - ents[i].size) : 0ULL;
+                            srv_mark_referenced_blobs(ents, ecnt);
+                            for (size_t j = 0; j < ecnt && sum > target; ++j) {
+                                if (ents[j].removed || !ents[j].is_blob || ents[j].referenced) {
+                                    continue;
+                                }
+                                if (keep_path != NULL && strcmp(ents[j].path, keep_path) == 0) {
+                                    continue;
+                                }
+                                if (fci_remove_file(ents[j].path) == FCI_OK) {
+                                    ents[j].removed = true;
+                                    sum = (sum >= ents[j].size) ? (sum - ents[j].size) : 0ULL;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3270,14 +3409,20 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
 
             /* Content-addressed /blobs/<hex> objects are immutable once stored:
              * an already-present blob with matching key succeeds idempotently
-             * without overwriting or double-counting storage_bytes. */
-            bool already_stored = false;
-            if (is_blob) {
+             * without overwriting or double-counting storage_bytes. For mutable
+             * /actions/<hex> manifests, subtract any previous size on overwrite. */
+            bool     already_stored = false;
+            uint64_t prev_size      = 0ULL;
+            {
                 fci_stat_t existing;
                 if (fci_stat(fs_path, &existing) == FCI_OK &&
                     existing.exists && !existing.is_dir) {
-                    already_stored = true;
-                    (void)fci_remove_file(tmp_path);
+                    if (is_blob) {
+                        already_stored = true;
+                        (void)fci_remove_file(tmp_path);
+                    } else {
+                        prev_size = existing.size;
+                    }
                 }
             }
 
@@ -3291,12 +3436,17 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
             ctx->puts++;
             ctx->bytes_rx += got;
             if (!already_stored) {
+                if (ctx->storage_bytes >= prev_size) {
+                    ctx->storage_bytes -= prev_size;
+                } else {
+                    ctx->storage_bytes = 0ULL;
+                }
                 ctx->storage_bytes += got;
             }
             fci_mutex_unlock(ctx->mu);
 
             if (!already_stored) {
-                srv_maybe_prune(ctx);
+                srv_maybe_prune(ctx, fs_path);
             }
             srv_send_simple(c, 201, "Created", "{\"status\":\"stored\"}", keep_alive);
             if (!keep_alive) return;

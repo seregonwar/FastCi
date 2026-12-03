@@ -63,6 +63,27 @@ static uint64_t get_u64_le(const uint8_t *p) {
     return v;
 }
 
+static bool archive_is_win_reserved(const char *seg, size_t seg_len) {
+    /* Compare base name (up to first '.') case-insensitively against DOS device names. */
+    size_t base_len = 0U;
+    while (base_len < seg_len && seg[base_len] != '.') {
+        base_len++;
+    }
+    if (base_len < 3U || base_len > 4U) return false;
+    char up[5];
+    for (size_t i = 0U; i < base_len; ++i) {
+        unsigned char c = (unsigned char)seg[i];
+        up[i] = (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : (char)c;
+    }
+    up[base_len] = '\0';
+    if (base_len == 3U) {
+        return strcmp(up, "CON") == 0 || strcmp(up, "PRN") == 0 ||
+               strcmp(up, "AUX") == 0 || strcmp(up, "NUL") == 0;
+    }
+    return (memcmp(up, "COM", 3U) == 0 || memcmp(up, "LPT", 3U) == 0) &&
+           up[3] >= '1' && up[3] <= '9';
+}
+
 bool fci_dist_archive_canonical_path(const char *rel_path, char *out, size_t out_cap) {
     if (rel_path == NULL || out == NULL || out_cap < 2U) return false;
     size_t len = strlen(rel_path);
@@ -79,6 +100,9 @@ bool fci_dist_archive_canonical_path(const char *rel_path, char *out, size_t out
                 rel_path[seg_start + 1U] == '.') {
                 return false;
             }
+            /* Reject trailing dot or space (invalid on Windows) and DOS reserved names. */
+            if (rel_path[i - 1U] == '.' || rel_path[i - 1U] == ' ') return false;
+            if (archive_is_win_reserved(rel_path + seg_start, seg_len)) return false;
             if (i < len) {
                 out[i] = '/';
             }
@@ -93,6 +117,38 @@ bool fci_dist_archive_canonical_path(const char *rel_path, char *out, size_t out
     }
     out[len] = '\0';
     return true;
+}
+
+static int cmp_lower_path(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+
+/* Reject case-insensitive duplicate paths ("A.h" vs "a.h") and file-vs-directory
+ * prefix collisions ("a" vs "a/b" or "A" vs "a/b") so cross-platform extraction
+ * onto Windows/macOS filesystems is always deterministic and conflict-free. */
+static bool archive_paths_conflict_free(char (*lower_paths)[FCI_DIST_ARCHIVE_PATH_MAX],
+                                        size_t count) {
+    if (count < 2U) return true;
+    qsort(lower_paths, count, FCI_DIST_ARCHIVE_PATH_MAX, cmp_lower_path);
+    for (size_t i = 0U; i < count; ++i) {
+        size_t li = strlen(lower_paths[i]);
+        for (size_t j = i + 1U; j < count; ++j) {
+            if (strncmp(lower_paths[j], lower_paths[i], li) != 0) break;
+            if (lower_paths[j][li] == '\0' || lower_paths[j][li] == '/') {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static void archive_ascii_lower(const char *src, char out[FCI_DIST_ARCHIVE_PATH_MAX]) {
+    size_t i = 0U;
+    for (; src[i] != '\0' && i + 1U < FCI_DIST_ARCHIVE_PATH_MAX; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : (char)c;
+    }
+    out[i] = '\0';
 }
 
 bool fci_dist_archive_path_safe(const char *rel_path) {
@@ -165,12 +221,27 @@ fci_status_t fci_dist_archive_pack(const fci_dist_archive_entry_t *entries,
     }
 
     qsort(items, count, sizeof(pack_item_t), cmp_pack_item);
-    for (size_t i = 1U; i < count; ++i) {
-        if (strcmp(items[i - 1U].path, items[i].path) == 0) {
+    char (*low_paths)[FCI_DIST_ARCHIVE_PATH_MAX] =
+        (char (*)[FCI_DIST_ARCHIVE_PATH_MAX])calloc(count, FCI_DIST_ARCHIVE_PATH_MAX);
+    if (low_paths == NULL) {
+        free(items);
+        return fci_err_set(err, FCI_ERR_NOMEM, "archive pack: out of memory");
+    }
+    for (size_t i = 0U; i < count; ++i) {
+        if (i > 0U && strcmp(items[i - 1U].path, items[i].path) == 0) {
+            free(low_paths);
             free(items);
             return fci_err_set(err, FCI_ERR_INVAL, "archive pack: duplicate path");
         }
+        archive_ascii_lower(items[i].path, low_paths[i]);
     }
+    if (!archive_paths_conflict_free(low_paths, count)) {
+        free(low_paths);
+        free(items);
+        return fci_err_set(err, FCI_ERR_INVAL,
+                           "archive pack: case-insensitive or file/dir path collision");
+    }
+    free(low_paths);
 
     if (wire_total > (uint64_t)SIZE_MAX) {
         free(items);
@@ -358,14 +429,21 @@ fci_status_t fci_dist_archive_unpack(const uint8_t *buf, size_t len,
     if (mk != FCI_OK) return mk;
 
     /* Two-pass unpack: pass 1 validates framing, canonical paths, strict sort
-     * order (no duplicates) and byte budget before creating any file on disk. */
+     * order (no duplicates), case-insensitive & file/dir conflict freedom,
+     * and byte budget before creating any file on disk. */
     size_t   pos = FCIA_HEADER_LEN;
     uint64_t payload_total = 0U;
     char     prev_path[FCI_DIST_ARCHIVE_PATH_MAX];
     prev_path[0] = '\0';
+    char (*low_paths)[FCI_DIST_ARCHIVE_PATH_MAX] =
+        (char (*)[FCI_DIST_ARCHIVE_PATH_MAX])calloc(count, FCI_DIST_ARCHIVE_PATH_MAX);
+    if (low_paths == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "archive unpack: out of memory");
+    }
 
     for (uint32_t i = 0U; i < count; ++i) {
         if (len - pos < FCIA_ENTRY_HDR) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive unpack: truncated entry header");
         }
         uint16_t plen   = get_u16_le(buf + pos);
@@ -374,37 +452,51 @@ fci_status_t fci_dist_archive_unpack(const uint8_t *buf, size_t len,
         pos += FCIA_ENTRY_HDR;
 
         if (eflags != 0U || plen == 0U || plen >= FCI_DIST_ARCHIVE_PATH_MAX) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive unpack: invalid entry metadata");
         }
         if (len - pos < (size_t)plen) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive unpack: truncated path");
         }
         char raw_path[FCI_DIST_ARCHIVE_PATH_MAX];
         memcpy(raw_path, buf + pos, plen);
         raw_path[plen] = '\0';
         if (strlen(raw_path) != (size_t)plen) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive unpack: embedded NUL in path");
         }
         char canon[FCI_DIST_ARCHIVE_PATH_MAX];
         if (!fci_dist_archive_canonical_path(raw_path, canon, sizeof(canon))) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive unpack: unsafe path");
         }
         if (i > 0U && strcmp(prev_path, canon) >= 0) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive unpack: unsorted or duplicate path");
         }
         memcpy(prev_path, canon, (size_t)plen + 1U);
+        archive_ascii_lower(canon, low_paths[i]);
         pos += (size_t)plen;
 
         if (dlen > budget || payload_total > budget - dlen ||
             dlen > (uint64_t)(len - pos)) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_LIMIT, "archive unpack: entry exceeds bounds");
         }
         payload_total += dlen;
         pos += (size_t)dlen;
     }
     if (pos != len) {
+        free(low_paths);
         return fci_err_set(err, FCI_ERR_INVAL, "archive unpack: trailing bytes");
     }
+    if (!archive_paths_conflict_free(low_paths, count)) {
+        free(low_paths);
+        return fci_err_set(err, FCI_ERR_INVAL,
+                           "archive unpack: case-insensitive or file/dir path collision");
+    }
+    free(low_paths);
 
     /* Pass 2: materialize validated files strictly inside dest_dir. */
     pos = FCIA_HEADER_LEN;
@@ -454,9 +546,9 @@ fci_status_t fci_dist_archive_visit(const uint8_t *buf, size_t len,
     if (memcmp(buf, "FCIA", 4U) != 0) {
         return fci_err_set(err, FCI_ERR_INVAL, "archive visit: bad magic");
     }
-    uint16_t version = get_u16_le(buf + 4U);
-    uint16_t flags   = get_u16_le(buf + 6U);
+    uint32_t version = get_u32_le(buf + 4U);
     uint32_t count   = get_u32_le(buf + 8U);
+    uint32_t flags   = get_u32_le(buf + 12U);
     if (version != FCIA_VERSION || flags != 0U ||
         count == 0U || count > FCI_DIST_ARCHIVE_MAX_FILES) {
         return fci_err_set(err, FCI_ERR_INVAL, "archive visit: unsupported header");
@@ -469,9 +561,15 @@ fci_status_t fci_dist_archive_visit(const uint8_t *buf, size_t len,
     uint64_t payload_total = 0U;
     char     prev_path[FCI_DIST_ARCHIVE_PATH_MAX];
     prev_path[0] = '\0';
+    char (*low_paths)[FCI_DIST_ARCHIVE_PATH_MAX] =
+        (char (*)[FCI_DIST_ARCHIVE_PATH_MAX])calloc(count, FCI_DIST_ARCHIVE_PATH_MAX);
+    if (low_paths == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "archive visit: out of memory");
+    }
 
     for (uint32_t i = 0U; i < count; ++i) {
         if (len - pos < FCIA_ENTRY_HDR) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive visit: truncated entry header");
         }
         uint16_t plen   = get_u16_le(buf + pos);
@@ -480,39 +578,54 @@ fci_status_t fci_dist_archive_visit(const uint8_t *buf, size_t len,
         pos += FCIA_ENTRY_HDR;
 
         if (eflags != 0U || plen == 0U || plen >= FCI_DIST_ARCHIVE_PATH_MAX) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive visit: invalid entry metadata");
         }
         if (len - pos < (size_t)plen) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive visit: truncated path");
         }
         char raw_path[FCI_DIST_ARCHIVE_PATH_MAX];
         memcpy(raw_path, buf + pos, plen);
         raw_path[plen] = '\0';
         if (strlen(raw_path) != (size_t)plen) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive visit: embedded NUL in path");
         }
         char canon[FCI_DIST_ARCHIVE_PATH_MAX];
         if (!fci_dist_archive_canonical_path(raw_path, canon, sizeof(canon))) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive visit: unsafe path");
         }
         if (i > 0U && strcmp(prev_path, canon) >= 0) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive visit: unsorted or duplicate path");
         }
         memcpy(prev_path, canon, (size_t)plen + 1U);
+        archive_ascii_lower(canon, low_paths[i]);
         pos += (size_t)plen;
 
         if (dlen > budget || payload_total > budget - dlen ||
             dlen > (uint64_t)(len - pos)) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_LIMIT, "archive visit: entry exceeds bounds");
         }
         if (!cb(canon, buf + pos, (size_t)dlen, ctx)) {
+            free(low_paths);
             return fci_err_set(err, FCI_ERR_INVAL, "archive visit: entry rejected");
         }
         payload_total += dlen;
         pos += (size_t)dlen;
     }
     if (pos != len) {
+        free(low_paths);
         return fci_err_set(err, FCI_ERR_INVAL, "archive visit: trailing bytes");
     }
+    if (!archive_paths_conflict_free(low_paths, count)) {
+        free(low_paths);
+        return fci_err_set(err, FCI_ERR_INVAL,
+                           "archive visit: case-insensitive or file/dir path collision");
+    }
+    free(low_paths);
     return FCI_OK;
 }

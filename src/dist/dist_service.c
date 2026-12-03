@@ -199,6 +199,20 @@ static bool svc_platform_ok(const char *s) {
     return true;
 }
 
+static bool svc_triple_ok(const char *s) {
+    if (s == NULL) return false;
+    if (s[0] == '\0') return true;
+    size_t n = strlen(s);
+    if (n >= (size_t)FCI_DIST_TRIPLE_CAP) return false;
+    for (size_t i = 0U; i < n; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 static bool svc_caps_from_json(const JsonValue *root, fci_dist_caps_t *caps) {
     memset(caps, 0, sizeof(*caps));
     if (!svc_get_str(root, "os", caps->os, sizeof(caps->os), false)) return false;
@@ -206,6 +220,21 @@ static bool svc_caps_from_json(const JsonValue *root, fci_dist_caps_t *caps) {
     if (!svc_get_str(root, "compiler_id", caps->compiler_id,
                      sizeof(caps->compiler_id), false)) {
         return false;
+    }
+    JsonValue *opt = NULL;
+    if (json_obj_get(root, "target_triple", &opt) == JSON_OK) {
+        if (!svc_get_str(root, "target_triple", caps->target_triple,
+                         sizeof(caps->target_triple), true) ||
+            !svc_triple_ok(caps->target_triple)) {
+            return false;
+        }
+    }
+    if (json_obj_get(root, "sysroot_hash", &opt) == JSON_OK) {
+        if (!svc_get_str(root, "sysroot_hash", caps->sysroot_hash,
+                         sizeof(caps->sysroot_hash), true) ||
+            (caps->sysroot_hash[0] != '\0' && !svc_is_hex64(caps->sysroot_hash))) {
+            return false;
+        }
     }
     return svc_platform_ok(caps->os) && svc_platform_ok(caps->arch) &&
            svc_is_hex64(caps->compiler_id);
@@ -247,6 +276,8 @@ static JsonValue *svc_job_json(JsonArena *ja, const fci_dist_job_view_t *view) {
                       json_make_stringz(ja, view->input_key)) != JSON_OK ||
         json_obj_setz(root, ja, "object_key",
                       json_make_stringz(ja, view->object_key)) != JSON_OK ||
+        json_obj_setz(root, ja, "stderr_key",
+                      json_make_stringz(ja, view->stderr_key)) != JSON_OK ||
         json_obj_setz(root, ja, "lang",
                       json_make_stringz(ja, view->lang)) != JSON_OK ||
         json_obj_setz(root, ja, "input_mode",
@@ -315,27 +346,17 @@ static void svc_handle_register(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
         return;
     }
     char worker_id[FCI_DIST_WORKER_ID_CAP];
-    char os[FCI_DIST_PLATFORM_CAP];
-    char arch[FCI_DIST_PLATFORM_CAP];
-    char compiler_id[FCI_DIST_COMPILER_ID_CAP];
+    fci_dist_caps_t caps;
     int64_t slots = 0;
     bool ok = svc_get_str(root, "worker_id", worker_id, sizeof(worker_id), false) &&
-              svc_get_str(root, "os", os, sizeof(os), false) &&
-              svc_get_str(root, "arch", arch, sizeof(arch), false) &&
-              svc_get_str(root, "compiler_id", compiler_id, sizeof(compiler_id), false) &&
+              svc_caps_from_json(root, &caps) &&
               svc_get_i64(root, "slots", &slots);
-    if (!ok || !svc_worker_id_ok(worker_id) || !svc_is_hex64(compiler_id) ||
-        !svc_platform_ok(os) || !svc_platform_ok(arch) ||
+    if (!ok || !svc_worker_id_ok(worker_id) ||
         slots < 1 || slots > (int64_t)SVC_MAX_SLOTS) {
         json_arena_destroy(ja);
         svc_error(resp, 400, "invalid register fields");
         return;
     }
-    fci_dist_caps_t caps;
-    memset(&caps, 0, sizeof(caps));
-    (void)snprintf(caps.os, sizeof(caps.os), "%s", os);
-    (void)snprintf(caps.arch, sizeof(caps.arch), "%s", arch);
-    (void)snprintf(caps.compiler_id, sizeof(caps.compiler_id), "%s", compiler_id);
 
     fci_dist_rc_t rc = fci_dist_sched_register_worker(ctx->sched, worker_id, &caps,
                                                       (uint32_t)slots, svc_now_ms());
@@ -569,14 +590,26 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
                                      svc_now_ms());
         } else {
             char object_key[FCI_DIST_KEY_CAP];
+            char stderr_key[FCI_DIST_KEY_CAP];
+            stderr_key[0] = '\0';
             if (!svc_get_str(root, "object_key", object_key, sizeof(object_key), false) ||
                 !svc_is_hex64(object_key)) {
                 json_arena_destroy(ja);
                 svc_error(resp, 400, "invalid result fields");
                 return;
             }
-            rc = fci_dist_sched_complete(ctx->sched, worker_id, job_id, object_key,
-                                         0, svc_now_ms());
+            JsonValue *errk_v = NULL;
+            if (json_obj_get(root, "stderr_key", &errk_v) == JSON_OK) {
+                if (!svc_get_str(root, "stderr_key", stderr_key, sizeof(stderr_key), true) ||
+                    (stderr_key[0] != '\0' && !svc_is_hex64(stderr_key))) {
+                    json_arena_destroy(ja);
+                    svc_error(resp, 400, "invalid stderr_key field");
+                    return;
+                }
+            }
+            rc = fci_dist_sched_complete_ex(ctx->sched, worker_id, job_id, object_key,
+                                            stderr_key[0] != '\0' ? stderr_key : NULL,
+                                            0, svc_now_ms());
         }
     }
     json_arena_destroy(ja);
@@ -810,20 +843,28 @@ static void svc_handle_metrics(svc_ctx_t *ctx, fci_dist_http_resp_t *resp) {
                   (unsigned long long)st.total_exec_ms);
 
     if (wcount > 0U) {
-        svc_sb_printf(&sb,
-                      "# TYPE fastci_dist_worker_slots gauge\n"
-                      "# TYPE fastci_dist_worker_used_slots gauge\n"
-                      "# TYPE fastci_dist_worker_jobs_completed_total counter\n"
-                      "# TYPE fastci_dist_worker_jobs_failed_total counter\n");
+        svc_sb_printf(&sb, "# TYPE fastci_dist_worker_slots gauge\n");
         for (size_t i = 0U; i < wcount; ++i) {
             svc_sb_printf(&sb,
-                          "fastci_dist_worker_slots{worker_id=\"%s\",os=\"%s\",arch=\"%s\"} %u\n"
-                          "fastci_dist_worker_used_slots{worker_id=\"%s\"} %u\n"
-                          "fastci_dist_worker_jobs_completed_total{worker_id=\"%s\"} %llu\n"
+                          "fastci_dist_worker_slots{worker_id=\"%s\",os=\"%s\",arch=\"%s\"} %u\n",
+                          ws[i].worker_id, ws[i].caps.os, ws[i].caps.arch, ws[i].slots);
+        }
+        svc_sb_printf(&sb, "# TYPE fastci_dist_worker_used_slots gauge\n");
+        for (size_t i = 0U; i < wcount; ++i) {
+            svc_sb_printf(&sb,
+                          "fastci_dist_worker_used_slots{worker_id=\"%s\"} %u\n",
+                          ws[i].worker_id, ws[i].used);
+        }
+        svc_sb_printf(&sb, "# TYPE fastci_dist_worker_jobs_completed_total counter\n");
+        for (size_t i = 0U; i < wcount; ++i) {
+            svc_sb_printf(&sb,
+                          "fastci_dist_worker_jobs_completed_total{worker_id=\"%s\"} %llu\n",
+                          ws[i].worker_id, (unsigned long long)ws[i].jobs_completed);
+        }
+        svc_sb_printf(&sb, "# TYPE fastci_dist_worker_jobs_failed_total counter\n");
+        for (size_t i = 0U; i < wcount; ++i) {
+            svc_sb_printf(&sb,
                           "fastci_dist_worker_jobs_failed_total{worker_id=\"%s\"} %llu\n",
-                          ws[i].worker_id, ws[i].caps.os, ws[i].caps.arch, ws[i].slots,
-                          ws[i].worker_id, ws[i].used,
-                          ws[i].worker_id, (unsigned long long)ws[i].jobs_completed,
                           ws[i].worker_id, (unsigned long long)ws[i].jobs_failed);
         }
     }

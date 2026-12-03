@@ -309,32 +309,42 @@ static int cmd_cc(int argc, char **argv) {
             cmd_start    = i + 1;
             saw_dashdash = true;
             break;
-        } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--cache-dir") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --cache-dir requires a value\n"); return 2; }
             opts.cache_dir = argv[++i];
-        } else if (strcmp(argv[i], "--remote-cache") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--remote-cache") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --remote-cache requires a value\n"); return 2; }
             opts.remote_url = argv[++i];
-        } else if (strcmp(argv[i], "--remote-token") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--remote-token") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --remote-token requires a value\n"); return 2; }
             opts.remote_token = argv[++i];
         } else if (strcmp(argv[i], "--remote-read-only") == 0) {
             opts.remote_read_only = true;
-        } else if (strcmp(argv[i], "--dist-url") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--dist-url") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --dist-url requires a value\n"); return 2; }
             opts.dist_url = argv[++i];
-        } else if (strcmp(argv[i], "--dist-token") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--dist-token") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --dist-token requires a value\n"); return 2; }
             opts.dist_token = argv[++i];
-        } else if (strcmp(argv[i], "--dist-cas") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--dist-cas") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --dist-cas requires a value\n"); return 2; }
             opts.dist_cas_url = argv[++i];
-        } else if (strcmp(argv[i], "--dist-cas-token") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--dist-cas-token") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --dist-cas-token requires a value\n"); return 2; }
             opts.dist_cas_token = argv[++i];
-        } else if (strcmp(argv[i], "--dist-compiler-id") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--dist-compiler-id") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --dist-compiler-id requires a value\n"); return 2; }
             opts.dist_compiler_id = argv[++i];
-        } else if (strcmp(argv[i], "--dist-timeout-ms") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--dist-timeout-ms") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --dist-timeout-ms requires a value\n"); return 2; }
             uint64_t v = 0U;
             if (!main_parse_u64_range(argv[++i], 100ULL, 3600000ULL, &v)) {
                 fprintf(stderr, "fastci cc: invalid --dist-timeout-ms (expected 100..3600000)\n");
                 return 2;
             }
             opts.dist_timeout_ms = (uint32_t)v;
-        } else if (strcmp(argv[i], "--verify-inputs") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--verify-inputs") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --verify-inputs requires a value\n"); return 2; }
             const char *vname = argv[++i];
             if (!fci_statcache_verify_from_name(vname, &opts.verify_inputs)) {
                 fprintf(stderr, "fastci wrap: invalid --verify-inputs '%s'\n", vname);
@@ -789,7 +799,13 @@ static int cmd_remote_serve(int argc, char **argv) {
                    i + 1 < argc) {
             opts.workers = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--max-mb") == 0 && i + 1 < argc) {
-            opts.max_mb = (uint64_t)strtoull(argv[++i], NULL, 10);
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 0ULL,
+                                      UINT64_MAX / (1024ULL * 1024ULL), &v)) {
+                fprintf(stderr, "fastci remote-serve: invalid --max-mb\n");
+                return 2;
+            }
+            opts.max_mb = v;
         } else if (strcmp(argv[i], "--max-requests") == 0 && i + 1 < argc) {
             opts.max_requests = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
@@ -952,6 +968,10 @@ static int cmd_dist_worker(int argc, char **argv) {
             opts.os = argv[++i];
         } else if (strcmp(argv[i], "--arch") == 0 && i + 1 < argc) {
             opts.arch = argv[++i];
+        } else if (strcmp(argv[i], "--target-triple") == 0 && i + 1 < argc) {
+            opts.target_triple = argv[++i];
+        } else if (strcmp(argv[i], "--sysroot-hash") == 0 && i + 1 < argc) {
+            opts.sysroot_hash = argv[++i];
         } else if (strcmp(argv[i], "--toolchain-tag") == 0 && i + 1 < argc) {
             opts.toolchain_tag = argv[++i];
         } else if (strcmp(argv[i], "--toolchain-hash") == 0) {
@@ -1002,6 +1022,12 @@ static int cmd_dist_worker(int argc, char **argv) {
     }
     if (opts.toolchain_tag == NULL) {
         opts.toolchain_tag = fci_getenv("FASTCI_DIST_TOOLCHAIN_TAG");
+    }
+    if (opts.target_triple == NULL) {
+        opts.target_triple = fci_getenv("FASTCI_DIST_TARGET_TRIPLE");
+    }
+    if (opts.sysroot_hash == NULL) {
+        opts.sysroot_hash = fci_getenv("FASTCI_DIST_SYSROOT_HASH");
     }
     if (!opts.include_binary_hash) {
         const char *th = fci_getenv("FASTCI_DIST_TOOLCHAIN_HASH");
