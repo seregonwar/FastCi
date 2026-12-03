@@ -65,6 +65,7 @@ int main(int argc, char **argv) {
     bool fail = false;
     bool hang = false;
     bool preprocess = false;
+    bool saw_dash_P = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
             out = argv[++i];
@@ -72,6 +73,8 @@ int main(int argc, char **argv) {
             in = argv[++i];
         } else if (strcmp(argv[i], "-E") == 0) {
             preprocess = true;
+        } else if (strcmp(argv[i], "-P") == 0) {
+            saw_dash_P = true;
         } else if (strcmp(argv[i], "-fdist-fail") == 0) {
             fail = true;
         } else if (strcmp(argv[i], "-fdist-hang") == 0) {
@@ -86,6 +89,15 @@ int main(int argc, char **argv) {
 #if defined(_WIN32)
         (void)_setmode(_fileno(stdout), _O_BINARY);
 #endif
+        if (strstr(data, "/*FASTCI_CHECK_LINEMARKERS*/") != NULL) {
+            if (saw_dash_P) {
+                (void)fprintf(stderr, "fake_cc: unexpected -P passed to preprocessor\n");
+                free(data);
+                return 78;
+            }
+            const char *lm = "# 1 \"orig.c\"\n";
+            (void)fwrite(lm, 1U, strlen(lm), stdout);
+        }
         (void)fwrite(data, 1U, len, stdout);
         free(data);
         return 0;

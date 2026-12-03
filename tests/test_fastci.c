@@ -41,6 +41,7 @@
 #  include <netdb.h>
 #  include <netinet/in.h>
 #  include <arpa/inet.h>
+#  include <poll.h>
 #  include <pthread.h>
 #  include <sys/socket.h>
 #  include <sys/stat.h>
@@ -8347,7 +8348,7 @@ static bool test_http_raw_put(uint16_t port, const char *hexkey,
                               int *status_out) {
     char hdr[512];
     int  hn = snprintf(hdr, sizeof(hdr),
-                       "PUT /blobs/%s HTTP/1.1\r\n"
+                       "PUT /cas/%s HTTP/1.1\r\n"
                        "Host: 127.0.0.1\r\n"
                        "Content-Length: %llu\r\n"
                        "X-FastCi-Blake3: %s\r\n"
@@ -8372,7 +8373,7 @@ static bool test_http_raw_get(uint16_t port, const char *hexkey,
                               char *resp, size_t cap, size_t *rlen) {
     char req[256];
     int  rn = snprintf(req, sizeof(req),
-                       "GET /blobs/%s HTTP/1.1\r\n"
+                       "GET /cas/%s HTTP/1.1\r\n"
                        "Host: 127.0.0.1\r\n"
                        "Connection: close\r\n\r\n", hexkey);
     if (rn <= 0 || (size_t)rn >= sizeof(req)) return false;
@@ -12927,7 +12928,443 @@ static void test_proc_clear_env(void) {
 #endif
 }
 
+/* ---- Regression (#127): concurrent fci_proc_run must not leak pipe handles ---- */
+typedef struct {
+    const char *self_exe;
+    const char *ready_path;
+    const char *stop_path;
+    unsigned    delay_ms;
+    bool        ok;
+} proc_leak_slow_t;
+
+static void proc_leak_slow_worker(void *arg) {
+    proc_leak_slow_t *a = (proc_leak_slow_t *)arg;
+    if (a->delay_ms > 0U) {
+        test_sleep_ms(a->delay_ms);
+    }
+    const char *argv[4] = {a->self_exe, "--proc-wait-file", a->ready_path, a->stop_path};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv       = argv;
+    spec.argc       = 4U;
+    spec.timeout_ms = 15000U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    fci_status_t st = fci_proc_run(&spec, &res, NULL);
+    a->ok = (st == FCI_OK && !res.timed_out && res.exit_code == 0 &&
+             res.out != NULL && strstr(res.out, "slow") != NULL);
+    fci_proc_result_free(&res);
+}
+
+typedef struct {
+    const char *self_exe;
+    unsigned    tid;
+    unsigned    iters;
+    unsigned    ok_count;
+} proc_leak_fast_t;
+
+static void proc_leak_fast_worker(void *arg) {
+    proc_leak_fast_t *a = (proc_leak_fast_t *)arg;
+    for (unsigned i = 0U; i < a->iters; ++i) {
+        char tag[32];
+        (void)snprintf(tag, sizeof(tag), "fast_%u_%u", a->tid, i);
+        const char *argv[3] = {a->self_exe, "--proc-echo-tag", tag};
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv       = argv;
+        spec.argc       = 3U;
+        spec.timeout_ms = 5000U;
+        fci_proc_result_t res;
+        memset(&res, 0, sizeof(res));
+        if (fci_proc_run(&spec, &res, NULL) == FCI_OK &&
+            !res.timed_out && res.exit_code == 0 &&
+            res.out != NULL && strstr(res.out, tag) != NULL) {
+            a->ok_count++;
+        }
+        fci_proc_result_free(&res);
+    }
+}
+
+static void test_proc_run_concurrent_no_pipe_leak(void) {
+    if (g_test_self[0] == '\0') return;
+    char root[FCI_MAX_PATH], stop_path[FCI_MAX_PATH];
+    char ready_paths[3][FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_procleak_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(stop_path, sizeof(stop_path), root, "stop.flag"), FCI_OK);
+
+    proc_leak_slow_t slow_args[3];
+    fci_thread_t    *slow_th[3];
+    for (unsigned i = 0U; i < 3U; ++i) {
+        char rname[32];
+        (void)snprintf(rname, sizeof(rname), "ready_%u.flag", i);
+        EXPECT_EQ_U64(fci_path_join(ready_paths[i], sizeof(ready_paths[i]), root, rname), FCI_OK);
+        slow_args[i].self_exe   = g_test_self;
+        slow_args[i].ready_path = ready_paths[i];
+        slow_args[i].stop_path  = stop_path;
+        slow_args[i].delay_ms   = i * 15U;
+        slow_args[i].ok         = false;
+        slow_th[i] = fci_thread_create(proc_leak_slow_worker, &slow_args[i]);
+        EXPECT_TRUE(slow_th[i] != NULL);
+    }
+
+    proc_leak_fast_t fast_args[4];
+    fci_thread_t    *fast_th[4];
+    for (unsigned i = 0U; i < 4U; ++i) {
+        fast_args[i].self_exe = g_test_self;
+        fast_args[i].tid      = i;
+        fast_args[i].iters    = 10U;
+        fast_args[i].ok_count = 0U;
+        fast_th[i] = fci_thread_create(proc_leak_fast_worker, &fast_args[i]);
+        EXPECT_TRUE(fast_th[i] != NULL);
+    }
+
+    /* All fast children MUST finish BEFORE we release the long-lived slow children. */
+    for (unsigned i = 0U; i < 4U; ++i) {
+        if (fast_th[i] != NULL) fci_thread_join(fast_th[i]);
+    }
+    (void)fci_write_file_atomic(stop_path, "1", 1U, 0644U, NULL);
+    for (unsigned i = 0U; i < 3U; ++i) {
+        if (slow_th[i] != NULL) fci_thread_join(slow_th[i]);
+    }
+
+    for (unsigned i = 0U; i < 4U; ++i) {
+        EXPECT_EQ_U64((uint64_t)fast_args[i].ok_count, (uint64_t)fast_args[i].iters);
+    }
+    for (unsigned i = 0U; i < 3U; ++i) {
+        EXPECT_TRUE(slow_args[i].ok);
+    }
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- Regression (#127): /blobs/<hex> BLAKE3 + immutability, trailing keep-alive, connect timeout ---- */
+typedef struct {
+#if defined(FCI_OS_WINDOWS)
+    SOCKET      listen_fd;
+#else
+    int         listen_fd;
+#endif
+    const char *body1;
+    const char *body2;
+    unsigned    accepted_count;
+} ka_trailing_srv_t;
+
+static void ka_read_req_hdrs(
+#if defined(FCI_OS_WINDOWS)
+    SOCKET c
+#else
+    int c
+#endif
+) {
+    char   buf[2048];
+    size_t got = 0U;
+    while (got + 1U < sizeof(buf)) {
+#if defined(FCI_OS_WINDOWS)
+        int n = recv(c, buf + got, (int)(sizeof(buf) - 1U - got), 0);
+#else
+        ssize_t n = recv(c, buf + got, sizeof(buf) - 1U - got, 0);
+#endif
+        if (n <= 0) break;
+        got += (size_t)n;
+        buf[got] = '\0';
+        if (strstr(buf, "\r\n\r\n") != NULL) break;
+    }
+}
+
+static void ka_trailing_srv_worker(void *arg) {
+    ka_trailing_srv_t *s = (ka_trailing_srv_t *)arg;
+#if defined(FCI_OS_WINDOWS)
+    SOCKET c1 = accept(s->listen_fd, NULL, NULL);
+    if (c1 == INVALID_SOCKET) return;
+#else
+    int c1 = accept(s->listen_fd, NULL, NULL);
+    if (c1 < 0) return;
+#endif
+    s->accepted_count = 1U;
+    ka_read_req_hdrs(c1);
+
+    /* Reply with Content-Length == strlen(body1) + Connection: keep-alive,
+     * followed immediately in the same segment by extraneous trailing bytes. */
+    char resp1[512];
+    int  r1n = snprintf(resp1, sizeof(resp1),
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Length: %llu\r\n"
+                        "Connection: keep-alive\r\n\r\n"
+                        "%sTRAILING_DESYNC_BYTES",
+                        (unsigned long long)strlen(s->body1), s->body1);
+    if (r1n > 0 && (size_t)r1n < sizeof(resp1)) {
+#if defined(FCI_OS_WINDOWS)
+        (void)send(c1, resp1, r1n, 0);
+#else
+        (void)send(c1, resp1, (size_t)r1n, 0);
+#endif
+    }
+
+    /* Keep c1 open while waiting for a fresh connection c2 (proving the client
+     * discarded the desynced keep-alive socket instead of reusing c1). */
+    bool got_c2 = false;
+#if defined(FCI_OS_WINDOWS)
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(s->listen_fd, &rfds);
+    struct timeval tv;
+    tv.tv_sec  = 3;
+    tv.tv_usec = 0;
+    if (select(0, &rfds, NULL, NULL, &tv) > 0) {
+        SOCKET c2 = accept(s->listen_fd, NULL, NULL);
+        if (c2 != INVALID_SOCKET) {
+            got_c2 = true;
+            ka_read_req_hdrs(c2);
+            char resp2[512];
+            int  r2n = snprintf(resp2, sizeof(resp2),
+                                "HTTP/1.1 200 OK\r\n"
+                                "Content-Length: %llu\r\n"
+                                "Connection: close\r\n\r\n%s",
+                                (unsigned long long)strlen(s->body2), s->body2);
+            if (r2n > 0 && (size_t)r2n < sizeof(resp2)) {
+                (void)send(c2, resp2, r2n, 0);
+            }
+            closesocket(c2);
+        }
+    }
+    closesocket(c1);
+#else
+    struct pollfd pfd;
+    pfd.fd      = s->listen_fd;
+    pfd.events  = POLLIN;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 3000) > 0) {
+        int c2 = accept(s->listen_fd, NULL, NULL);
+        if (c2 >= 0) {
+            got_c2 = true;
+            ka_read_req_hdrs(c2);
+            char resp2[512];
+            int  r2n = snprintf(resp2, sizeof(resp2),
+                                "HTTP/1.1 200 OK\r\n"
+                                "Content-Length: %llu\r\n"
+                                "Connection: close\r\n\r\n%s",
+                                (unsigned long long)strlen(s->body2), s->body2);
+            if (r2n > 0 && (size_t)r2n < sizeof(resp2)) {
+                (void)send(c2, resp2, (size_t)r2n, 0);
+            }
+            close(c2);
+        }
+    }
+    close(c1);
+#endif
+    if (got_c2) {
+        s->accepted_count = 2U;
+    }
+}
+
+static void test_remote_cas_blob_integrity_immutability_and_keepalive(void) {
+    char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH], cas_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_blobsec_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_dir, sizeof(cas_dir), root, "cas"), FCI_OK);
+
+    /* Part A: Server /blobs/<hex> BLAKE3 verification & immutability */
+    uint16_t     bound_port = 0;
+    volatile int ready      = 0;
+    test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.workers        = 2U;
+    srv_arg.opts.max_mb         = 16U;
+    srv_arg.opts.max_requests   = 7U;
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+#else
+    pthread_t sth;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&sth, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+    for (uint32_t w = 0U; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    const char *good_body = "immutable-content-addressed-blob-v1";
+    const char *evil_body = "poisoned-blob-payload-wrong-digest!";
+    fci_digest_t d_good, d_evil;
+    char         h_good[65], h_evil[65];
+    fci_blake3(good_body, strlen(good_body), &d_good);
+    fci_blake3(evil_body, strlen(evil_body), &d_evil);
+    fci_digest_to_hex(&d_good, h_good);
+    fci_digest_to_hex(&d_evil, h_evil);
+
+    char req[1024], resp[2048];
+    size_t rlen = 0U;
+    int rn = 0;
+
+    /* 1. PUT /blobs/<h_good> with mismatched body and NO X-FastCi-Blake3 -> 400 */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /blobs/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Content-Length: %llu\r\nConnection: close\r\n\r\n%s",
+                  h_good, (unsigned long long)strlen(evil_body), evil_body);
+    EXPECT_TRUE(rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn,
+                                                 resp, sizeof(resp), &rlen));
+    EXPECT_EQ_U64((uint64_t)test_http_status(resp, rlen), 400U);
+
+    /* 2. PUT /blobs/<h_good> with mismatched body + self-consistent header -> 400 */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /blobs/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Content-Length: %llu\r\nX-FastCi-Blake3: %s\r\n"
+                  "Connection: close\r\n\r\n%s",
+                  h_good, (unsigned long long)strlen(evil_body), h_evil, evil_body);
+    EXPECT_TRUE(rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn,
+                                                 resp, sizeof(resp), &rlen));
+    EXPECT_EQ_U64((uint64_t)test_http_status(resp, rlen), 400U);
+
+    /* 3. GET /blobs/<h_good> must still be 404 */
+    rn = snprintf(req, sizeof(req),
+                  "GET /blobs/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Connection: close\r\n\r\n", h_good);
+    EXPECT_TRUE(rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn,
+                                                 resp, sizeof(resp), &rlen));
+    EXPECT_EQ_U64((uint64_t)test_http_status(resp, rlen), 404U);
+
+    /* 4. Valid PUT /blobs/<h_good> -> 201 */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /blobs/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Content-Length: %llu\r\nConnection: close\r\n\r\n%s",
+                  h_good, (unsigned long long)strlen(good_body), good_body);
+    EXPECT_TRUE(rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn,
+                                                 resp, sizeof(resp), &rlen));
+    EXPECT_EQ_U64((uint64_t)test_http_status(resp, rlen), 201U);
+
+    /* 5. Duplicate identical PUT /blobs/<h_good> -> idempotent 201 */
+    EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn,
+                                       resp, sizeof(resp), &rlen));
+    EXPECT_EQ_U64((uint64_t)test_http_status(resp, rlen), 201U);
+
+    /* 6. Poisoning overwrite attempt after valid blob exists -> 400 */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /blobs/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Content-Length: %llu\r\nConnection: close\r\n\r\n%s",
+                  h_good, (unsigned long long)strlen(evil_body), evil_body);
+    EXPECT_TRUE(rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn,
+                                                 resp, sizeof(resp), &rlen));
+    EXPECT_EQ_U64((uint64_t)test_http_status(resp, rlen), 400U);
+
+    /* 7. GET /blobs/<h_good> still serves the exact original good_body */
+    rn = snprintf(req, sizeof(req),
+                  "GET /blobs/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Connection: close\r\n\r\n", h_good);
+    EXPECT_TRUE(rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn,
+                                                 resp, sizeof(resp), &rlen));
+    EXPECT_EQ_U64((uint64_t)test_http_status(resp, rlen), 200U);
+    EXPECT_TRUE(rlen >= strlen(good_body) &&
+                memcmp(resp + rlen - strlen(good_body), good_body, strlen(good_body)) == 0);
+
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)sth, 5000U);
+    CloseHandle((HANDLE)sth);
+#else
+    (void)pthread_join(sth, NULL);
+#endif
+
+    /* Part B: Keep-alive client discards socket with trailing bytes past Content-Length */
+#if defined(FCI_OS_WINDOWS)
+    WSADATA wsa;
+    EXPECT_EQ_U64((uint64_t)WSAStartup(MAKEWORD(2, 2), &wsa), 0U);
+    SOCKET lfd = socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_TRUE(lfd != INVALID_SOCKET);
+    int alen = (int)sizeof(struct sockaddr_in);
+#else
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    EXPECT_TRUE(lfd >= 0);
+    socklen_t alen = (socklen_t)sizeof(struct sockaddr_in);
+#endif
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    EXPECT_EQ_U64((uint64_t)inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr), 1U);
+    addr.sin_port   = 0;
+    EXPECT_EQ_U64((uint64_t)bind(lfd, (struct sockaddr *)&addr, alen), 0U);
+    EXPECT_EQ_U64((uint64_t)listen(lfd, 4), 0U);
+    EXPECT_EQ_U64((uint64_t)getsockname(lfd, (struct sockaddr *)&addr, &alen), 0U);
+    uint16_t ka_port = ntohs(addr.sin_port);
+
+    const char *ka_b1 = "first-blob-before-trailing";
+    const char *ka_b2 = "second-blob-on-fresh-socket";
+    fci_digest_t d1, d2;
+    fci_blake3(ka_b1, strlen(ka_b1), &d1);
+    fci_blake3(ka_b2, strlen(ka_b2), &d2);
+
+    ka_trailing_srv_t ka_srv;
+    ka_srv.listen_fd      = lfd;
+    ka_srv.body1          = ka_b1;
+    ka_srv.body2          = ka_b2;
+    ka_srv.accepted_count = 0U;
+    fci_thread_t *kth = fci_thread_create(ka_trailing_srv_worker, &ka_srv);
+    EXPECT_TRUE(kth != NULL);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cas_dir, 1U, &err), FCI_OK);
+
+    char ka_url[64];
+    (void)snprintf(ka_url, sizeof(ka_url), "http://127.0.0.1:%u", (unsigned)ka_port);
+    fci_remote_cas_opts_t ropts;
+    memset(&ropts, 0, sizeof(ropts));
+    ropts.url        = ka_url;
+    ropts.timeout_ms = 2000U;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+    EXPECT_TRUE(rc != NULL);
+    if (rc != NULL) {
+        bool hit1 = false, hit2 = false;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas, &d1, &hit1), FCI_OK);
+        EXPECT_TRUE(hit1);
+        EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas, &d2, &hit2), FCI_OK);
+        EXPECT_TRUE(hit2);
+        fci_remote_cas_close(rc);
+    }
+
+    if (kth != NULL) fci_thread_join(kth);
+#if defined(FCI_OS_WINDOWS)
+    closesocket(lfd);
+#else
+    close(lfd);
+#endif
+    EXPECT_EQ_U64((uint64_t)ka_srv.accepted_count, 2U);
+
+    /* Part C: Non-blocking timed connect() fails cleanly on closed loopback port */
+    ropts.timeout_ms = 200U;
+    fci_remote_cas_t *rc_closed = fci_remote_cas_open(&ropts, &err);
+    EXPECT_TRUE(rc_closed != NULL);
+    if (rc_closed != NULL) {
+        EXPECT_TRUE(!fci_remote_cas_ping(rc_closed));
+        fci_remote_cas_close(rc_closed);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
+        (void)printf("%s\n", argv[2]);
+        (void)fflush(stdout);
+        return 0;
+    }
+    if (argc == 4 && strcmp(argv[1], "--proc-wait-file") == 0) {
+        (void)fci_write_file_atomic(argv[2], "1", 1U, 0644U, NULL);
+        for (unsigned i = 0U; i < 2000U && !fci_file_exists(argv[3]); ++i) {
+            test_sleep_ms(5U);
+        }
+        (void)printf("slow\n");
+        (void)fflush(stdout);
+        return 0;
+    }
     if (argc == 4 && strcmp(argv[1], "--atomic-writer") == 0) {
         size_t len = strlen(argv[3]);
         for (unsigned i = 0U; i < 200U; ++i) {
@@ -13219,6 +13656,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_sched_remote_report_bench_audit);
     RUN_TEST(test_ccache_remote_cache_hit_and_integrity);
     RUN_TEST(test_proc_clear_env);
+    RUN_TEST(test_proc_run_concurrent_no_pipe_leak);
+    RUN_TEST(test_remote_cas_blob_integrity_immutability_and_keepalive);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

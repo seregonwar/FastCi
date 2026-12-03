@@ -195,11 +195,34 @@ static int dist_find_job(const fci_dist_sched_t *s, uint64_t id) {
     return -1;
 }
 
+static bool dist_job_is_terminal(const dist_job_t *j) {
+    return j->state == FCI_DIST_JOB_DONE ||
+           j->state == FCI_DIST_JOB_FAILED ||
+           j->state == FCI_DIST_JOB_EXPIRED;
+}
+
 static int dist_free_job_slot(const fci_dist_sched_t *s) {
     for (uint32_t i = 0U; i < s->max_jobs; ++i) {
         if (!s->jobs[i].used) return (int)i;
     }
-    return -1;
+    /* All slots are occupied: reclaim the oldest terminal job so the
+     * scheduler never permanently stalls with FCI_DIST_QUEUE_FULL once
+     * max_jobs jobs have finished within job_ttl_ms. */
+    int      evict_idx = -1;
+    int64_t  oldest_ts = 0;
+    uint64_t oldest_id = 0U;
+    for (uint32_t i = 0U; i < s->max_jobs; ++i) {
+        const dist_job_t *j = &s->jobs[i];
+        if (!j->used || !dist_job_is_terminal(j)) continue;
+        int64_t ts = j->has_finished ? j->finished_ms : j->submitted_ms;
+        if (evict_idx < 0 || ts < oldest_ts ||
+            (ts == oldest_ts && j->id < oldest_id)) {
+            evict_idx = (int)i;
+            oldest_ts = ts;
+            oldest_id = j->id;
+        }
+    }
+    return evict_idx;
 }
 
 static void dist_fill_view(const dist_job_t *j, fci_dist_job_view_t *out) {
@@ -339,6 +362,7 @@ fci_dist_rc_t fci_dist_sched_submit_ex(fci_dist_sched_t *s,
         return FCI_DIST_QUEUE_FULL;
     }
     dist_job_t *j = &s->jobs[slot];
+    bool was_used = j->used;
     dist_free_job_args(j);
     memset(j, 0, sizeof(*j));
     j->used         = true;
@@ -353,7 +377,7 @@ fci_dist_rc_t fci_dist_sched_submit_ex(fci_dist_sched_t *s,
     (void)snprintf(j->lang, sizeof(j->lang), "%s", lang);
     j->args     = packed;
     j->args_len = packed_len;
-    s->job_count++;
+    if (!was_used) s->job_count++;
     if (job_id_out != NULL) *job_id_out = j->id;
     fci_mutex_unlock(s->mu);
     return FCI_DIST_OK;

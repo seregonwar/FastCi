@@ -12,6 +12,13 @@
 #  if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #    define _DARWIN_C_SOURCE
 #  endif
+#else
+#  if !defined(_WIN32_WINNT)
+#    define _WIN32_WINNT 0x0600
+#  elif _WIN32_WINNT < 0x0600
+#    undef _WIN32_WINNT
+#    define _WIN32_WINNT 0x0600
+#  endif
 #endif
 
 #include "fastci/os.h"
@@ -2403,6 +2410,7 @@ static void cap_buf_append(cap_buf_t *b, const char *chunk, size_t n) {
 }
 
 #if defined(FCI_OS_WINDOWS)
+static SRWLOCK g_win_spawn_lock = SRWLOCK_INIT;
 
 typedef struct {
     HANDLE        pipe;
@@ -2719,43 +2727,6 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         app_name = app_path;
     }
 
-    STARTUPINFOA si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    memset(&pi, 0, sizeof(pi));
-    si.cb = sizeof(si);
-
-    HANDLE out_r = NULL, out_w = NULL;
-    HANDLE err_r = NULL, err_w = NULL;
-    SECURITY_ATTRIBUTES sa;
-    sa.nLength              = sizeof(sa);
-    sa.bInheritHandle       = TRUE;
-    sa.lpSecurityDescriptor = NULL;
-
-    BOOL inherit = FALSE;
-    if (!spec->inherit_stdio) {
-        if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
-            free(cmdline); free(env_block);
-            return fci_err_set(err, FCI_ERR_SPAWN, "CreatePipe stdout failed");
-        }
-        SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
-        if (spec->merge_stderr) {
-            err_w = out_w;
-        } else {
-            if (!CreatePipe(&err_r, &err_w, &sa, 0)) {
-                CloseHandle(out_r); CloseHandle(out_w);
-                free(cmdline); free(env_block);
-                return fci_err_set(err, FCI_ERR_SPAWN, "CreatePipe stderr failed");
-            }
-            SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
-        }
-        si.dwFlags    = STARTF_USESTDHANDLES;
-        si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
-        si.hStdOutput = out_w;
-        si.hStdError  = err_w;
-        inherit       = TRUE;
-    }
-
     HANDLE hjob = NULL;
     if (spec->timeout_ms > 0U) {
         hjob = CreateJobObjectA(NULL, NULL);
@@ -2771,24 +2742,117 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         }
     }
 
+    STARTUPINFOEXA siex;
+    PROCESS_INFORMATION pi;
+    memset(&siex, 0, sizeof(siex));
+    memset(&pi, 0, sizeof(pi));
+    siex.StartupInfo.cb = (DWORD)sizeof(siex.StartupInfo);
+
+    HANDLE out_r = NULL, out_w = NULL;
+    HANDLE err_r = NULL, err_w = NULL;
+    HANDLE in_r  = INVALID_HANDLE_VALUE;
+    HANDLE inherit_handles[3] = {NULL, NULL, NULL};
+    DWORD  inherit_count = 0U;
+    LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
+    bool   attr_init    = false;
+    bool   spawn_locked = false;
+
+    BOOL  inherit      = FALSE;
     DWORD create_flags = spec->inherit_stdio ? 0U : CREATE_NO_WINDOW;
     if (hjob != NULL) {
         create_flags |= CREATE_SUSPENDED;
     }
-    BOOL ok = CreateProcessA(app_name, cmdline, NULL, NULL, inherit, create_flags, env_block,
-                             (spec->cwd != NULL && spec->cwd[0] != '\0') ? spec->cwd : NULL,
-                             &si, &pi);
-    free(cmdline);
-    free(env_block);
+
+    if (!spec->inherit_stdio) {
+        /* Serialize inheritable pipe-handle creation + CreateProcessA + parent
+         * write-end close, and scope inheritance via PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+         * so concurrent fci_proc_run() threads cannot leak write handles into
+         * unrelated children (which would wedge pipe readers until timeout). */
+        AcquireSRWLockExclusive(&g_win_spawn_lock);
+        spawn_locked = true;
+
+        if (!CreatePipe(&out_r, &out_w, NULL, 0)) {
+            ReleaseSRWLockExclusive(&g_win_spawn_lock);
+            if (hjob != NULL) CloseHandle(hjob);
+            free(cmdline); free(env_block);
+            return fci_err_set(err, FCI_ERR_SPAWN, "CreatePipe stdout failed");
+        }
+        (void)SetHandleInformation(out_w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        inherit_handles[inherit_count++] = out_w;
+
+        if (spec->merge_stderr) {
+            err_w = out_w;
+        } else {
+            if (!CreatePipe(&err_r, &err_w, NULL, 0)) {
+                CloseHandle(out_r); CloseHandle(out_w);
+                ReleaseSRWLockExclusive(&g_win_spawn_lock);
+                if (hjob != NULL) CloseHandle(hjob);
+                free(cmdline); free(env_block);
+                return fci_err_set(err, FCI_ERR_SPAWN, "CreatePipe stderr failed");
+            }
+            (void)SetHandleInformation(err_w, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            inherit_handles[inherit_count++] = err_w;
+        }
+
+        SECURITY_ATTRIBUTES sa_in;
+        sa_in.nLength              = (DWORD)sizeof(sa_in);
+        sa_in.bInheritHandle       = TRUE;
+        sa_in.lpSecurityDescriptor = NULL;
+        in_r = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           &sa_in, OPEN_EXISTING, 0, NULL);
+        if (in_r != INVALID_HANDLE_VALUE) {
+            inherit_handles[inherit_count++] = in_r;
+        }
+
+        siex.StartupInfo.dwFlags    = STARTF_USESTDHANDLES;
+        siex.StartupInfo.hStdInput  = (in_r != INVALID_HANDLE_VALUE) ? in_r : NULL;
+        siex.StartupInfo.hStdOutput = out_w;
+        siex.StartupInfo.hStdError  = err_w;
+        inherit                     = TRUE;
+
+        SIZE_T attr_size = 0U;
+        (void)InitializeProcThreadAttributeList(NULL, 1U, 0U, &attr_size);
+        if (attr_size > 0U) {
+            attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size);
+            if (attr_list != NULL &&
+                InitializeProcThreadAttributeList(attr_list, 1U, 0U, &attr_size)) {
+                attr_init = true;
+                if (UpdateProcThreadAttribute(attr_list, 0U,
+                                              PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                              inherit_handles,
+                                              (SIZE_T)inherit_count * sizeof(HANDLE),
+                                              NULL, NULL)) {
+                    siex.StartupInfo.cb  = (DWORD)sizeof(siex);
+                    siex.lpAttributeList = attr_list;
+                    create_flags        |= EXTENDED_STARTUPINFO_PRESENT;
+                }
+            }
+        }
+    }
+
+    BOOL  ok     = CreateProcessA(app_name, cmdline, NULL, NULL, inherit, create_flags, env_block,
+                                  (spec->cwd != NULL && spec->cwd[0] != '\0') ? spec->cwd : NULL,
+                                  &siex.StartupInfo, &pi);
+    DWORD cp_err = ok ? 0UL : GetLastError();
     if (out_w != NULL) CloseHandle(out_w);
     if (err_w != NULL && err_w != out_w) CloseHandle(err_w);
+    if (in_r != INVALID_HANDLE_VALUE) CloseHandle(in_r);
+    if (spawn_locked) {
+        ReleaseSRWLockExclusive(&g_win_spawn_lock);
+    }
+    if (attr_init) {
+        DeleteProcThreadAttributeList(attr_list);
+    }
+    free(attr_list);
+    free(cmdline);
+    free(env_block);
 
     if (!ok) {
         if (hjob != NULL) CloseHandle(hjob);
         if (out_r != NULL) CloseHandle(out_r);
         if (err_r != NULL) CloseHandle(err_r);
         return fci_err_set(err, FCI_ERR_SPAWN, "CreateProcess failed for '%s' (err=%lu)",
-                           spec->argv[0], (unsigned long)GetLastError());
+                           spec->argv[0], (unsigned long)cp_err);
     }
 
     if (hjob != NULL) {
@@ -3104,12 +3168,27 @@ static void set_nonblock(int fd) {
     }
 }
 
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+static int os_pipe_cloexec(int fds[2]) {
+    return pipe2(fds, O_CLOEXEC);
+}
+#else
+static pthread_mutex_t g_posix_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static void set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD, 0);
     if (flags >= 0) {
         (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
     }
 }
+
+static int os_pipe_cloexec(int fds[2]) {
+    if (pipe(fds) != 0) return -1;
+    set_cloexec(fds[0]);
+    set_cloexec(fds[1]);
+    return 0;
+}
+#endif
 
 fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, fci_err_t *err) {
     if (spec == NULL || res == NULL || spec->argv == NULL || spec->argc == 0 || spec->argv[0] == NULL) {
@@ -3159,29 +3238,46 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
 
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
+#if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
+    /* On platforms without atomic pipe2(O_CLOEXEC) (e.g., macOS), serialize
+     * pipe+FD_CLOEXEC+fork across fci_proc_run() threads so concurrent forks
+     * cannot inherit an unmarked pipe FD. */
+    (void)pthread_mutex_lock(&g_posix_spawn_mu);
+#endif
     if (!spec->inherit_stdio) {
-        if (pipe(out_pipe) != 0) {
+        if (os_pipe_cloexec(out_pipe) != 0) {
+            int saved_errno = errno;
+#if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
+            (void)pthread_mutex_unlock(&g_posix_spawn_mu);
+#endif
             for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
             free(child_argv);
             free_posix_env(child_env);
-            return fci_err_set(err, FCI_ERR_SPAWN, "pipe stdout failed: %s", strerror(errno));
+            return fci_err_set(err, FCI_ERR_SPAWN, "pipe stdout failed: %s", strerror(saved_errno));
         }
-        set_cloexec(out_pipe[0]);
-        set_cloexec(out_pipe[1]);
         if (!spec->merge_stderr) {
-            if (pipe(err_pipe) != 0) {
+            if (os_pipe_cloexec(err_pipe) != 0) {
+                int saved_errno = errno;
                 close(out_pipe[0]); close(out_pipe[1]);
+#if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
+                (void)pthread_mutex_unlock(&g_posix_spawn_mu);
+#endif
                 for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
                 free(child_argv);
                 free_posix_env(child_env);
-                return fci_err_set(err, FCI_ERR_SPAWN, "pipe stderr failed: %s", strerror(errno));
+                return fci_err_set(err, FCI_ERR_SPAWN, "pipe stderr failed: %s", strerror(saved_errno));
             }
-            set_cloexec(err_pipe[0]);
-            set_cloexec(err_pipe[1]);
         }
     }
 
     pid_t pid = fork();
+#if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
+    if (pid != 0) {
+        int saved_errno = errno;
+        (void)pthread_mutex_unlock(&g_posix_spawn_mu);
+        errno = saved_errno;
+    }
+#endif
     if (pid < 0) {
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }

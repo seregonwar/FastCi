@@ -140,8 +140,10 @@ static bool dc_preproc_argv(const char *compiler, const char *const *argv,
         if (src_file != NULL && strcmp(a, src_file) == 0) continue;
         pp[n++] = a;
     }
+    /* Keep preprocessor linemarkers (# <line> "<file>" [flags]) so remote
+     * compilation preserves accurate diagnostics, __LINE__/__FILE__, and
+     * system-header warning suppression. */
     pp[n++] = "-E";
-    pp[n++] = "-P";
     pp[n++] = src_file;
     pp[n]   = NULL;
     *out       = pp;

@@ -526,6 +526,35 @@ static void test_client_flow(const char *url) {
     if (obj_data != NULL) EXPECT_TRUE(memcmp(obj_data, expect, obj_len) == 0);
     free(obj_data);
 
+    /* Regression (#127): preprocessor must NOT receive -P so # <line> "<file>"
+     * linemarkers survive end-to-end remote compilation. */
+    char lm_src[FCI_MAX_PATH], lm_obj[FCI_MAX_PATH];
+    EXPECT_TRUE(fci_path_join(lm_src, sizeof(lm_src), g_root, "client_lm.c") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(lm_obj, sizeof(lm_obj), g_root, "client_lm.o") == FCI_OK);
+    const char *lm_text = "/*FASTCI_CHECK_LINEMARKERS*/\nint line_ok = 1;\n";
+    EXPECT_TRUE(fci_write_file_atomic(lm_src, lm_text, strlen(lm_text), 0644U, &err) == FCI_OK);
+    (void)fci_remove_file(lm_obj);
+    const char *lm_argv[6] = {FASTCI_FAKE_CC, "-O2", "-c", lm_src, "-o", lm_obj};
+    r.argv     = lm_argv;
+    r.argc     = 6U;
+    r.src_file = lm_src;
+    r.obj_file = lm_obj;
+    fci_err_clear(&err);
+    st = fci_dist_client_compile(&o, &r, &err);
+    if (st != FCI_OK) fprintf(stderr, "client linemarker compile failed: %s\n", err.msg);
+    EXPECT_TRUE(st == FCI_OK);
+    obj_data = NULL;
+    obj_len  = 0U;
+    EXPECT_TRUE(fci_read_file(lm_obj, 1024U, &obj_data, &obj_len, &err) == FCI_OK);
+    const char *expect_lm = "FAKEOBJ\n# 1 \"orig.c\"\n/*FASTCI_CHECK_LINEMARKERS*/\nint line_ok = 1;\n";
+    EXPECT_EQ_U64(obj_len, strlen(expect_lm));
+    if (obj_data != NULL && obj_len == strlen(expect_lm)) {
+        EXPECT_TRUE(memcmp(obj_data, expect_lm, obj_len) == 0);
+    }
+    free(obj_data);
+    r.src_file = src;
+    r.obj_file = obj;
+
     /* Unsupported flags make the client decline before touching the network. */
     const char *bad_argv[6] = {FASTCI_FAKE_CC, "-O2", "-fplugin=evil.so", "-c", src, obj};
     r.argv = bad_argv;

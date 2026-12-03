@@ -13,6 +13,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,7 +37,7 @@ typedef SOCKET fci_sock_t;
 #  include <netdb.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
-#  include <sys/select.h>
+#  include <poll.h>
 #  include <sys/socket.h>
 #  include <sys/stat.h>
 #  include <sys/time.h>
@@ -191,6 +192,90 @@ static void sock_set_nodelay(fci_sock_t s) {
 #endif
 }
 
+static bool sock_set_nonblock(fci_sock_t s, bool nonblock) {
+#if defined(FCI_OS_WINDOWS)
+    u_long mode = nonblock ? 1UL : 0UL;
+    return ioctlsocket(s, (long)FIONBIO, &mode) == 0;
+#else
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl < 0) return false;
+    int nfl = nonblock ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK);
+    return fcntl(s, F_SETFL, nfl) == 0;
+#endif
+}
+
+static bool sock_connect_timed(fci_sock_t cand, const struct sockaddr *addr,
+                               size_t addr_len, uint32_t timeout_ms) {
+    if (timeout_ms == 0U) timeout_ms = RC_DEFAULT_TO_MS;
+    if (!sock_set_nonblock(cand, true)) {
+        return false;
+    }
+    int cr = connect(cand, addr, FCI_SOCKLEN_CAST(addr_len));
+    if (cr == 0) {
+        return sock_set_nonblock(cand, false);
+    }
+#if defined(FCI_OS_WINDOWS)
+    int werr = WSAGetLastError();
+    if (werr != WSAEWOULDBLOCK && werr != WSAEINPROGRESS && werr != WSAEINVAL) {
+        return false;
+    }
+    uint64_t deadline_ns = fci_now_ns() + (uint64_t)timeout_ms * 1000000ULL;
+    for (;;) {
+        uint64_t now = fci_now_ns();
+        if (now >= deadline_ns) return false;
+        uint64_t rem_ms = (deadline_ns - now + 999999ULL) / 1000000ULL;
+        fd_set wfds, efds;
+        FD_ZERO(&wfds);
+        FD_ZERO(&efds);
+        FD_SET(cand, &wfds);
+        FD_SET(cand, &efds);
+        struct timeval tv;
+        tv.tv_sec  = (long)(rem_ms / 1000ULL);
+        tv.tv_usec = (long)((rem_ms % 1000ULL) * 1000ULL);
+        int sr = select(0, NULL, &wfds, &efds, &tv);
+        if (sr <= 0) return false;
+        int so_err = 0;
+        int so_len = (int)sizeof(so_err);
+        if (getsockopt(cand, SOL_SOCKET, SO_ERROR, (char *)&so_err, &so_len) != 0 ||
+            so_err != 0) {
+            return false;
+        }
+        if (FD_ISSET(cand, &efds) && !FD_ISSET(cand, &wfds)) {
+            return false;
+        }
+        return sock_set_nonblock(cand, false);
+    }
+#else
+    if (errno != EINPROGRESS) {
+        return false;
+    }
+    uint64_t deadline_ns = fci_now_ns() + (uint64_t)timeout_ms * 1000000ULL;
+    for (;;) {
+        uint64_t now = fci_now_ns();
+        if (now >= deadline_ns) return false;
+        uint64_t rem_ms = (deadline_ns - now + 999999ULL) / 1000000ULL;
+        int poll_ms = (rem_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)rem_ms;
+        struct pollfd pfd;
+        pfd.fd      = cand;
+        pfd.events  = POLLOUT;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, poll_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (pr == 0) return false;
+        int       so_err = 0;
+        socklen_t so_len = (socklen_t)sizeof(so_err);
+        if (getsockopt(cand, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 ||
+            so_err != 0) {
+            return false;
+        }
+        return sock_set_nonblock(cand, false);
+    }
+#endif
+}
+
 static fci_sock_t sock_connect_host(const char *host, const char *port, uint32_t timeout_ms) {
     net_init_once();
     struct addrinfo hints;
@@ -203,13 +288,20 @@ static fci_sock_t sock_connect_host(const char *host, const char *port, uint32_t
         return FCI_INVALID_SOCK;
     }
 
+    uint32_t eff_to            = (timeout_ms > 0U) ? timeout_ms : RC_DEFAULT_TO_MS;
+    uint64_t total_deadline_ns = fci_now_ns() + (uint64_t)eff_to * 1000000ULL;
     fci_sock_t s = FCI_INVALID_SOCK;
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        uint64_t now = fci_now_ns();
+        if (now >= total_deadline_ns) break;
+        uint64_t rem_ms  = (total_deadline_ns - now + 999999ULL) / 1000000ULL;
+        uint32_t step_ms = (rem_ms > (uint64_t)eff_to) ? eff_to : (uint32_t)rem_ms;
+        if (step_ms == 0U) step_ms = 1U;
         fci_sock_t cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (cand == FCI_INVALID_SOCK) continue;
-        sock_set_timeouts(cand, timeout_ms);
+        sock_set_timeouts(cand, eff_to);
         sock_set_nodelay(cand);
-        if (connect(cand, ai->ai_addr, FCI_SOCKLEN_CAST(ai->ai_addrlen)) == 0) {
+        if (sock_connect_timed(cand, ai->ai_addr, (size_t)ai->ai_addrlen, step_ms)) {
             s = cand;
             break;
         }
@@ -788,12 +880,17 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
             return false;
         }
 
-        uint64_t total       = 0;
-        size_t   rem_in_hbuf = hlen - hdr_end;
-        bool     exact_len   = (info_out->content_length >= 0);
+        uint64_t total        = 0;
+        size_t   rem_in_hbuf  = hlen - hdr_end;
+        bool     exact_len    = (info_out->content_length >= 0);
+        bool     has_trailing = false;
         if (rem_in_hbuf > 0) {
             if (exact_len && (uint64_t)rem_in_hbuf > (uint64_t)info_out->content_length) {
-                rem_in_hbuf = (size_t)info_out->content_length;
+                /* Excess bytes beyond Content-Length are already consumed from
+                 * the TCP stream into hbuf; never return this socket to ka_sock
+                 * or the next keep-alive request will see a desynced stream. */
+                has_trailing = true;
+                rem_in_hbuf  = (size_t)info_out->content_length;
             }
             if (fwrite(hbuf + hdr_end, 1U, rem_in_hbuf, fp) != rem_in_hbuf) {
                 (void)fclose(fp);
@@ -837,7 +934,7 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
         if (fclose(fp) != 0) io_ok = false;
 
         bool complete = io_ok && (!exact_len || total == (uint64_t)info_out->content_length);
-        if (complete && exact_len && info_out->keep_alive) {
+        if (complete && exact_len && info_out->keep_alive && !has_trailing) {
             sock_return_http(rc, s);
         } else {
             sock_close(s);
@@ -2204,10 +2301,16 @@ bool fci_remote_cas_validate_route(const char *uri,
         return false;
     }
     if (kind_out != NULL && kind_cap > 0) {
-        (void)snprintf(kind_out, kind_cap, "%s", kind);
+        size_t klen = strlen(kind);
+        if (klen >= kind_cap) klen = kind_cap - 1U;
+        memcpy(kind_out, kind, klen);
+        kind_out[klen] = '\0';
     }
     if (hex_out != NULL && hex_cap > 0) {
-        (void)snprintf(hex_out, hex_cap, "%s", hex);
+        size_t hlen = 64U; /* guaranteed by is_valid_hex64(hex) */
+        if (hlen >= hex_cap) hlen = hex_cap - 1U;
+        memcpy(hex_out, hex, hlen);
+        hex_out[hlen] = '\0';
     }
     return true;
 }
@@ -2423,7 +2526,9 @@ static void srv_send_simple(fci_sock_t c, int code, const char *reason,
 }
 
 static bool srv_route_path(const char *uri, const char *storage_dir,
-                           char *fs_path, size_t fs_cap) {
+                           char *fs_path, size_t fs_cap,
+                           char *kind_out, size_t kind_cap,
+                           char *hex_out, size_t hex_cap) {
     char kind[16];
     char hex[65];
     if (!fci_remote_cas_validate_route(uri, kind, sizeof(kind), hex, sizeof(hex))) {
@@ -2434,7 +2539,20 @@ static bool srv_route_path(const char *uri, const char *storage_dir,
                                                  : ".blob";
     char pfx[3] = {hex[0], hex[1], '\0'};
     int  n = snprintf(fs_path, fs_cap, "%s/%s/%s/%s%s", storage_dir, kind, pfx, hex, ext);
-    return (n > 0 && (size_t)n < fs_cap);
+    if (n <= 0 || (size_t)n >= fs_cap) return false;
+    if (kind_out != NULL && kind_cap > 0U) {
+        size_t klen = strlen(kind);
+        if (klen >= kind_cap) klen = kind_cap - 1U;
+        memcpy(kind_out, kind, klen);
+        kind_out[klen] = '\0';
+    }
+    if (hex_out != NULL && hex_cap > 0U) {
+        size_t hlen = 64U;
+        if (hlen >= hex_cap) hlen = hex_cap - 1U;
+        memcpy(hex_out, hex, hlen);
+        hex_out[hlen] = '\0';
+    }
+    return true;
 }
 
 /* Strict RFC 9110/9112 HTTP/1.1 framing helpers for Remote CAS server */
@@ -2574,14 +2692,11 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 if (stop) return;
 
 #if !defined(FCI_OS_WINDOWS)
-                if (c >= FD_SETSIZE) break;
-                fd_set rfds;
-                FD_ZERO(&rfds);
-                FD_SET(c, &rfds);
-                struct timeval tv;
-                tv.tv_sec  = 0;
-                tv.tv_usec = 50000; /* 50 ms */
-                int sr = select(c + 1, &rfds, NULL, NULL, &tv);
+                struct pollfd pfd;
+                pfd.fd      = c;
+                pfd.events  = POLLIN;
+                pfd.revents = 0;
+                int sr = poll(&pfd, 1, 50); /* 50 ms */
 #else
                 fd_set rfds;
                 FD_ZERO(&rfds);
@@ -2890,7 +3005,11 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
         }
 
         char fs_path[FCI_MAX_PATH];
-        if (!srv_route_path(uri, opts->storage_dir, fs_path, sizeof(fs_path))) {
+        char route_kind[16];
+        char route_hex[65];
+        if (!srv_route_path(uri, opts->storage_dir, fs_path, sizeof(fs_path),
+                            route_kind, sizeof(route_kind),
+                            route_hex, sizeof(route_hex))) {
             srv_count_error(ctx);
             bool route_ka = keep_alive && (content_len == 0U) && (strcmp(method, "PUT") != 0);
             srv_send_simple(c, 404, "Not Found", "{\"error\":\"invalid CAS route\"}", route_ka);
@@ -3088,25 +3207,50 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 return;
             }
 
-            /* Verify optional X-FastCi-Blake3 digest before committing */
-            if (req_b3[0] != '\0') {
+            bool is_blob = (strcmp(route_kind, "blobs") == 0);
+
+            /* Verify optional X-FastCi-Blake3 digest and enforce content-addressed
+             * BLAKE3(body) == URI key on /blobs/<hex> before committing. */
+            if (req_b3[0] != '\0' || is_blob) {
                 fci_digest_t udig;
                 char         uhex[65];
-                if (!is_valid_hex64(req_b3) ||
+                if ((req_b3[0] != '\0' && !is_valid_hex64(req_b3)) ||
                     fci_blake3_file(tmp_path, &udig, NULL, NULL) != FCI_OK) {
                     (void)fci_remove_file(tmp_path);
+                    srv_count_error(ctx);
                     srv_send_simple(c, 400, "Bad Request", "{\"error\":\"invalid blake3 header\"}", false);
                     return;
                 }
                 fci_digest_to_hex(&udig, uhex);
-                if (strcmp(uhex, req_b3) != 0) {
+                if (req_b3[0] != '\0' && strcmp(uhex, req_b3) != 0) {
                     (void)fci_remove_file(tmp_path);
+                    srv_count_error(ctx);
                     srv_send_simple(c, 400, "Bad Request", "{\"error\":\"blake3 mismatch\"}", false);
+                    return;
+                }
+                if (is_blob && strcmp(uhex, route_hex) != 0) {
+                    (void)fci_remove_file(tmp_path);
+                    srv_count_error(ctx);
+                    srv_send_simple(c, 400, "Bad Request",
+                                    "{\"error\":\"blob digest does not match URI key\"}", false);
                     return;
                 }
             }
 
-            if (fci_move_file(tmp_path, fs_path, NULL) != FCI_OK) {
+            /* Content-addressed /blobs/<hex> objects are immutable once stored:
+             * an already-present blob with matching key succeeds idempotently
+             * without overwriting or double-counting storage_bytes. */
+            bool already_stored = false;
+            if (is_blob) {
+                fci_stat_t existing;
+                if (fci_stat(fs_path, &existing) == FCI_OK &&
+                    existing.exists && !existing.is_dir) {
+                    already_stored = true;
+                    (void)fci_remove_file(tmp_path);
+                }
+            }
+
+            if (!already_stored && fci_move_file(tmp_path, fs_path, NULL) != FCI_OK) {
                 (void)fci_remove_file(tmp_path);
                 srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"commit failed\"}", false);
                 return;
@@ -3114,11 +3258,15 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
 
             fci_mutex_lock(ctx->mu);
             ctx->puts++;
-            ctx->bytes_rx      += got;
-            ctx->storage_bytes += got;
+            ctx->bytes_rx += got;
+            if (!already_stored) {
+                ctx->storage_bytes += got;
+            }
             fci_mutex_unlock(ctx->mu);
 
-            srv_maybe_prune(ctx);
+            if (!already_stored) {
+                srv_maybe_prune(ctx);
+            }
             srv_send_simple(c, 201, "Created", "{\"status\":\"stored\"}", keep_alive);
             if (!keep_alive) return;
             if (extra_after > 0) {
@@ -3272,22 +3420,20 @@ fci_status_t fci_remote_cas_serve(const fci_remote_serve_opts_t *opts, fci_err_t
         fci_mutex_unlock(ctx.mu);
         if (stop) break;
 
-        fd_set rfds;
-        FD_ZERO(&rfds);
 #if !defined(FCI_OS_WINDOWS)
-        if (lsock < FD_SETSIZE) {
-            FD_SET(lsock, &rfds);
-            struct timeval tv;
-            tv.tv_sec  = 0;
-            tv.tv_usec = 25000; /* 25 ms poll for clean max_requests shutdown */
-            int sr = select(lsock + 1, &rfds, NULL, NULL, &tv);
-            if (sr == 0) continue;
-            if (sr < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
+        struct pollfd pfd;
+        pfd.fd      = lsock;
+        pfd.events  = POLLIN;
+        pfd.revents = 0;
+        int sr = poll(&pfd, 1, 25); /* 25 ms poll for clean max_requests shutdown */
+        if (sr == 0) continue;
+        if (sr < 0) {
+            if (errno == EINTR) continue;
+            break;
         }
 #else
+        fd_set rfds;
+        FD_ZERO(&rfds);
         FD_SET(lsock, &rfds);
         struct timeval tv;
         tv.tv_sec  = 0;

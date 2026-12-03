@@ -1224,6 +1224,7 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     }
 
     fci_env_kv_t clean_env[24];
+    memset(clean_env, 0, sizeof(clean_env));
     size_t       clean_env_n = dw_build_clean_env(job_tmp, clean_env,
                                                   sizeof(clean_env) / sizeof(clean_env[0]));
 

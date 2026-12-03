@@ -569,6 +569,81 @@ static void test_hardening_regressions(void) {
     fci_dist_sched_destroy(s);
 }
 
+/* Regression (#127): terminal DONE/FAILED/EXPIRED slots are evicted when full,
+ * while max_jobs active PENDING/RUNNING jobs still return FCI_DIST_QUEUE_FULL. */
+static void test_terminal_slot_reclamation(void) {
+    fci_dist_sched_t *s = make_sched(3U, 1U, 60000U, 60000U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+
+    fci_dist_caps_t c;
+    make_caps(&c, "linux", "x86_64", "7777777777777777777777777777777777777777777777777777777777777777");
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c, 1U, 0), FCI_DIST_OK);
+
+    char obj[FCI_DIST_KEY_CAP];
+    make_key(obj, '9');
+    uint64_t ids[10];
+    int64_t  now = 10;
+
+    /* Submit and finish 10 jobs (> max_jobs=3) without calling reap(). */
+    for (size_t i = 0U; i < 10U; ++i) {
+        char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP];
+        make_key(req, (char)('0' + (int)i));
+        make_key(in,  (char)('a' + (int)i));
+        ids[i] = 0U;
+        EXPECT_RC(fci_dist_sched_submit(s, &c, req, in, 5000U, now, &ids[i]), FCI_DIST_OK);
+        fci_dist_job_view_t v;
+        EXPECT_RC(fci_dist_sched_next_job(s, "w1", now + 1, &v), FCI_DIST_OK);
+        EXPECT_EQ_U64(v.id, ids[i]);
+        if ((i % 2U) == 0U) {
+            EXPECT_RC(fci_dist_sched_complete(s, "w1", ids[i], obj, 0, now + 2), FCI_DIST_OK);
+        } else {
+            EXPECT_RC(fci_dist_sched_fail(s, "w1", ids[i], "compile error", now + 2), FCI_DIST_OK);
+        }
+        now += 10;
+    }
+
+    EXPECT_EQ_U64(fci_dist_sched_job_count(s), 3U);
+
+    /* Oldest jobs were evicted; newest 3 remain queryable. */
+    fci_dist_job_view_t view;
+    EXPECT_RC(fci_dist_sched_get(s, ids[0], now, &view), FCI_DIST_NOT_FOUND);
+    EXPECT_RC(fci_dist_sched_get(s, ids[6], now, &view), FCI_DIST_NOT_FOUND);
+    EXPECT_RC(fci_dist_sched_get(s, ids[7], now, &view), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_get(s, ids[8], now, &view), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_get(s, ids[9], now, &view), FCI_DIST_OK);
+
+    /* Fill all 3 slots with active jobs (1 RUNNING + 2 PENDING). */
+    uint64_t active[3] = {0U, 0U, 0U};
+    for (size_t i = 0U; i < 3U; ++i) {
+        char req[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP];
+        make_key(req, (char)('a' + (int)i));
+        make_key(in,  (char)('0' + (int)i));
+        EXPECT_RC(fci_dist_sched_submit(s, &c, req, in, 5000U, now, &active[i]), FCI_DIST_OK);
+        now += 5;
+    }
+    EXPECT_EQ_U64(fci_dist_sched_job_count(s), 3U);
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", now, &view), FCI_DIST_OK);
+    EXPECT_EQ_U64(view.id, active[0]);
+
+    /* 4th submit must STILL be rejected while all 3 slots are active. */
+    char req4[FCI_DIST_KEY_CAP], in4[FCI_DIST_KEY_CAP];
+    make_key(req4, 'd');
+    make_key(in4,  '4');
+    uint64_t id4 = 0U;
+    EXPECT_RC(fci_dist_sched_submit(s, &c, req4, in4, 5000U, now + 1, &id4),
+              FCI_DIST_QUEUE_FULL);
+
+    /* Completing the RUNNING job makes its slot reclaimable immediately. */
+    EXPECT_RC(fci_dist_sched_complete(s, "w1", active[0], obj, 0, now + 2), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_submit(s, &c, req4, in4, 5000U, now + 3, &id4), FCI_DIST_OK);
+    EXPECT_EQ_U64(fci_dist_sched_job_count(s), 3U);
+    EXPECT_RC(fci_dist_sched_get(s, active[0], now + 3, &view), FCI_DIST_NOT_FOUND);
+    EXPECT_RC(fci_dist_sched_get(s, id4, now + 3, &view), FCI_DIST_OK);
+
+    fci_dist_sched_destroy(s);
+}
+
 int main(void) {
     test_lifecycle();
     test_capability_mismatch();
@@ -583,6 +658,7 @@ int main(void) {
     test_args_roundtrip();
     test_result_for_wrong_worker();
     test_hardening_regressions();
+    test_terminal_slot_reclamation();
     if (g_failures != 0) {
         fprintf(stderr, "dist scheduler tests: %d failure(s)\n", g_failures);
         return 1;
