@@ -12947,7 +12947,9 @@ static void proc_leak_slow_worker(void *arg) {
     memset(&spec, 0, sizeof(spec));
     spec.argv       = argv;
     spec.argc       = 4U;
-    spec.timeout_ms = 15000U;
+    /* Keep the blocker alive well past every fast-child deadline so a leaked
+     * write end cannot be released by this child exiting on its own. */
+    spec.timeout_ms = 90000U;
     fci_proc_result_t res;
     memset(&res, 0, sizeof(res));
     fci_status_t st = fci_proc_run(&spec, &res, NULL);
@@ -12961,6 +12963,10 @@ typedef struct {
     unsigned    tid;
     unsigned    iters;
     unsigned    ok_count;
+    int         last_status;
+    int         last_exit;
+    bool        last_timeout;
+    bool        last_stdout_match;
 } proc_leak_fast_t;
 
 static void proc_leak_fast_worker(void *arg) {
@@ -12973,13 +12979,20 @@ static void proc_leak_fast_worker(void *arg) {
         memset(&spec, 0, sizeof(spec));
         spec.argv       = argv;
         spec.argc       = 3U;
-        spec.timeout_ms = 5000U;
+        /* Generous headroom: sanitizer/Fil-C process startup can exceed a
+         * tight 5 s budget under four-way concurrent spawn pressure. */
+        spec.timeout_ms = 20000U;
         fci_proc_result_t res;
         memset(&res, 0, sizeof(res));
-        if (fci_proc_run(&spec, &res, NULL) == FCI_OK &&
-            !res.timed_out && res.exit_code == 0 &&
-            res.stdout_buf != NULL && strstr(res.stdout_buf, tag) != NULL) {
+        fci_status_t st = fci_proc_run(&spec, &res, NULL);
+        bool stdout_match = (res.stdout_buf != NULL && strstr(res.stdout_buf, tag) != NULL);
+        if (st == FCI_OK && !res.timed_out && res.exit_code == 0 && stdout_match) {
             a->ok_count++;
+        } else {
+            a->last_status       = (int)st;
+            a->last_exit         = res.exit_code;
+            a->last_timeout      = res.timed_out;
+            a->last_stdout_match = stdout_match;
         }
         fci_proc_result_free(&res);
     }
@@ -13012,10 +13025,14 @@ static void test_proc_run_concurrent_no_pipe_leak(void) {
     proc_leak_fast_t fast_args[4];
     fci_thread_t    *fast_th[4];
     for (unsigned i = 0U; i < 4U; ++i) {
-        fast_args[i].self_exe = g_test_self;
-        fast_args[i].tid      = i;
-        fast_args[i].iters    = 10U;
-        fast_args[i].ok_count = 0U;
+        fast_args[i].self_exe          = g_test_self;
+        fast_args[i].tid               = i;
+        fast_args[i].iters             = 10U;
+        fast_args[i].ok_count          = 0U;
+        fast_args[i].last_status       = 0;
+        fast_args[i].last_exit         = 0;
+        fast_args[i].last_timeout      = false;
+        fast_args[i].last_stdout_match = false;
         fast_th[i] = fci_thread_create(proc_leak_fast_worker, &fast_args[i]);
         EXPECT_TRUE(fast_th[i] != NULL);
     }
@@ -13030,6 +13047,15 @@ static void test_proc_run_concurrent_no_pipe_leak(void) {
     }
 
     for (unsigned i = 0U; i < 4U; ++i) {
+        if (fast_args[i].ok_count != fast_args[i].iters) {
+            (void)fprintf(stderr,
+                          "  [INFO] fast worker %u: %u/%u ok; last status=%d exit=%d "
+                          "timeout=%d stdout_match=%d\n",
+                          i, fast_args[i].ok_count, fast_args[i].iters,
+                          fast_args[i].last_status, fast_args[i].last_exit,
+                          fast_args[i].last_timeout ? 1 : 0,
+                          fast_args[i].last_stdout_match ? 1 : 0);
+        }
         EXPECT_EQ_U64((uint64_t)fast_args[i].ok_count, (uint64_t)fast_args[i].iters);
     }
     for (unsigned i = 0U; i < 3U; ++i) {
@@ -13441,7 +13467,7 @@ int main(int argc, char **argv) {
     }
     if (argc == 4 && strcmp(argv[1], "--proc-wait-file") == 0) {
         (void)fci_write_file_atomic(argv[2], "1", 1U, 0644U, NULL);
-        for (unsigned i = 0U; i < 2000U && !fci_file_exists(argv[3]); ++i) {
+        for (unsigned i = 0U; i < 12000U && !fci_file_exists(argv[3]); ++i) {
             test_sleep_ms(5U);
         }
         (void)printf("slow\n");

@@ -3261,13 +3261,19 @@ static void set_nonblock(int fd) {
     }
 }
 
+/* Serialize pipe creation, fork and parent-side write-end close across
+ * fci_proc_run() threads. O_CLOEXEC is the primary defence, but some runtimes
+ * (notably Fil-C on aarch64) have been observed to delay/omit the close on
+ * exec, letting a sibling child keep another call's capture pipe open.
+ * Holding the lock until the parent closes its write ends removes that
+ * cross-thread inheritance window on every POSIX platform. */
+static pthread_mutex_t g_posix_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
+
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
 static int os_pipe_cloexec(int fds[2]) {
     return pipe2(fds, O_CLOEXEC);
 }
 #else
-static pthread_mutex_t g_posix_spawn_mu = PTHREAD_MUTEX_INITIALIZER;
-
 static void set_cloexec(int fd) {
     int flags = fcntl(fd, F_GETFD, 0);
     if (flags >= 0) {
@@ -3391,21 +3397,14 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
     int sb_pipe[2] = {-1, -1};
-#if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
-    /* On platforms without atomic pipe2(O_CLOEXEC) (e.g., macOS), serialize
-     * pipe+FD_CLOEXEC+fork across fci_proc_run() threads so concurrent forks
-     * cannot inherit an unmarked pipe FD. */
     (void)pthread_mutex_lock(&g_posix_spawn_mu);
-#endif
     if (!spec->inherit_stdio) {
         if (os_pipe_cloexec(out_pipe) != 0 ||
             os_move_fd_above_stdio(&out_pipe[1]) != 0) {
             int saved_errno = errno;
             if (out_pipe[0] >= 0) close(out_pipe[0]);
             if (out_pipe[1] >= 0) close(out_pipe[1]);
-#if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
             (void)pthread_mutex_unlock(&g_posix_spawn_mu);
-#endif
             for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
             free(child_argv);
             free_posix_env(child_env);
@@ -3418,9 +3417,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
                 close(out_pipe[0]); close(out_pipe[1]);
                 if (err_pipe[0] >= 0) close(err_pipe[0]);
                 if (err_pipe[1] >= 0) close(err_pipe[1]);
-#if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
                 (void)pthread_mutex_unlock(&g_posix_spawn_mu);
-#endif
                 for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
                 free(child_argv);
                 free_posix_env(child_env);
@@ -3436,9 +3433,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
             if (sb_pipe[0] >= 0) close(sb_pipe[0]);
             if (sb_pipe[1] >= 0) close(sb_pipe[1]);
-#if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
             (void)pthread_mutex_unlock(&g_posix_spawn_mu);
-#endif
             for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
             free(child_argv);
             free_posix_env(child_env);
@@ -3538,18 +3533,12 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     }
 
     pid_t pid = fork();
-#if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
-    if (pid != 0) {
-        int saved_errno = errno;
-        (void)pthread_mutex_unlock(&g_posix_spawn_mu);
-        errno = saved_errno;
-    }
-#endif
     if (pid < 0) {
         int saved_errno = errno;
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
         if (sb_pipe[0] >= 0) { close(sb_pipe[0]); close(sb_pipe[1]); }
+        (void)pthread_mutex_unlock(&g_posix_spawn_mu);
         for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
         free(child_argv);
         free_posix_env(child_env);
@@ -3613,11 +3602,13 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         _exit(127);
     }
 
-    /* Parent */
+    /* Parent: close our write ends before releasing the spawn lock so a
+     * concurrent fork cannot inherit them. */
     (void)setpgid(pid, pid);
     if (out_pipe[1] >= 0) { close(out_pipe[1]); out_pipe[1] = -1; }
     if (err_pipe[1] >= 0) { close(err_pipe[1]); err_pipe[1] = -1; }
     if (sb_pipe[1] >= 0)  { close(sb_pipe[1]);  sb_pipe[1]  = -1; }
+    (void)pthread_mutex_unlock(&g_posix_spawn_mu);
 
     /* Fail closed if sandbox setup failed in child before execve(). */
     if (sb_pipe[0] >= 0) {
