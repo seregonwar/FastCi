@@ -777,7 +777,7 @@ static fci_status_t dc_pack_archive(const char *lang, const char *root_dir,
                            "dist client: unsupported directive for archive mode");
     }
 
-    size_t cap = scan.resolved_files.len + 2U;
+    size_t cap = scan.resolved_files.count + 2U;
     char (*rel_bufs)[FCI_DIST_ARCHIVE_PATH_MAX] =
         (char (*)[FCI_DIST_ARCHIVE_PATH_MAX])calloc(cap, sizeof(*rel_bufs));
     const char **rel_ptrs = (const char **)calloc(cap, sizeof(const char *));
@@ -790,9 +790,9 @@ static fci_status_t dc_pack_archive(const char *lang, const char *root_dir,
 
     size_t rel_count = 0U;
     bool   have_entry = false;
-    for (size_t i = 0U; i < scan.resolved_files.len; ++i) {
+    for (size_t i = 0U; i < scan.resolved_files.count; ++i) {
         char rp[FCI_DIST_ARCHIVE_PATH_MAX];
-        if (!dc_rel_path(root_dir, scan.resolved_files.items[i], rp, sizeof(rp))) {
+        if (!dc_rel_path(root_dir, scan.resolved_files.paths[i], rp, sizeof(rp))) {
             free(rel_bufs);
             free(rel_ptrs);
             fci_dep_scan_result_free(&scan);

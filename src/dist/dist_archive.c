@@ -457,7 +457,7 @@ fci_status_t fci_dist_archive_visit(const uint8_t *buf, size_t len,
     uint16_t version = get_u16_le(buf + 4U);
     uint16_t flags   = get_u16_le(buf + 6U);
     uint32_t count   = get_u32_le(buf + 8U);
-    if (version != FCI_DIST_ARCHIVE_VERSION || flags != 0U ||
+    if (version != FCIA_VERSION || flags != 0U ||
         count == 0U || count > FCI_DIST_ARCHIVE_MAX_FILES) {
         return fci_err_set(err, FCI_ERR_INVAL, "archive visit: unsupported header");
     }

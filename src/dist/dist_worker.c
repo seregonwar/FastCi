@@ -1972,18 +1972,18 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     spec.max_output_bytes = DW_LOG_MAX;
 
     if (ctx->opts->sandbox_mode != FCI_DIST_SANDBOX_OFF) {
-        spec.sandbox.enabled        = true;
-        spec.sandbox.disable_core   = true;
-        spec.sandbox.no_new_privs   = !ctx->use_bwrap;
-        spec.sandbox.max_file_bytes = (ctx->max_object > 0U && ctx->max_object <= (UINT64_MAX / 2U))
-                                          ? (ctx->max_object * 2U)
-                                          : (512ULL * 1024ULL * 1024ULL);
-        spec.sandbox.max_cpu_sec    = ((uint64_t)spec.timeout_ms / 1000U) * 4U + 30U;
-        spec.sandbox.max_open_files = 1024U;
-        spec.sandbox.max_mem_bytes  = ctx->opts->sandbox_mem_bytes;
-        spec.sandbox.max_procs      = (ctx->opts->sandbox_max_procs > 0U)
-                                          ? ctx->opts->sandbox_max_procs
-                                          : 64U;
+        spec.sandbox.enable          = true;
+        spec.sandbox.disable_core    = true;
+        spec.sandbox.no_new_privs    = !ctx->use_bwrap;
+        spec.sandbox.max_fsize_bytes = (ctx->max_object > 0U && ctx->max_object <= (UINT64_MAX / 2U))
+                                           ? (ctx->max_object * 2U)
+                                           : (512ULL * 1024ULL * 1024ULL);
+        spec.sandbox.max_cpu_sec     = (uint32_t)((spec.timeout_ms / 1000U) * 4U + 30U);
+        spec.sandbox.max_open_files  = 1024U;
+        spec.sandbox.max_mem_bytes   = ctx->opts->sandbox_mem_bytes;
+        spec.sandbox.max_procs       = (ctx->opts->sandbox_max_procs > 0U)
+                                           ? ctx->opts->sandbox_max_procs
+                                           : 64U;
     }
 
     fci_proc_result_t res;
