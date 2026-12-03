@@ -31,18 +31,33 @@ static void cas_touch_mtime(const char *path) {
     if (path == NULL || path[0] == '\0') return;
     char lbuf[FCI_MAX_PATH + 8U];
     const char *p = fci_path_long(path, lbuf, sizeof(lbuf));
+    /* Throttle LRU touch: skip writing mtime if the blob was touched < 60s ago. */
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    FILETIME                  now_ft;
+    GetSystemTimeAsFileTime(&now_ft);
+    if (GetFileAttributesExA(p, GetFileExInfoStandard, &fad)) {
+        ULARGE_INTEGER mt, now_u;
+        mt.LowPart     = fad.ftLastWriteTime.dwLowDateTime;
+        mt.HighPart    = fad.ftLastWriteTime.dwHighDateTime;
+        now_u.LowPart  = now_ft.dwLowDateTime;
+        now_u.HighPart = now_ft.dwHighDateTime;
+        if (now_u.QuadPart >= mt.QuadPart &&
+            (now_u.QuadPart - mt.QuadPart) < 600000000ULL) {
+            return;
+        }
+    }
     HANDLE h = CreateFileA(p, FILE_WRITE_ATTRIBUTES,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h != INVALID_HANDLE_VALUE) {
-        FILETIME ft;
-        GetSystemTimeAsFileTime(&ft);
-        (void)SetFileTime(h, NULL, NULL, &ft);
+        (void)SetFileTime(h, NULL, NULL, &now_ft);
         CloseHandle(h);
     }
 }
 #else
 #  include <dirent.h>
+#  include <sys/stat.h>
+#  include <time.h>
 #  include <unistd.h>
 #  include <utime.h>
 static uint64_t g_cas_seq = 1;
@@ -54,6 +69,14 @@ static unsigned long cas_pid(void) {
 }
 static void cas_touch_mtime(const char *path) {
     if (path == NULL || path[0] == '\0') return;
+    /* Throttle LRU touch: avoid dirtying inode metadata on hot cache hits (< 60s old). */
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        time_t now = time(NULL);
+        if (now >= st.st_mtime && (now - st.st_mtime) < 60) {
+            return;
+        }
+    }
     (void)utime(path, NULL);
 }
 #endif

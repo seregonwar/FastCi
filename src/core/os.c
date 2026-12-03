@@ -725,33 +725,42 @@ fci_status_t fci_stat_exact(const char *path, fci_stat_t *out) {
     if (path == NULL || out == NULL) {
         return FCI_ERR_INVAL;
     }
+    memset(out, 0, sizeof(*out));
     char wbuf[FCI_MAX_PATH + 8U];
-    path = fci_path_long(path, wbuf, sizeof(wbuf));
-    fci_status_t st = fci_stat(path, out);
-    if (st != FCI_OK || !out->exists) {
-        return st;
-    }
-    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES,
+    const char *wpath = fci_path_long(path, wbuf, sizeof(wbuf));
+    HANDLE h = CreateFileA(wpath, FILE_READ_ATTRIBUTES,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     if (h == INVALID_HANDLE_VALUE) {
-        return st; /* identity_exact stays false: never trust a FAST hit */
+        DWORD le = GetLastError();
+        if (le == ERROR_FILE_NOT_FOUND || le == ERROR_PATH_NOT_FOUND) {
+            return FCI_OK; /* exists = false */
+        }
+        return fci_stat(path, out); /* fallback without identity_exact */
     }
     BY_HANDLE_FILE_INFORMATION bhfi;
     bool ok = GetFileInformationByHandle(h, &bhfi) != 0;
     if (ok) {
         const uint64_t epoch_diff = 116444736000000000ULL;
-        ULARGE_INTEGER sz, mt;
+        ULARGE_INTEGER sz, mt, ct;
         sz.LowPart   = bhfi.nFileSizeLow;
         sz.HighPart  = bhfi.nFileSizeHigh;
         mt.LowPart   = bhfi.ftLastWriteTime.dwLowDateTime;
         mt.HighPart  = bhfi.ftLastWriteTime.dwHighDateTime;
-        out->size     = (uint64_t)sz.QuadPart;
-        out->mtime_ns = (mt.QuadPart > epoch_diff)
-                        ? (int64_t)((mt.QuadPart - epoch_diff) * 100ULL) : 0;
-        out->inode_id = (((uint64_t)bhfi.dwVolumeSerialNumber) << 32) ^
-                        ((((uint64_t)bhfi.nFileIndexHigh) << 32) |
-                         (uint64_t)bhfi.nFileIndexLow);
+        ct.LowPart   = bhfi.ftCreationTime.dwLowDateTime;
+        ct.HighPart  = bhfi.ftCreationTime.dwHighDateTime;
+        out->exists     = true;
+        out->is_dir     = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        out->is_symlink = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        out->size       = (uint64_t)sz.QuadPart;
+        out->mtime_ns   = (mt.QuadPart > epoch_diff)
+                          ? (int64_t)((mt.QuadPart - epoch_diff) * 100ULL) : 0;
+        out->ctime_ns   = (ct.QuadPart > epoch_diff)
+                          ? (int64_t)((ct.QuadPart - epoch_diff) * 100ULL) : 0;
+        out->inode_id   = (((uint64_t)bhfi.dwVolumeSerialNumber) << 32) ^
+                          ((((uint64_t)bhfi.nFileIndexHigh) << 32) |
+                           (uint64_t)bhfi.nFileIndexLow);
+        out->mode       = out->is_dir ? 0755U : 0644U;
 
         /* NTFS/USN is a monotonic per-file change counter. Unlike the change
          * time it is not limited by the ~15.6 ms system clock tick, so two
@@ -768,9 +777,11 @@ fci_status_t fci_stat_exact(const char *path, fci_stat_t *out) {
                 out->identity_exact = true;
             }
         }
+        CloseHandle(h);
+        return FCI_OK;
     }
     CloseHandle(h);
-    return st;
+    return fci_stat(path, out);
 #else
     return fci_stat(path, out);
 #endif
@@ -1354,17 +1365,22 @@ fci_status_t fci_append_file(const char *path, const void *data, size_t len, fci
     if (path == NULL || (data == NULL && len > 0)) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid append_file arguments");
     }
-    fci_status_t st = ensure_parent_dir(path, err);
-    if (st != FCI_OK) {
-        return st;
-    }
 #if defined(FCI_OS_WINDOWS)
     /* FILE_APPEND_DATA without FILE_WRITE_DATA: every WriteFile lands atomically at the end. */
     char wbuf[FCI_MAX_PATH + 8U];
-    path = fci_path_long(path, wbuf, sizeof(wbuf));
-    HANDLE h = CreateFileA(path, FILE_APPEND_DATA,
+    const char *wpath = fci_path_long(path, wbuf, sizeof(wbuf));
+    HANDLE h = CreateFileA(wpath, FILE_APPEND_DATA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND) {
+        fci_status_t st = ensure_parent_dir(path, err);
+        if (st != FCI_OK) {
+            return st;
+        }
+        h = CreateFileA(wpath, FILE_APPEND_DATA,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
     if (h == INVALID_HANDLE_VALUE) {
         return fci_err_set(err, FCI_ERR_IO, "cannot open for append: %s", path);
     }
@@ -1376,6 +1392,13 @@ fci_status_t fci_append_file(const char *path, const void *data, size_t len, fci
     }
 #else
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0 && errno == ENOENT) {
+        fci_status_t st = ensure_parent_dir(path, err);
+        if (st != FCI_OK) {
+            return st;
+        }
+        fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    }
     if (fd < 0) {
         return fci_err_set(err, FCI_ERR_IO, "cannot open for append: %s (%s)", path, strerror(errno));
     }
@@ -1464,17 +1487,8 @@ fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
     if (src == NULL || dst == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid copy_file arguments");
     }
-    fci_stat_t st;
-    fci_status_t rc = fci_stat(src, &st);
-    if (rc != FCI_OK || !st.exists || st.is_dir) {
-        return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
-    }
-    rc = ensure_parent_dir(dst, err);
-    if (rc != FCI_OK) {
-        return rc;
-    }
 #if defined(FCI_OS_WINDOWS)
-    /* Kernel-assisted copy into temp sibling + atomic rename (zero heap copy) */
+    /* Kernel-assisted copy into temp sibling + atomic rename (zero heap copy, optimistic parent dir) */
     char   wsrc_buf[FCI_MAX_PATH + 16U];
     char   wdst_buf[FCI_MAX_PATH + 16U];
     const char *wsrc = fci_path_long(src, wsrc_buf, sizeof(wsrc_buf));
@@ -1490,11 +1504,34 @@ fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
     }
     if (!CopyFileA(wsrc, tmp_path, FALSE)) {
         DWORD le = GetLastError();
-        fci_status_t code = (le == ERROR_FILE_NOT_FOUND || le == ERROR_PATH_NOT_FOUND)
-                                ? FCI_ERR_NOTFOUND
-                                : FCI_ERR_IO;
-        return fci_err_set(err, code, "CopyFile failed: %s -> %s (err=%lu)",
-                           src, dst, (unsigned long)le);
+        if (le == ERROR_PATH_NOT_FOUND) {
+            DWORD sattr = GetFileAttributesA(wsrc);
+            if (sattr == INVALID_FILE_ATTRIBUTES || (sattr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
+            }
+            fci_status_t rc = ensure_parent_dir(dst, err);
+            if (rc != FCI_OK) {
+                return rc;
+            }
+            if (!CopyFileA(wsrc, tmp_path, FALSE)) {
+                le = GetLastError();
+            } else {
+                le = 0U;
+            }
+        }
+        if (le != 0U) {
+            if (le == ERROR_ACCESS_DENIED) {
+                DWORD sattr = GetFileAttributesA(wsrc);
+                if (sattr != INVALID_FILE_ATTRIBUTES && (sattr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
+                }
+            }
+            fci_status_t code = (le == ERROR_FILE_NOT_FOUND || le == ERROR_PATH_NOT_FOUND)
+                                    ? FCI_ERR_NOTFOUND
+                                    : FCI_ERR_IO;
+            return fci_err_set(err, code, "CopyFile failed: %s -> %s (err=%lu)",
+                               src, dst, (unsigned long)le);
+        }
     }
     if (win_move_replace_retry(tmp_path, wdst)) {
         return FCI_OK;
@@ -1504,6 +1541,15 @@ fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
     return fci_err_set(err, FCI_ERR_IO, "atomic rename failed: %s -> %s (err=%lu)",
                        src, dst, (unsigned long)rn_le);
 #else
+    int in_fd = open(src, O_RDONLY);
+    if (in_fd < 0) {
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "cannot open source file: %s", src);
+    }
+    struct stat sb;
+    if (fstat(in_fd, &sb) != 0 || S_ISDIR(sb.st_mode)) {
+        (void)close(in_fd);
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
+    }
     char     tmp_path[FCI_MAX_PATH + 64U];
     uint64_t seq = next_tmp_seq();
     uint64_t ts  = fci_now_ns();
@@ -1511,22 +1557,28 @@ fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
                             dst, tmp_pid(), (unsigned long long)ts,
                             (unsigned long long)seq);
     if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+        (void)close(in_fd);
         return fci_err_set(err, FCI_ERR_LIMIT, "atomic copy temp path too long");
     }
-    int in_fd = open(src, O_RDONLY);
-    if (in_fd < 0) {
-        return fci_err_set(err, FCI_ERR_NOTFOUND, "cannot open source file: %s", src);
-    }
-    mode_t fmode  = (st.mode != 0U) ? (mode_t)(st.mode & 0777U) : (mode_t)0644U;
+    mode_t fmode  = ((sb.st_mode & 0777U) != 0U) ? (mode_t)(sb.st_mode & 0777U) : (mode_t)0644U;
     int    out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, fmode);
+    if (out_fd < 0 && errno == ENOENT) {
+        fci_status_t rc = ensure_parent_dir(dst, err);
+        if (rc != FCI_OK) {
+            (void)close(in_fd);
+            return rc;
+        }
+        out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, fmode);
+    }
     if (out_fd < 0) {
+        int oe = errno;
         (void)close(in_fd);
         return fci_err_set(err, FCI_ERR_IO, "cannot create temp copy file: %s (%s)",
-                           tmp_path, strerror(errno));
+                           tmp_path, strerror(oe));
     }
     int cp_rc = copy_fd_to_fd(in_fd, out_fd);
     int cp_er = errno;
-    if (cp_rc == 0 && st.mode != 0U) {
+    if (cp_rc == 0) {
         (void)fchmod(out_fd, fmode);
     }
     int cl_rc = close(out_fd);
@@ -1551,15 +1603,6 @@ fci_status_t fci_restore_file(const char *src, const char *dst, fci_err_t *err) 
     if (src == NULL || dst == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid restore_file arguments");
     }
-    fci_stat_t st;
-    fci_status_t rc = fci_stat(src, &st);
-    if (rc != FCI_OK || !st.exists || st.is_dir) {
-        return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
-    }
-    rc = ensure_parent_dir(dst, err);
-    if (rc != FCI_OK) {
-        return rc;
-    }
 #if defined(FCI_OS_WINDOWS)
     char wsrc_buf[FCI_MAX_PATH + 16U];
     char wdst_buf[FCI_MAX_PATH + 16U];
@@ -1576,11 +1619,34 @@ fci_status_t fci_restore_file(const char *src, const char *dst, fci_err_t *err) 
     }
     if (!CopyFileA(wsrc, tmp_path, FALSE)) {
         DWORD le = GetLastError();
-        fci_status_t code = (le == ERROR_FILE_NOT_FOUND || le == ERROR_PATH_NOT_FOUND)
-                                ? FCI_ERR_NOTFOUND
-                                : FCI_ERR_IO;
-        return fci_err_set(err, code, "CopyFile restore failed: %s -> %s (err=%lu)",
-                           src, dst, (unsigned long)le);
+        if (le == ERROR_PATH_NOT_FOUND) {
+            DWORD sattr = GetFileAttributesA(wsrc);
+            if (sattr == INVALID_FILE_ATTRIBUTES || (sattr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
+            }
+            fci_status_t rc = ensure_parent_dir(dst, err);
+            if (rc != FCI_OK) {
+                return rc;
+            }
+            if (!CopyFileA(wsrc, tmp_path, FALSE)) {
+                le = GetLastError();
+            } else {
+                le = 0U;
+            }
+        }
+        if (le != 0U) {
+            if (le == ERROR_ACCESS_DENIED) {
+                DWORD sattr = GetFileAttributesA(wsrc);
+                if (sattr != INVALID_FILE_ATTRIBUTES && (sattr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
+                }
+            }
+            fci_status_t code = (le == ERROR_FILE_NOT_FOUND || le == ERROR_PATH_NOT_FOUND)
+                                    ? FCI_ERR_NOTFOUND
+                                    : FCI_ERR_IO;
+            return fci_err_set(err, code, "CopyFile restore failed: %s -> %s (err=%lu)",
+                               src, dst, (unsigned long)le);
+        }
     }
     if (win_move_replace_retry(tmp_path, wdst)) {
         return FCI_OK;
@@ -1600,19 +1666,46 @@ fci_status_t fci_restore_file(const char *src, const char *dst, fci_err_t *err) 
         return fci_err_set(err, FCI_ERR_LIMIT, "restore temp path too long");
     }
 #  if defined(FCI_OS_MACOS)
-    if (clonefile(src, tmp_path, 0U) == 0) {
-        if (rename(tmp_path, dst) == 0) {
-            return FCI_OK;
+    {
+        struct stat msb;
+        if (stat(src, &msb) != 0 || S_ISDIR(msb.st_mode)) {
+            return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
         }
-        (void)unlink(tmp_path);
+        int cr = clonefile(src, tmp_path, 0U);
+        if (cr != 0 && errno == ENOENT) {
+            fci_status_t rc = ensure_parent_dir(dst, err);
+            if (rc != FCI_OK) {
+                return rc;
+            }
+            cr = clonefile(src, tmp_path, 0U);
+        }
+        if (cr == 0) {
+            if (rename(tmp_path, dst) == 0) {
+                return FCI_OK;
+            }
+            (void)unlink(tmp_path);
+        }
     }
 #  endif
     int in_fd = open(src, O_RDONLY);
     if (in_fd < 0) {
         return fci_err_set(err, FCI_ERR_NOTFOUND, "cannot open source file: %s", src);
     }
-    mode_t fmode  = (st.mode != 0U) ? (mode_t)(st.mode & 0777U) : (mode_t)0644U;
+    struct stat sb;
+    if (fstat(in_fd, &sb) != 0 || S_ISDIR(sb.st_mode)) {
+        (void)close(in_fd);
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
+    }
+    mode_t fmode  = ((sb.st_mode & 0777U) != 0U) ? (mode_t)(sb.st_mode & 0777U) : (mode_t)0644U;
     int    out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, fmode);
+    if (out_fd < 0 && errno == ENOENT) {
+        fci_status_t rc = ensure_parent_dir(dst, err);
+        if (rc != FCI_OK) {
+            (void)close(in_fd);
+            return rc;
+        }
+        out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, fmode);
+    }
     if (out_fd < 0) {
         int oe = errno;
         (void)close(in_fd);
@@ -1621,7 +1714,7 @@ fci_status_t fci_restore_file(const char *src, const char *dst, fci_err_t *err) 
     }
     int cp_rc = copy_fd_to_fd(in_fd, out_fd);
     int cp_er = errno;
-    if (cp_rc == 0 && st.mode != 0U) {
+    if (cp_rc == 0) {
         (void)fchmod(out_fd, fmode);
     }
     int cl_rc = close(out_fd);

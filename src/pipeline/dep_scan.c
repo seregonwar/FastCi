@@ -577,6 +577,17 @@ static bool try_resolve_framework(const char *base, const char *inc_name,
     if (flen >= 128U) {
         return false;
     }
+    /* Fast negative gate: avoid 4 stat() probes when <base>/<Name>.framework does not exist. */
+    {
+        char fw_rel[160];
+        char fw_dir[FCI_MAX_PATH];
+        memcpy(fw_rel, inc_name, flen);
+        memcpy(fw_rel + flen, ".framework", 11U);
+        if (fci_path_join(fw_dir, sizeof(fw_dir), base, fw_rel) == FCI_OK &&
+            !fci_is_dir(fw_dir)) {
+            return false;
+        }
+    }
     const char *rest = slash + 1U;
     static const char *const k_suffix[] = {
         ".framework/Headers/",
@@ -1356,33 +1367,56 @@ static bool buffer_defines_macro(const uint8_t *buf, size_t len, const char *nam
     return false;
 }
 
-/* Conservative textual check: false positives only disable caching. */
+/* Conservative textual check: false positives only disable caching.
+ * Single-pass SIMD scan jumping via fci_find_byte('_') instead of 3 full-buffer passes. */
 static bool buffer_has_time_macro(const uint8_t *buf, size_t len) {
-    static const char *const names[] = {"__DATE__", "__TIME__", "__TIMESTAMP__"};
-    for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); ++n) {
-        const char *name = names[n];
-        size_t      nlen = strlen(name);
-        for (size_t i = 0; i + nlen <= len; ++i) {
-            if (memcmp(buf + i, name, nlen) == 0) {
+    size_t i = 0U;
+    while (i + 8U <= len) {
+        size_t off = fci_find_byte(buf + i, len - i, '_');
+        i += off;
+        if (i + 8U > len) {
+            break;
+        }
+        if (buf[i + 1U] == '_') {
+            uint8_t c2 = buf[i + 2U];
+            if (c2 == 'D' && memcmp(buf + i, "__DATE__", 8U) == 0) {
                 return true;
             }
+            if (c2 == 'T') {
+                if (memcmp(buf + i, "__TIME__", 8U) == 0) {
+                    return true;
+                }
+                if (i + 13U <= len && memcmp(buf + i, "__TIMESTAMP__", 13U) == 0) {
+                    return true;
+                }
+            }
         }
+        i++;
     }
     return false;
 }
 
 /* Inline assembly such as __asm__(".incbin \"blob.bin\"") reads files that the
  * C scanner does not model. Any occurrence makes the translation unit unsafe
- * to reuse, because the embedded bytes are not part of the key. */
+ * to reuse, because the embedded bytes are not part of the key.
+ * Single-pass SIMD scan jumping via fci_find_byte('.'). */
 static bool buffer_has_asm_file_directive(const uint8_t *buf, size_t len) {
-    static const char *const names[] = {".incbin", ".include"};
-    for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); ++n) {
-        const char *name = names[n];
-        size_t      nlen = strlen(name);
-        for (size_t i = 0; i + nlen < len; ++i) {
-            if (memcmp(buf + i, name, nlen) != 0) {
-                continue;
+    size_t i = 0U;
+    while (i + 7U < len) {
+        size_t off = fci_find_byte(buf + i, len - i, '.');
+        i += off;
+        if (i + 7U >= len) {
+            break;
+        }
+        size_t nlen = 0U;
+        if (buf[i + 1U] == 'i') {
+            if (memcmp(buf + i + 2U, "ncbin", 5U) == 0) {
+                nlen = 7U;
+            } else if (i + 8U < len && memcmp(buf + i + 2U, "nclude", 6U) == 0) {
+                nlen = 8U;
             }
+        }
+        if (nlen != 0U) {
             size_t j = i + nlen;
             while (j < len && (buf[j] == ' ' || buf[j] == '\t')) {
                 j++;
@@ -1394,6 +1428,7 @@ static bool buffer_has_asm_file_directive(const uint8_t *buf, size_t len) {
                 return true;
             }
         }
+        i++;
     }
     return false;
 }
@@ -3547,16 +3582,18 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
         out->files_scanned++;
         out->bytes_scanned += (uint64_t)len;
 
-        fci_status_t gch_st = dep_hash_implicit_gch(statcache, path, &seen, out, err);
-        if (gch_st != FCI_OK) {
-            free(data);
-            free(path);
-            pq_free(&q);
-            dep_set_free(&visited_dirs);
-            dep_set_free(&seen);
-            dep_dir_vec_free(&eff_dirs);
-            fci_dep_scan_result_free(out);
-            return gch_st;
+        if (!msvc_fi_ord) {
+            fci_status_t gch_st = dep_hash_implicit_gch(statcache, path, &seen, out, err);
+            if (gch_st != FCI_OK) {
+                free(data);
+                free(path);
+                pq_free(&q);
+                dep_set_free(&visited_dirs);
+                dep_set_free(&seen);
+                dep_dir_vec_free(&eff_dirs);
+                fci_dep_scan_result_free(out);
+                return gch_st;
+            }
         }
 
         if (dep_is_preprocessed_asm(path)) {

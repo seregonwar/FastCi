@@ -21,8 +21,10 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  include <winioctl.h>
 #else
 #  include <sys/types.h>
+#  include <sys/stat.h>
 #  include <sys/file.h>
 #  include <fcntl.h>
 #  include <unistd.h>
@@ -47,6 +49,7 @@ enum {
 typedef struct {
     char        *path;
     uint32_t     path_len;
+    uint8_t      path_owned; /* 1 = individual malloc, 0 = points into sc->path_arena */
     uint64_t     path_hash;
     uint64_t     size;
     int64_t      mtime_ns;
@@ -61,6 +64,7 @@ typedef struct {
 struct fci_statcache {
     char                   file_path[FCI_MAX_PATH];
     sc_slot_t             *slots;
+    char                  *path_arena;
     size_t                 cap;
     size_t                 count;
     uint64_t               hits;
@@ -69,6 +73,12 @@ struct fci_statcache {
     uint64_t               tamper_detected;
     fci_statcache_verify_t default_verify;
     bool                   dirty;
+    bool                   loaded_checked;
+    bool                   loaded_exists;
+    uint64_t               loaded_size;
+    int64_t                loaded_mtime_ns;
+    int64_t                loaded_ctime_ns;
+    uint64_t               loaded_inode_id;
     fci_mutex_t           *mu;
 };
 
@@ -102,6 +112,166 @@ const char *fci_statcache_verify_name(fci_statcache_verify_t mode) {
 
 /* Sample head (4 KiB) + middle (4 KiB) + tail (4 KiB) — or full file if <= 12 KiB —
  * and digest with hardware CRC32C. Catches same-size + same-mtime in-place modifications. */
+#if defined(FCI_OS_WINDOWS)
+static bool sc_sample_handle_crc32c(HANDLE h, uint64_t file_size, uint32_t *crc_out) {
+    if (crc_out == NULL) {
+        return false;
+    }
+    if (file_size == 0U) {
+        *crc_out = 0U;
+        return true;
+    }
+    uint8_t buf[SC_SAMPLE_MAX];
+    size_t  total_read = 0U;
+    if (file_size <= (uint64_t)SC_SAMPLE_MAX) {
+        while (total_read < (size_t)file_size) {
+            DWORD got = 0;
+            DWORD want = (DWORD)((size_t)file_size - total_read);
+            if (!ReadFile(h, buf + total_read, want, &got, NULL) || got == 0U) {
+                return false;
+            }
+            total_read += (size_t)got;
+        }
+    } else {
+        uint64_t offsets[3];
+        offsets[0] = 0U;
+        offsets[1] = (file_size / 2U) - ((uint64_t)SC_SAMPLE_SLICE / 2U);
+        offsets[2] = file_size - (uint64_t)SC_SAMPLE_SLICE;
+        for (size_t s = 0; s < 3U; ++s) {
+            LARGE_INTEGER li;
+            li.QuadPart = (LONGLONG)offsets[s];
+            if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN)) {
+                return false;
+            }
+            size_t slice_read = 0U;
+            while (slice_read < (size_t)SC_SAMPLE_SLICE) {
+                DWORD got = 0;
+                DWORD want = (DWORD)((size_t)SC_SAMPLE_SLICE - slice_read);
+                if (!ReadFile(h, buf + total_read + slice_read, want, &got, NULL) || got == 0U) {
+                    return false;
+                }
+                slice_read += (size_t)got;
+            }
+            total_read += slice_read;
+        }
+    }
+    *crc_out = fci_crc32c(buf, total_read);
+    return true;
+}
+
+static bool sc_stat_win_handle(HANDLE h, fci_stat_t *out) {
+    memset(out, 0, sizeof(*out));
+    BY_HANDLE_FILE_INFORMATION bhfi;
+    if (!GetFileInformationByHandle(h, &bhfi)) {
+        return false;
+    }
+    const uint64_t epoch_diff = 116444736000000000ULL;
+    ULARGE_INTEGER sz, mt, ct;
+    sz.LowPart   = bhfi.nFileSizeLow;
+    sz.HighPart  = bhfi.nFileSizeHigh;
+    mt.LowPart   = bhfi.ftLastWriteTime.dwLowDateTime;
+    mt.HighPart  = bhfi.ftLastWriteTime.dwHighDateTime;
+    ct.LowPart   = bhfi.ftCreationTime.dwLowDateTime;
+    ct.HighPart  = bhfi.ftCreationTime.dwHighDateTime;
+    out->exists   = true;
+    out->is_dir   = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out->size     = (uint64_t)sz.QuadPart;
+    out->mtime_ns = (mt.QuadPart > epoch_diff)
+                    ? (int64_t)((mt.QuadPart - epoch_diff) * 100ULL) : 0;
+    out->ctime_ns = (ct.QuadPart > epoch_diff)
+                    ? (int64_t)((ct.QuadPart - epoch_diff) * 100ULL) : 0;
+    out->inode_id = (((uint64_t)bhfi.dwVolumeSerialNumber) << 32) ^
+                    ((((uint64_t)bhfi.nFileIndexHigh) << 32) |
+                     (uint64_t)bhfi.nFileIndexLow);
+    out->mode     = out->is_dir ? 0755U : 0644U;
+
+    unsigned char usn_buf[1024];
+    DWORD         usn_bytes = 0;
+    if (DeviceIoControl(h, FSCTL_READ_FILE_USN_DATA, NULL, 0U,
+                        usn_buf, (DWORD)sizeof(usn_buf), &usn_bytes, NULL) &&
+        usn_bytes >= 32U) {
+        uint64_t usn = 0U;
+        memcpy(&usn, usn_buf + 24U, 8U);
+        if (usn != 0U) {
+            out->change_id      = usn;
+            out->identity_exact = true;
+        }
+    }
+    return true;
+}
+#else
+static bool sc_pread_exact(int fd, uint8_t *dst, size_t need, off_t off) {
+    size_t done = 0U;
+    while (done < need) {
+        ssize_t r = pread(fd, dst + done, need - done, off + (off_t)done);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (r == 0) {
+            return false;
+        }
+        done += (size_t)r;
+    }
+    return true;
+}
+
+static bool sc_sample_fd_crc32c(int fd, uint64_t file_size, uint32_t *crc_out) {
+    if (crc_out == NULL) {
+        return false;
+    }
+    if (file_size == 0U) {
+        *crc_out = 0U;
+        return true;
+    }
+    uint8_t buf[SC_SAMPLE_MAX];
+    size_t  total_read = 0U;
+    if (file_size <= (uint64_t)SC_SAMPLE_MAX) {
+        if (!sc_pread_exact(fd, buf, (size_t)file_size, 0)) {
+            return false;
+        }
+        total_read = (size_t)file_size;
+    } else {
+        off_t offsets[3];
+        offsets[0] = 0;
+        offsets[1] = (off_t)((file_size / 2U) - ((uint64_t)SC_SAMPLE_SLICE / 2U));
+        offsets[2] = (off_t)(file_size - (uint64_t)SC_SAMPLE_SLICE);
+        for (size_t s = 0; s < 3U; ++s) {
+            if (!sc_pread_exact(fd, buf + total_read, (size_t)SC_SAMPLE_SLICE, offsets[s])) {
+                return false;
+            }
+            total_read += (size_t)SC_SAMPLE_SLICE;
+        }
+    }
+    *crc_out = fci_crc32c(buf, total_read);
+    return true;
+}
+
+static bool sc_stat_posix_fd(int fd, fci_stat_t *out) {
+    memset(out, 0, sizeof(*out));
+    struct stat sb;
+    if (fstat(fd, &sb) != 0) {
+        return false;
+    }
+    out->exists   = true;
+    out->is_dir   = S_ISDIR(sb.st_mode);
+    out->size     = (uint64_t)sb.st_size;
+    out->mode     = (uint32_t)(sb.st_mode & 07777U);
+    out->inode_id = (((uint64_t)sb.st_dev) << 32) ^ (uint64_t)sb.st_ino;
+#  if defined(FCI_OS_MACOS)
+    out->mtime_ns = (int64_t)sb.st_mtimespec.tv_sec * 1000000000LL + (int64_t)sb.st_mtimespec.tv_nsec;
+    out->ctime_ns = (int64_t)sb.st_ctimespec.tv_sec * 1000000000LL + (int64_t)sb.st_ctimespec.tv_nsec;
+#  else
+    out->mtime_ns = (int64_t)sb.st_mtim.tv_sec * 1000000000LL + (int64_t)sb.st_mtim.tv_nsec;
+    out->ctime_ns = (int64_t)sb.st_ctim.tv_sec * 1000000000LL + (int64_t)sb.st_ctim.tv_nsec;
+#  endif
+    out->identity_exact = true;
+    return S_ISREG(sb.st_mode);
+}
+#endif
+
 static bool sc_sample_file_crc32c(const char *path, uint64_t file_size, uint32_t *crc_out) {
     if (crc_out == NULL) {
         return false;
@@ -110,9 +280,6 @@ static bool sc_sample_file_crc32c(const char *path, uint64_t file_size, uint32_t
         *crc_out = 0U;
         return true;
     }
-
-    uint8_t buf[SC_SAMPLE_MAX];
-    size_t  total_read = 0U;
 
 #if defined(FCI_OS_WINDOWS)
     char        wbuf[FCI_MAX_PATH + 16U];
@@ -124,70 +291,18 @@ static bool sc_sample_file_crc32c(const char *path, uint64_t file_size, uint32_t
     if (h == INVALID_HANDLE_VALUE) {
         return false;
     }
-    if (file_size <= (uint64_t)SC_SAMPLE_MAX) {
-        DWORD got = 0;
-        if (!ReadFile(h, buf, (DWORD)file_size, &got, NULL) || (uint64_t)got != file_size) {
-            CloseHandle(h);
-            return false;
-        }
-        total_read = (size_t)got;
-    } else {
-        uint64_t offsets[3];
-        offsets[0] = 0U;
-        offsets[1] = (file_size / 2U) - ((uint64_t)SC_SAMPLE_SLICE / 2U);
-        offsets[2] = file_size - (uint64_t)SC_SAMPLE_SLICE;
-        for (size_t s = 0; s < 3U; ++s) {
-            LARGE_INTEGER li;
-            li.QuadPart = (LONGLONG)offsets[s];
-            if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN)) {
-                CloseHandle(h);
-                return false;
-            }
-            DWORD got = 0;
-            if (!ReadFile(h, buf + total_read, (DWORD)SC_SAMPLE_SLICE, &got, NULL) ||
-                got != (DWORD)SC_SAMPLE_SLICE) {
-                CloseHandle(h);
-                return false;
-            }
-            total_read += (size_t)got;
-        }
-    }
+    bool ok = sc_sample_handle_crc32c(h, file_size, crc_out);
     CloseHandle(h);
+    return ok;
 #else
-    FILE *fp = fopen(path, "rb");
-    if (fp == NULL) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
         return false;
     }
-    if (file_size <= (uint64_t)SC_SAMPLE_MAX) {
-        size_t got = fread(buf, 1U, (size_t)file_size, fp);
-        if ((uint64_t)got != file_size) {
-            (void)fclose(fp);
-            return false;
-        }
-        total_read = got;
-    } else {
-        uint64_t offsets[3];
-        offsets[0] = 0U;
-        offsets[1] = (file_size / 2U) - ((uint64_t)SC_SAMPLE_SLICE / 2U);
-        offsets[2] = file_size - (uint64_t)SC_SAMPLE_SLICE;
-        for (size_t s = 0; s < 3U; ++s) {
-            if (fseeko(fp, (off_t)offsets[s], SEEK_SET) != 0) {
-                (void)fclose(fp);
-                return false;
-            }
-            size_t got = fread(buf + total_read, 1U, SC_SAMPLE_SLICE, fp);
-            if (got != SC_SAMPLE_SLICE) {
-                (void)fclose(fp);
-                return false;
-            }
-            total_read += got;
-        }
-    }
-    (void)fclose(fp);
+    bool ok = sc_sample_fd_crc32c(fd, file_size, crc_out);
+    (void)close(fd);
+    return ok;
 #endif
-
-    *crc_out = fci_crc32c(buf, total_read);
-    return true;
 }
 
 /* Identical head/middle/tail CRC32C sample computed directly from an in-memory buffer. */
@@ -296,6 +411,54 @@ static bool sc_upsert_unlocked(fci_statcache_t *sc, const char *path, uint32_t p
     }
     sc->slots[pos].path          = dup;
     sc->slots[pos].path_len      = path_len;
+    sc->slots[pos].path_owned    = 1U;
+    sc->slots[pos].path_hash     = h;
+    sc->slots[pos].size          = size;
+    sc->slots[pos].mtime_ns      = mtime_ns;
+    sc->slots[pos].ctime_ns      = ctime_ns;
+    sc->slots[pos].inode_id      = inode_id;
+    sc->slots[pos].change_id     = change_id;
+    sc->slots[pos].sample_crc32c = sample_crc;
+    sc->slots[pos].flags         = flags;
+    sc->slots[pos].digest        = *digest;
+    sc->count++;
+    return true;
+}
+
+static bool sc_insert_arena_unlocked(fci_statcache_t *sc, char *arena_path, uint32_t path_len,
+                                     uint64_t size, int64_t mtime_ns, int64_t ctime_ns,
+                                     uint64_t inode_id, uint64_t change_id,
+                                     uint32_t sample_crc, uint32_t flags,
+                                     const fci_digest_t *digest) {
+    uint64_t   h = fci_mix64(arena_path, path_len, SC_HASH_SEED);
+    sc_slot_t *s = sc_find_slot(sc, arena_path, path_len, h);
+    if (s != NULL) {
+        s->size          = size;
+        s->mtime_ns      = mtime_ns;
+        s->ctime_ns      = ctime_ns;
+        s->inode_id      = inode_id;
+        s->change_id     = change_id;
+        s->sample_crc32c = sample_crc;
+        s->flags         = flags;
+        s->digest        = *digest;
+        return true;
+    }
+    if (sc->count >= SC_MAX_ENTRIES) {
+        return false;
+    }
+    if ((sc->count + 1U) * 10U >= sc->cap * 7U) {
+        if (!sc_grow(sc, (sc->cap == 0) ? SC_INIT_CAP : (sc->cap * 2U))) {
+            return false;
+        }
+    }
+    size_t mask = sc->cap - 1U;
+    size_t pos  = (size_t)(h & mask);
+    while (sc->slots[pos].path != NULL) {
+        pos = (pos + 1U) & mask;
+    }
+    sc->slots[pos].path          = arena_path;
+    sc->slots[pos].path_len      = path_len;
+    sc->slots[pos].path_owned    = 0U;
     sc->slots[pos].path_hash     = h;
     sc->slots[pos].size          = size;
     sc->slots[pos].mtime_ns      = mtime_ns;
@@ -313,10 +476,25 @@ static void sc_load_file(fci_statcache_t *sc) {
     if (sc->file_path[0] == '\0') {
         return;
     }
-    uint8_t *data = NULL;
-    size_t   len  = 0;
-    if (fci_read_file(sc->file_path, SC_MAX_FILE, &data, &len, NULL) != FCI_OK) {
+    uint8_t   *data = NULL;
+    size_t     len  = 0;
+    fci_stat_t lmeta;
+    memset(&lmeta, 0, sizeof(lmeta));
+    fci_status_t rst = fci_read_file_meta(sc->file_path, SC_MAX_FILE, &data, &len, &lmeta, NULL);
+    if (rst != FCI_OK) {
+        if (rst == FCI_ERR_NOTFOUND) {
+            sc->loaded_checked = true;
+            sc->loaded_exists  = false;
+        }
         return;
+    }
+    if (lmeta.exists && !lmeta.is_dir) {
+        sc->loaded_checked  = true;
+        sc->loaded_exists   = true;
+        sc->loaded_size     = lmeta.size;
+        sc->loaded_mtime_ns = lmeta.mtime_ns;
+        sc->loaded_ctime_ns = lmeta.ctime_ns;
+        sc->loaded_inode_id = lmeta.inode_id;
     }
     if (len < SC_HEADER_SIZE) {
         free(data);
@@ -336,20 +514,46 @@ static void sc_load_file(fci_statcache_t *sc) {
         return;
     }
 
+    /* Pre-scan total path bytes to pack all loaded paths into one contiguous arena. */
+    size_t   arena_bytes = 0U;
+    uint32_t valid_count = 0U;
+    size_t   scan_off    = SC_HEADER_SIZE;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (scan_off + SC_RECORD_FIXED > len) {
+            break;
+        }
+        uint32_t plen = fci_load_le32(data + scan_off);
+        scan_off += SC_RECORD_FIXED;
+        if (plen == 0 || plen >= FCI_MAX_PATH || scan_off + (size_t)plen > len) {
+            break;
+        }
+        arena_bytes += (size_t)plen + 1U;
+        scan_off += (size_t)plen;
+        valid_count++;
+    }
+    if (valid_count == 0U) {
+        free(data);
+        return;
+    }
+
     size_t need_cap = SC_INIT_CAP;
-    while (need_cap < (size_t)count * 2U) {
+    while (need_cap < (size_t)valid_count * 2U) {
         need_cap *= 2U;
     }
     if (!sc_grow(sc, need_cap)) {
         free(data);
         return;
     }
+    char *arena = (char *)malloc(arena_bytes);
+    if (arena == NULL) {
+        free(data);
+        return;
+    }
+    sc->path_arena = arena;
 
-    size_t off = SC_HEADER_SIZE;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (off + SC_RECORD_FIXED > len) {
-            break;
-        }
+    size_t off   = SC_HEADER_SIZE;
+    size_t a_off = 0U;
+    for (uint32_t i = 0; i < valid_count; ++i) {
         uint32_t plen  = fci_load_le32(data + off + 0U);
         uint64_t sz    = fci_load_le64(data + off + 4U);
         int64_t  mt    = (int64_t)fci_load_le64(data + off + 12U);
@@ -361,11 +565,12 @@ static void sc_load_file(fci_statcache_t *sc) {
         fci_digest_t dig;
         memcpy(dig.bytes, data + off + 52U, 32U);
         off += SC_RECORD_FIXED;
-        if (plen == 0 || plen >= FCI_MAX_PATH || off + (size_t)plen > len) {
-            break;
-        }
-        (void)sc_upsert_unlocked(sc, (const char *)(data + off), plen,
-                                 sz, mt, ct, ino, chg, scrc, flags, &dig);
+        char *dst = arena + a_off;
+        memcpy(dst, data + off, (size_t)plen);
+        dst[plen] = '\0';
+        a_off += (size_t)plen + 1U;
+        (void)sc_insert_arena_unlocked(sc, dst, plen,
+                                       sz, mt, ct, ino, chg, scrc, flags, &dig);
         off += (size_t)plen;
     }
     free(data);
@@ -427,9 +632,42 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
     }
 
     fci_stat_t fst;
-    fci_status_t st = fci_stat_exact(file_path, &fst);
-    if (st != FCI_OK || !fst.exists || fst.is_dir) {
-        return fci_err_set(err, FCI_ERR_NOTFOUND, "file not found: %s", file_path);
+    memset(&fst, 0, sizeof(fst));
+#if defined(FCI_OS_WINDOWS)
+    HANDLE sample_h = INVALID_HANDLE_VALUE;
+#else
+    int sample_fd = -1;
+#endif
+    if (verify == FCI_STATCACHE_SAMPLE) {
+        /* Single-open stat + sample fast path: avoids opening the file twice. */
+#if defined(FCI_OS_WINDOWS)
+        char        wbuf[FCI_MAX_PATH + 16U];
+        const char *wpath = fci_path_long(file_path, wbuf, sizeof(wbuf));
+        sample_h = CreateFileA(wpath, GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        if (sample_h == INVALID_HANDLE_VALUE || !sc_stat_win_handle(sample_h, &fst) ||
+            !fst.exists || fst.is_dir) {
+            if (sample_h != INVALID_HANDLE_VALUE) {
+                CloseHandle(sample_h);
+            }
+            return fci_err_set(err, FCI_ERR_NOTFOUND, "file not found: %s", file_path);
+        }
+#else
+        sample_fd = open(file_path, O_RDONLY | O_NONBLOCK);
+        if (sample_fd < 0 || !sc_stat_posix_fd(sample_fd, &fst) || !fst.exists || fst.is_dir) {
+            if (sample_fd >= 0) {
+                (void)close(sample_fd);
+            }
+            return fci_err_set(err, FCI_ERR_NOTFOUND, "file not found: %s", file_path);
+        }
+#endif
+    } else {
+        fci_status_t st = fci_stat_exact(file_path, &fst);
+        if (st != FCI_OK || !fst.exists || fst.is_dir) {
+            return fci_err_set(err, FCI_ERR_NOTFOUND, "file not found: %s", file_path);
+        }
     }
 
     size_t   plen_sz       = strlen(file_path);
@@ -475,7 +713,15 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                 fci_mutex_unlock(sc->mu);
 
                 uint32_t got_crc = 0U;
-                bool     sampled = sc_sample_file_crc32c(file_path, fst.size, &got_crc);
+#if defined(FCI_OS_WINDOWS)
+                bool sampled = sc_sample_handle_crc32c(sample_h, fst.size, &got_crc);
+                CloseHandle(sample_h);
+                sample_h = INVALID_HANDLE_VALUE;
+#else
+                bool sampled = sc_sample_fd_crc32c(sample_fd, fst.size, &got_crc);
+                (void)close(sample_fd);
+                sample_fd = -1;
+#endif
                 if (sampled && got_crc == exp_crc) {
                     fci_mutex_lock(sc->mu);
                     sc->hits++;
@@ -510,9 +756,28 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
 
 do_rehash:
     {
+#if defined(FCI_OS_WINDOWS)
+        if (sample_h != INVALID_HANDLE_VALUE) {
+            if (need_sample && sample_flags == 0U &&
+                sc_sample_handle_crc32c(sample_h, fst.size, &sample_crc)) {
+                sample_flags = SC_FLAG_HAS_CRC;
+            }
+            CloseHandle(sample_h);
+            sample_h = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (sample_fd >= 0) {
+            if (need_sample && sample_flags == 0U &&
+                sc_sample_fd_crc32c(sample_fd, fst.size, &sample_crc)) {
+                sample_flags = SC_FLAG_HAS_CRC;
+            }
+            (void)close(sample_fd);
+            sample_fd = -1;
+        }
+#endif
         uint64_t     nb = 0;
         fci_digest_t dig;
-        st = fci_blake3_file(file_path, &dig, &nb, err);
+        fci_status_t st = fci_blake3_file(file_path, &dig, &nb, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -525,6 +790,11 @@ do_rehash:
         }
 
         if (need_sample && sample_flags == 0U) {
+            if (sc_sample_file_crc32c(file_path, nb, &sample_crc)) {
+                sample_flags = SC_FLAG_HAS_CRC;
+            }
+        } else if (sample_flags != 0U && nb != fst.size) {
+            sample_flags = 0U;
             if (sc_sample_file_crc32c(file_path, nb, &sample_crc)) {
                 sample_flags = SC_FLAG_HAS_CRC;
             }
@@ -791,6 +1061,22 @@ static void sc_merge_disk_entries(fci_statcache_t *sc) {
     if (sc->file_path[0] == '\0') {
         return;
     }
+    if (sc->loaded_checked) {
+        fci_stat_t cur;
+        memset(&cur, 0, sizeof(cur));
+        if (fci_stat_exact(sc->file_path, &cur) == FCI_OK) {
+            if (!cur.exists) {
+                return;
+            }
+            if (sc->loaded_exists && !cur.is_dir &&
+                cur.size == sc->loaded_size &&
+                cur.mtime_ns == sc->loaded_mtime_ns &&
+                cur.ctime_ns == sc->loaded_ctime_ns &&
+                cur.inode_id != 0U && cur.inode_id == sc->loaded_inode_id) {
+                return; /* On-disk file is identical to the snapshot we already loaded. */
+            }
+        }
+    }
     fci_statcache_t *disk = fci_statcache_open(sc->file_path);
     if (disk == NULL) {
         return;
@@ -891,6 +1177,10 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
         fci_mutex_lock(sc->mu);
         sc->dirty = true;
         fci_mutex_unlock(sc->mu);
+    } else {
+        fci_mutex_lock(sc->mu);
+        sc->loaded_checked = false;
+        fci_mutex_unlock(sc->mu);
     }
     sc_file_lock_release(file_lock);
     free(buf);
@@ -903,9 +1193,12 @@ void fci_statcache_close(fci_statcache_t *sc) {
     }
     (void)fci_statcache_flush(sc, NULL);
     for (size_t i = 0; i < sc->cap; ++i) {
-        free(sc->slots[i].path);
+        if (sc->slots[i].path_owned) {
+            free(sc->slots[i].path);
+        }
     }
     free(sc->slots);
+    free(sc->path_arena);
     fci_mutex_destroy(sc->mu);
     free(sc);
 }
