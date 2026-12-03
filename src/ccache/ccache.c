@@ -4576,28 +4576,117 @@ static bool cc_norm_abs_path(const char *cwd, const char *path, char *out, size_
             return false;
         }
     }
-    char norm[FCI_MAX_PATH];
-    if (fci_path_normalize(tmp, norm, sizeof(norm)) != FCI_OK) {
-        return false;
-    }
-    if (strstr(norm, "..") != NULL) {
-        return false;
-    }
-    size_t len = strlen(norm);
-    if (len >= cap) {
-        return false;
-    }
-    for (size_t i = 0U; i < len; ++i) {
-        out[i] = (norm[i] == '\\') ? '/' : norm[i];
-    }
-    out[len] = '\0';
-    while (len > 1U && out[len - 1U] == '/') {
-        if (len == 3U && isalpha((unsigned char)out[0]) && out[1] == ':') {
-            break; /* keep Windows drive root "C:/" */
+    size_t tlen = strlen(tmp);
+    for (size_t i = 0U; i < tlen; ++i) {
+        if (tmp[i] == '\\') {
+            tmp[i] = '/';
         }
-        out[--len] = '\0';
     }
-    return len > 0U;
+
+    /* Extract root prefix ("/", "C:/", or "//server/share/") */
+    size_t pos      = 0U;
+    size_t root_len = 0U;
+    char   root[64];
+    if (tlen >= 3U && isalpha((unsigned char)tmp[0]) && tmp[1] == ':' && tmp[2] == '/') {
+        root[0]  = tmp[0];
+        root[1]  = ':';
+        root[2]  = '/';
+        root_len = 3U;
+        pos      = 3U;
+    } else if (tlen >= 2U && tmp[0] == '/' && tmp[1] == '/') {
+        /* UNC path: keep //host/share/ as root */
+        size_t s1 = 2U;
+        while (s1 < tlen && tmp[s1] != '/') {
+            ++s1;
+        }
+        if (s1 == 2U || s1 >= tlen) {
+            return false;
+        }
+        size_t s2 = s1 + 1U;
+        while (s2 < tlen && tmp[s2] != '/') {
+            ++s2;
+        }
+        if (s2 == s1 + 1U) {
+            return false;
+        }
+        size_t ulen = (s2 < tlen) ? (s2 + 1U) : s2;
+        if (ulen >= sizeof(root)) {
+            return false;
+        }
+        memcpy(root, tmp, ulen);
+        if (root[ulen - 1U] != '/') {
+            if (ulen + 1U >= sizeof(root)) {
+                return false;
+            }
+            root[ulen++] = '/';
+        }
+        root_len = ulen;
+        pos      = (s2 < tlen) ? (s2 + 1U) : s2;
+    } else if (tlen >= 1U && tmp[0] == '/') {
+        root[0]  = '/';
+        root_len = 1U;
+        pos      = 1U;
+    } else {
+        return false; /* require an absolute path after joining cwd */
+    }
+
+    const char *seg_ptr[256];
+    size_t      seg_len[256];
+    size_t      nseg = 0U;
+    while (pos < tlen) {
+        while (pos < tlen && tmp[pos] == '/') {
+            ++pos;
+        }
+        if (pos >= tlen) {
+            break;
+        }
+        size_t start = pos;
+        while (pos < tlen && tmp[pos] != '/') {
+            ++pos;
+        }
+        size_t slen = pos - start;
+        if (slen == 1U && tmp[start] == '.') {
+            continue;
+        }
+        if (slen == 2U && tmp[start] == '.' && tmp[start + 1U] == '.') {
+            if (nseg == 0U) {
+                return false;
+            }
+            --nseg;
+            continue;
+        }
+        if (nseg >= 256U) {
+            return false;
+        }
+        seg_ptr[nseg] = tmp + start;
+        seg_len[nseg] = slen;
+        ++nseg;
+    }
+
+    size_t out_len = root_len;
+    for (size_t i = 0U; i < nseg; ++i) {
+        if (i > 0U) {
+            ++out_len;
+        }
+        out_len += seg_len[i];
+    }
+    if (out_len >= cap) {
+        return false;
+    }
+    memcpy(out, root, root_len);
+    size_t w = root_len;
+    for (size_t i = 0U; i < nseg; ++i) {
+        if (i > 0U) {
+            out[w++] = '/';
+        }
+        memcpy(out + w, seg_ptr[i], seg_len[i]);
+        w += seg_len[i];
+    }
+    out[w] = '\0';
+    if (strstr(out, "..") != NULL) {
+        return false;
+    }
+    return w > 0U;
 }
 
 static bool cc_norm_parent_dir(const char *cwd, const char *file_path, char *out, size_t cap) {
