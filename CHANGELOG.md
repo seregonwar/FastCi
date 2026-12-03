@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Distributed compilation phases 2 and 3**: deterministic `FCIA` input-tree archive transport discovered by the dependency scanner, MSVC (`cl`/`clang-cl`) and Rust (`rustc`) workers, optional toolchain tags and compiler binary digests, scheduler quotas/observability/persistence, and OS sandboxing (Linux `bwrap`, POSIX rlimits/`PR_SET_NO_NEW_PRIVS`, Windows Job Objects).
+- **Worker sandbox hardening**: strict forwarded-flag denylist (driver-mode/Clang passthrough, dependency/serialize/optimization outputs, plugins, resource dirs), POSIX/Windows isolation, scrubbed cache/scheduler credentials for compiler children, and rejection of inline-assembly file directives.
+- **Remote CAS integrity and liveness**: action-key blob sidecars/headers for compiler outputs, exclusive/no-replace staging commits, non-blocking connect timeouts, `poll()`-based idle handling, clean keep-alive framing, and no overwrite of visible blobs.
+
+### Fixed
+- Remote compiler cache hits now verify against the stored content BLAKE3 instead of the compiler action key, and distributed objects are published back to Remote CAS (previously 0% remote hits).
+- Windows concurrent subprocess pipe inheritance no longer leaks sibling write handles; distributed compilation preserves `#line` markers/`source_location` and system-header diagnostics.
+- Scheduler terminal jobs are evicted under queue pressure instead of locking new builds out for the full TTL.
+- Path traversal hardening in Remote CAS GC, archive packing, DAG/archive dependency paths, Rust attributes, and distributed dependency scans (`#128`), plus the audit fixes tracked in `#127`.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added
