@@ -1037,38 +1037,6 @@ static void update_c_comments(const uint8_t *line, size_t line_len, bool *in_blo
     update_c_comments_ex(line, line_len, in_block_comment, false);
 }
 
-/* Skip forward across a multi-line C-style block comment until closing delimiter.
- * Advances *pos to the start of the line following the closing delimiter, while
- * updating *in_block_comment for any remaining tokens on the closing line. */
-static void skip_c_block_comment(const uint8_t *buf, size_t len,
-                                 size_t *pos, bool *in_block_comment) {
-    size_t p = *pos;
-    while (p < len) {
-        size_t star = fci_find_byte(buf + p, len - p, '*');
-        if (star >= len - p) {
-            *pos = len;
-            return;
-        }
-        p += star;
-        if (p + 1U < len && buf[p + 1U] == '/') {
-            *in_block_comment = false;
-            p += 2U;
-            size_t nl_off   = fci_find_byte(buf + p, len - p, '\n');
-            size_t tail_len = nl_off;
-            if (tail_len > 0 && buf[p + tail_len - 1U] == '\r') {
-                tail_len--;
-            }
-            if (tail_len > 0) {
-                update_c_comments(buf + p, tail_len, in_block_comment);
-            }
-            *pos = (p + nl_off < len) ? (p + nl_off + 1U) : len;
-            return;
-        }
-        p++;
-    }
-    *pos = len;
-}
-
 static bool try_enqueue_file(const char *base_dir, const char *rel_path, path_queue_t *queue) {
     char cand[FCI_MAX_PATH];
     char norm[FCI_MAX_PATH];

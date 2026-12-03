@@ -2516,7 +2516,7 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     stderr_hex[0] = '\0';
     if (res.stderr_buf != NULL && res.stderr_len > 0U) {
         fci_digest_t err_dig;
-        fci_blake3_buf(res.stderr_buf, res.stderr_len, &err_dig);
+        fci_blake3_hash(res.stderr_buf, res.stderr_len, &err_dig);
         if (fci_cas_put_blob_mem(&ctx->cas, &err_dig,
                                  (const uint8_t *)res.stderr_buf, res.stderr_len,
                                  &err) == FCI_OK &&
