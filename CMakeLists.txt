@@ -129,6 +129,7 @@ set(FASTCI_LIB_SOURCES
   src/cas/remote_cas.c
   src/sched/sched.c
   src/ccache/ccache.c
+  src/dist/dist_archive.c
   src/dist/dist_sched.c
   src/dist/dist_http.c
   src/dist/dist_service.c

@@ -1759,26 +1759,6 @@ fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
         return FCI_OK;
     }
 
-    if (exp_meta_b3[0] != '\0') {
-        fci_digest_t mdig;
-        char         mhex[65];
-        if (fci_blake3_file(tmp_meta, &mdig, NULL, NULL) != FCI_OK) {
-            (void)fci_remove_file(tmp_meta);
-            fci_mutex_lock(rc->mu);
-            rc->stats.errors++;
-            fci_mutex_unlock(rc->mu);
-            return FCI_OK;
-        }
-        fci_digest_to_hex(&mdig, mhex);
-        if (strcmp(mhex, exp_meta_b3) != 0) {
-            (void)fci_remove_file(tmp_meta);
-            fci_mutex_lock(rc->mu);
-            rc->stats.errors++;
-            fci_mutex_unlock(rc->mu);
-            return FCI_OK;
-        }
-    }
-
     uint8_t *mdata = NULL;
     size_t   mlen  = 0;
     if (fci_read_file(tmp_meta, 64U * 1024U, &mdata, &mlen, NULL) != FCI_OK) {
@@ -1789,6 +1769,20 @@ fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
         return FCI_OK;
     }
     (void)fci_remove_file(tmp_meta);
+
+    if (exp_meta_b3[0] != '\0') {
+        fci_digest_t mdig;
+        char         mhex[65];
+        fci_blake3(mdata, mlen, &mdig);
+        fci_digest_to_hex(&mdig, mhex);
+        if (strcmp(mhex, exp_meta_b3) != 0) {
+            free(mdata);
+            fci_mutex_lock(rc->mu);
+            rc->stats.errors++;
+            fci_mutex_unlock(rc->mu);
+            return FCI_OK;
+        }
+    }
 
     JsonArena *ja   = json_arena_create(NULL, mlen * 2U + 4096U);
     JsonError  jerr = JSON_OK;
@@ -1846,17 +1840,20 @@ fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
                 if (pres) {
                     const char *bs = NULL;
                     uint32_t    bl = 0;
+                    fci_digest_t parsed_dig;
+                    char         raw_hex[65];
                     if (json_obj_get(elem, "blake3", &bv) != JSON_OK || !json_is_string(bv) ||
                         json_get_string(bv, &bs, &bl) != JSON_OK || bl != 64U) {
                         parse_ok = false;
                         break;
                     }
-                    memcpy(rem_out_hex[i], bs, 64U);
-                    rem_out_hex[i][64] = '\0';
-                    if (!is_valid_hex64(rem_out_hex[i])) {
+                    memcpy(raw_hex, bs, 64U);
+                    raw_hex[64] = '\0';
+                    if (!is_valid_hex64(raw_hex) || !fci_digest_from_hex(raw_hex, &parsed_dig)) {
                         parse_ok = false;
                         break;
                     }
+                    fci_digest_to_hex(&parsed_dig, rem_out_hex[i]);
                 } else if (optional_outputs == NULL || !optional_outputs[i]) {
                     parse_ok = false;
                     break;
@@ -1868,13 +1865,19 @@ fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
             if (parse_ok && rem_has_stdout) {
                 const char *ss = NULL;
                 uint32_t    sl = 0;
+                fci_digest_t parsed_dig;
+                char         raw_hex[65];
                 if (json_obj_get(root, "stdout_blake3", &v) != JSON_OK || !json_is_string(v) ||
                     json_get_string(v, &ss, &sl) != JSON_OK || sl != 64U) {
                     parse_ok = false;
                 } else {
-                    memcpy(rem_stdout_hex, ss, 64U);
-                    rem_stdout_hex[64] = '\0';
-                    if (!is_valid_hex64(rem_stdout_hex)) parse_ok = false;
+                    memcpy(raw_hex, ss, 64U);
+                    raw_hex[64] = '\0';
+                    if (!is_valid_hex64(raw_hex) || !fci_digest_from_hex(raw_hex, &parsed_dig)) {
+                        parse_ok = false;
+                    } else {
+                        fci_digest_to_hex(&parsed_dig, rem_stdout_hex);
+                    }
                 }
             }
             if (parse_ok && json_obj_get(root, "has_stderr", &v) == JSON_OK) {
@@ -1883,13 +1886,19 @@ fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
             if (parse_ok && rem_has_stderr) {
                 const char *es = NULL;
                 uint32_t    el = 0;
+                fci_digest_t parsed_dig;
+                char         raw_hex[65];
                 if (json_obj_get(root, "stderr_blake3", &v) != JSON_OK || !json_is_string(v) ||
                     json_get_string(v, &es, &el) != JSON_OK || el != 64U) {
                     parse_ok = false;
                 } else {
-                    memcpy(rem_stderr_hex, es, 64U);
-                    rem_stderr_hex[64] = '\0';
-                    if (!is_valid_hex64(rem_stderr_hex)) parse_ok = false;
+                    memcpy(raw_hex, es, 64U);
+                    raw_hex[64] = '\0';
+                    if (!is_valid_hex64(raw_hex) || !fci_digest_from_hex(raw_hex, &parsed_dig)) {
+                        parse_ok = false;
+                    } else {
+                        fci_digest_to_hex(&parsed_dig, rem_stderr_hex);
+                    }
                 }
             }
             if (parse_ok &&
@@ -1916,6 +1925,29 @@ fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
 
     /* Stage and cryptographically verify every required content blob before
      * committing any entry into local CAS. */
+    struct {
+        const char         *content_hex;
+        const fci_digest_t *dest_key;
+    } fetch_items[6];
+    size_t fetch_n = 0;
+
+    for (size_t i = 0; i < out_count; ++i) {
+        if (!rem_present[i]) continue;
+        fetch_items[fetch_n].content_hex = rem_out_hex[i];
+        fetch_items[fetch_n].dest_key    = &out_keys[i];
+        fetch_n++;
+    }
+    if (stdout_key != NULL) {
+        fetch_items[fetch_n].content_hex = rem_stdout_hex;
+        fetch_items[fetch_n].dest_key    = stdout_key;
+        fetch_n++;
+    }
+    if (stderr_key != NULL) {
+        fetch_items[fetch_n].content_hex = rem_stderr_hex;
+        fetch_items[fetch_n].dest_key    = stderr_key;
+        fetch_n++;
+    }
+
     char     staged_tmp[6][FCI_MAX_PATH + 128U];
     char     staged_dst[6][FCI_MAX_PATH + 128U];
     bool     staged_move[6];
@@ -1925,11 +1957,12 @@ fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
     bool     blob_ok      = true;
     bool     blob_err     = false;
 
-    for (size_t i = 0; i < out_count && blob_ok; ++i) {
-        if (!rem_present[i]) continue;
+    for (size_t i = 0; i < fetch_n; ++i) {
         uint64_t rx  = 0;
         bool     err = false;
-        if (!cc_fetch_content_blob_staged(rc, local_cas, rem_out_hex[i], &out_keys[i],
+        if (!cc_fetch_content_blob_staged(rc, local_cas,
+                                          fetch_items[i].content_hex,
+                                          fetch_items[i].dest_key,
                                           staged_tmp[staged_n], staged_dst[staged_n],
                                           &staged_move[staged_n], &rx, &err)) {
             blob_ok  = false;
@@ -1939,34 +1972,6 @@ fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
         total_rx += rx;
         if (staged_move[staged_n]) verified_cnt++;
         staged_n++;
-    }
-    if (blob_ok && stdout_key != NULL) {
-        uint64_t rx  = 0;
-        bool     err = false;
-        if (!cc_fetch_content_blob_staged(rc, local_cas, rem_stdout_hex, stdout_key,
-                                          staged_tmp[staged_n], staged_dst[staged_n],
-                                          &staged_move[staged_n], &rx, &err)) {
-            blob_ok  = false;
-            blob_err = err;
-        } else {
-            total_rx += rx;
-            if (staged_move[staged_n]) verified_cnt++;
-            staged_n++;
-        }
-    }
-    if (blob_ok && stderr_key != NULL) {
-        uint64_t rx  = 0;
-        bool     err = false;
-        if (!cc_fetch_content_blob_staged(rc, local_cas, rem_stderr_hex, stderr_key,
-                                          staged_tmp[staged_n], staged_dst[staged_n],
-                                          &staged_move[staged_n], &rx, &err)) {
-            blob_ok  = false;
-            blob_err = err;
-        } else {
-            total_rx += rx;
-            if (staged_move[staged_n]) verified_cnt++;
-            staged_n++;
-        }
     }
 
     if (!blob_ok) {
@@ -2534,22 +2539,41 @@ static bool srv_route_path(const char *uri, const char *storage_dir,
     if (!fci_remote_cas_validate_route(uri, kind, sizeof(kind), hex, sizeof(hex))) {
         return false;
     }
-    const char *ext = (strcmp(kind, "ac") == 0) ? ".json"
-                    : (strcmp(kind, "cas") == 0) ? ".slz"
-                                                 : ".blob";
-    char pfx[3] = {hex[0], hex[1], '\0'};
-    int  n = snprintf(fs_path, fs_cap, "%s/%s/%s/%s%s", storage_dir, kind, pfx, hex, ext);
+    const char *kind_lit = NULL;
+    const char *ext      = NULL;
+    if (strcmp(kind, "ac") == 0) {
+        kind_lit = "ac";
+        ext      = ".json";
+    } else if (strcmp(kind, "cas") == 0) {
+        kind_lit = "cas";
+        ext      = ".slz";
+    } else if (strcmp(kind, "blobs") == 0) {
+        kind_lit = "blobs";
+        ext      = ".blob";
+    } else {
+        return false;
+    }
+    /* Re-encode the validated 64-hex digest through binary decoding + fixed
+     * lookup formatting so no raw network bytes flow into filesystem paths. */
+    fci_digest_t dig;
+    if (!fci_digest_from_hex(hex, &dig)) {
+        return false;
+    }
+    char clean_hex[65];
+    fci_digest_to_hex(&dig, clean_hex);
+    char pfx[3] = {clean_hex[0], clean_hex[1], '\0'};
+    int  n = snprintf(fs_path, fs_cap, "%s/%s/%s/%s%s", storage_dir, kind_lit, pfx, clean_hex, ext);
     if (n <= 0 || (size_t)n >= fs_cap) return false;
     if (kind_out != NULL && kind_cap > 0U) {
-        size_t klen = strlen(kind);
+        size_t klen = strlen(kind_lit);
         if (klen >= kind_cap) klen = kind_cap - 1U;
-        memcpy(kind_out, kind, klen);
+        memcpy(kind_out, kind_lit, klen);
         kind_out[klen] = '\0';
     }
     if (hex_out != NULL && hex_cap > 0U) {
         size_t hlen = 64U;
         if (hlen >= hex_cap) hlen = hex_cap - 1U;
-        memcpy(hex_out, hex, hlen);
+        memcpy(hex_out, clean_hex, hlen);
         hex_out[hlen] = '\0';
     }
     return true;
@@ -3158,6 +3182,18 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 return;
             }
 
+            bool is_blob = (strcmp(route_kind, "blobs") == 0);
+            if (req_b3[0] != '\0' && !is_valid_hex64(req_b3)) {
+                (void)fclose(fp);
+                (void)fci_remove_file(tmp_path);
+                srv_count_error(ctx);
+                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"invalid blake3 header\"}", false);
+                return;
+            }
+
+            fci_blake3_t up_hash;
+            fci_blake3_init(&up_hash);
+
             uint64_t got          = 0;
             size_t   avail        = hlen - hdr_end;
             size_t   buffered     = avail;
@@ -3172,6 +3208,7 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                     srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"write failed\"}", false);
                     return;
                 }
+                fci_blake3_update(&up_hash, hbuf + hdr_end, buffered);
                 got += (uint64_t)buffered;
             }
 
@@ -3196,6 +3233,7 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                     ok = false;
                     break;
                 }
+                fci_blake3_update(&up_hash, chunk, (size_t)n);
                 got += (uint64_t)n;
             }
             free(chunk);
@@ -3207,20 +3245,13 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 return;
             }
 
-            bool is_blob = (strcmp(route_kind, "blobs") == 0);
-
             /* Verify optional X-FastCi-Blake3 digest and enforce content-addressed
-             * BLAKE3(body) == URI key on /blobs/<hex> before committing. */
+             * BLAKE3(body) == URI key on /blobs/<hex> using the in-flight hash
+             * (no second disk read / TOCTOU window). */
             if (req_b3[0] != '\0' || is_blob) {
                 fci_digest_t udig;
                 char         uhex[65];
-                if ((req_b3[0] != '\0' && !is_valid_hex64(req_b3)) ||
-                    fci_blake3_file(tmp_path, &udig, NULL, NULL) != FCI_OK) {
-                    (void)fci_remove_file(tmp_path);
-                    srv_count_error(ctx);
-                    srv_send_simple(c, 400, "Bad Request", "{\"error\":\"invalid blake3 header\"}", false);
-                    return;
-                }
+                fci_blake3_final(&up_hash, &udig);
                 fci_digest_to_hex(&udig, uhex);
                 if (req_b3[0] != '\0' && strcmp(uhex, req_b3) != 0) {
                     (void)fci_remove_file(tmp_path);

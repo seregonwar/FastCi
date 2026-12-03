@@ -1007,10 +1007,9 @@ static bool cc_dist_compiler_supported(const char *cmd) {
         low[n - 4U] = '\0';
     }
     if (strcmp(low, "zig") == 0 || strcmp(low, "nvcc") == 0 ||
-        strcmp(low, "cl") == 0 || strcmp(low, "clang-cl") == 0 ||
         strcmp(low, "nasm") == 0 || strcmp(low, "ml") == 0 ||
         strcmp(low, "ml64") == 0 || strcmp(low, "swiftc") == 0 ||
-        strcmp(low, "rustc") == 0 || strcmp(low, "esbuild") == 0) {
+        strcmp(low, "esbuild") == 0) {
         return false;
     }
     return true;
@@ -1088,6 +1087,13 @@ static bool cc_try_distributed(const fci_ccache_opts_t *opts,
     dopts.job_timeout_ms  = dopts.timeout_ms;
     dopts.http_timeout_ms = 5000U;
     dopts.verbose         = opts->verbose;
+    dopts.toolchain_tag   = fci_getenv("FASTCI_DIST_TOOLCHAIN_TAG");
+    const char *th_env    = fci_getenv("FASTCI_DIST_TOOLCHAIN_HASH");
+    dopts.include_binary_hash = (th_env != NULL &&
+                                 (strcmp(th_env, "1") == 0 || cc_ascii_ieq(th_env, "true")));
+    const char *ar_env    = fci_getenv("FASTCI_DIST_ARCHIVE");
+    dopts.use_archive     = (ar_env != NULL &&
+                             (strcmp(ar_env, "1") == 0 || cc_ascii_ieq(ar_env, "true")));
 
     fci_dist_client_req_t req;
     memset(&req, 0, sizeof(req));
@@ -1310,8 +1316,8 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
 
     /* Cache miss: a configured distributed backend gets one bounded attempt.
      * Any failure falls through to the local compiler. */
-    if (strcmp(tool_kind, "cc") == 0 && out_count == 1U &&
-        !is_msvc_driver(argv[0]) &&
+    if ((strcmp(tool_kind, "cc") == 0 || strcmp(tool_kind, "rustc") == 0) &&
+        out_count == 1U &&
         cc_try_distributed(opts, argv, argc, src_file, out_paths[0], base_key,
                            st_local, t_total)) {
         /* The remote compile produced no captured diagnostics. Store empty

@@ -63,9 +63,15 @@ static void print_usage(void) {
         "                      [--workers N] [--max-mb N] [--token SECRET]\n"
         "                      [--read-only] [--max-requests N]\n"
         "  fastci dist-serve   --token SECRET [--host H] [--port N]\n"
-        "                      [--max-jobs N] [--worker-ttl-ms N] [--job-ttl-ms N] [--quiet]\n"
+        "                      [--max-jobs N] [--worker-ttl-ms N] [--job-ttl-ms N]\n"
+        "                      [--state-file PATH] [--save-interval-ms N]\n"
+        "                      [--max-pending-jobs N] [--max-running-jobs N]\n"
+        "                      [--max-slots-per-worker N] [--max-jobs-per-worker N] [--quiet]\n"
         "  fastci dist-worker  --scheduler URL --token TOK --cas URL --id ID --cc PATH\n"
         "                      [--slots N] [--work DIR] [--compiler-id HEX] [--cas-token TOK]\n"
+        "                      [--toolchain-tag TAG] [--toolchain-hash]\n"
+        "                      [--sandbox auto|off|rlimit|bwrap] [--bwrap PATH]\n"
+        "                      [--sandbox-mem-mb N] [--sandbox-max-procs N]\n"
         "  fastci dist-info    (print this build's distributed support)\n"
         "  fastci doctor       [--cache-dir DIR] [--remote-cache URL] [--remote-token TOK] [--json]\n"
         "  fastci deps         [--lang auto|c|asm|rust|go|zig|python|js|java|csharp|swift]\n"
@@ -844,6 +850,43 @@ static int cmd_dist_serve(int argc, char **argv) {
                 return 2;
             }
             opts.job_ttl_ms = v;
+        } else if (strcmp(argv[i], "--state-file") == 0 && i + 1 < argc) {
+            opts.state_file = argv[++i];
+        } else if (strcmp(argv[i], "--save-interval-ms") == 0 && i + 1 < argc) {
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 100ULL, 3600000ULL, &v)) {
+                fprintf(stderr, "fastci dist-serve: invalid --save-interval-ms\n");
+                return 2;
+            }
+            opts.save_interval_ms = (uint32_t)v;
+        } else if (strcmp(argv[i], "--max-pending-jobs") == 0 && i + 1 < argc) {
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 1ULL, (uint64_t)FCI_DIST_MAX_JOBS, &v)) {
+                fprintf(stderr, "fastci dist-serve: invalid --max-pending-jobs\n");
+                return 2;
+            }
+            opts.max_pending_jobs = (uint32_t)v;
+        } else if (strcmp(argv[i], "--max-running-jobs") == 0 && i + 1 < argc) {
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 1ULL, (uint64_t)FCI_DIST_MAX_JOBS, &v)) {
+                fprintf(stderr, "fastci dist-serve: invalid --max-running-jobs\n");
+                return 2;
+            }
+            opts.max_running_jobs = (uint32_t)v;
+        } else if (strcmp(argv[i], "--max-slots-per-worker") == 0 && i + 1 < argc) {
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 1ULL, 64ULL, &v)) {
+                fprintf(stderr, "fastci dist-serve: invalid --max-slots-per-worker\n");
+                return 2;
+            }
+            opts.max_slots_per_worker = (uint32_t)v;
+        } else if (strcmp(argv[i], "--max-jobs-per-worker") == 0 && i + 1 < argc) {
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 1ULL, (uint64_t)FCI_DIST_MAX_JOBS, &v)) {
+                fprintf(stderr, "fastci dist-serve: invalid --max-jobs-per-worker\n");
+                return 2;
+            }
+            opts.max_jobs_per_worker = (uint32_t)v;
         } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
             opts.quiet = true;
         } else {
@@ -909,6 +952,41 @@ static int cmd_dist_worker(int argc, char **argv) {
             opts.os = argv[++i];
         } else if (strcmp(argv[i], "--arch") == 0 && i + 1 < argc) {
             opts.arch = argv[++i];
+        } else if (strcmp(argv[i], "--toolchain-tag") == 0 && i + 1 < argc) {
+            opts.toolchain_tag = argv[++i];
+        } else if (strcmp(argv[i], "--toolchain-hash") == 0) {
+            opts.include_binary_hash = true;
+        } else if (strcmp(argv[i], "--sandbox") == 0 && i + 1 < argc) {
+            const char *m = argv[++i];
+            if (strcmp(m, "auto") == 0) {
+                opts.sandbox_mode = FCI_DIST_SANDBOX_AUTO;
+            } else if (strcmp(m, "off") == 0) {
+                opts.sandbox_mode = FCI_DIST_SANDBOX_OFF;
+            } else if (strcmp(m, "rlimit") == 0) {
+                opts.sandbox_mode = FCI_DIST_SANDBOX_RLIMIT;
+            } else if (strcmp(m, "bwrap") == 0) {
+                opts.sandbox_mode = FCI_DIST_SANDBOX_BWRAP;
+            } else {
+                fprintf(stderr,
+                        "fastci dist-worker: --sandbox must be auto|off|rlimit|bwrap\n");
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--bwrap") == 0 && i + 1 < argc) {
+            opts.bwrap_path = argv[++i];
+        } else if (strcmp(argv[i], "--sandbox-mem-mb") == 0 && i + 1 < argc) {
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 1ULL, 1048576ULL, &v)) {
+                fprintf(stderr, "fastci dist-worker: invalid --sandbox-mem-mb\n");
+                return 2;
+            }
+            opts.sandbox_mem_bytes = v * 1024ULL * 1024ULL;
+        } else if (strcmp(argv[i], "--sandbox-max-procs") == 0 && i + 1 < argc) {
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[++i], 1ULL, 4096ULL, &v)) {
+                fprintf(stderr, "fastci dist-worker: invalid --sandbox-max-procs\n");
+                return 2;
+            }
+            opts.sandbox_max_procs = (uint32_t)v;
         } else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
             opts.quiet = true;
         } else {
@@ -922,6 +1000,15 @@ static int cmd_dist_worker(int argc, char **argv) {
     if (opts.cas_token == NULL) {
         opts.cas_token = fci_getenv("FASTCI_DIST_CAS_TOKEN");
     }
+    if (opts.toolchain_tag == NULL) {
+        opts.toolchain_tag = fci_getenv("FASTCI_DIST_TOOLCHAIN_TAG");
+    }
+    if (!opts.include_binary_hash) {
+        const char *th = fci_getenv("FASTCI_DIST_TOOLCHAIN_HASH");
+        if (th != NULL && (strcmp(th, "1") == 0 || strcmp(th, "true") == 0)) {
+            opts.include_binary_hash = true;
+        }
+    }
     if (opts.scheduler_url == NULL || opts.scheduler_token == NULL ||
         opts.cas_url == NULL || opts.worker_id == NULL || opts.compiler_path == NULL) {
         fprintf(stderr,
@@ -932,7 +1019,9 @@ static int cmd_dist_worker(int argc, char **argv) {
     if (opts.compiler_id == NULL) {
         fci_err_t cerr;
         fci_err_clear(&cerr);
-        if (fci_dist_compiler_id(opts.compiler_path, compiler_id, &cerr) != FCI_OK) {
+        if (fci_dist_toolchain_id(opts.compiler_path, opts.toolchain_tag,
+                                  opts.include_binary_hash, compiler_id,
+                                  &cerr) != FCI_OK) {
             fprintf(stderr, "fastci dist-worker: compiler identity: %s\n", cerr.msg);
             return 1;
         }
@@ -960,9 +1049,22 @@ static int cmd_dist_worker(int argc, char **argv) {
 
 static int cmd_dist_info(void) {
     printf("FastCi distributed compilation: enabled\n");
-    printf("scheduler/worker: HTTP/1.1 + Remote CAS, phase 1 C/C++ preprocessed\n");
+    printf("languages: c, c++, msvc-c, msvc-c++, rust\n");
+    printf("transport: HTTP/1.1 + Remote CAS (preproc + FCIA input-tree archive)\n");
+    printf("endpoints: /healthz /dist/register /dist/jobs /dist/jobs/next "
+           "/dist/heartbeat /dist/jobs/<id>/result /dist/jobs/<id> "
+           "/dist/stats /dist/metrics\n");
+    printf("sandbox: bwrap=%s rlimit=%s win-job=%s\n",
+           fci_dist_worker_bwrap_available("bwrap") ? "yes" : "no",
+#if defined(FCI_OS_WINDOWS)
+           "no", "yes"
+#else
+           "yes", "no"
+#endif
+    );
     printf("env: FASTCI_DIST_URL FASTCI_DIST_TOKEN FASTCI_DIST_CAS_URL "
-           "FASTCI_DIST_CAS_TOKEN FASTCI_DIST_TIMEOUT_MS\n");
+           "FASTCI_DIST_CAS_TOKEN FASTCI_DIST_TIMEOUT_MS FASTCI_DIST_COMPILER_ID "
+           "FASTCI_DIST_TOOLCHAIN_TAG FASTCI_DIST_TOOLCHAIN_HASH FASTCI_DIST_ARCHIVE\n");
     return 0;
 }
 

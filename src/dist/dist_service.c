@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
  */
 #include "fastci/dist_service.h"
+#include "fastci/dist_archive.h"
 #include "fastci/dist_sched.h"
 #include "fastci/os.h"
 
 #include "json_pal.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,7 +19,8 @@ enum {
     SVC_MAX_BODY_BYTES = 256U * 1024U,
     SVC_MAX_SLOTS      = 64U,
     SVC_MAX_REASON     = 128U,
-    SVC_DEFAULT_REAPER = 250U
+    SVC_DEFAULT_REAPER = 250U,
+    SVC_DEFAULT_SAVE   = 2000U
 };
 
 typedef struct {
@@ -234,6 +237,7 @@ static const char *svc_state_name(fci_dist_job_state_t state) {
 static JsonValue *svc_job_json(JsonArena *ja, const fci_dist_job_view_t *view) {
     JsonValue *root = json_make_object(ja);
     if (root == NULL) return NULL;
+    const char *imode = (view->input_mode[0] != '\0') ? view->input_mode : "preproc";
     if (json_obj_setz(root, ja, "id", json_make_int(ja, (int64_t)view->id)) != JSON_OK ||
         json_obj_setz(root, ja, "state",
                       json_make_stringz(ja, svc_state_name(view->state))) != JSON_OK ||
@@ -244,7 +248,11 @@ static JsonValue *svc_job_json(JsonArena *ja, const fci_dist_job_view_t *view) {
         json_obj_setz(root, ja, "object_key",
                       json_make_stringz(ja, view->object_key)) != JSON_OK ||
         json_obj_setz(root, ja, "lang",
-                      json_make_stringz(ja, view->lang)) != JSON_OK) {
+                      json_make_stringz(ja, view->lang)) != JSON_OK ||
+        json_obj_setz(root, ja, "input_mode",
+                      json_make_stringz(ja, imode)) != JSON_OK ||
+        json_obj_setz(root, ja, "entry_path",
+                      json_make_stringz(ja, view->entry_path)) != JSON_OK) {
         return NULL;
     }
     JsonValue *args = json_make_array(ja);
@@ -333,12 +341,19 @@ static void svc_handle_register(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
                                                       (uint32_t)slots, svc_now_ms());
     json_arena_destroy(ja);
     switch (rc) {
-        case FCI_DIST_OK:        svc_ok(resp); break;
-        case FCI_DIST_INVAL:     svc_error(resp, 400, "invalid worker capability"); break;
-        case FCI_DIST_BAD_STATE: svc_error(resp, 409, "worker state conflict"); break;
-        case FCI_DIST_QUEUE_FULL: svc_error(resp, 429, "worker table full"); break;
-        default:                 svc_error(resp, 500, "worker registration failed"); break;
+        case FCI_DIST_OK:             svc_ok(resp); break;
+        case FCI_DIST_INVAL:          svc_error(resp, 400, "invalid worker capability"); break;
+        case FCI_DIST_BAD_STATE:      svc_error(resp, 409, "worker state conflict"); break;
+        case FCI_DIST_QUOTA_EXCEEDED: svc_error(resp, 429, "worker slot quota exceeded"); break;
+        case FCI_DIST_QUEUE_FULL:     svc_error(resp, 429, "worker table full"); break;
+        default:                      svc_error(resp, 500, "worker registration failed"); break;
     }
+}
+
+static bool svc_lang_ok(const char *lang) {
+    return strcmp(lang, "c") == 0 || strcmp(lang, "c++") == 0 ||
+           strcmp(lang, "msvc-c") == 0 || strcmp(lang, "msvc-c++") == 0 ||
+           strcmp(lang, "rust") == 0;
 }
 
 static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
@@ -364,18 +379,39 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     char request_key[FCI_DIST_KEY_CAP];
     char input_key[FCI_DIST_KEY_CAP];
     char lang[FCI_DIST_LANG_CAP];
+    char input_mode[FCI_DIST_INPUT_MODE_CAP];
+    char entry_path[FCI_DIST_ENTRY_CAP];
     const char *args[FCI_DIST_MAX_ARGS];
     size_t argc = 0U;
     int64_t timeout_ms = 0;
     fci_dist_caps_t caps;
+    (void)snprintf(input_mode, sizeof(input_mode), "preproc");
+    entry_path[0] = '\0';
+
     bool ok = svc_get_str(root, "request_key", request_key, sizeof(request_key), false) &&
               svc_get_str(root, "input_key", input_key, sizeof(input_key), false) &&
               svc_get_str(root, "lang", lang, sizeof(lang), false) &&
               svc_get_i64(root, "timeout_ms", &timeout_ms) &&
               svc_caps_from_json(root, &caps) &&
               svc_get_args(root, arg_storage, args, &argc);
+    JsonValue *im_v = NULL;
+    if (ok && json_obj_get(root, "input_mode", &im_v) == JSON_OK) {
+        ok = svc_get_str(root, "input_mode", input_mode, sizeof(input_mode), false);
+    }
+    JsonValue *ep_v = NULL;
+    if (ok && json_obj_get(root, "entry_path", &ep_v) == JSON_OK) {
+        ok = svc_get_str(root, "entry_path", entry_path, sizeof(entry_path), true);
+    }
+    if (ok && strcmp(input_mode, "archive") == 0) {
+        ok = fci_dist_archive_path_safe(entry_path);
+    } else if (ok && strcmp(input_mode, "preproc") == 0) {
+        ok = (entry_path[0] == '\0' && strcmp(lang, "rust") != 0);
+    } else {
+        ok = false;
+    }
+
     if (!ok || !svc_is_hex64(request_key) || !svc_is_hex64(input_key) ||
-        (strcmp(lang, "c") != 0 && strcmp(lang, "c++") != 0) ||
+        !svc_lang_ok(lang) ||
         timeout_ms < 1 || timeout_ms > (int64_t)FCI_DIST_MAX_JOB_TTL_MS) {
         free(arg_storage);
         json_arena_destroy(ja);
@@ -384,9 +420,10 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     }
 
     /* The scheduler never trusts a client-supplied idempotency key: recompute
-     * it so args/capability/input cannot disagree with the key. */
+     * it so args/capability/input/mode/entry cannot disagree with the key. */
     char computed[FCI_DIST_KEY_CAP];
-    fci_dist_request_key(&caps, lang, input_key, args, argc, computed);
+    fci_dist_request_key_v3(&caps, lang, input_mode, entry_path, input_key,
+                            args, argc, computed);
     if (computed[0] == '\0' || !svc_ct_eq(computed, request_key)) {
         free(arg_storage);
         json_arena_destroy(ja);
@@ -395,8 +432,10 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     }
 
     uint64_t job_id = 0U;
-    fci_dist_rc_t rc = fci_dist_sched_submit_ex(ctx->sched, &caps, lang, request_key,
-                                                input_key, args, argc,
+    fci_dist_rc_t rc = fci_dist_sched_submit_v2(ctx->sched, &caps, lang,
+                                                input_mode, entry_path,
+                                                request_key, input_key,
+                                                args, argc,
                                                 (uint32_t)timeout_ms,
                                                 svc_now_ms(), &job_id);
     free(arg_storage);
@@ -407,6 +446,8 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
             out = NULL;
         }
         svc_json(resp, 200, ja, out);
+    } else if (rc == FCI_DIST_QUOTA_EXCEEDED) {
+        svc_error(resp, 429, "pending job quota exceeded");
     } else if (rc == FCI_DIST_QUEUE_FULL) {
         svc_error(resp, 429, "job queue full");
     } else {
@@ -572,6 +613,233 @@ static void svc_handle_get(svc_ctx_t *ctx, uint64_t job_id,
     json_arena_destroy(ja);
 }
 
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+    bool   oom;
+} svc_strbuf_t;
+
+#if defined(__GNUC__) || defined(__clang__)
+static void svc_sb_printf(svc_strbuf_t *sb, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+#endif
+
+static void svc_sb_printf(svc_strbuf_t *sb, const char *fmt, ...) {
+    if (sb->oom) return;
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0U, fmt, ap);
+    va_end(ap);
+    if (need < 0) {
+        va_end(ap2);
+        sb->oom = true;
+        return;
+    }
+    size_t add = (size_t)need;
+    if (sb->len + add + 1U > sb->cap) {
+        size_t ncap = (sb->cap == 0U) ? 4096U : sb->cap;
+        while (ncap < sb->len + add + 1U) {
+            if (ncap > ((size_t)FCI_DIST_HTTP_RESP_CAP) / 2U) {
+                ncap = sb->len + add + 1U;
+                break;
+            }
+            ncap *= 2U;
+        }
+        if (ncap > (size_t)FCI_DIST_HTTP_RESP_CAP) {
+            va_end(ap2);
+            sb->oom = true;
+            return;
+        }
+        char *nb = (char *)realloc(sb->data, ncap);
+        if (nb == NULL) {
+            va_end(ap2);
+            sb->oom = true;
+            return;
+        }
+        sb->data = nb;
+        sb->cap  = ncap;
+    }
+    (void)vsnprintf(sb->data + sb->len, sb->cap - sb->len, fmt, ap2);
+    va_end(ap2);
+    sb->len += add;
+}
+
+static void svc_handle_stats(svc_ctx_t *ctx, fci_dist_http_resp_t *resp) {
+    fci_dist_sched_stats_t st;
+    fci_dist_quotas_t      qt;
+    if (fci_dist_sched_stats(ctx->sched, &st) != FCI_DIST_OK ||
+        fci_dist_sched_get_quotas(ctx->sched, &qt) != FCI_DIST_OK) {
+        svc_error(resp, 500, "stats unavailable");
+        return;
+    }
+    fci_dist_worker_stats_t *ws =
+        (fci_dist_worker_stats_t *)calloc(FCI_DIST_MAX_WORKERS, sizeof(*ws));
+    if (ws == NULL) {
+        svc_error(resp, 500, "out of memory");
+        return;
+    }
+    size_t wcount = 0U;
+    (void)fci_dist_sched_worker_stats(ctx->sched, ws, FCI_DIST_MAX_WORKERS, &wcount);
+
+    JsonArena *ja = json_arena_create(NULL, wcount * 512U + 8192U);
+    if (ja == NULL) {
+        free(ws);
+        svc_error(resp, 500, "out of memory");
+        return;
+    }
+    JsonValue *root = json_make_object(ja);
+    JsonValue *jobs = json_make_object(ja);
+    JsonValue *tot  = json_make_object(ja);
+    JsonValue *qobj = json_make_object(ja);
+    JsonValue *warr = json_make_array(ja);
+    bool ok = (root != NULL && jobs != NULL && tot != NULL && qobj != NULL && warr != NULL) &&
+              json_obj_setz(root, ja, "workers_active", json_make_int(ja, (int64_t)st.active_workers)) == JSON_OK &&
+              json_obj_setz(root, ja, "slots_total", json_make_int(ja, (int64_t)st.total_slots)) == JSON_OK &&
+              json_obj_setz(root, ja, "slots_used", json_make_int(ja, (int64_t)st.used_slots)) == JSON_OK &&
+              json_obj_setz(jobs, ja, "pending", json_make_int(ja, (int64_t)st.jobs_pending)) == JSON_OK &&
+              json_obj_setz(jobs, ja, "running", json_make_int(ja, (int64_t)st.jobs_running)) == JSON_OK &&
+              json_obj_setz(jobs, ja, "done", json_make_int(ja, (int64_t)st.jobs_done)) == JSON_OK &&
+              json_obj_setz(jobs, ja, "failed", json_make_int(ja, (int64_t)st.jobs_failed)) == JSON_OK &&
+              json_obj_setz(jobs, ja, "expired", json_make_int(ja, (int64_t)st.jobs_expired)) == JSON_OK &&
+              json_obj_setz(tot, ja, "submitted", json_make_int(ja, (int64_t)st.total_submitted)) == JSON_OK &&
+              json_obj_setz(tot, ja, "dedup_hits", json_make_int(ja, (int64_t)st.total_dedup_hits)) == JSON_OK &&
+              json_obj_setz(tot, ja, "dispatched", json_make_int(ja, (int64_t)st.total_dispatched)) == JSON_OK &&
+              json_obj_setz(tot, ja, "completed", json_make_int(ja, (int64_t)st.total_completed)) == JSON_OK &&
+              json_obj_setz(tot, ja, "failed", json_make_int(ja, (int64_t)st.total_failed)) == JSON_OK &&
+              json_obj_setz(tot, ja, "expired", json_make_int(ja, (int64_t)st.total_expired)) == JSON_OK &&
+              json_obj_setz(tot, ja, "quota_rejected", json_make_int(ja, (int64_t)st.total_quota_rejected)) == JSON_OK &&
+              json_obj_setz(tot, ja, "queue_wait_ms", json_make_int(ja, (int64_t)st.total_queue_wait_ms)) == JSON_OK &&
+              json_obj_setz(tot, ja, "exec_ms", json_make_int(ja, (int64_t)st.total_exec_ms)) == JSON_OK &&
+              json_obj_setz(qobj, ja, "max_pending_jobs", json_make_int(ja, (int64_t)qt.max_pending_jobs)) == JSON_OK &&
+              json_obj_setz(qobj, ja, "max_running_jobs", json_make_int(ja, (int64_t)qt.max_running_jobs)) == JSON_OK &&
+              json_obj_setz(qobj, ja, "max_slots_per_worker", json_make_int(ja, (int64_t)qt.max_slots_per_worker)) == JSON_OK &&
+              json_obj_setz(qobj, ja, "max_jobs_per_worker", json_make_int(ja, (int64_t)qt.max_jobs_per_worker)) == JSON_OK;
+
+    for (size_t i = 0U; ok && i < wcount; ++i) {
+        JsonValue *wo = json_make_object(ja);
+        ok = (wo != NULL) &&
+             json_obj_setz(wo, ja, "worker_id", json_make_stringz(ja, ws[i].worker_id)) == JSON_OK &&
+             json_obj_setz(wo, ja, "os", json_make_stringz(ja, ws[i].caps.os)) == JSON_OK &&
+             json_obj_setz(wo, ja, "arch", json_make_stringz(ja, ws[i].caps.arch)) == JSON_OK &&
+             json_obj_setz(wo, ja, "compiler_id", json_make_stringz(ja, ws[i].caps.compiler_id)) == JSON_OK &&
+             json_obj_setz(wo, ja, "slots", json_make_int(ja, (int64_t)ws[i].slots)) == JSON_OK &&
+             json_obj_setz(wo, ja, "used", json_make_int(ja, (int64_t)ws[i].used)) == JSON_OK &&
+             json_obj_setz(wo, ja, "jobs_dispatched", json_make_int(ja, (int64_t)ws[i].jobs_dispatched)) == JSON_OK &&
+             json_obj_setz(wo, ja, "jobs_completed", json_make_int(ja, (int64_t)ws[i].jobs_completed)) == JSON_OK &&
+             json_obj_setz(wo, ja, "jobs_failed", json_make_int(ja, (int64_t)ws[i].jobs_failed)) == JSON_OK &&
+             json_obj_setz(wo, ja, "jobs_expired", json_make_int(ja, (int64_t)ws[i].jobs_expired)) == JSON_OK &&
+             json_obj_setz(wo, ja, "total_exec_ms", json_make_int(ja, (int64_t)ws[i].total_exec_ms)) == JSON_OK &&
+             json_arr_push(warr, ja, wo) == JSON_OK;
+    }
+    if (ok) {
+        ok = json_obj_setz(root, ja, "jobs", jobs) == JSON_OK &&
+             json_obj_setz(root, ja, "totals", tot) == JSON_OK &&
+             json_obj_setz(root, ja, "quotas", qobj) == JSON_OK &&
+             json_obj_setz(root, ja, "workers", warr) == JSON_OK;
+    }
+    free(ws);
+    svc_json(resp, ok ? 200 : 500, ja, ok ? root : NULL);
+    json_arena_destroy(ja);
+}
+
+static void svc_handle_metrics(svc_ctx_t *ctx, fci_dist_http_resp_t *resp) {
+    fci_dist_sched_stats_t st;
+    if (fci_dist_sched_stats(ctx->sched, &st) != FCI_DIST_OK) {
+        svc_error(resp, 500, "metrics unavailable");
+        return;
+    }
+    fci_dist_worker_stats_t *ws =
+        (fci_dist_worker_stats_t *)calloc(FCI_DIST_MAX_WORKERS, sizeof(*ws));
+    if (ws == NULL) {
+        svc_error(resp, 500, "out of memory");
+        return;
+    }
+    size_t wcount = 0U;
+    (void)fci_dist_sched_worker_stats(ctx->sched, ws, FCI_DIST_MAX_WORKERS, &wcount);
+
+    svc_strbuf_t sb;
+    memset(&sb, 0, sizeof(sb));
+    svc_sb_printf(&sb,
+                  "# HELP fastci_dist_workers_active Active registered workers.\n"
+                  "# TYPE fastci_dist_workers_active gauge\n"
+                  "fastci_dist_workers_active %u\n"
+                  "# HELP fastci_dist_slots_total Total advertised worker slots.\n"
+                  "# TYPE fastci_dist_slots_total gauge\n"
+                  "fastci_dist_slots_total %u\n"
+                  "# HELP fastci_dist_slots_used Busy worker slots.\n"
+                  "# TYPE fastci_dist_slots_used gauge\n"
+                  "fastci_dist_slots_used %u\n"
+                  "# HELP fastci_dist_jobs Current jobs by state.\n"
+                  "# TYPE fastci_dist_jobs gauge\n"
+                  "fastci_dist_jobs{state=\"pending\"} %u\n"
+                  "fastci_dist_jobs{state=\"running\"} %u\n"
+                  "fastci_dist_jobs{state=\"done\"} %u\n"
+                  "fastci_dist_jobs{state=\"failed\"} %u\n"
+                  "fastci_dist_jobs{state=\"expired\"} %u\n"
+                  "# TYPE fastci_dist_jobs_submitted_total counter\n"
+                  "fastci_dist_jobs_submitted_total %llu\n"
+                  "# TYPE fastci_dist_jobs_dedup_hits_total counter\n"
+                  "fastci_dist_jobs_dedup_hits_total %llu\n"
+                  "# TYPE fastci_dist_jobs_dispatched_total counter\n"
+                  "fastci_dist_jobs_dispatched_total %llu\n"
+                  "# TYPE fastci_dist_jobs_completed_total counter\n"
+                  "fastci_dist_jobs_completed_total %llu\n"
+                  "# TYPE fastci_dist_jobs_failed_total counter\n"
+                  "fastci_dist_jobs_failed_total %llu\n"
+                  "# TYPE fastci_dist_jobs_expired_total counter\n"
+                  "fastci_dist_jobs_expired_total %llu\n"
+                  "# TYPE fastci_dist_jobs_quota_rejected_total counter\n"
+                  "fastci_dist_jobs_quota_rejected_total %llu\n"
+                  "# TYPE fastci_dist_queue_wait_ms_total counter\n"
+                  "fastci_dist_queue_wait_ms_total %llu\n"
+                  "# TYPE fastci_dist_exec_ms_total counter\n"
+                  "fastci_dist_exec_ms_total %llu\n",
+                  st.active_workers, st.total_slots, st.used_slots,
+                  st.jobs_pending, st.jobs_running, st.jobs_done,
+                  st.jobs_failed, st.jobs_expired,
+                  (unsigned long long)st.total_submitted,
+                  (unsigned long long)st.total_dedup_hits,
+                  (unsigned long long)st.total_dispatched,
+                  (unsigned long long)st.total_completed,
+                  (unsigned long long)st.total_failed,
+                  (unsigned long long)st.total_expired,
+                  (unsigned long long)st.total_quota_rejected,
+                  (unsigned long long)st.total_queue_wait_ms,
+                  (unsigned long long)st.total_exec_ms);
+
+    if (wcount > 0U) {
+        svc_sb_printf(&sb,
+                      "# TYPE fastci_dist_worker_slots gauge\n"
+                      "# TYPE fastci_dist_worker_used_slots gauge\n"
+                      "# TYPE fastci_dist_worker_jobs_completed_total counter\n"
+                      "# TYPE fastci_dist_worker_jobs_failed_total counter\n");
+        for (size_t i = 0U; i < wcount; ++i) {
+            svc_sb_printf(&sb,
+                          "fastci_dist_worker_slots{worker_id=\"%s\",os=\"%s\",arch=\"%s\"} %u\n"
+                          "fastci_dist_worker_used_slots{worker_id=\"%s\"} %u\n"
+                          "fastci_dist_worker_jobs_completed_total{worker_id=\"%s\"} %llu\n"
+                          "fastci_dist_worker_jobs_failed_total{worker_id=\"%s\"} %llu\n",
+                          ws[i].worker_id, ws[i].caps.os, ws[i].caps.arch, ws[i].slots,
+                          ws[i].worker_id, ws[i].used,
+                          ws[i].worker_id, (unsigned long long)ws[i].jobs_completed,
+                          ws[i].worker_id, (unsigned long long)ws[i].jobs_failed);
+        }
+    }
+    free(ws);
+
+    if (sb.oom || sb.data == NULL) {
+        free(sb.data);
+        svc_error(resp, 500, "out of memory");
+        return;
+    }
+    resp->status       = 200;
+    resp->content_type = "text/plain; version=0.0.4; charset=utf-8";
+    resp->body         = sb.data;
+    resp->body_len     = sb.len;
+}
+
 static void svc_method_not_allowed(fci_dist_http_resp_t *resp, const char *allow) {
     resp->status = 405;
     resp->allow  = allow;
@@ -646,6 +914,22 @@ static void svc_handler(const fci_dist_http_req_t *req, fci_dist_http_resp_t *re
         svc_handle_heartbeat(ctx, req, resp);
         return;
     }
+    if (strcmp(req->path, "/dist/stats") == 0) {
+        if (strcmp(req->method, "GET") != 0) {
+            svc_method_not_allowed(resp, "GET");
+            return;
+        }
+        svc_handle_stats(ctx, resp);
+        return;
+    }
+    if (strcmp(req->path, "/dist/metrics") == 0) {
+        if (strcmp(req->method, "GET") != 0) {
+            svc_method_not_allowed(resp, "GET");
+            return;
+        }
+        svc_handle_metrics(ctx, resp);
+        return;
+    }
     if (strncmp(req->path, "/dist/jobs/", 11U) == 0) {
         const char *rest = req->path + 11U;
         uint64_t id = 0U;
@@ -682,6 +966,13 @@ static void svc_reaper_main(void *arg) {
     uint32_t interval = (ctx->opts->reaper_interval_ms == 0U)
                             ? SVC_DEFAULT_REAPER
                             : ctx->opts->reaper_interval_ms;
+    uint32_t save_iv  = (ctx->opts->save_interval_ms == 0U)
+                            ? SVC_DEFAULT_SAVE
+                            : ctx->opts->save_interval_ms;
+    bool has_state = (ctx->opts->state_file != NULL && ctx->opts->state_file[0] != '\0');
+    uint64_t last_saved_ver = fci_dist_sched_state_version(ctx->sched);
+    int64_t  last_save_ms   = svc_now_ms();
+
     for (;;) {
         if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) break;
         uint32_t rem = interval;
@@ -694,7 +985,18 @@ static void svc_reaper_main(void *arg) {
             rem -= step;
         }
         if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) break;
-        (void)fci_dist_sched_reap(ctx->sched, svc_now_ms(), NULL, NULL);
+        int64_t now = svc_now_ms();
+        (void)fci_dist_sched_reap(ctx->sched, now, NULL, NULL);
+        if (has_state && now >= last_save_ms &&
+            (uint64_t)(now - last_save_ms) >= (uint64_t)save_iv) {
+            uint64_t cur_ver = fci_dist_sched_state_version(ctx->sched);
+            if (cur_ver != last_saved_ver) {
+                if (fci_dist_sched_save(ctx->sched, ctx->opts->state_file, now, NULL) == FCI_OK) {
+                    last_saved_ver = cur_ver;
+                }
+                last_save_ms = now;
+            }
+        }
     }
 }
 
@@ -723,6 +1025,23 @@ fci_status_t fci_dist_service_serve(const fci_dist_service_opts_t *opts,
                                             opts->job_ttl_ms, opts->worker_ttl_ms,
                                             &ctx.sched, err);
     if (st != FCI_OK) return st;
+
+    fci_dist_quotas_t quotas;
+    memset(&quotas, 0, sizeof(quotas));
+    quotas.max_pending_jobs     = opts->max_pending_jobs;
+    quotas.max_running_jobs     = opts->max_running_jobs;
+    quotas.max_slots_per_worker = opts->max_slots_per_worker;
+    quotas.max_jobs_per_worker  = opts->max_jobs_per_worker;
+    (void)fci_dist_sched_set_quotas(ctx.sched, &quotas);
+
+    if (opts->state_file != NULL && opts->state_file[0] != '\0' &&
+        fci_file_exists(opts->state_file)) {
+        st = fci_dist_sched_load(ctx.sched, opts->state_file, svc_now_ms(), err);
+        if (st != FCI_OK) {
+            fci_dist_sched_destroy(ctx.sched);
+            return st;
+        }
+    }
 
     fci_dist_http_ctl_t *owned_ctl = NULL;
     fci_dist_http_ctl_t *ctl = opts->ctl;
@@ -759,6 +1078,9 @@ fci_status_t fci_dist_service_serve(const fci_dist_service_opts_t *opts,
 
     fci_dist_http_ctl_stop(ctl);
     fci_thread_join(reaper);
+    if (opts->state_file != NULL && opts->state_file[0] != '\0') {
+        (void)fci_dist_sched_save(ctx.sched, opts->state_file, svc_now_ms(), NULL);
+    }
     fci_dist_sched_destroy(ctx.sched);
     if (owned_ctl != NULL) fci_dist_http_ctl_destroy(owned_ctl);
     return st;

@@ -28,6 +28,10 @@ typedef struct {
     uint32_t    job_timeout_ms;  /* worker compile budget, default 120000 */
     uint32_t    http_timeout_ms; /* default 5000 */
     bool        verbose;
+    /* Phase 2/3 optional settings (zero-initialized defaults preserve Phase 1). */
+    const char *toolchain_tag;       /* optional extra capability tag */
+    bool        include_binary_hash; /* fold compiler binary BLAKE3 into ID */
+    bool        use_archive;         /* pack CAS archive instead of local -E */
 } fci_dist_client_opts_t;
 
 typedef struct {
@@ -35,10 +39,12 @@ typedef struct {
     size_t             argc;
     const char *src_file;
     const char *obj_file;
-    const char *lang; /* "c" or "c++" */
+    const char *lang; /* "c", "c++", "msvc-c", "msvc-c++", or "rust" */
     /* Optional ccache action key: the verified object bytes are also stored in
      * the local CAS under this key, without reopening obj_file as a path. */
     const fci_digest_t *cache_key;
+    /* Optional project root for archive mode (defaults to current working dir). */
+    const char *archive_root;
 } fci_dist_client_req_t;
 
 /* Returns FCI_OK only when obj_file was installed and verified. */
@@ -53,6 +59,15 @@ bool fci_dist_client_forward_args(const char *const *argv, size_t argc,
                                   const char *src_file, const char *obj_file,
                                   const char *args_out[], size_t args_cap,
                                   size_t *argc_out);
+
+/* Multi-language + archive-aware argument normalizer/forwarder. Writes normalized
+ * single-token flags into `storage` and stores pointers in `args_out`. */
+bool fci_dist_client_forward_args_for_lang(const char *lang, bool archive_mode,
+                                           const char *const *argv, size_t argc,
+                                           const char *src_file, const char *obj_file,
+                                           char storage[][FCI_DIST_ARG_CAP],
+                                           const char *args_out[], size_t args_cap,
+                                           size_t *argc_out);
 
 /* Conservative language decision for a compiler driver and source file. */
 const char *fci_dist_client_lang(const char *compiler, const char *src_file);

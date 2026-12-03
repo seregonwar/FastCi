@@ -61,7 +61,22 @@
 #    include <sys/clonefile.h>
 #    include <sys/sysctl.h>
 #  endif
+#  if defined(__linux__)
+#    include <sys/prctl.h>
+#  endif
 extern char **environ;
+#endif
+
+#if defined(__FILC__) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#  define FCI_HAS_SANITIZER_OR_FILC 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#    define FCI_HAS_SANITIZER_OR_FILC 1
+#  else
+#    define FCI_HAS_SANITIZER_OR_FILC 0
+#  endif
+#else
+#  define FCI_HAS_SANITIZER_OR_FILC 0
 #endif
 
 /* ============================================================================
@@ -2728,17 +2743,56 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     }
 
     HANDLE hjob = NULL;
-    if (spec->timeout_ms > 0U) {
+    if (spec->timeout_ms > 0U || spec->sandbox.enable) {
         hjob = CreateJobObjectA(NULL, NULL);
         if (hjob != NULL) {
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli;
             memset(&jeli, 0, sizeof(jeli));
             jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (spec->sandbox.enable) {
+                if (spec->sandbox.max_procs > 0U) {
+                    jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                    jeli.BasicLimitInformation.ActiveProcessLimit = (DWORD)spec->sandbox.max_procs;
+                }
+                if (spec->sandbox.max_mem_bytes > 0U) {
+#if SIZE_MAX < UINT64_MAX
+                    SIZE_T mlim = (spec->sandbox.max_mem_bytes > (uint64_t)SIZE_MAX)
+                                  ? (SIZE_T)SIZE_MAX
+                                  : (SIZE_T)spec->sandbox.max_mem_bytes;
+#else
+                    SIZE_T mlim = (SIZE_T)spec->sandbox.max_mem_bytes;
+#endif
+                    jeli.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+                    jeli.JobMemoryLimit = mlim;
+                }
+            }
             if (!SetInformationJobObject(hjob, JobObjectExtendedLimitInformation,
                                          &jeli, (DWORD)sizeof(jeli))) {
-                CloseHandle(hjob);
-                hjob = NULL;
+                /* Fall back to kill-on-close if nested job policies disallow stricter limits. */
+                memset(&jeli, 0, sizeof(jeli));
+                jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if (!SetInformationJobObject(hjob, JobObjectExtendedLimitInformation,
+                                             &jeli, (DWORD)sizeof(jeli))) {
+                    CloseHandle(hjob);
+                    hjob = NULL;
+                }
             }
+#ifdef JOB_OBJECT_UILIMIT_HANDLES
+            if (hjob != NULL && spec->sandbox.enable && spec->sandbox.no_new_privs) {
+                JOBOBJECT_BASIC_UI_RESTRICTIONS ui;
+                memset(&ui, 0, sizeof(ui));
+                ui.UIRestrictionsClass = JOB_OBJECT_UILIMIT_DESKTOP |
+                                         JOB_OBJECT_UILIMIT_DISPLAYSETTINGS |
+                                         JOB_OBJECT_UILIMIT_EXITWINDOWS |
+                                         JOB_OBJECT_UILIMIT_GLOBALATOMS |
+                                         JOB_OBJECT_UILIMIT_HANDLES |
+                                         JOB_OBJECT_UILIMIT_READCLIPBOARD |
+                                         JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS |
+                                         JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+                (void)SetInformationJobObject(hjob, JobObjectBasicUIRestrictions,
+                                              &ui, (DWORD)sizeof(ui));
+            }
+#endif
         }
     }
 
@@ -3270,6 +3324,66 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         }
     }
 
+    struct rlimit rl_core, rl_fsize, rl_cpu, rl_nofile;
+    bool has_rl_core = false, has_rl_fsize = false, has_rl_cpu = false, has_rl_nofile = false;
+#if defined(RLIMIT_AS) && !FCI_HAS_SANITIZER_OR_FILC
+    struct rlimit rl_as;
+    bool has_rl_as = false;
+#endif
+    memset(&rl_core, 0, sizeof(rl_core));
+    memset(&rl_fsize, 0, sizeof(rl_fsize));
+    memset(&rl_cpu, 0, sizeof(rl_cpu));
+    memset(&rl_nofile, 0, sizeof(rl_nofile));
+#if defined(RLIMIT_AS) && !FCI_HAS_SANITIZER_OR_FILC
+    memset(&rl_as, 0, sizeof(rl_as));
+#endif
+    if (spec->sandbox.enable) {
+        struct rlimit cur;
+        if (spec->sandbox.disable_core) {
+            rl_core.rlim_cur = 0;
+            rl_core.rlim_max = 0;
+            has_rl_core      = true;
+        }
+        if (spec->sandbox.max_fsize_bytes > 0U && getrlimit(RLIMIT_FSIZE, &cur) == 0) {
+            uint64_t want = spec->sandbox.max_fsize_bytes;
+            if (cur.rlim_max != RLIM_INFINITY && want > (uint64_t)cur.rlim_max) {
+                want = (uint64_t)cur.rlim_max;
+            }
+            rl_fsize.rlim_cur = (rlim_t)want;
+            rl_fsize.rlim_max = (rlim_t)want;
+            has_rl_fsize      = true;
+        }
+        if (spec->sandbox.max_cpu_sec > 0U && getrlimit(RLIMIT_CPU, &cur) == 0) {
+            uint64_t want = (uint64_t)spec->sandbox.max_cpu_sec;
+            if (cur.rlim_max != RLIM_INFINITY && want > (uint64_t)cur.rlim_max) {
+                want = (uint64_t)cur.rlim_max;
+            }
+            rl_cpu.rlim_cur = (rlim_t)want;
+            rl_cpu.rlim_max = (rlim_t)want;
+            has_rl_cpu      = true;
+        }
+        if (spec->sandbox.max_open_files >= 32U && getrlimit(RLIMIT_NOFILE, &cur) == 0) {
+            uint64_t want = (uint64_t)spec->sandbox.max_open_files;
+            if (cur.rlim_max != RLIM_INFINITY && want > (uint64_t)cur.rlim_max) {
+                want = (uint64_t)cur.rlim_max;
+            }
+            rl_nofile.rlim_cur = (rlim_t)want;
+            rl_nofile.rlim_max = (rlim_t)want;
+            has_rl_nofile      = true;
+        }
+#if defined(RLIMIT_AS) && !FCI_HAS_SANITIZER_OR_FILC
+        if (spec->sandbox.max_mem_bytes > 0U && getrlimit(RLIMIT_AS, &cur) == 0) {
+            uint64_t want = spec->sandbox.max_mem_bytes;
+            if (cur.rlim_max != RLIM_INFINITY && want > (uint64_t)cur.rlim_max) {
+                want = (uint64_t)cur.rlim_max;
+            }
+            rl_as.rlim_cur = (rlim_t)want;
+            rl_as.rlim_max = (rlim_t)want;
+            has_rl_as      = true;
+        }
+#endif
+    }
+
     pid_t pid = fork();
 #if !(defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__))
     if (pid != 0) {
@@ -3298,6 +3412,20 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             } else {
                 (void)dup2(err_pipe[1], STDERR_FILENO);
             }
+        }
+        if (spec->sandbox.enable) {
+            if (has_rl_core)   (void)setrlimit(RLIMIT_CORE, &rl_core);
+            if (has_rl_fsize)  (void)setrlimit(RLIMIT_FSIZE, &rl_fsize);
+            if (has_rl_cpu)    (void)setrlimit(RLIMIT_CPU, &rl_cpu);
+            if (has_rl_nofile) (void)setrlimit(RLIMIT_NOFILE, &rl_nofile);
+#if defined(RLIMIT_AS) && !FCI_HAS_SANITIZER_OR_FILC
+            if (has_rl_as)     (void)setrlimit(RLIMIT_AS, &rl_as);
+#endif
+#if defined(__linux__) && defined(PR_SET_NO_NEW_PRIVS)
+            if (spec->sandbox.no_new_privs) {
+                (void)prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L);
+            }
+#endif
         }
         if (spec->cwd != NULL && spec->cwd[0] != '\0') {
             if (chdir(spec->cwd) != 0) {

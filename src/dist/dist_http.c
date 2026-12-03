@@ -574,6 +574,9 @@ static void dh_send_response(dh_sock_t c, const fci_dist_http_resp_t *resp) {
         blen   = 0U;
     }
 
+    const char *ctype = (resp->content_type != NULL && resp->content_type[0] != '\0')
+                        ? resp->content_type
+                        : "application/json";
     char hdr[512];
     int  n;
     if (resp->allow != NULL && resp->allow[0] != '\0' && status == 405) {
@@ -581,18 +584,18 @@ static void dh_send_response(dh_sock_t c, const fci_dist_http_resp_t *resp) {
                      "HTTP/1.1 405 %s\r\n"
                      "Server: FastCi/%s\r\n"
                      "Allow: %s\r\n"
-                     "Content-Type: application/json\r\n"
+                     "Content-Type: %s\r\n"
                      "Content-Length: %zu\r\n"
                      "Connection: close\r\n\r\n",
-                     dh_reason(status), FCI_VERSION_STR, resp->allow, blen);
+                     dh_reason(status), FCI_VERSION_STR, resp->allow, ctype, blen);
     } else {
         n = snprintf(hdr, sizeof(hdr),
                      "HTTP/1.1 %d %s\r\n"
                      "Server: FastCi/%s\r\n"
-                     "Content-Type: application/json\r\n"
+                     "Content-Type: %s\r\n"
                      "Content-Length: %zu\r\n"
                      "Connection: close\r\n\r\n",
-                     status, dh_reason(status), FCI_VERSION_STR, blen);
+                     status, dh_reason(status), FCI_VERSION_STR, ctype, blen);
     }
     if (n <= 0 || (size_t)n >= sizeof(hdr)) return;
     if (!dh_send_all(c, (const uint8_t *)hdr, (size_t)n)) return;

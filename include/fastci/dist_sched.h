@@ -21,7 +21,9 @@
 #define FCI_DIST_COMPILER_ID_CAP  65U
 #define FCI_DIST_KEY_CAP          65U
 #define FCI_DIST_ERROR_CAP        160U
-#define FCI_DIST_LANG_CAP         8U
+#define FCI_DIST_LANG_CAP         16U
+#define FCI_DIST_INPUT_MODE_CAP   16U
+#define FCI_DIST_ENTRY_CAP        256U
 #define FCI_DIST_MAX_ARGS         64U
 #define FCI_DIST_ARG_CAP          512U
 #define FCI_DIST_ARGS_BYTES       8192U
@@ -35,7 +37,8 @@ typedef enum {
     FCI_DIST_INVAL,           /* bad id/key/capability */
     FCI_DIST_WORKER_UNKNOWN,
     FCI_DIST_DUPLICATE,       /* result already committed */
-    FCI_DIST_EXPIRED          /* job/worker deadline elapsed */
+    FCI_DIST_EXPIRED,         /* job/worker deadline elapsed */
+    FCI_DIST_QUOTA_EXCEEDED   /* pending/slot/worker quota exceeded */
 } fci_dist_rc_t;
 
 typedef enum {
@@ -59,7 +62,9 @@ typedef struct {
     char input_key[FCI_DIST_KEY_CAP];
     char object_key[FCI_DIST_KEY_CAP];
     char lang[FCI_DIST_LANG_CAP];
-    char args[FCI_DIST_ARGS_BYTES]; /* NUL-separated, args_len bytes */
+    char input_mode[FCI_DIST_INPUT_MODE_CAP]; /* "preproc" or "archive" */
+    char entry_path[FCI_DIST_ENTRY_CAP];      /* safe relative entry for "archive" */
+    char args[FCI_DIST_ARGS_BYTES];           /* NUL-separated, args_len bytes */
     uint32_t args_len;
     int  exit_code;
     char error[FCI_DIST_ERROR_CAP];
@@ -67,6 +72,46 @@ typedef struct {
     int64_t submitted_ms;
     int64_t deadline_ms;
 } fci_dist_job_view_t;
+
+typedef struct {
+    uint32_t max_pending_jobs;     /* 0 = unlimited (up to max_jobs) */
+    uint32_t max_running_jobs;     /* 0 = unlimited */
+    uint32_t max_slots_per_worker; /* 0 = unlimited */
+    uint32_t max_jobs_per_worker;  /* 0 = unlimited (effective cap min(slots, max)) */
+} fci_dist_quotas_t;
+
+typedef struct {
+    char            worker_id[FCI_DIST_WORKER_ID_CAP];
+    fci_dist_caps_t caps;
+    uint32_t        slots;
+    uint32_t        used;
+    int64_t         last_seen_ms;
+    uint64_t        jobs_dispatched;
+    uint64_t        jobs_completed;
+    uint64_t        jobs_failed;
+    uint64_t        jobs_expired;
+    uint64_t        total_exec_ms;
+} fci_dist_worker_stats_t;
+
+typedef struct {
+    uint32_t active_workers;
+    uint32_t total_slots;
+    uint32_t used_slots;
+    uint32_t jobs_pending;
+    uint32_t jobs_running;
+    uint32_t jobs_done;
+    uint32_t jobs_failed;
+    uint32_t jobs_expired;
+    uint64_t total_submitted;
+    uint64_t total_dedup_hits;
+    uint64_t total_dispatched;
+    uint64_t total_completed;
+    uint64_t total_failed;
+    uint64_t total_expired;
+    uint64_t total_quota_rejected;
+    uint64_t total_queue_wait_ms;
+    uint64_t total_exec_ms;
+} fci_dist_sched_stats_t;
 
 typedef struct fci_dist_sched fci_dist_sched_t;
 
@@ -77,11 +122,24 @@ void fci_dist_request_key(const fci_dist_caps_t *caps, const char *lang,
                           const char *input_key, const char *const *args,
                           size_t argc, char out[FCI_DIST_KEY_CAP]);
 
+/* Extended idempotency key supporting input_mode ("preproc" or "archive") and
+ * entry_path. When input_mode is NULL/"preproc" and entry_path is empty, this
+ * produces the exact same v2 digest as fci_dist_request_key. */
+void fci_dist_request_key_v3(const fci_dist_caps_t *caps, const char *lang,
+                             const char *input_mode, const char *entry_path,
+                             const char *input_key, const char *const *args,
+                             size_t argc, char out[FCI_DIST_KEY_CAP]);
+
 /* max_jobs/max_workers 0 = defaults; job_ttl_ms/worker_ttl_ms 0 = defaults. */
 fci_status_t fci_dist_sched_create(uint32_t max_jobs, uint32_t max_workers,
                                    uint64_t job_ttl_ms, uint64_t worker_ttl_ms,
                                    fci_dist_sched_t **out, fci_err_t *err);
 void fci_dist_sched_destroy(fci_dist_sched_t *s);
+
+fci_dist_rc_t fci_dist_sched_set_quotas(fci_dist_sched_t *s,
+                                        const fci_dist_quotas_t *quotas);
+fci_dist_rc_t fci_dist_sched_get_quotas(const fci_dist_sched_t *s,
+                                        fci_dist_quotas_t *out);
 
 /* Idempotent by request_key: submitting the same key while it is pending or
  * running returns the existing job id with FCI_DIST_OK. The full request
@@ -92,12 +150,22 @@ fci_dist_rc_t fci_dist_sched_submit(fci_dist_sched_t *s, const fci_dist_caps_t *
                                     uint32_t timeout_ms, int64_t now_ms,
                                     uint64_t *job_id_out);
 
-/* Full submit used by the HTTP service and worker path. `args` are forwarded
- * code-generation flags (not preprocessing flags); they are packed into the
- * job and returned by next_job. argc 0 / args NULL is allowed. */
+/* Full submit used by the HTTP service and worker path (input_mode="preproc"). */
 fci_dist_rc_t fci_dist_sched_submit_ex(fci_dist_sched_t *s,
                                        const fci_dist_caps_t *caps,
                                        const char *lang,
+                                       const char *request_key,
+                                       const char *input_key,
+                                       const char *const *args, size_t argc,
+                                       uint32_t timeout_ms, int64_t now_ms,
+                                       uint64_t *job_id_out);
+
+/* Submit with explicit input_mode ("preproc" or "archive") and archive entry_path. */
+fci_dist_rc_t fci_dist_sched_submit_v2(fci_dist_sched_t *s,
+                                       const fci_dist_caps_t *caps,
+                                       const char *lang,
+                                       const char *input_mode,
+                                       const char *entry_path,
                                        const char *request_key,
                                        const char *input_key,
                                        const char *const *args, size_t argc,
@@ -122,6 +190,22 @@ fci_dist_rc_t fci_dist_sched_get(const fci_dist_sched_t *s, uint64_t job_id,
 fci_dist_rc_t fci_dist_sched_reap(fci_dist_sched_t *s, int64_t now_ms,
                                   uint32_t *jobs_expired_out,
                                   uint32_t *workers_expired_out);
+
+/* Observability: scheduler totals and per-worker metrics snapshots. */
+fci_dist_rc_t fci_dist_sched_stats(const fci_dist_sched_t *s,
+                                   fci_dist_sched_stats_t *out);
+fci_dist_rc_t fci_dist_sched_worker_stats(const fci_dist_sched_t *s,
+                                          fci_dist_worker_stats_t *out,
+                                          size_t cap, size_t *count_out);
+
+/* State persistence across restarts. RUNNING jobs are re-queued as PENDING on
+ * reload with their remaining deadline budget; terminal jobs keep their
+ * remaining TTL for idempotent lookups. Monotonic version tracks mutations. */
+uint64_t     fci_dist_sched_state_version(const fci_dist_sched_t *s);
+fci_status_t fci_dist_sched_save(const fci_dist_sched_t *s, const char *path,
+                                 int64_t now_ms, fci_err_t *err);
+fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
+                                 int64_t now_ms, fci_err_t *err);
 
 uint32_t fci_dist_sched_worker_count(const fci_dist_sched_t *s);
 uint32_t fci_dist_sched_job_count(const fci_dist_sched_t *s);

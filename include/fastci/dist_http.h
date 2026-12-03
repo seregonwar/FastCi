@@ -47,9 +47,10 @@ typedef struct {
 } fci_dist_http_req_t;
 
 typedef struct {
-    int         status;   /* 0 means 200 */
-    const char *allow;    /* optional Allow header for 405 */
-    char       *body;     /* malloc'ed by the handler, freed by the server */
+    int         status;       /* 0 means 200 */
+    const char *allow;        /* optional Allow header for 405 */
+    const char *content_type; /* optional Content-Type, NULL = application/json */
+    char       *body;         /* malloc'ed by the handler, freed by the server */
     size_t      body_len;
 } fci_dist_http_resp_t;
 

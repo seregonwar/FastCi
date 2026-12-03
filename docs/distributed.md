@@ -1,26 +1,33 @@
 # Distributed compilation
 
-Status: scheduler core, authenticated HTTP service, worker and `fastci cc`
-client hook implemented on `feat/distributed-scheduler`. Distributed
-compilation is opt-in via environment/flags; without them the normal cache and
-compile path is unchanged.
+Status: phases 1, 2, and 3 implemented on `main` (scheduler core, authenticated
+HTTP service, CAS input-tree archive transport, GCC/Clang/MSVC/Rust workers and
+`fastci cc` client hook, OS sandboxing, scheduler observability/quotas, and
+atomic state persistence). Distributed compilation is opt-in via environment or
+flags; without them the normal cache and compile path is unchanged.
 
 ## Goals
 
-- Offload C/C++ translation units to remote workers when a local compile misses.
+- Offload C, C++, MSVC (`cl` / `clang-cl`), and Rust (`rustc`) compilation
+  units to remote workers when a local compile misses.
+- Support both preprocessed-source transport (`preproc`) and deterministic
+  CAS input-tree archives (`archive`, `FCIA` v1) discovered by the transitive
+  dependency scanner.
 - Keep the local cache key and fallback semantics unchanged: a distributed
   failure or rejection always falls back to the local compiler.
-- Authenticate clients and workers; cap request/artifact sizes and timeouts.
-- Match workers by capability (OS, architecture, compiler identity, features).
-- Reuse the Remote CAS for input/output transfer and integrity checks.
-- Never let a worker write outside its isolated job directory.
+- Authenticate clients and workers; cap request/artifact sizes, queue quotas,
+  and timeouts.
+- Match workers by capability (`os/arch/compiler_id`) with optional toolchain
+  tags and compiler binary digests.
+- Isolate worker executions with Linux bubblewrap (`bwrap`), POSIX `setrlimit` /
+  `PR_SET_NO_NEW_PRIVS`, or Windows Job Objects, and never let a worker write
+  outside its isolated job directory.
 
-## Non-goals for phase 1
+## Non-goals
 
-- Rust/Cargo and MSVC distributed compilation (phase 2+).
 - Distributed linking (the existing link cache stays local/server-side).
-- Multi-tenant sandboxing (phase 3 adds bubblewrap/Windows job objects).
-- Precompiled headers, modules, debug info, LTO and side outputs (fallback local).
+- Precompiled headers, C++20 modules, debug info, LTO, and side outputs
+  (fall back locally).
 
 ## Roles
 
@@ -28,72 +35,40 @@ compile path is unchanged.
 fastci cc ──submit/poll──> scheduler ──assign──> worker
      │                        │                     │
      └──── Remote CAS <───────┴──── Remote CAS <────┘
-           (inputs)                 (outputs)
+        (preproc / FCIA)            (outputs)
 ```
 
-- **Client**: computes the local cache key. On a distributable miss, preprocesses
-  the TU locally, uploads the preprocessed source as a CAS blob, submits a job
-  and polls for the result. On success writes the returned object and lets the
-  normal cache-store path run; on any error runs the compiler locally.
-- **Scheduler**: authenticated HTTP service with an in-memory job queue,
-  worker registry and capability matching. It does not compile.
-- **Worker**: registers capabilities and slots, long-polls for jobs, fetches the
-  input blob, compiles in a fresh temp directory, uploads the object blob and
-  reports exit/stdout/stderr.
+- **Client**: computes the local cache key. On a distributable miss, either
+  preprocesses the TU locally (`-E` or MSVC `/E`) or packs the workspace-local
+  dependency tree into a deterministic `FCIA` archive (mandatory for `rust`,
+  opt-in for C/C++/MSVC via `FASTCI_DIST_ARCHIVE=1`). Uploads the blob to
+  Remote CAS, submits a job, polls for the result, verifies the output BLAKE3
+  digest, writes the object atomically, and lets the normal cache-store path
+  run. On any error runs the compiler locally.
+- **Scheduler**: authenticated HTTP service with a bounded job queue, worker
+  registry, capability matching, queue/worker quotas (HTTP `429`), JSON/Prometheus
+  telemetry (`/dist/stats`, `/dist/metrics`), and optional atomic JSON state
+  persistence (`--state-file`). It does not compile.
+- **Worker**: registers capabilities and slots, polls for jobs, fetches and
+  verifies the input blob, scans inputs and arguments against strict
+  per-language allowlists, executes the configured compiler inside a sandboxed
+  per-job scratch directory, uploads the object blob, and reports exit/result.
 
 ## Capabilities and job
 
-Capability string (phase 1):
-`os/arch/compiler_id`, where `compiler_id` is BLAKE3 of the compiler basename and
-the normalized `--version` output. The client and worker must match exactly.
-Toolchain contents are trusted; a mismatch rejects the job and the client falls
-back locally.
+Capability tuple: `os/arch/compiler_id`.
 
-Job fields (JSON, phase 1):
+- Default `compiler_id`: BLAKE3 of compiler basename + normalized version output
+  (`--version` for GCC/Clang, `-vV` for `rustc`, or the MSVC `cl` banner).
+- Extended fingerprint (`fci_dist_toolchain_id`): optionally folds in an
+  explicit `--toolchain-tag` / `FASTCI_DIST_TOOLCHAIN_TAG` (e.g. sysroot or
+  container image digest) and/or `--toolchain-hash` /
+  `FASTCI_DIST_TOOLCHAIN_HASH=1` (BLAKE3 of the compiler binary itself).
+- Client and worker capabilities must match exactly; mismatches fall back locally.
 
-```json
-{
-  "compiler": "gcc",
-  "compiler_id": "…",
-  "os": "linux",
-  "arch": "x86_64",
-  "mode": "c",
-  "args": ["-O2", "-fPIC", "-Wall"],
-  "source_key": "<blake3>",
-  "timeout_ms": 120000
-}
-```
-
-`source_key` points to a CAS blob containing the preprocessed source. The worker
-compiles with:
-
-```text
-<worker-cc> <args> -x <cpp-output|c++-cpp-output> -c <job>/input.i -o <job>/out.o
-```
-
-Only code-generation flags are forwarded; preprocessing/include/dependency flags
-stay on the client. The client keeps the original depfile (generated while
-preprocessing) and the normal output keys.
-
-## Protocol (HTTP/1.1, bearer token)
-
-All endpoints except `GET /healthz` require `Authorization: Bearer <token>`.
-The service is implemented by `fci_dist_service_serve` over the bounded
-transport in `src/dist/dist_http.c`. Connections are short-lived: one request
-per connection, `Connection: close`, strict Content-Length framing, no chunked
-transfer encoding. This removes request-smuggling state at the cost of a new
-TCP connection per poll; phase 1 workers poll with a short sleep and a future
-revision can add keep-alive behind the same handler.
-
-| Method | Path | Purpose |
-|---|---|---|
-| GET | `/healthz` | liveness, no auth |
-| POST | `/dist/register` | worker id, capabilities, slots |
-| POST | `/dist/jobs` | submit job, returns `{job_id}` |
-| GET | `/dist/jobs/next?worker_id=…` | claim one matching job, `204` if none |
-| POST | `/dist/heartbeat` | refresh a worker lease while compiling |
-| POST | `/dist/jobs/<id>/result` | success (`object_key`, `exit_code: 0`) or failure (`error` / non-zero exit) |
-| GET | `/dist/jobs/<id>` | client poll: pending/running/done/failed/expired |
+Supported `lang` values: `c`, `c++`, `msvc-c`, `msvc-c++`, `rust`.
+Supported `input_mode` values: `preproc` (default when omitted), `archive`
+(requires canonical workspace-relative `entry_path`).
 
 Submit body:
 
@@ -102,62 +77,75 @@ Submit body:
   "os": "linux", "arch": "x86_64", "compiler_id": "<blake3>",
   "request_key": "<blake3>", "input_key": "<blake3>",
   "lang": "c",
-  "args": ["-O2", "-fPIC"],
+  "input_mode": "archive",
+  "entry_path": "src/main.c",
+  "args": ["-O2", "-Iinclude", "-DFOO=1"],
   "timeout_ms": 120000
 }
 ```
 
-`lang` is `c` or `c++`; `args` contains only forwarded code-generation flags.
-The scheduler recomputes `request_key` from capability, language, preprocessed
-input and args, and rejects a mismatch. Workers re-validate every forwarded flag
-against a denylist (output/preprocessing/plugin/response-file/side-output
-flags) before invoking the configured compiler.
+`request_key` is computed deterministically over capability, `lang`,
+`input_mode`, `entry_path` (when `archive`), `input_key`, and forwarded `args`
+(`fci_dist_request_key_v3`, identical to v1/v2 for `preproc` mode).
 
-The idempotency check is strict: reusing `request_key` with a different
-capability or `input_key` is rejected instead of returning the existing job.
-A matching retry returns the same `job_id`, including for completed jobs until
-their TTL expires.
+## Protocol (HTTP/1.1, bearer token)
 
-Scheduler state:
+All endpoints except `GET /healthz` require `Authorization: Bearer <token>`.
+Connections use short-lived HTTP/1.1 (`Connection: close`), strict
+`Content-Length` framing, and no chunked transfer encoding.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/healthz` | liveness + worker/job counts, no auth |
+| POST | `/dist/register` | worker id, capabilities, slots (429 if slot quota exceeded) |
+| POST | `/dist/jobs` | submit job, returns `{job_id}` (429 if pending quota exceeded) |
+| GET | `/dist/jobs/next?worker_id=…` | claim one matching job, `204` if none (respects running/per-worker quotas) |
+| POST | `/dist/heartbeat` | refresh a worker lease while compiling |
+| POST | `/dist/jobs/<id>/result` | success (`object_key`, `exit_code: 0`) or failure (`error` / non-zero exit) |
+| GET | `/dist/jobs/<id>` | client poll: pending/running/done/failed/expired |
+| GET | `/dist/stats` | JSON snapshot of live queue gauges, cumulative counters, and per-worker telemetry |
+| GET | `/dist/metrics` | Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`) |
+
+Scheduler state and persistence:
 
 - `pending` → `running` (assigned to a matching worker) → `done|failed|expired`.
-- Job timeout and worker heartbeat TTL mark jobs failed; clients fall back.
-- Queue and result buffers are bounded (jobs, input/output bytes, TTL).
-- Workers never receive a job for a capability they did not register.
-- A result is accepted only from the worker that owns a running job, before the
-  job deadline; duplicate, late and wrong-worker results are rejected.
+- Strict idempotency: reusing `request_key` with mismatched capability,
+  `input_key`, `lang`, `input_mode`, or `entry_path` is rejected (`409`).
+- When `--state-file` is configured, the scheduler loads prior state on startup,
+  re-queues any previously `running` jobs back to `pending` (so restarting the
+  scheduler recovers in-flight work cleanly), periodically snapshots via
+  `fci_write_file_atomic`, and writes a final snapshot on clean shutdown.
 
-HTTP limits: 32 KiB request head, 256 KiB service JSON body, 1 MiB transport
-body, 64 headers, 4096 jobs, 256 workers, 5 s absolute request deadline. The
-scheduler reaper runs every 250 ms by default. Tokens are compared in constant
-time; token bytes are restricted to visible ASCII.
+## Worker sandboxing and defense in depth
 
-Implementation and tests:
+Workers never accept client-chosen executables or output paths, and apply
+multiple layers of isolation before invoking the compiler:
 
-- `src/dist/dist_sched.c` — transport-independent state machine (capability
-  matching, slots, leases, idempotency, deadlines, expiry).
-- `src/dist/dist_http.c` — strict bounded HTTP/1.1 server and client with
-  short-lived connections, absolute read deadlines and non-blocking connect.
-- `src/dist/dist_service.c` - authenticated JSON adapter over the scheduler.
-- `src/dist/dist_worker.c` - worker: registration/heartbeat, CAS input fetch
-  and verification, isolated job directory, compiler run, checked object push
-  and result reporting.
-- `src/dist/dist_client.c` - `fastci cc` miss path: local preprocessing, input
-  upload, scheduler submit/poll, CAS fetch, BLAKE3 verification and atomic
-  object install; every failure returns to the local compiler.
-- `tests/test_dist.c` — deterministic and randomized state-machine tests.
-- `tests/test_dist_http.c` — loopback tests: token/auth, malformed bodies,
-  idempotency conflicts, wrong-worker/duplicate/late results, worker loss,
-  job expiry, and concurrent submitters/workers.
-- `tests/test_dist_worker.c` — end-to-end worker and client with a fake compiler
-  and file Remote CAS: object transfer, compile failure, timeout, missing input,
-  unsafe args, two-slot concurrency, client fallback and the real ccache miss
-  hook (including a subsequent local cache hit).
-- `fuzz/fuzz_dist_http.c` — libFuzzer harness for the request-head parser.
-- Sanitizer gates: ASan/UBSan and TSan are clean locally for all three test
-  binaries (WSL needs `setarch "$(uname -m)" -R` for ASan/TSan).
+- **Argument allowlist** (`fci_dist_worker_arg_safe_ex`): strict per-language
+  flag validation (`c`/`c++`, `msvc-c`/`msvc-c++`, `rust`). Relative `-I`/`/I`,
+  `-D`/`/D`, and `-U`/`/U` are allowed only in `archive` mode and never allow
+  `..`, absolute paths, or drive letters.
+- **Archive integrity & source scan** (`dist_archive` + `fci_dist_worker_archive_source_safe`):
+  `FCIA` v1 archives enforce strict canonical sorted relative paths (no `..`,
+  no absolute paths, no symlinks, bounded file count and total bytes) and are
+  scanned in memory before unpacking to reject escaping `#include`, `#embed`,
+  `#include_next`, forbidden inline-asm file/macro directives, and Rust
+  `include!` / `include_str!` / `include_bytes!` / `#[path = ...]` / `global_asm!`.
+- **OS sandbox** (`--sandbox auto|off|rlimit|bwrap`):
+  - **Linux**: `auto` probes bubblewrap (`bwrap`) and, when available, runs the
+    compiler inside `--ro-bind / / --dev /dev --proc /proc --tmpfs /tmp`
+    with `--unshare-net --die-with-parent --new-session` and only the job
+    scratch directory mounted writable at `/work`. When `bwrap` is unavailable
+    (or `--sandbox rlimit`), applies `PR_SET_NO_NEW_PRIVS` and POSIX `setrlimit`
+    (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_CORE=0`, opt-in `RLIMIT_AS` via
+    `--sandbox-mem-mb`).
+  - **macOS / other POSIX**: `setrlimit` (`RLIMIT_CPU`, `RLIMIT_FSIZE`,
+    `RLIMIT_CORE=0`, opt-in `--sandbox-mem-mb`).
+  - **Windows**: Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
+    `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` (`--sandbox-max-procs`, default 64),
+    UI restrictions, and opt-in `JOB_OBJECT_LIMIT_JOB_MEMORY` (`--sandbox-mem-mb`).
 
-## Client enablement
+## Client and service usage
 
 ```bash
 export FASTCI_DIST_URL=http://scheduler:8981
@@ -165,78 +153,42 @@ export FASTCI_DIST_TOKEN=<shared-secret>
 export FASTCI_DIST_CAS_URL=http://cas:8980     # or file:///shared/cas
 export FASTCI_DIST_CAS_TOKEN=<cas-secret>     # optional
 export FASTCI_DIST_TIMEOUT_MS=30000           # total fallback budget
-# optional, when client/worker compiler basenames differ:
+export FASTCI_DIST_ARCHIVE=1                  # optional: archive mode for C/C++/MSVC (always on for rustc)
+export FASTCI_DIST_TOOLCHAIN_TAG=ubuntu24-v1  # optional: extra capability tag
+export FASTCI_DIST_TOOLCHAIN_HASH=1           # optional: include compiler binary BLAKE3
+# optional explicit override:
 export FASTCI_DIST_COMPILER_ID=<blake3>
 
-fastci dist-serve --port 8981 --token "$FASTCI_DIST_TOKEN"
+fastci dist-serve --port 8981 --token "$FASTCI_DIST_TOKEN" \
+  --state-file /var/lib/fastci/sched-state.json \
+  --max-pending-jobs 1024 --max-running-jobs 256 --max-jobs-per-worker 16
+
 fastci dist-worker --scheduler "$FASTCI_DIST_URL" --token "$FASTCI_DIST_TOKEN" \
-  --cas "$FASTCI_DIST_CAS_URL" --id worker-1 --cc /usr/bin/gcc --slots 4
+  --cas "$FASTCI_DIST_CAS_URL" --id worker-1 --cc /usr/bin/gcc --slots 4 \
+  --sandbox auto --toolchain-tag ubuntu24-v1 --toolchain-hash
 ```
 
 `fastci cc --dist-url ... --dist-token ... --dist-cas ...` overrides the
 environment. The client checks `/healthz` for a registered worker before doing
-preprocessing/upload, so a scheduler with no workers falls back immediately.
-The object is stored back in the local/remote cache under the normal action key,
-so the next invocation is an ordinary hit. Remote stdout/stderr capture is not
-part of phase 1; a successful remote compile installs an empty replay log, and a
-remote failure falls back to the local compiler with its real diagnostics.
+preprocessing or archive packing, so a scheduler with no workers falls back
+immediately.
 
-## Transport and integrity
+## Implementation and tests
 
-- Input: preprocessed source is written to a temporary CAS blob; the client
-  pushes it with the existing `fci_remote_cas_push_blob`; `source_key` is the
-  BLAKE3 digest.
-- Output: the worker writes the object to its job CAS and pushes it with the
-  same API; the result reports `object_key`.
-- The client verifies the downloaded object with BLAKE3 before installing it,
-  and only then stores it in the compiler cache.
-- Large artifacts never travel in JSON; scheduler messages stay small.
+- `src/dist/dist_archive.c` — deterministic `FCIA` v1 input-tree archive
+  packer, traversal/symlink-safe unpacker, and in-memory visitor.
+- `src/dist/dist_sched.c` — transport-independent state machine (capability
+  matching, slots, leases, idempotency, deadlines, expiry, quotas, stats,
+  atomic JSON persistence).
+- `src/dist/dist_http.c` — strict bounded HTTP/1.1 server and client.
+- `src/dist/dist_service.c` — authenticated JSON & Prometheus adapter over the
+  scheduler with startup load, periodic reaper save, and clean shutdown save.
+- `src/dist/dist_worker.c` — worker: registration/heartbeat, CAS fetch/verify,
+  multi-language archive/preproc execution, sandbox wiring, checked object push.
+- `src/dist/dist_client.c` — `fastci cc` miss path for GCC/Clang, MSVC, and
+  Rust in both `preproc` and `archive` modes with transparent local fallback.
+- `tests/test_dist.c`, `tests/test_dist_http.c`, `tests/test_dist_worker.c` —
+  unit, concurrency, archive, quota, persistence, sandbox, MSVC, and Rust
+  end-to-end tests.
+- `fuzz/fuzz_dist_http.c` — libFuzzer harness for the request-head parser.
 
-## Cache correctness
-
-- The local compiler cache key is computed exactly as today, before the job is
-  submitted. The worker is an execution backend, not a second cache authority.
-- Distributed mode is attempted only when the invocation is already cacheable
-  and the following are absent: debug info, depfile/MJ, PCH/modules, LTO,
-  assembler sources, time macros, plugins/specs and other unmodeled inputs.
-- The returned object is installed only after BLAKE3 verification; otherwise the
-  client recompiles locally.
-- A distributed compile that fails (worker error, timeout, crash, mismatch,
-  network) is indistinguishable from a local miss for correctness: local
-  fallback runs the same command.
-
-## Security
-
-- Bearer token shared by scheduler, workers and clients; rotate per project.
-- Worker/compiler allowlist is configured by the scheduler deployment; the
-  client cannot request an arbitrary executable.
-- Job directory is fresh per job and deleted after the result; no output path
-  from the client is used on the worker.
-- Phase 1 trusts the LAN and toolchain; phase 3 adds OS sandboxing:
-  bubblewrap/chroot on Linux, Job Objects + restricted token on Windows.
-- Limits: max preprocessed bytes, max object bytes, max args, max jobs per
-  worker, compile timeout, queue TTL, HTTP body cap.
-
-## Phases and acceptance
-
-1. **Protocol + scheduler + worker + preprocessed C/C++** (implemented)
-   - Scheduler/service/worker/client unit and loopback end-to-end tests.
-   - Hit path unchanged; distributed miss returns a verified object (real GCC
-     link+run smoke test); fallback tests for wrong token, no worker, timeout,
-     compile failure and compiler mismatch.
-   - Concurrency: concurrent clients/workers, no job duplication.
-   - Not yet: remote stdout/stderr replay, depfile/MJ jobs (fallback local),
-     sandboxing and toolchain packaging.
-2. **CAS archive transport + MSVC/Rust**
-   - Full input tree for source/depfile modes; MSVC `/E` and Rust `rustc` jobs.
-   - Toolchain packaging/capability fingerprints.
-3. **Sandbox + observability**
-   - OS isolation, per-worker metrics, scheduler persistence/restart, quotas.
-
-## Open questions
-
-- Capability trust: phase 1 hashes compiler version, not the whole toolchain.
-  Phase 2 should package/hash the toolchain or use container image digests.
-- Scheduler HA/persistence: phase 1 is in-memory; a restart fails pending jobs
-  and clients fall back locally.
-- Windows worker sandbox: restricted token + job object vs container.

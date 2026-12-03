@@ -52,19 +52,24 @@ static void svc_thread_main(void *arg) {
     f->status = fci_dist_service_serve(&f->opts, &f->err);
 }
 
-static bool start_service(svc_fixture_t *f, uint64_t worker_ttl_ms,
-                          uint32_t reaper_ms) {
+static bool start_service_ex(svc_fixture_t *f, uint64_t worker_ttl_ms,
+                             uint32_t reaper_ms, const char *state_file,
+                             uint32_t max_pending, uint32_t max_slots_per_worker) {
     memset(f, 0, sizeof(*f));
     f->ctl = fci_dist_http_ctl_create();
     if (f->ctl == NULL) return false;
-    f->opts.bind_host      = "127.0.0.1";
-    f->opts.port           = 0U;
-    f->opts.bearer_token   = "test-token-0123456789";
-    f->opts.worker_ttl_ms  = worker_ttl_ms;
-    f->opts.job_ttl_ms     = 60000U;
-    f->opts.reaper_interval_ms = reaper_ms;
-    f->opts.ctl            = f->ctl;
-    f->opts.quiet          = true;
+    f->opts.bind_host            = "127.0.0.1";
+    f->opts.port                 = 0U;
+    f->opts.bearer_token         = "test-token-0123456789";
+    f->opts.worker_ttl_ms        = worker_ttl_ms;
+    f->opts.job_ttl_ms           = 60000U;
+    f->opts.reaper_interval_ms   = reaper_ms;
+    f->opts.state_file           = state_file;
+    f->opts.save_interval_ms     = 500U;
+    f->opts.max_pending_jobs     = max_pending;
+    f->opts.max_slots_per_worker = max_slots_per_worker;
+    f->opts.ctl                  = f->ctl;
+    f->opts.quiet                = true;
     f->thread = fci_thread_create(svc_thread_main, f);
     if (f->thread == NULL) {
         fci_dist_http_ctl_destroy(f->ctl);
@@ -81,6 +86,11 @@ static bool start_service(svc_fixture_t *f, uint64_t worker_ttl_ms,
     f->ctl    = NULL;
     f->thread = NULL;
     return false;
+}
+
+static bool start_service(svc_fixture_t *f, uint64_t worker_ttl_ms,
+                          uint32_t reaper_ms) {
+    return start_service_ex(f, worker_ttl_ms, reaper_ms, NULL, 0U, 0U);
 }
 
 static void stop_service(svc_fixture_t *f) {
@@ -763,6 +773,107 @@ static void test_concurrent_clients(svc_fixture_t *f) {
     }
 }
 
+static void test_phase3_stats_metrics_quotas_and_persistence(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], state_file[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_getcwd(cwd, sizeof(cwd), &err) == FCI_OK);
+    EXPECT_TRUE(fci_path_join(root, sizeof(root), cwd, ".fastci-dist-http-state") == FCI_OK);
+    (void)fci_remove_tree(root, NULL);
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_mkdir_p(root, &err) == FCI_OK);
+    EXPECT_TRUE(fci_path_join(state_file, sizeof(state_file), root, "state.json") == FCI_OK);
+
+    svc_fixture_t f;
+    EXPECT_TRUE(start_service_ex(&f, 30000U, 50U, state_file, 2U, 4U));
+    if (f.thread == NULL) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_dist_http_client_t c;
+    EXPECT_TRUE(make_client(&f, "test-token-0123456789", &c));
+
+    /* Quota: max_slots_per_worker = 4 -> 5 slots returns HTTP 429. */
+    EXPECT_STATUS(register_worker(&c, "w1", 5U), 429);
+    EXPECT_STATUS(register_worker(&c, "w1", 2U), 200);
+
+    /* Quota: max_pending_jobs = 2 -> 3rd pending job returns HTTP 429. */
+    job_strings_t j1, j2, j3;
+    fill_job_strings(&j1, 501U);
+    fill_job_strings(&j2, 502U);
+    fill_job_strings(&j3, 503U);
+    uint64_t id1 = 0U, id2 = 0U, id3 = 0U;
+    EXPECT_STATUS(submit_job(&c, &j1, 30000U, &id1), 200);
+    EXPECT_STATUS(submit_job(&c, &j2, 30000U, &id2), 200);
+    EXPECT_STATUS(submit_job(&c, &j3, 30000U, &id3), 429);
+
+    /* Observability: /dist/stats (JSON) and /dist/metrics (Prometheus) require auth. */
+    fci_dist_http_client_t unauth;
+    EXPECT_TRUE(make_client(&f, "wrong-token", &unauth));
+    char *resp = NULL;
+    EXPECT_STATUS(call_http(&unauth, "GET", "/dist/stats", NULL, &resp), 401);
+    free(resp);
+    resp = NULL;
+    EXPECT_STATUS(call_http(&unauth, "GET", "/dist/metrics", NULL, &resp), 401);
+    free(resp);
+
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "GET", "/dist/stats", NULL, &resp), 200);
+    EXPECT_TRUE(json_has(resp, "\"workers_active\":1"));
+    EXPECT_TRUE(json_has(resp, "\"pending\":2"));
+    EXPECT_TRUE(json_has(resp, "\"submitted\":2"));
+    EXPECT_TRUE(json_has(resp, "\"quota_rejected\":2"));
+    EXPECT_TRUE(json_has(resp, "\"worker_id\":\"w1\""));
+    free(resp);
+
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "GET", "/dist/metrics", NULL, &resp), 200);
+    EXPECT_TRUE(json_has(resp, "fastci_dist_jobs{state=\"pending\"} 2"));
+    EXPECT_TRUE(json_has(resp, "fastci_dist_jobs_submitted_total 2"));
+    EXPECT_TRUE(json_has(resp, "fastci_dist_jobs_quota_rejected_total 2"));
+    EXPECT_TRUE(json_has(resp, "fastci_dist_worker_slots{worker_id=\"w1\",os=\"linux\",arch=\"x86_64\"} 2"));
+    free(resp);
+
+    /* Claim id1 (RUNNING) while id2 stays PENDING, then stop service cleanly. */
+    uint64_t claimed = 0U;
+    EXPECT_STATUS(next_job(&c, "w1", &claimed, NULL, 0U), 200);
+    EXPECT_EQ_U64(claimed, id1);
+    stop_service(&f);
+    EXPECT_TRUE(fci_file_exists(state_file));
+
+    /* Restart service from state_file: RUNNING id1 must be re-queued as pending! */
+    EXPECT_TRUE(start_service_ex(&f, 30000U, 50U, state_file, 2U, 4U));
+    if (f.thread != NULL) {
+        EXPECT_TRUE(make_client(&f, "test-token-0123456789", &c));
+        resp = NULL;
+        EXPECT_STATUS(get_job(&c, id1, &resp), 200);
+        EXPECT_TRUE(json_has(resp, "\"state\":\"pending\""));
+        free(resp);
+        resp = NULL;
+        EXPECT_STATUS(get_job(&c, id2, &resp), 200);
+        EXPECT_TRUE(json_has(resp, "\"state\":\"pending\""));
+        free(resp);
+
+        EXPECT_STATUS(register_worker(&c, "w1", 2U), 200);
+        uint64_t r1 = 0U, r2 = 0U;
+        EXPECT_STATUS(next_job(&c, "w1", &r1, NULL, 0U), 200);
+        EXPECT_STATUS(next_job(&c, "w1", &r2, NULL, 0U), 200);
+        EXPECT_TRUE((r1 == id1 && r2 == id2) || (r1 == id2 && r2 == id1));
+        EXPECT_STATUS(result_job(&c, id1, "w1", &j1), 200);
+        EXPECT_STATUS(result_job(&c, id2, "w1", &j2), 200);
+
+        resp = NULL;
+        EXPECT_STATUS(call_http(&c, "GET", "/dist/stats", NULL, &resp), 200);
+        EXPECT_TRUE(json_has(resp, "\"done\":2"));
+        EXPECT_TRUE(json_has(resp, "\"completed\":2"));
+        free(resp);
+        stop_service(&f);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(void) {
     test_parse_head();
 
@@ -781,6 +892,8 @@ int main(void) {
         test_concurrent_clients(&f);
         stop_service(&f);
     }
+
+    test_phase3_stats_metrics_quotas_and_persistence();
 
     if (g_failures != 0) {
         fprintf(stderr, "dist http tests: %d failure(s)\n", g_failures);

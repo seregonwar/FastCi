@@ -1,10 +1,12 @@
 /* FastCi - unit tests for the distributed scheduler state machine. */
+#include "fastci/dist_archive.h"
 #include "fastci/dist_sched.h"
 #include "fastci/err.h"
 #include "fastci/os.h"
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_failures = 0;
@@ -645,6 +647,285 @@ static void test_terminal_slot_reclamation(void) {
     fci_dist_sched_destroy(s);
 }
 
+static bool archive_visit_count(const char *rel_path, const uint8_t *data,
+                                size_t len, void *ctx) {
+    (void)rel_path;
+    (void)data;
+    (void)len;
+    size_t *n = (size_t *)ctx;
+    (*n)++;
+    return true;
+}
+
+static bool archive_visit_reject_b(const char *rel_path, const uint8_t *data,
+                                   size_t len, void *ctx) {
+    (void)data;
+    (void)len;
+    (void)ctx;
+    return strcmp(rel_path, "src/b.c") != 0;
+}
+
+static void test_dist_archive(void) {
+    EXPECT_TRUE(fci_dist_archive_path_safe("src/main.c"));
+    EXPECT_TRUE(fci_dist_archive_path_safe("a/b_1-2.h"));
+    EXPECT_TRUE(!fci_dist_archive_path_safe(""));
+    EXPECT_TRUE(!fci_dist_archive_path_safe("/etc/passwd"));
+    EXPECT_TRUE(!fci_dist_archive_path_safe("../secret.h"));
+    EXPECT_TRUE(!fci_dist_archive_path_safe("src/../secret.h"));
+    EXPECT_TRUE(!fci_dist_archive_path_safe("src/./a.c"));
+    EXPECT_TRUE(!fci_dist_archive_path_safe("src//a.c"));
+    EXPECT_TRUE(!fci_dist_archive_path_safe("src\\a.c"));
+    EXPECT_TRUE(!fci_dist_archive_path_safe("C:/a.c"));
+    EXPECT_TRUE(!fci_dist_archive_path_safe("src/a.c/"));
+
+    const char *ca = "int a = 1;\n";
+    const char *cb = "int b = 2;\n";
+    fci_dist_archive_entry_t e1[2] = {
+        { "src/b.c", (const uint8_t *)cb, strlen(cb) },
+        { "inc/a.h", (const uint8_t *)ca, strlen(ca) }
+    };
+    fci_dist_archive_entry_t e2[2] = {
+        { "inc/a.h", (const uint8_t *)ca, strlen(ca) },
+        { "src/b.c", (const uint8_t *)cb, strlen(cb) }
+    };
+    fci_err_t err;
+    uint8_t *buf1 = NULL, *buf2 = NULL;
+    size_t   len1 = 0U, len2 = 0U;
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_archive_pack(e1, 2U, 4096U, &buf1, &len1, &err) == FCI_OK);
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_archive_pack(e2, 2U, 4096U, &buf2, &len2, &err) == FCI_OK);
+    EXPECT_EQ_U64(len1, len2);
+    if (buf1 != NULL && buf2 != NULL && len1 == len2) {
+        EXPECT_TRUE(memcmp(buf1, buf2, len1) == 0);
+    }
+
+    /* Visit count + abort. */
+    size_t visited = 0U;
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_archive_visit(buf1, len1, 4096U, archive_visit_count,
+                                       &visited, &err) == FCI_OK);
+    EXPECT_EQ_U64(visited, 2U);
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_archive_visit(buf1, len1, 4096U, archive_visit_reject_b,
+                                       NULL, &err) != FCI_OK);
+
+    /* Unpack into temp dir and verify exact file contents. */
+    char cwd[FCI_MAX_PATH];
+    char root[FCI_MAX_PATH];
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_getcwd(cwd, sizeof(cwd), &err) == FCI_OK);
+    EXPECT_TRUE(fci_path_join(root, sizeof(root), cwd, ".fastci-dist-arch-test") == FCI_OK);
+    (void)fci_remove_tree(root, NULL);
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_mkdir_p(root, &err) == FCI_OK);
+    size_t unpacked = 0U;
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_archive_unpack(buf1, len1, root, 4096U, &unpacked, &err) == FCI_OK);
+    EXPECT_EQ_U64(unpacked, 2U);
+
+    char fa[FCI_MAX_PATH], fb[FCI_MAX_PATH];
+    EXPECT_TRUE(fci_path_join(fa, sizeof(fa), root, "inc/a.h") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(fb, sizeof(fb), root, "src/b.c") == FCI_OK);
+    uint8_t *rd = NULL;
+    size_t   rd_len = 0U;
+    EXPECT_TRUE(fci_read_file(fa, 1024U, &rd, &rd_len, &err) == FCI_OK);
+    EXPECT_EQ_U64(rd_len, strlen(ca));
+    if (rd != NULL && rd_len == strlen(ca)) EXPECT_TRUE(memcmp(rd, ca, rd_len) == 0);
+    free(rd);
+
+    /* pack_files roundtrip matches in-memory pack byte-for-byte. */
+    const char *rels[2] = { "src/b.c", "inc/a.h" };
+    uint8_t *buf3 = NULL;
+    size_t   len3 = 0U;
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_archive_pack_files(root, rels, 2U, 4096U, &buf3, &len3, &err) == FCI_OK);
+    EXPECT_EQ_U64(len3, len1);
+    if (buf1 != NULL && buf3 != NULL && len1 == len3) {
+        EXPECT_TRUE(memcmp(buf1, buf3, len1) == 0);
+    }
+    free(buf3);
+
+    /* Reject bad magic, truncation, oversize budget, and duplicate/unsafe paths. */
+    if (buf1 != NULL && len1 > 8U) {
+        buf1[0] = 'X';
+        EXPECT_TRUE(fci_dist_archive_unpack(buf1, len1, root, 4096U, NULL, &err) != FCI_OK);
+        buf1[0] = 'F';
+        EXPECT_TRUE(fci_dist_archive_unpack(buf1, len1 - 1U, root, 4096U, NULL, &err) != FCI_OK);
+        EXPECT_TRUE(fci_dist_archive_unpack(buf1, len1, root, 4U, NULL, &err) != FCI_OK);
+    }
+    fci_dist_archive_entry_t dup[2] = {
+        { "src/a.c", (const uint8_t *)ca, strlen(ca) },
+        { "src/a.c", (const uint8_t *)cb, strlen(cb) }
+    };
+    uint8_t *bad_buf = NULL;
+    size_t   bad_len = 0U;
+    EXPECT_TRUE(fci_dist_archive_pack(dup, 2U, 4096U, &bad_buf, &bad_len, &err) != FCI_OK);
+    fci_dist_archive_entry_t trav[1] = {
+        { "../evil.c", (const uint8_t *)ca, strlen(ca) }
+    };
+    EXPECT_TRUE(fci_dist_archive_pack(trav, 1U, 4096U, &bad_buf, &bad_len, &err) != FCI_OK);
+
+    (void)fci_remove_tree(root, NULL);
+    free(buf1);
+    free(buf2);
+}
+
+static void test_v3_keys_quotas_stats_and_persistence(void) {
+    fci_dist_caps_t c;
+    make_caps(&c, "linux", "x86_64", "8888888888888888888888888888888888888888888888888888888888888888");
+    char in1[FCI_DIST_KEY_CAP], in2[FCI_DIST_KEY_CAP], in3[FCI_DIST_KEY_CAP], obj[FCI_DIST_KEY_CAP];
+    make_key(in1, '1');
+    make_key(in2, '2');
+    make_key(in3, '3');
+    make_key(obj, '9');
+
+    /* v3 key: preproc matches v1; archive differs from preproc & across entry_path. */
+    const char *args[1] = {"-O2"};
+    char kv1[FCI_DIST_KEY_CAP], kv3p[FCI_DIST_KEY_CAP], kv3a[FCI_DIST_KEY_CAP], kv3b[FCI_DIST_KEY_CAP];
+    fci_dist_request_key(&c, "c", in1, args, 1U, kv1);
+    fci_dist_request_key_v3(&c, "c", "preproc", NULL, in1, args, 1U, kv3p);
+    fci_dist_request_key_v3(&c, "c", "archive", "src/a.c", in1, args, 1U, kv3a);
+    fci_dist_request_key_v3(&c, "c", "archive", "src/b.c", in1, args, 1U, kv3b);
+    EXPECT_TRUE(strcmp(kv1, kv3p) == 0);
+    EXPECT_TRUE(strcmp(kv3p, kv3a) != 0);
+    EXPECT_TRUE(strcmp(kv3a, kv3b) != 0);
+
+    /* All 5 Phase-2 languages produce valid 64-hex keys; unknown language fails. */
+    char krust[FCI_DIST_KEY_CAP], kmsvc[FCI_DIST_KEY_CAP], kmsvc_c[FCI_DIST_KEY_CAP], kbad[FCI_DIST_KEY_CAP];
+    fci_dist_request_key_v3(&c, "rust", "archive", "src/lib.rs", in2, NULL, 0U, krust);
+    fci_dist_request_key_v3(&c, "msvc-c++", "archive", "src/app.cpp", in3, NULL, 0U, kmsvc);
+    fci_dist_request_key_v3(&c, "msvc-c", "preproc", NULL, in3, NULL, 0U, kmsvc_c);
+    fci_dist_request_key_v3(&c, "python", "archive", "a.py", in1, NULL, 0U, kbad);
+    EXPECT_EQ_U64(strlen(krust), 64U);
+    EXPECT_EQ_U64(strlen(kmsvc), 64U);
+    EXPECT_EQ_U64(strlen(kmsvc_c), 64U);
+    EXPECT_EQ_U64(strlen(kbad), 0U);
+
+    /* Quotas: max_pending=2, max_running=1, max_slots_per_worker=2, max_jobs_per_worker=1. */
+    fci_dist_quotas_t quotas;
+    memset(&quotas, 0, sizeof(quotas));
+    quotas.max_pending_jobs     = 2U;
+    quotas.max_running_jobs     = 1U;
+    quotas.max_slots_per_worker = 2U;
+    quotas.max_jobs_per_worker  = 1U;
+
+    fci_dist_sched_t *s = make_sched(8U, 4U, 60000U, 60000U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    EXPECT_RC(fci_dist_sched_set_quotas(s, &quotas), FCI_DIST_OK);
+
+    /* Slot quota enforced. */
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c, 3U, 0), FCI_DIST_QUOTA_EXCEEDED);
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c, 2U, 0), FCI_DIST_OK);
+
+    /* Pending quota enforced at 2; idempotency checks input_mode & entry_path. */
+    uint64_t id1 = 0U, id2 = 0U, id3 = 0U;
+    EXPECT_RC(fci_dist_sched_submit_v2(s, &c, "c", "archive", "src/a.c", kv3a, in1,
+                                       args, 1U, 10000U, 10, &id1), FCI_DIST_OK);
+    /* Conflicting entry_path with same request_key rejected. */
+    EXPECT_RC(fci_dist_sched_submit_v2(s, &c, "c", "archive", "src/b.c", kv3a, in1,
+                                       args, 1U, 10000U, 11, &id2), FCI_DIST_INVAL);
+    EXPECT_RC(fci_dist_sched_submit_v2(s, &c, "rust", "archive", "src/lib.rs", krust, in2,
+                                       NULL, 0U, 10000U, 12, &id2), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_submit_v2(s, &c, "msvc-c++", "archive", "src/app.cpp", kmsvc, in3,
+                                       NULL, 0U, 10000U, 13, &id3), FCI_DIST_QUOTA_EXCEEDED);
+
+    /* Claim id1: running quota = 1 blocks claiming id2 even though w1 has 2 slots. */
+    fci_dist_job_view_t v;
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 20, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.id, id1);
+    EXPECT_TRUE(strcmp(v.input_mode, "archive") == 0);
+    EXPECT_TRUE(strcmp(v.entry_path, "src/a.c") == 0);
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 21, &v), FCI_DIST_NO_JOB);
+
+    /* Complete id1 and check live + cumulative + per-worker telemetry. */
+    EXPECT_RC(fci_dist_sched_complete(s, "w1", id1, obj, 0, 25), FCI_DIST_OK);
+    fci_dist_sched_stats_t st;
+    EXPECT_RC(fci_dist_sched_stats(s, &st), FCI_DIST_OK);
+    EXPECT_EQ_U64(st.jobs_pending, 1U);
+    EXPECT_EQ_U64(st.jobs_running, 0U);
+    EXPECT_EQ_U64(st.jobs_done, 1U);
+    EXPECT_EQ_U64(st.active_workers, 1U);
+    EXPECT_EQ_U64(st.total_submitted, 2U);
+    EXPECT_EQ_U64(st.total_completed, 1U);
+    EXPECT_EQ_U64(st.total_quota_rejected, 2U);
+
+    fci_dist_worker_stats_t ws[4];
+    size_t wcount = 0U;
+    EXPECT_RC(fci_dist_sched_worker_stats(s, ws, 4U, &wcount), FCI_DIST_OK);
+    EXPECT_EQ_U64(wcount, 1U);
+    if (wcount == 1U) {
+        EXPECT_TRUE(strcmp(ws[0].worker_id, "w1") == 0);
+        EXPECT_EQ_U64(ws[0].jobs_completed, 1U);
+        EXPECT_EQ_U64(ws[0].used, 0U);
+    }
+
+    /* Claim id2 (now RUNNING) and submit id3 (now PENDING), then save state. */
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 30, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.id, id2);
+    EXPECT_RC(fci_dist_sched_submit_v2(s, &c, "msvc-c++", "archive", "src/app.cpp", kmsvc, in3,
+                                       NULL, 0U, 10000U, 31, &id3), FCI_DIST_OK);
+
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], state_file[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_getcwd(cwd, sizeof(cwd), &err) == FCI_OK);
+    EXPECT_TRUE(fci_path_join(root, sizeof(root), cwd, ".fastci-sched-state-test") == FCI_OK);
+    (void)fci_remove_tree(root, NULL);
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_mkdir_p(root, &err) == FCI_OK);
+    EXPECT_TRUE(fci_path_join(state_file, sizeof(state_file), root, "sched.json") == FCI_OK);
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_sched_save(s, state_file, 35, &err) == FCI_OK);
+    fci_dist_sched_destroy(s);
+
+    /* Load into a fresh scheduler: RUNNING id2 must be re-queued as PENDING! */
+    fci_dist_sched_t *s2 = make_sched(8U, 4U, 60000U, 60000U);
+    EXPECT_TRUE(s2 != NULL);
+    if (s2 != NULL) {
+        EXPECT_RC(fci_dist_sched_set_quotas(s2, &quotas), FCI_DIST_OK);
+        fci_err_clear(&err);
+        EXPECT_TRUE(fci_dist_sched_load(s2, state_file, 100, &err) == FCI_OK);
+
+        fci_dist_job_view_t v1, v2, v3;
+        EXPECT_RC(fci_dist_sched_get(s2, id1, 100, &v1), FCI_DIST_OK);
+        EXPECT_EQ_U64(v1.state, FCI_DIST_JOB_DONE);
+        EXPECT_TRUE(strcmp(v1.object_key, obj) == 0);
+
+        EXPECT_RC(fci_dist_sched_get(s2, id2, 100, &v2), FCI_DIST_OK);
+        EXPECT_EQ_U64(v2.state, FCI_DIST_JOB_PENDING);
+        EXPECT_TRUE(strcmp(v2.lang, "rust") == 0);
+        EXPECT_TRUE(strcmp(v2.input_mode, "archive") == 0);
+        EXPECT_TRUE(strcmp(v2.entry_path, "src/lib.rs") == 0);
+
+        EXPECT_RC(fci_dist_sched_get(s2, id3, 100, &v3), FCI_DIST_OK);
+        EXPECT_EQ_U64(v3.state, FCI_DIST_JOB_PENDING);
+        EXPECT_TRUE(strcmp(v3.lang, "msvc-c++") == 0);
+
+        fci_dist_sched_stats_t st2;
+        EXPECT_RC(fci_dist_sched_stats(s2, &st2), FCI_DIST_OK);
+        EXPECT_EQ_U64(st2.total_submitted, 3U);
+        EXPECT_EQ_U64(st2.total_completed, 1U);
+        EXPECT_EQ_U64(st2.jobs_pending, 2U);
+
+        /* Re-register worker and finish re-queued id2. */
+        EXPECT_RC(fci_dist_sched_register_worker(s2, "w1", &c, 2U, 105), FCI_DIST_OK);
+        EXPECT_RC(fci_dist_sched_next_job(s2, "w1", 106, &v), FCI_DIST_OK);
+        EXPECT_EQ_U64(v.id, id2);
+        EXPECT_RC(fci_dist_sched_complete(s2, "w1", id2, obj, 0, 110), FCI_DIST_OK);
+
+        /* Corrupt state file must be rejected cleanly. */
+        char bad_file[FCI_MAX_PATH];
+        EXPECT_TRUE(fci_path_join(bad_file, sizeof(bad_file), root, "bad.json") == FCI_OK);
+        EXPECT_TRUE(fci_write_file_atomic(bad_file, "{not json", 9U, 0644U, &err) == FCI_OK);
+        EXPECT_TRUE(fci_dist_sched_load(s2, bad_file, 120, &err) != FCI_OK);
+
+        fci_dist_sched_destroy(s2);
+    }
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(void) {
     test_lifecycle();
     test_capability_mismatch();
@@ -660,6 +941,8 @@ int main(void) {
     test_result_for_wrong_worker();
     test_hardening_regressions();
     test_terminal_slot_reclamation();
+    test_dist_archive();
+    test_v3_keys_quotas_stats_and_persistence();
     if (g_failures != 0) {
         fprintf(stderr, "dist scheduler tests: %d failure(s)\n", g_failures);
         return 1;

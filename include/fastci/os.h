@@ -117,6 +117,17 @@ fci_status_t fci_env_snapshot_build(const fci_env_kv_t *overrides, size_t overri
 void         fci_env_snapshot_free(fci_env_snapshot_t *snap);
 
 typedef struct {
+    bool     enable;          /* apply OS process isolation / resource limits */
+    bool     no_new_privs;    /* Linux PR_SET_NO_NEW_PRIVS; Windows Job UI restrictions */
+    bool     disable_core;    /* POSIX RLIMIT_CORE = 0 */
+    uint32_t max_procs;       /* Windows JOB_OBJECT_LIMIT_ACTIVE_PROCESS (0 = unlimited) */
+    uint64_t max_mem_bytes;   /* opt-in memory limit (0 = unlimited; skipped under Fil-C/sanitizers) */
+    uint64_t max_fsize_bytes; /* POSIX RLIMIT_FSIZE (0 = unlimited) */
+    uint32_t max_cpu_sec;     /* POSIX RLIMIT_CPU (0 = unlimited) */
+    uint32_t max_open_files;  /* POSIX RLIMIT_NOFILE (0 = unlimited) */
+} fci_proc_sandbox_t;
+
+typedef struct {
     const char *const *argv;
     size_t             argc;
     const char        *cwd;
@@ -127,6 +138,7 @@ typedef struct {
     size_t             max_output_bytes; /* 0 = FCI_MAX_LOG_BYTES */
     bool               merge_stderr;
     bool               inherit_stdio;    /* true for transparent wrapper e.g. `fastci cc` */
+    fci_proc_sandbox_t sandbox;          /* optional OS sandboxing (zero = disabled) */
 } fci_proc_spec_t;
 
 typedef struct {

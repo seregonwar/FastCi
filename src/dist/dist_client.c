@@ -10,6 +10,8 @@
 
 #include "fastci/dist_client.h"
 #include "fastci/cas.h"
+#include "fastci/dep_scan.h"
+#include "fastci/dist_archive.h"
 #include "fastci/dist_http.h"
 #include "fastci/dist_worker.h"
 #include "fastci/hash.h"
@@ -19,6 +21,7 @@
 #include "fastci/ccache.h"
 #include "json_pal.h"
 
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,6 +49,24 @@ static bool dc_starts(const char *s, const char *pfx) {
     return strncmp(s, pfx, strlen(pfx)) == 0;
 }
 
+static void dc_base_lower(const char *path, char out[64]) {
+    out[0] = '\0';
+    if (path == NULL) return;
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    size_t n = strlen(base);
+    if (n >= 64U) n = 63U;
+    for (size_t i = 0U; i < n; ++i) {
+        out[i] = (char)tolower((unsigned char)base[i]);
+    }
+    out[n] = '\0';
+    if (n > 4U && strcmp(out + n - 4U, ".exe") == 0) {
+        out[n - 4U] = '\0';
+    }
+}
+
 static bool dc_is_cpp_driver(const char *path) {
     if (path == NULL) return false;
     const char *base = path;
@@ -56,28 +77,68 @@ static bool dc_is_cpp_driver(const char *path) {
            dc_starts(base, "g++") || dc_starts(base, "c++");
 }
 
+static bool dc_is_msvc_driver(const char *path) {
+    char low[64];
+    dc_base_lower(path, low);
+    return strcmp(low, "cl") == 0 || strcmp(low, "clang-cl") == 0 ||
+           strcmp(low, "fake_cl") == 0;
+}
+
+static bool dc_is_rustc_driver(const char *path) {
+    char low[64];
+    dc_base_lower(path, low);
+    return strcmp(low, "rustc") == 0 || dc_starts(low, "fake_rustc");
+}
+
+static bool dc_lang_valid(const char *lang) {
+    return lang != NULL &&
+           (strcmp(lang, "c") == 0 || strcmp(lang, "c++") == 0 ||
+            strcmp(lang, "msvc-c") == 0 || strcmp(lang, "msvc-c++") == 0 ||
+            strcmp(lang, "rust") == 0);
+}
+
+static bool dc_lang_is_msvc(const char *lang) {
+    return lang != NULL &&
+           (strcmp(lang, "msvc-c") == 0 || strcmp(lang, "msvc-c++") == 0);
+}
+
+static bool dc_lang_is_rust(const char *lang) {
+    return lang != NULL && strcmp(lang, "rust") == 0;
+}
+
 const char *fci_dist_client_lang(const char *compiler, const char *src_file) {
+    bool is_rustc = dc_is_rustc_driver(compiler);
+    bool is_msvc  = dc_is_msvc_driver(compiler);
     if (src_file != NULL) {
         size_t n = strlen(src_file);
+        if (n >= 3U && strcmp(src_file + n - 3U, ".rs") == 0) {
+            return "rust";
+        }
+        if (is_rustc) return NULL;
         if (n >= 4U && (strcmp(src_file + n - 4U, ".cpp") == 0 ||
                         strcmp(src_file + n - 4U, ".cxx") == 0 ||
                         strcmp(src_file + n - 4U, ".c++") == 0)) {
-            return "c++";
+            return is_msvc ? "msvc-c++" : "c++";
         }
         // lgtm[cpp/user-controlled-bypass] -- language selection, not authentication
         if (n >= 3U && (strcmp(src_file + n - 3U, ".cc") == 0 ||
                         strcmp(src_file + n - 3U, ".CC") == 0 ||
                         strcmp(src_file + n - 3U, ".cp") == 0 ||
                         strcmp(src_file + n - 3U, ".ii") == 0)) {
-            return "c++";
+            return is_msvc ? "msvc-c++" : "c++";
         }
-        if (n >= 2U && strcmp(src_file + n - 2U, ".C") == 0) return "c++";
+        if (n >= 2U && strcmp(src_file + n - 2U, ".C") == 0) {
+            return is_msvc ? "msvc-c++" : "c++";
+        }
         if (n >= 2U && (strcmp(src_file + n - 2U, ".c") == 0 ||
                         strcmp(src_file + n - 2U, ".i") == 0)) {
+            if (is_msvc) return "msvc-c";
             return dc_is_cpp_driver(compiler) ? "c++" : "c";
         }
-        return NULL; /* Objective-C/C++, CUDA, headers, ... are not phase 1 */
+        return NULL; /* Objective-C/C++, CUDA, headers, ... fall back locally */
     }
+    if (is_rustc) return "rust";
+    if (is_msvc) return "msvc-c";
     return dc_is_cpp_driver(compiler) ? "c++" : "c";
 }
 
@@ -177,6 +238,289 @@ static bool dc_forward_skip(const char *a, bool *skip_next) {
         return true;
     }
     return false;
+}
+
+static bool dc_msvc_preproc_argv(const char *compiler, const char *const *argv,
+                                 size_t argc, const char *src_file,
+                                 const char ***out, size_t *out_count) {
+    const char **pp = (const char **)calloc(argc + 8U, sizeof(const char *));
+    if (pp == NULL) return false;
+    size_t n = 0U;
+    pp[n++] = compiler;
+    pp[n++] = "/nologo";
+    for (size_t i = 1U; i < argc; ++i) {
+        const char *a = argv[i];
+        if (strcmp(a, "/c") == 0 || strcmp(a, "-c") == 0 ||
+            strcmp(a, "/E") == 0 || strcmp(a, "-E") == 0 ||
+            strcmp(a, "/P") == 0 || strcmp(a, "-P") == 0 ||
+            strcmp(a, "/nologo") == 0 || strcmp(a, "-nologo") == 0) {
+            continue;
+        }
+        if (strcmp(a, "/Fo") == 0 || strcmp(a, "-Fo") == 0) {
+            if (i + 1U < argc) i++;
+            continue;
+        }
+        if (dc_starts(a, "/Fo") || dc_starts(a, "-Fo") ||
+            dc_starts(a, "/Tc") || dc_starts(a, "-Tc") ||
+            dc_starts(a, "/Tp") || dc_starts(a, "-Tp")) {
+            continue;
+        }
+        if (strcmp(a, "/I") == 0 || strcmp(a, "-I") == 0 ||
+            strcmp(a, "/D") == 0 || strcmp(a, "-D") == 0 ||
+            strcmp(a, "/U") == 0 || strcmp(a, "-U") == 0) {
+            pp[n++] = a;
+            if (i + 1U < argc) pp[n++] = argv[++i];
+            continue;
+        }
+        if (src_file != NULL && strcmp(a, src_file) == 0) continue;
+        pp[n++] = a;
+    }
+    pp[n++] = "/E";
+    pp[n++] = src_file;
+    pp[n]   = NULL;
+    *out       = pp;
+    *out_count = n;
+    return true;
+}
+
+static bool dc_push_tok(char storage[][FCI_DIST_ARG_CAP],
+                        const char *args_out[], size_t args_cap,
+                        size_t *count, const char *tok) {
+    if (*count >= args_cap || tok == NULL) return false;
+    size_t tlen = strlen(tok);
+    if (tlen == 0U || tlen >= (size_t)FCI_DIST_ARG_CAP) return false;
+    memcpy(storage[*count], tok, tlen + 1U);
+    args_out[*count] = storage[*count];
+    (*count)++;
+    return true;
+}
+
+static bool dc_norm_inc_dir(const char *raw, char out[FCI_DIST_ARG_CAP - 4U]) {
+    if (raw == NULL || raw[0] == '\0') return false;
+    char tmp[FCI_DIST_ARG_CAP];
+    size_t n = strlen(raw);
+    if (n >= sizeof(tmp)) return false;
+    for (size_t i = 0U; i <= n; ++i) {
+        tmp[i] = (raw[i] == '\\') ? '/' : raw[i];
+    }
+    const char *p = tmp;
+    while (p[0] == '.' && p[1] == '/') p += 2;
+    size_t plen = strlen(p);
+    while (plen > 1U && p[plen - 1U] == '/') plen--;
+    if (plen == 0U || (plen == 1U && p[0] == '.')) {
+        out[0] = '.';
+        out[1] = '\0';
+        return true;
+    }
+    char sub[FCI_DIST_ARG_CAP];
+    if (plen >= sizeof(sub)) return false;
+    memcpy(sub, p, plen);
+    sub[plen] = '\0';
+    return fci_dist_archive_canonical_path(sub, out, FCI_DIST_ARG_CAP - 4U);
+}
+
+bool fci_dist_client_forward_args_for_lang(const char *lang, bool archive_mode,
+                                           const char *const *argv, size_t argc,
+                                           const char *src_file, const char *obj_file,
+                                           char storage[][FCI_DIST_ARG_CAP],
+                                           const char *args_out[], size_t args_cap,
+                                           size_t *argc_out) {
+    if (lang == NULL || argv == NULL || argc == 0U ||
+        storage == NULL || args_out == NULL || argc_out == NULL) {
+        return false;
+    }
+    const char *imode = archive_mode ? "archive" : "preproc";
+    size_t n = 0U;
+
+    if (dc_lang_is_rust(lang)) {
+        if (!archive_mode) return false;
+        static const char *const k_rs_eq[] = {
+            "--edition", "--crate-type", "--crate-name", "--emit",
+            "--cap-lints", "--target", "--cfg"
+        };
+        for (size_t i = 1U; i < argc; ++i) {
+            const char *a = argv[i];
+            if ((src_file != NULL && strcmp(a, src_file) == 0) ||
+                (obj_file != NULL && strcmp(a, obj_file) == 0)) {
+                continue;
+            }
+            if (strcmp(a, "-o") == 0) {
+                if (i + 1U >= argc) return false;
+                i++;
+                continue;
+            }
+            if (dc_starts(a, "-o") && a[2] != '\0') continue;
+
+            char combined[FCI_DIST_ARG_CAP];
+            const char *tok = a;
+            bool matched_two = false;
+            for (size_t k = 0U; k < sizeof(k_rs_eq) / sizeof(k_rs_eq[0]); ++k) {
+                if (strcmp(a, k_rs_eq[k]) == 0) {
+                    if (i + 1U >= argc) return false;
+                    int wn = snprintf(combined, sizeof(combined), "%s=%s", a, argv[++i]);
+                    if (wn <= 0 || (size_t)wn >= sizeof(combined)) return false;
+                    tok = combined;
+                    matched_two = true;
+                    break;
+                }
+            }
+            if (!matched_two &&
+                (strcmp(a, "-C") == 0 || strcmp(a, "-A") == 0 ||
+                 strcmp(a, "-W") == 0 || strcmp(a, "-D") == 0 ||
+                 strcmp(a, "-F") == 0)) {
+                if (i + 1U >= argc) return false;
+                int wn = snprintf(combined, sizeof(combined), "%s%s", a, argv[++i]);
+                if (wn <= 0 || (size_t)wn >= sizeof(combined)) return false;
+                tok = combined;
+            }
+            if (!fci_dist_worker_arg_safe_ex("rust", "archive", tok)) return false;
+            if (!dc_push_tok(storage, args_out, args_cap, &n, tok)) return false;
+        }
+        *argc_out = n;
+        return true;
+    }
+
+    if (dc_lang_is_msvc(lang)) {
+        for (size_t i = 1U; i < argc; ++i) {
+            const char *a = argv[i];
+            if ((src_file != NULL && strcmp(a, src_file) == 0) ||
+                (obj_file != NULL && strcmp(a, obj_file) == 0)) {
+                continue;
+            }
+            if (strcmp(a, "/c") == 0 || strcmp(a, "-c") == 0 ||
+                strcmp(a, "/nologo") == 0 || strcmp(a, "-nologo") == 0) {
+                continue;
+            }
+            if (strcmp(a, "/Fo") == 0 || strcmp(a, "-Fo") == 0 ||
+                strcmp(a, "/Tc") == 0 || strcmp(a, "-Tc") == 0 ||
+                strcmp(a, "/Tp") == 0 || strcmp(a, "-Tp") == 0) {
+                if (i + 1U >= argc) return false;
+                i++;
+                continue;
+            }
+            if (dc_starts(a, "/Fo") || dc_starts(a, "-Fo") ||
+                dc_starts(a, "/Tc") || dc_starts(a, "-Tc") ||
+                dc_starts(a, "/Tp") || dc_starts(a, "-Tp")) {
+                continue;
+            }
+            if (strcmp(a, "/I") == 0 || strcmp(a, "-I") == 0 ||
+                dc_starts(a, "/I") || dc_starts(a, "-I")) {
+                const char *val = (a[2] != '\0') ? (a + 2) : NULL;
+                if (val == NULL) {
+                    if (i + 1U >= argc) return false;
+                    val = argv[++i];
+                }
+                if (!archive_mode) continue;
+                char norm[FCI_DIST_ARG_CAP - 4U];
+                if (!dc_norm_inc_dir(val, norm)) return false;
+                char combined[FCI_DIST_ARG_CAP];
+                int wn = snprintf(combined, sizeof(combined), "/I%s", norm);
+                if (wn <= 0 || (size_t)wn >= sizeof(combined) ||
+                    !fci_dist_worker_arg_safe_ex(lang, imode, combined) ||
+                    !dc_push_tok(storage, args_out, args_cap, &n, combined)) {
+                    return false;
+                }
+                continue;
+            }
+            if (strcmp(a, "/D") == 0 || strcmp(a, "-D") == 0 ||
+                strcmp(a, "/U") == 0 || strcmp(a, "-U") == 0 ||
+                dc_starts(a, "/D") || dc_starts(a, "-D") ||
+                dc_starts(a, "/U") || dc_starts(a, "-U")) {
+                char flag = a[1];
+                const char *val = (a[2] != '\0') ? (a + 2) : NULL;
+                if (val == NULL) {
+                    if (i + 1U >= argc) return false;
+                    val = argv[++i];
+                }
+                if (!archive_mode) continue;
+                char combined[FCI_DIST_ARG_CAP];
+                int wn = snprintf(combined, sizeof(combined), "/%c%s", flag, val);
+                if (wn <= 0 || (size_t)wn >= sizeof(combined) ||
+                    !fci_dist_worker_arg_safe_ex(lang, imode, combined) ||
+                    !dc_push_tok(storage, args_out, args_cap, &n, combined)) {
+                    return false;
+                }
+                continue;
+            }
+            if (!fci_dist_worker_arg_safe_ex(lang, imode, a)) return false;
+            if (!dc_push_tok(storage, args_out, args_cap, &n, a)) return false;
+        }
+        *argc_out = n;
+        return true;
+    }
+
+    /* GCC / Clang C or C++. */
+    if (strcmp(lang, "c") != 0 && strcmp(lang, "c++") != 0) return false;
+    for (size_t i = 1U; i < argc; ++i) {
+        const char *a = argv[i];
+        if ((src_file != NULL && strcmp(a, src_file) == 0) ||
+            (obj_file != NULL && strcmp(a, obj_file) == 0)) {
+            continue;
+        }
+        if (archive_mode) {
+            if (strcmp(a, "-I") == 0 || (dc_starts(a, "-I") && a[2] != '\0')) {
+                const char *val = (a[2] != '\0') ? (a + 2) : NULL;
+                if (val == NULL) {
+                    if (i + 1U >= argc) return false;
+                    val = argv[++i];
+                }
+                char norm[FCI_DIST_ARG_CAP - 4U];
+                if (!dc_norm_inc_dir(val, norm)) return false;
+                char combined[FCI_DIST_ARG_CAP];
+                int wn = snprintf(combined, sizeof(combined), "-I%s", norm);
+                if (wn <= 0 || (size_t)wn >= sizeof(combined) ||
+                    !fci_dist_worker_arg_safe_ex(lang, imode, combined) ||
+                    !dc_push_tok(storage, args_out, args_cap, &n, combined)) {
+                    return false;
+                }
+                continue;
+            }
+            if (strcmp(a, "-D") == 0 || strcmp(a, "-U") == 0 ||
+                (dc_starts(a, "-D") && a[2] != '\0') ||
+                (dc_starts(a, "-U") && a[2] != '\0')) {
+                char flag = a[1];
+                const char *val = (a[2] != '\0') ? (a + 2) : NULL;
+                if (val == NULL) {
+                    if (i + 1U >= argc) return false;
+                    val = argv[++i];
+                }
+                char combined[FCI_DIST_ARG_CAP];
+                int wn = snprintf(combined, sizeof(combined), "-%c%s", flag, val);
+                if (wn <= 0 || (size_t)wn >= sizeof(combined) ||
+                    !fci_dist_worker_arg_safe_ex(lang, imode, combined) ||
+                    !dc_push_tok(storage, args_out, args_cap, &n, combined)) {
+                    return false;
+                }
+                continue;
+            }
+            /* Archive mode cannot pack external sysroot / forced headers. */
+            if (strcmp(a, "-isystem") == 0 || dc_starts(a, "-isystem") ||
+                strcmp(a, "-iquote") == 0 || dc_starts(a, "-iquote") ||
+                strcmp(a, "-idirafter") == 0 || dc_starts(a, "-idirafter") ||
+                strcmp(a, "-include") == 0 || dc_starts(a, "-include") ||
+                strcmp(a, "-imacros") == 0 || dc_starts(a, "-imacros") ||
+                strcmp(a, "--sysroot") == 0 || dc_starts(a, "--sysroot=") ||
+                strcmp(a, "-isysroot") == 0 || dc_starts(a, "-isysroot") ||
+                strcmp(a, "-F") == 0 || strcmp(a, "-iframework") == 0) {
+                return false;
+            }
+        }
+        bool skip_next = false;
+        if (dc_forward_skip(a, &skip_next)) {
+            if (skip_next) {
+                if (i + 1U >= argc) return false;
+                i++;
+            }
+            continue;
+        }
+        if (a[0] != '-') return false;
+        if (dc_starts(a, "-g") && !dc_starts(a, "-g0")) return false;
+        if (dc_starts(a, "-flto") || dc_starts(a, "-fuse-linker-plugin")) return false;
+        if (!fci_dist_worker_arg_safe_ex(lang, imode, a)) return false;
+        if (!dc_push_tok(storage, args_out, args_cap, &n, a)) return false;
+    }
+    *argc_out = n;
+    return true;
 }
 
 bool fci_dist_client_forward_args(const char *const *argv, size_t argc,
@@ -327,6 +671,162 @@ static bool dc_upload(const fci_dist_client_opts_t *opts, const uint8_t *data,
     return true;
 }
 
+static bool dc_is_abs_norm(const char *p) {
+    if (p == NULL || p[0] == '\0') return false;
+    if (p[0] == '/') return true;
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+        p[1] == ':' && p[2] == '/') {
+        return true;
+    }
+    return false;
+}
+
+static bool dc_norm_slashes(const char *in, char *out, size_t cap) {
+    if (in == NULL || out == NULL || cap < 2U) return false;
+    size_t n = strlen(in);
+    if (n == 0U || n >= cap) return false;
+    for (size_t i = 0U; i <= n; ++i) {
+        out[i] = (in[i] == '\\') ? '/' : in[i];
+    }
+    return true;
+}
+
+static bool dc_prefix_eq(const char *a, const char *b, size_t n) {
+#if defined(_WIN32)
+    for (size_t i = 0U; i < n; ++i) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) {
+            return false;
+        }
+    }
+    return true;
+#else
+    return memcmp(a, b, n) == 0;
+#endif
+}
+
+static bool dc_rel_path(const char *root_dir, const char *path,
+                        char *out, size_t out_cap) {
+    char rnorm[FCI_MAX_PATH];
+    char pnorm[FCI_MAX_PATH];
+    if (!dc_norm_slashes(root_dir, rnorm, sizeof(rnorm)) ||
+        !dc_norm_slashes(path, pnorm, sizeof(pnorm))) {
+        return false;
+    }
+    size_t rlen = strlen(rnorm);
+    while (rlen > 1U && rnorm[rlen - 1U] == '/') {
+        rnorm[--rlen] = '\0';
+    }
+    const char *rel = NULL;
+    size_t plen = strlen(pnorm);
+    if (plen > rlen && dc_prefix_eq(pnorm, rnorm, rlen) && pnorm[rlen] == '/') {
+        rel = pnorm + rlen + 1U;
+    } else if (dc_is_abs_norm(pnorm)) {
+        return false;
+    } else {
+        rel = pnorm;
+    }
+    while (rel[0] == '.' && rel[1] == '/') rel += 2;
+    return fci_dist_archive_canonical_path(rel, out, out_cap);
+}
+
+static fci_status_t dc_pack_archive(const char *lang, const char *root_dir,
+                                    const char *src_file,
+                                    const char *const *forward, size_t forward_count,
+                                    char entry_rel[FCI_DIST_ENTRY_CAP],
+                                    uint8_t **data_out, size_t *len_out,
+                                    fci_err_t *err) {
+    if (!dc_rel_path(root_dir, src_file, entry_rel, FCI_DIST_ENTRY_CAP)) {
+        return fci_err_set(err, FCI_ERR_UNSUP,
+                           "dist client: source outside archive root");
+    }
+    const char *search_dirs[64];
+    size_t      search_count = 0U;
+    for (size_t i = 0U; i < forward_count && search_count < 64U; ++i) {
+        const char *a = forward[i];
+        if (a == NULL) continue;
+        if ((dc_starts(a, "-I") || dc_starts(a, "/I")) && a[2] != '\0') {
+            search_dirs[search_count++] = a + 2;
+        }
+    }
+
+    fci_dep_scan_c_opts_t c_opts;
+    memset(&c_opts, 0, sizeof(c_opts));
+    c_opts.no_std_inc       = true;
+    c_opts.no_std_inc_pp    = true;
+    c_opts.use_env_includes = false;
+    c_opts.use_msvc_env     = false;
+    c_opts.relative_base    = root_dir;
+    c_opts.force_cpp        = (strcmp(lang, "c++") == 0 ||
+                               strcmp(lang, "msvc-c++") == 0);
+
+    fci_lang_t dlang = dc_lang_is_rust(lang) ? FCI_LANG_RUST : FCI_LANG_C;
+    const char *entry_ptr = entry_rel;
+    fci_dep_scan_result_t scan;
+    memset(&scan, 0, sizeof(scan));
+    fci_status_t dst = fci_dep_scan_ex(dlang, root_dir, &entry_ptr, 1U,
+                                       search_dirs, search_count, &c_opts,
+                                       NULL, true, &scan, err);
+    if (dst != FCI_OK) {
+        fci_dep_scan_result_free(&scan);
+        return dst;
+    }
+    if (scan.has_computed_include || scan.has_import_directive ||
+        scan.has_asm_file_directive || scan.has_time_macros) {
+        fci_dep_scan_result_free(&scan);
+        return fci_err_set(err, FCI_ERR_UNSUP,
+                           "dist client: unsupported directive for archive mode");
+    }
+
+    size_t cap = scan.resolved_files.len + 2U;
+    char (*rel_bufs)[FCI_DIST_ARCHIVE_PATH_MAX] =
+        (char (*)[FCI_DIST_ARCHIVE_PATH_MAX])calloc(cap, sizeof(*rel_bufs));
+    const char **rel_ptrs = (const char **)calloc(cap, sizeof(const char *));
+    if (rel_bufs == NULL || rel_ptrs == NULL) {
+        free(rel_bufs);
+        free(rel_ptrs);
+        fci_dep_scan_result_free(&scan);
+        return fci_err_set(err, FCI_ERR_NOMEM, "dist client: OOM archive list");
+    }
+
+    size_t rel_count = 0U;
+    bool   have_entry = false;
+    for (size_t i = 0U; i < scan.resolved_files.len; ++i) {
+        char rp[FCI_DIST_ARCHIVE_PATH_MAX];
+        if (!dc_rel_path(root_dir, scan.resolved_files.items[i], rp, sizeof(rp))) {
+            free(rel_bufs);
+            free(rel_ptrs);
+            fci_dep_scan_result_free(&scan);
+            return fci_err_set(err, FCI_ERR_UNSUP,
+                               "dist client: dependency outside archive root");
+        }
+        bool dup = false;
+        for (size_t j = 0U; j < rel_count; ++j) {
+            if (strcmp(rel_bufs[j], rp) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        memcpy(rel_bufs[rel_count], rp, strlen(rp) + 1U);
+        rel_ptrs[rel_count] = rel_bufs[rel_count];
+        if (strcmp(rp, entry_rel) == 0) have_entry = true;
+        rel_count++;
+    }
+    if (!have_entry) {
+        memcpy(rel_bufs[rel_count], entry_rel, strlen(entry_rel) + 1U);
+        rel_ptrs[rel_count] = rel_bufs[rel_count];
+        rel_count++;
+    }
+    fci_dep_scan_result_free(&scan);
+
+    fci_status_t pst = fci_dist_archive_pack_files(root_dir, rel_ptrs, rel_count,
+                                                   DC_MAX_INPUT_BYTES,
+                                                   data_out, len_out, err);
+    free(rel_bufs);
+    free(rel_ptrs);
+    return pst;
+}
+
 fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
                                      const fci_dist_client_req_t *req,
                                      fci_err_t *err) {
@@ -336,7 +836,7 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
         req->src_file == NULL || req->obj_file == NULL || req->lang == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "dist client: invalid request");
     }
-    if (strcmp(req->lang, "c") != 0 && strcmp(req->lang, "c++") != 0) {
+    if (!dc_lang_valid(req->lang)) {
         return fci_err_set(err, FCI_ERR_INVAL, "dist client: unsupported language");
     }
     uint32_t total_ms = (opts->timeout_ms > 0U) ? opts->timeout_ms
@@ -353,100 +853,161 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
     if (!dc_has_workers(&sched)) {
         return fci_err_set(err, FCI_ERR_NOTFOUND, "dist client: no workers registered");
     }
+
     const char *lang = req->lang;
-    for (size_t i = 1U; i < req->argc; ++i) {
-        const char *a = req->argv[i];
-        if (strcmp(a, "-x") == 0) {
-            if (i + 1U >= req->argc) {
-                return fci_err_set(err, FCI_ERR_UNSUP,
-                                   "dist client: missing -x language");
+    if (dc_lang_is_msvc(lang)) {
+        for (size_t i = 1U; i < req->argc; ++i) {
+            const char *a = req->argv[i];
+            if (strcmp(a, "/Tc") == 0 || strcmp(a, "-Tc") == 0 ||
+                dc_starts(a, "/Tc") || dc_starts(a, "-Tc")) {
+                lang = "msvc-c";
+            } else if (strcmp(a, "/Tp") == 0 || strcmp(a, "-Tp") == 0 ||
+                       dc_starts(a, "/Tp") || dc_starts(a, "-Tp")) {
+                lang = "msvc-c++";
             }
-            const char *v = req->argv[++i];
-            if (strcmp(v, "c") == 0 || strcmp(v, "c++") == 0) {
-                lang = (strcmp(v, "c++") == 0) ? "c++" : "c";
-            } else {
-                return fci_err_set(err, FCI_ERR_UNSUP,
-                                   "dist client: unsupported -x language");
-            }
-            continue;
         }
-        if (dc_starts(a, "-x") && a[2] != '\0') {
-            const char *v = a + 2;
-            if (strcmp(v, "c") == 0 || strcmp(v, "c++") == 0) {
-                lang = (strcmp(v, "c++") == 0) ? "c++" : "c";
-            } else {
-                return fci_err_set(err, FCI_ERR_UNSUP,
-                                   "dist client: unsupported -x language");
+    } else if (!dc_lang_is_rust(lang)) {
+        for (size_t i = 1U; i < req->argc; ++i) {
+            const char *a = req->argv[i];
+            if (strcmp(a, "-x") == 0) {
+                if (i + 1U >= req->argc) {
+                    return fci_err_set(err, FCI_ERR_UNSUP,
+                                       "dist client: missing -x language");
+                }
+                const char *v = req->argv[++i];
+                if (strcmp(v, "c") == 0 || strcmp(v, "c++") == 0) {
+                    lang = (strcmp(v, "c++") == 0) ? "c++" : "c";
+                } else {
+                    return fci_err_set(err, FCI_ERR_UNSUP,
+                                       "dist client: unsupported -x language");
+                }
+                continue;
             }
-            continue;
-        }
-        if (dc_opt_takes_value(a) && i + 1U < req->argc) {
-            i++;
+            if (dc_starts(a, "-x") && a[2] != '\0') {
+                const char *v = a + 2;
+                if (strcmp(v, "c") == 0 || strcmp(v, "c++") == 0) {
+                    lang = (strcmp(v, "c++") == 0) ? "c++" : "c";
+                } else {
+                    return fci_err_set(err, FCI_ERR_UNSUP,
+                                       "dist client: unsupported -x language");
+                }
+                continue;
+            }
+            if (dc_opt_takes_value(a) && i + 1U < req->argc) {
+                i++;
+            }
         }
     }
-    const char *compiler = req->argv[0];
+
+    const bool  archive_mode = dc_lang_is_rust(lang) || opts->use_archive;
+    const char *input_mode   = archive_mode ? "archive" : "preproc";
+    const char *compiler     = req->argv[0];
+    char (*fwd_storage)[FCI_DIST_ARG_CAP] =
+        (char (*)[FCI_DIST_ARG_CAP])calloc(FCI_DIST_MAX_ARGS, sizeof(*fwd_storage));
+    if (fwd_storage == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "dist client: OOM forward args");
+    }
     const char *forward[FCI_DIST_MAX_ARGS];
     size_t      forward_count = 0U;
-    if (!fci_dist_client_forward_args(req->argv, req->argc, req->src_file,
-                                      req->obj_file, forward,
-                                      FCI_DIST_MAX_ARGS, &forward_count)) {
+    if (!fci_dist_client_forward_args_for_lang(lang, archive_mode, req->argv,
+                                               req->argc, req->src_file,
+                                               req->obj_file, fwd_storage,
+                                               forward, FCI_DIST_MAX_ARGS,
+                                               &forward_count)) {
+        free(fwd_storage);
         return fci_err_set(err, FCI_ERR_UNSUP, "dist client: unsupported flags");
     }
 
-    const char **pp = NULL;
-    size_t       pp_count = 0U;
-    if (!dc_preproc_argv(compiler, req->argv, req->argc, req->src_file,
-                         &pp, &pp_count)) {
-        return fci_err_set(err, FCI_ERR_NOMEM, "dist client: OOM preprocess argv");
-    }
-    fci_proc_spec_t pspec;
-    memset(&pspec, 0, sizeof(pspec));
-    pspec.argv             = pp;
-    pspec.argc             = pp_count;
-    pspec.timeout_ms       = DC_PP_TIMEOUT_MS;
-    pspec.max_output_bytes = DC_MAX_INPUT_BYTES;
-    fci_proc_result_t pres;
-    memset(&pres, 0, sizeof(pres));
-    fci_status_t pst = fci_proc_run(&pspec, &pres, NULL);
-    free(pp);
-    if (pst != FCI_OK || pres.timed_out || pres.exit_code != 0 ||
-        pres.stdout_buf == NULL || pres.stdout_len == 0U ||
-        pres.output_truncated || pres.stdout_len > DC_MAX_INPUT_BYTES) {
+    uint8_t *input_data = NULL;
+    size_t   input_len  = 0U;
+    char     entry_path[FCI_DIST_ENTRY_CAP];
+    entry_path[0] = '\0';
+
+    if (archive_mode) {
+        char cwd_buf[FCI_MAX_PATH];
+        const char *root_dir = req->archive_root;
+        if (root_dir == NULL || root_dir[0] == '\0') {
+            if (fci_getcwd(cwd_buf, sizeof(cwd_buf), err) != FCI_OK) {
+                free(fwd_storage);
+                return fci_err_set(err, FCI_ERR_IO, "dist client: getcwd failed");
+            }
+            root_dir = cwd_buf;
+        }
+        fci_status_t ast = dc_pack_archive(lang, root_dir, req->src_file,
+                                           forward, forward_count, entry_path,
+                                           &input_data, &input_len, err);
+        if (ast != FCI_OK) {
+            free(fwd_storage);
+            return ast;
+        }
+    } else {
+        const char **pp = NULL;
+        size_t       pp_count = 0U;
+        bool pp_ok = dc_lang_is_msvc(lang)
+                         ? dc_msvc_preproc_argv(compiler, req->argv, req->argc,
+                                                req->src_file, &pp, &pp_count)
+                         : dc_preproc_argv(compiler, req->argv, req->argc,
+                                           req->src_file, &pp, &pp_count);
+        if (!pp_ok) {
+            free(fwd_storage);
+            return fci_err_set(err, FCI_ERR_NOMEM,
+                               "dist client: OOM preprocess argv");
+        }
+        fci_proc_spec_t pspec;
+        memset(&pspec, 0, sizeof(pspec));
+        pspec.argv             = pp;
+        pspec.argc             = pp_count;
+        pspec.timeout_ms       = DC_PP_TIMEOUT_MS;
+        pspec.max_output_bytes = DC_MAX_INPUT_BYTES;
+        fci_proc_result_t pres;
+        memset(&pres, 0, sizeof(pres));
+        fci_status_t pst = fci_proc_run(&pspec, &pres, NULL);
+        free(pp);
+        if (pst != FCI_OK || pres.timed_out || pres.exit_code != 0 ||
+            pres.stdout_buf == NULL || pres.stdout_len == 0U ||
+            pres.output_truncated || pres.stdout_len > DC_MAX_INPUT_BYTES) {
+            fci_proc_result_free(&pres);
+            free(fwd_storage);
+            return fci_err_set(err, FCI_ERR_IO, "dist client: preprocessing failed");
+        }
+        input_data      = (uint8_t *)pres.stdout_buf;
+        input_len       = pres.stdout_len;
+        pres.stdout_buf = NULL;
+        pres.stdout_len = 0U;
         fci_proc_result_free(&pres);
-        return fci_err_set(err, FCI_ERR_IO, "dist client: preprocessing failed");
     }
 
     char cas_root[FCI_MAX_PATH];
     size_t work_len = strlen(opts->work_root);
     if (work_len == 0U || work_len >= sizeof(cas_root)) {
-        fci_proc_result_free(&pres);
+        free(input_data);
+        free(fwd_storage);
         return fci_err_set(err, FCI_ERR_LIMIT, "dist client: work path too long");
     }
     memcpy(cas_root, opts->work_root, work_len + 1U);
     fci_err_t lerr;
     fci_err_clear(&lerr);
     if (fci_mkdir_p(opts->work_root, &lerr) != FCI_OK) {
-        fci_proc_result_free(&pres);
+        free(input_data);
+        free(fwd_storage);
         return fci_err_set(err, FCI_ERR_IO, "dist client: work root");
     }
     fci_cas_t cas;
     if (fci_cas_open(&cas, cas_root, 1U, &lerr) != FCI_OK) {
-        fci_proc_result_free(&pres);
+        free(input_data);
+        free(fwd_storage);
         return fci_err_set(err, FCI_ERR_IO, "dist client: local CAS");
     }
     char input_hex[FCI_DIST_KEY_CAP];
     fci_remote_cas_t *remote = NULL;
-    if (!dc_upload(opts, (const uint8_t *)pres.stdout_buf, pres.stdout_len,
-                   input_hex, &cas, &remote, err)) {
-        fci_proc_result_free(&pres);
+    if (!dc_upload(opts, input_data, input_len, input_hex, &cas, &remote, err)) {
+        free(input_data);
+        free(fwd_storage);
         if (remote != NULL) fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_IO, "dist client: CAS upload failed");
     }
-    size_t pp_len = pres.stdout_len;
-    uint8_t *pp_data = (uint8_t *)pres.stdout_buf;
-    pres.stdout_buf = NULL;
-    pres.stdout_len = 0U;
-    fci_proc_result_free(&pres);
+    free(input_data);
+    input_data = NULL;
 
     fci_dist_caps_t caps;
     memset(&caps, 0, sizeof(caps));
@@ -457,27 +1018,28 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
     if (opts->compiler_id != NULL) {
         (void)snprintf(caps.compiler_id, sizeof(caps.compiler_id), "%s",
                        opts->compiler_id);
-    } else if (fci_dist_compiler_id(compiler, caps.compiler_id, err) != FCI_OK) {
-        free(pp_data);
+    } else if (fci_dist_toolchain_id(compiler, opts->toolchain_tag,
+                                     opts->include_binary_hash,
+                                     caps.compiler_id, err) != FCI_OK) {
+        free(fwd_storage);
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_IO, "dist client: compiler identity failed");
     }
     if (!dc_is_hex64(caps.compiler_id)) {
-        free(pp_data);
+        free(fwd_storage);
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_INVAL, "dist client: invalid compiler_id");
     }
 
     char request_key[FCI_DIST_KEY_CAP];
-    fci_dist_request_key(&caps, lang, input_hex, forward, forward_count,
-                         request_key);
+    fci_dist_request_key_v3(&caps, lang, input_mode,
+                            archive_mode ? entry_path : NULL,
+                            input_hex, forward, forward_count, request_key);
     if (request_key[0] == '\0') {
-        free(pp_data);
+        free(fwd_storage);
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_INVAL, "dist client: request key failed");
     }
-    (void)pp_len; /* preprocessed bytes were uploaded; no temp copy remains */
-    free(pp_data);
 
     uint32_t job_ms = (opts->job_timeout_ms > 0U) ? opts->job_timeout_ms
                                                    : DC_DEFAULT_JOB_MS;
@@ -488,6 +1050,7 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
 
     JsonArena *ja = json_arena_create(NULL, 8192U);
     if (ja == NULL) {
+        free(fwd_storage);
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_NOMEM, "dist client: OOM request");
     }
@@ -509,10 +1072,18 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
                 json_obj_setz(root, ja, "timeout_ms",
                               json_make_int(ja, (int64_t)job_ms)) == JSON_OK;
     }
+    if (built && archive_mode) {
+        built = json_obj_setz(root, ja, "input_mode",
+                              json_make_stringz(ja, "archive")) == JSON_OK &&
+                json_obj_setz(root, ja, "entry_path",
+                              json_make_stringz(ja, entry_path)) == JSON_OK;
+    }
     for (size_t i = 0U; built && i < forward_count; ++i) {
         built = json_arr_push(args, ja, json_make_stringz(ja, forward[i])) == JSON_OK;
     }
     if (built) built = json_obj_setz(root, ja, "args", args) == JSON_OK;
+    free(fwd_storage);
+    fwd_storage = NULL;
     char  *json_body = NULL;
     size_t json_len = 0U;
     if (!built || json_write_arena(root, ja, &json_body, &json_len, NULL) != JSON_OK ||

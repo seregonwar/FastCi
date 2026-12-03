@@ -3,15 +3,21 @@
  * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
  */
 #include "fastci/dist_sched.h"
+#include "fastci/dist_archive.h"
 #include "fastci/hash.h"
 #include "fastci/os.h"
 
+#include "json_pal.h"
+
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static bool dist_is_hex64(const char *s);
 static bool dist_caps_valid(const fci_dist_caps_t *c);
+static bool dist_lang_ok(const char *lang);
+static bool dist_input_mode_ok(const char *lang, const char *mode, const char *entry_path);
 
 void fci_dist_request_key(const fci_dist_caps_t *caps, const char *lang,
                           const char *input_key, const char *const *args,
@@ -20,7 +26,7 @@ void fci_dist_request_key(const fci_dist_caps_t *caps, const char *lang,
     out[0] = '\0';
     if (caps == NULL || lang == NULL || input_key == NULL ||
         !dist_caps_valid(caps) || !dist_is_hex64(input_key) ||
-        (strcmp(lang, "c") != 0 && strcmp(lang, "c++") != 0) ||
+        !dist_lang_ok(lang) ||
         argc > (size_t)FCI_DIST_MAX_ARGS ||
         (argc > 0U && args == NULL)) {
         return;
@@ -53,48 +59,116 @@ void fci_dist_request_key(const fci_dist_caps_t *caps, const char *lang,
     fci_digest_to_hex(&dig, out);
 }
 
+void fci_dist_request_key_v3(const fci_dist_caps_t *caps, const char *lang,
+                             const char *input_mode, const char *entry_path,
+                             const char *input_key, const char *const *args,
+                             size_t argc, char out[FCI_DIST_KEY_CAP]) {
+    if (out == NULL) return;
+    out[0] = '\0';
+    const char *mode  = (input_mode != NULL && input_mode[0] != '\0') ? input_mode : "preproc";
+    const char *entry = (entry_path != NULL) ? entry_path : "";
+    if (caps == NULL || lang == NULL || input_key == NULL ||
+        !dist_caps_valid(caps) || !dist_is_hex64(input_key) ||
+        !dist_lang_ok(lang) || !dist_input_mode_ok(lang, mode, entry) ||
+        argc > (size_t)FCI_DIST_MAX_ARGS ||
+        (argc > 0U && args == NULL)) {
+        return;
+    }
+    if (strcmp(mode, "preproc") == 0 && entry[0] == '\0') {
+        fci_dist_request_key(caps, lang, input_key, args, argc, out);
+        return;
+    }
+    fci_blake3_t h;
+    fci_blake3_init(&h);
+    const char *tag = "fastci-dist-request-v3";
+    fci_blake3_update(&h, tag, strlen(tag));
+    const char *parts[7] = {
+        caps->os, caps->arch, caps->compiler_id, lang, mode, entry, input_key
+    };
+    uint8_t le[8];
+    for (size_t i = 0U; i < 7U; ++i) {
+        uint64_t len = (uint64_t)strlen(parts[i]);
+        fci_store_le64(le, len);
+        fci_blake3_update(&h, le, 8U);
+        fci_blake3_update(&h, parts[i], (size_t)len);
+    }
+    uint64_t nargs = (uint64_t)argc;
+    fci_store_le64(le, nargs);
+    fci_blake3_update(&h, le, 8U);
+    for (size_t i = 0U; i < argc; ++i) {
+        const char *a = args[i] != NULL ? args[i] : "";
+        uint64_t len = (uint64_t)strlen(a);
+        fci_store_le64(le, len);
+        fci_blake3_update(&h, le, 8U);
+        fci_blake3_update(&h, a, (size_t)len);
+    }
+    fci_digest_t dig;
+    fci_blake3_final(&h, &dig);
+    fci_digest_to_hex(&dig, out);
+}
+
 typedef struct {
-    char     id[FCI_DIST_WORKER_ID_CAP];
+    char            id[FCI_DIST_WORKER_ID_CAP];
     fci_dist_caps_t caps;
-    uint32_t slots;
-    uint32_t used;
-    int64_t  last_seen_ms;
-    bool     active;
+    uint32_t        slots;
+    uint32_t        used;
+    int64_t         last_seen_ms;
+    bool            active;
+    uint64_t        jobs_dispatched;
+    uint64_t        jobs_completed;
+    uint64_t        jobs_failed;
+    uint64_t        jobs_expired;
+    uint64_t        total_exec_ms;
 } dist_worker_t;
 
 typedef struct {
-    bool                used;
-    uint64_t            id;
-    fci_dist_caps_t     caps;
-    char                request_key[FCI_DIST_KEY_CAP];
-    char                input_key[FCI_DIST_KEY_CAP];
-    char                object_key[FCI_DIST_KEY_CAP];
-    char                lang[FCI_DIST_LANG_CAP];
-    char               *args; /* packed NUL-separated argv, owned */
-    uint32_t            args_len;
+    bool                 used;
+    uint64_t             id;
+    fci_dist_caps_t      caps;
+    char                 request_key[FCI_DIST_KEY_CAP];
+    char                 input_key[FCI_DIST_KEY_CAP];
+    char                 object_key[FCI_DIST_KEY_CAP];
+    char                 lang[FCI_DIST_LANG_CAP];
+    char                 input_mode[FCI_DIST_INPUT_MODE_CAP];
+    char                 entry_path[FCI_DIST_ENTRY_CAP];
+    char                *args; /* packed NUL-separated argv, owned */
+    uint32_t             args_len;
     fci_dist_job_state_t state;
-    int                 exit_code;
-    char                error[FCI_DIST_ERROR_CAP];
-    uint32_t            timeout_ms;
-    uint32_t            worker_idx;
-    bool                has_worker;
-    int64_t             submitted_ms;
-    int64_t             deadline_ms;
-    int64_t             finished_ms;
-    bool                has_finished;
+    int                  exit_code;
+    char                 error[FCI_DIST_ERROR_CAP];
+    uint32_t             timeout_ms;
+    uint32_t             worker_idx;
+    bool                 has_worker;
+    int64_t              submitted_ms;
+    int64_t              started_ms;
+    bool                 has_started;
+    int64_t              deadline_ms;
+    int64_t              finished_ms;
+    bool                 has_finished;
 } dist_job_t;
 
 struct fci_dist_sched {
-    fci_mutex_t *mu;
-    uint32_t     max_jobs;
-    uint32_t     max_workers;
-    uint64_t     job_ttl_ms;
-    uint64_t     worker_ttl_ms;
-    uint32_t     job_count;
-    uint32_t     worker_count;
-    uint64_t     next_job_id;
-    dist_worker_t *workers;
-    dist_job_t    *jobs;
+    fci_mutex_t      *mu;
+    uint32_t          max_jobs;
+    uint32_t          max_workers;
+    uint64_t          job_ttl_ms;
+    uint64_t          worker_ttl_ms;
+    uint32_t          job_count;
+    uint32_t          worker_count;
+    uint64_t          next_job_id;
+    uint64_t          state_version;
+    fci_dist_quotas_t quotas;
+    uint64_t          total_submitted;
+    uint64_t          total_dedup_hits;
+    uint64_t          total_dispatched;
+    uint64_t          total_completed;
+    uint64_t          total_failed;
+    uint64_t          total_expired;
+    uint64_t          total_quota_rejected;
+    uint64_t          total_queue_wait_ms;
+    uint64_t          total_exec_ms;
+    dist_worker_t    *workers;
+    dist_job_t       *jobs;
 };
 
 static bool dist_is_hex64(const char *s) {
@@ -132,7 +206,22 @@ static void dist_copy_caps(fci_dist_caps_t *dst, const fci_dist_caps_t *src) {
 }
 
 static bool dist_lang_ok(const char *lang) {
-    return lang != NULL && (strcmp(lang, "c") == 0 || strcmp(lang, "c++") == 0);
+    return lang != NULL &&
+           (strcmp(lang, "c") == 0 || strcmp(lang, "c++") == 0 ||
+            strcmp(lang, "msvc-c") == 0 || strcmp(lang, "msvc-c++") == 0 ||
+            strcmp(lang, "rust") == 0);
+}
+
+static bool dist_input_mode_ok(const char *lang, const char *mode, const char *entry_path) {
+    if (lang == NULL || mode == NULL) return false;
+    if (strcmp(mode, "preproc") == 0) {
+        if (strcmp(lang, "rust") == 0) return false;
+        return entry_path == NULL || entry_path[0] == '\0';
+    }
+    if (strcmp(mode, "archive") == 0) {
+        return entry_path != NULL && fci_dist_archive_path_safe(entry_path);
+    }
+    return false;
 }
 
 static bool dist_pack_args(const char *const *args, size_t argc, char **out,
@@ -237,6 +326,9 @@ static void dist_fill_view(const dist_job_t *j, fci_dist_job_view_t *out) {
     (void)snprintf(out->input_key, sizeof(out->input_key), "%s", j->input_key);
     (void)snprintf(out->object_key, sizeof(out->object_key), "%s", j->object_key);
     (void)snprintf(out->lang, sizeof(out->lang), "%s", j->lang);
+    (void)snprintf(out->input_mode, sizeof(out->input_mode), "%s",
+                   j->input_mode[0] != '\0' ? j->input_mode : "preproc");
+    (void)snprintf(out->entry_path, sizeof(out->entry_path), "%s", j->entry_path);
     out->args_len = j->args_len;
     if (j->args_len > 0U && j->args != NULL &&
         j->args_len <= (uint32_t)sizeof(out->args)) {
@@ -248,9 +340,25 @@ static void dist_fill_view(const dist_job_t *j, fci_dist_job_view_t *out) {
 static void dist_release_running(fci_dist_sched_t *s, dist_job_t *j,
                                  fci_dist_job_state_t state, const char *error,
                                  int64_t now_ms) {
+    uint64_t exec_ms = 0U;
+    if (j->has_started && now_ms > j->started_ms) {
+        exec_ms = (uint64_t)(now_ms - j->started_ms);
+    }
     if (j->has_worker && j->worker_idx < s->max_workers) {
         dist_worker_t *w = &s->workers[j->worker_idx];
         if (w->active && w->used > 0U) w->used--;
+        w->total_exec_ms += exec_ms;
+        if (state == FCI_DIST_JOB_FAILED) {
+            w->jobs_failed++;
+        } else if (state == FCI_DIST_JOB_EXPIRED) {
+            w->jobs_expired++;
+        }
+    }
+    s->total_exec_ms += exec_ms;
+    if (state == FCI_DIST_JOB_FAILED) {
+        s->total_failed++;
+    } else if (state == FCI_DIST_JOB_EXPIRED) {
+        s->total_expired++;
     }
     j->has_worker   = false;
     j->state        = state;
@@ -259,6 +367,7 @@ static void dist_release_running(fci_dist_sched_t *s, dist_job_t *j,
     if (error != NULL) {
         (void)snprintf(j->error, sizeof(j->error), "%s", error);
     }
+    s->state_version++;
 }
 
 fci_status_t fci_dist_sched_create(uint32_t max_jobs, uint32_t max_workers,
@@ -308,18 +417,41 @@ void fci_dist_sched_destroy(fci_dist_sched_t *s) {
     free(s);
 }
 
-fci_dist_rc_t fci_dist_sched_submit_ex(fci_dist_sched_t *s,
+fci_dist_rc_t fci_dist_sched_set_quotas(fci_dist_sched_t *s,
+                                        const fci_dist_quotas_t *quotas) {
+    if (s == NULL || quotas == NULL) return FCI_DIST_INVAL;
+    fci_mutex_lock(s->mu);
+    s->quotas = *quotas;
+    fci_mutex_unlock(s->mu);
+    return FCI_DIST_OK;
+}
+
+fci_dist_rc_t fci_dist_sched_get_quotas(const fci_dist_sched_t *s,
+                                        fci_dist_quotas_t *out) {
+    if (s == NULL || out == NULL) return FCI_DIST_INVAL;
+    fci_mutex_lock(s->mu);
+    *out = s->quotas;
+    fci_mutex_unlock(s->mu);
+    return FCI_DIST_OK;
+}
+
+fci_dist_rc_t fci_dist_sched_submit_v2(fci_dist_sched_t *s,
                                        const fci_dist_caps_t *caps,
                                        const char *lang,
+                                       const char *input_mode,
+                                       const char *entry_path,
                                        const char *request_key,
                                        const char *input_key,
                                        const char *const *args, size_t argc,
                                        uint32_t timeout_ms, int64_t now_ms,
                                        uint64_t *job_id_out) {
     if (job_id_out != NULL) *job_id_out = 0U;
+    const char *mode  = (input_mode != NULL && input_mode[0] != '\0') ? input_mode : "preproc";
+    const char *entry = (entry_path != NULL) ? entry_path : "";
     char    *packed     = NULL;
     uint32_t packed_len = 0U;
     if (s == NULL || !dist_caps_valid(caps) || !dist_lang_ok(lang) ||
+        !dist_input_mode_ok(lang, mode, entry) ||
         !dist_is_hex64(request_key) || !dist_is_hex64(input_key) ||
         timeout_ms == 0U || timeout_ms > FCI_DIST_MAX_JOB_TTL_MS ||
         now_ms < 0 || now_ms > INT64_MAX - (int64_t)timeout_ms ||
@@ -330,29 +462,45 @@ fci_dist_rc_t fci_dist_sched_submit_ex(fci_dist_sched_t *s,
     fci_mutex_lock(s->mu);
 
     /* Idempotent retry: a pending/running/completed request returns its id.
-     * The key must still describe the same capability, language, input and
-     * args; a collision with different fields is rejected instead of
-     * returning a foreign job. Skip active jobs whose deadline has elapsed
-     * so callers do not coalesce onto an un-reaped expired job. */
+     * The key must still describe the same capability, language, input_mode,
+     * entry_path, input and args; a collision with different fields is rejected
+     * instead of returning a foreign job. Skip active jobs whose deadline has
+     * elapsed so callers do not coalesce onto an un-reaped expired job. */
+    uint32_t live_pending = 0U;
     for (uint32_t i = 0U; i < s->max_jobs; ++i) {
         const dist_job_t *j = &s->jobs[i];
-        if (j->used && j->state != FCI_DIST_JOB_FAILED &&
+        if (!j->used) continue;
+        if (j->state == FCI_DIST_JOB_PENDING && now_ms < j->deadline_ms) {
+            live_pending++;
+        }
+        if (j->state != FCI_DIST_JOB_FAILED &&
             j->state != FCI_DIST_JOB_EXPIRED &&
             !(j->state != FCI_DIST_JOB_DONE && now_ms >= j->deadline_ms) &&
             strcmp(j->request_key, request_key) == 0) {
+            const char *jm = j->input_mode[0] != '\0' ? j->input_mode : "preproc";
             if (!dist_caps_equal(&j->caps, caps) ||
                 strcmp(j->lang, lang) != 0 ||
+                strcmp(jm, mode) != 0 ||
+                strcmp(j->entry_path, entry) != 0 ||
                 strcmp(j->input_key, input_key) != 0 ||
                 !dist_args_equal(j, packed_len, packed)) {
                 fci_mutex_unlock(s->mu);
                 free(packed);
                 return FCI_DIST_INVAL;
             }
+            s->total_dedup_hits++;
             if (job_id_out != NULL) *job_id_out = j->id;
             fci_mutex_unlock(s->mu);
             free(packed);
             return FCI_DIST_OK;
         }
+    }
+
+    if (s->quotas.max_pending_jobs > 0U && live_pending >= s->quotas.max_pending_jobs) {
+        s->total_quota_rejected++;
+        fci_mutex_unlock(s->mu);
+        free(packed);
+        return FCI_DIST_QUOTA_EXCEEDED;
     }
 
     int slot = dist_free_job_slot(s);
@@ -375,20 +523,38 @@ fci_dist_rc_t fci_dist_sched_submit_ex(fci_dist_sched_t *s,
     (void)snprintf(j->request_key, sizeof(j->request_key), "%s", request_key);
     (void)snprintf(j->input_key, sizeof(j->input_key), "%s", input_key);
     (void)snprintf(j->lang, sizeof(j->lang), "%s", lang);
+    (void)snprintf(j->input_mode, sizeof(j->input_mode), "%s", mode);
+    (void)snprintf(j->entry_path, sizeof(j->entry_path), "%s", entry);
     j->args     = packed;
     j->args_len = packed_len;
     if (!was_used) s->job_count++;
+    s->total_submitted++;
+    s->state_version++;
     if (job_id_out != NULL) *job_id_out = j->id;
     fci_mutex_unlock(s->mu);
     return FCI_DIST_OK;
+}
+
+fci_dist_rc_t fci_dist_sched_submit_ex(fci_dist_sched_t *s,
+                                       const fci_dist_caps_t *caps,
+                                       const char *lang,
+                                       const char *request_key,
+                                       const char *input_key,
+                                       const char *const *args, size_t argc,
+                                       uint32_t timeout_ms, int64_t now_ms,
+                                       uint64_t *job_id_out) {
+    return fci_dist_sched_submit_v2(s, caps, lang, "preproc", "", request_key,
+                                    input_key, args, argc, timeout_ms, now_ms,
+                                    job_id_out);
 }
 
 fci_dist_rc_t fci_dist_sched_submit(fci_dist_sched_t *s, const fci_dist_caps_t *caps,
                                     const char *request_key, const char *input_key,
                                     uint32_t timeout_ms, int64_t now_ms,
                                     uint64_t *job_id_out) {
-    return fci_dist_sched_submit_ex(s, caps, "c", request_key, input_key, NULL, 0U,
-                                    timeout_ms, now_ms, job_id_out);
+    return fci_dist_sched_submit_v2(s, caps, "c", "preproc", "", request_key,
+                                    input_key, NULL, 0U, timeout_ms, now_ms,
+                                    job_id_out);
 }
 
 fci_dist_rc_t fci_dist_sched_register_worker(fci_dist_sched_t *s, const char *worker_id,
@@ -399,6 +565,11 @@ fci_dist_rc_t fci_dist_sched_register_worker(fci_dist_sched_t *s, const char *wo
         return FCI_DIST_INVAL;
     }
     fci_mutex_lock(s->mu);
+    if (s->quotas.max_slots_per_worker > 0U && slots > s->quotas.max_slots_per_worker) {
+        s->total_quota_rejected++;
+        fci_mutex_unlock(s->mu);
+        return FCI_DIST_QUOTA_EXCEEDED;
+    }
     int idx = dist_find_worker(s, worker_id);
     if (idx >= 0) {
         dist_worker_t *w = &s->workers[idx];
@@ -456,9 +627,25 @@ fci_dist_rc_t fci_dist_sched_next_job(fci_dist_sched_t *s, const char *worker_id
     }
     dist_worker_t *w = &s->workers[widx];
     w->last_seen_ms = now_ms;
-    if (w->used >= w->slots) {
+    uint32_t eff_slots = w->slots;
+    if (s->quotas.max_jobs_per_worker > 0U && s->quotas.max_jobs_per_worker < eff_slots) {
+        eff_slots = s->quotas.max_jobs_per_worker;
+    }
+    if (w->used >= eff_slots) {
         fci_mutex_unlock(s->mu);
         return FCI_DIST_NO_JOB;
+    }
+    if (s->quotas.max_running_jobs > 0U) {
+        uint32_t total_running = 0U;
+        for (uint32_t i = 0U; i < s->max_jobs; ++i) {
+            if (s->jobs[i].used && s->jobs[i].state == FCI_DIST_JOB_RUNNING) {
+                total_running++;
+            }
+        }
+        if (total_running >= s->quotas.max_running_jobs) {
+            fci_mutex_unlock(s->mu);
+            return FCI_DIST_NO_JOB;
+        }
     }
 
     int best = -1;
@@ -477,7 +664,15 @@ fci_dist_rc_t fci_dist_sched_next_job(fci_dist_sched_t *s, const char *worker_id
     j->state       = FCI_DIST_JOB_RUNNING;
     j->has_worker  = true;
     j->worker_idx  = (uint32_t)widx;
+    j->started_ms  = now_ms;
+    j->has_started = true;
     w->used++;
+    w->jobs_dispatched++;
+    s->total_dispatched++;
+    if (now_ms > j->submitted_ms) {
+        s->total_queue_wait_ms += (uint64_t)(now_ms - j->submitted_ms);
+    }
+    s->state_version++;
     dist_fill_view(j, out);
     fci_mutex_unlock(s->mu);
     return FCI_DIST_OK;
@@ -520,9 +715,18 @@ fci_dist_rc_t fci_dist_sched_complete(fci_dist_sched_t *s, const char *worker_id
         fci_mutex_unlock(s->mu);
         return FCI_DIST_EXPIRED;
     }
+    uint64_t exec_ms = 0U;
+    if (j->has_started && now_ms > j->started_ms) {
+        exec_ms = (uint64_t)(now_ms - j->started_ms);
+    }
     dist_worker_t *w = &s->workers[j->worker_idx];
     if (w->used > 0U) w->used--;
-    w->last_seen_ms  = now_ms;
+    w->last_seen_ms   = now_ms;
+    w->jobs_completed++;
+    w->total_exec_ms += exec_ms;
+    s->total_completed++;
+    s->total_exec_ms += exec_ms;
+    s->state_version++;
     j->has_worker    = false;
     j->state         = FCI_DIST_JOB_DONE;
     j->exit_code     = exit_code;
@@ -620,6 +824,8 @@ fci_dist_rc_t fci_dist_sched_reap(fci_dist_sched_t *s, int64_t now_ms,
                 j->finished_ms  = now_ms;
                 j->has_finished = true;
                 (void)snprintf(j->error, sizeof(j->error), "queue deadline elapsed");
+                s->total_expired++;
+                s->state_version++;
                 jobs_expired++;
             }
         } else if (j->state == FCI_DIST_JOB_RUNNING) {
@@ -633,6 +839,7 @@ fci_dist_rc_t fci_dist_sched_reap(fci_dist_sched_t *s, int64_t now_ms,
             j->used = false;
             dist_free_job_args(j);
             s->job_count--;
+            s->state_version++;
         }
     }
 
@@ -640,6 +847,490 @@ fci_dist_rc_t fci_dist_sched_reap(fci_dist_sched_t *s, int64_t now_ms,
     if (jobs_expired_out != NULL) *jobs_expired_out = jobs_expired;
     if (workers_expired_out != NULL) *workers_expired_out = workers_expired;
     return FCI_DIST_OK;
+}
+
+fci_dist_rc_t fci_dist_sched_stats(const fci_dist_sched_t *s,
+                                   fci_dist_sched_stats_t *out) {
+    if (s == NULL || out == NULL) return FCI_DIST_INVAL;
+    memset(out, 0, sizeof(*out));
+    fci_mutex_lock(s->mu);
+    for (uint32_t i = 0U; i < s->max_workers; ++i) {
+        const dist_worker_t *w = &s->workers[i];
+        if (!w->active) continue;
+        out->active_workers++;
+        out->total_slots += w->slots;
+        out->used_slots  += w->used;
+    }
+    for (uint32_t i = 0U; i < s->max_jobs; ++i) {
+        const dist_job_t *j = &s->jobs[i];
+        if (!j->used) continue;
+        switch (j->state) {
+            case FCI_DIST_JOB_PENDING: out->jobs_pending++; break;
+            case FCI_DIST_JOB_RUNNING: out->jobs_running++; break;
+            case FCI_DIST_JOB_DONE:    out->jobs_done++;    break;
+            case FCI_DIST_JOB_FAILED:  out->jobs_failed++;  break;
+            case FCI_DIST_JOB_EXPIRED: out->jobs_expired++; break;
+            default: break;
+        }
+    }
+    out->total_submitted      = s->total_submitted;
+    out->total_dedup_hits     = s->total_dedup_hits;
+    out->total_dispatched     = s->total_dispatched;
+    out->total_completed      = s->total_completed;
+    out->total_failed         = s->total_failed;
+    out->total_expired        = s->total_expired;
+    out->total_quota_rejected = s->total_quota_rejected;
+    out->total_queue_wait_ms  = s->total_queue_wait_ms;
+    out->total_exec_ms        = s->total_exec_ms;
+    fci_mutex_unlock(s->mu);
+    return FCI_DIST_OK;
+}
+
+fci_dist_rc_t fci_dist_sched_worker_stats(const fci_dist_sched_t *s,
+                                          fci_dist_worker_stats_t *out,
+                                          size_t cap, size_t *count_out) {
+    if (s == NULL || count_out == NULL || (cap > 0U && out == NULL)) {
+        return FCI_DIST_INVAL;
+    }
+    *count_out = 0U;
+    fci_mutex_lock(s->mu);
+    size_t n = 0U;
+    for (uint32_t i = 0U; i < s->max_workers && n < cap; ++i) {
+        const dist_worker_t *w = &s->workers[i];
+        if (!w->active) continue;
+        fci_dist_worker_stats_t *dst = &out[n++];
+        memset(dst, 0, sizeof(*dst));
+        (void)snprintf(dst->worker_id, sizeof(dst->worker_id), "%s", w->id);
+        dist_copy_caps(&dst->caps, &w->caps);
+        dst->slots           = w->slots;
+        dst->used            = w->used;
+        dst->last_seen_ms    = w->last_seen_ms;
+        dst->jobs_dispatched = w->jobs_dispatched;
+        dst->jobs_completed  = w->jobs_completed;
+        dst->jobs_failed     = w->jobs_failed;
+        dst->jobs_expired    = w->jobs_expired;
+        dst->total_exec_ms   = w->total_exec_ms;
+    }
+    fci_mutex_unlock(s->mu);
+    *count_out = n;
+    return FCI_DIST_OK;
+}
+
+uint64_t fci_dist_sched_state_version(const fci_dist_sched_t *s) {
+    if (s == NULL) return 0U;
+    fci_mutex_lock(s->mu);
+    uint64_t v = s->state_version;
+    fci_mutex_unlock(s->mu);
+    return v;
+}
+
+static const char *dist_state_str(fci_dist_job_state_t st) {
+    switch (st) {
+        case FCI_DIST_JOB_PENDING: return "pending";
+        case FCI_DIST_JOB_RUNNING: return "running";
+        case FCI_DIST_JOB_DONE:    return "done";
+        case FCI_DIST_JOB_FAILED:  return "failed";
+        case FCI_DIST_JOB_EXPIRED: return "expired";
+        default:                   return "unknown";
+    }
+}
+
+static bool dist_parse_state(const char *s, fci_dist_job_state_t *out) {
+    if (s == NULL || out == NULL) return false;
+    if (strcmp(s, "pending") == 0) { *out = FCI_DIST_JOB_PENDING; return true; }
+    if (strcmp(s, "running") == 0) { *out = FCI_DIST_JOB_RUNNING; return true; }
+    if (strcmp(s, "done") == 0)    { *out = FCI_DIST_JOB_DONE;    return true; }
+    if (strcmp(s, "failed") == 0)  { *out = FCI_DIST_JOB_FAILED;  return true; }
+    if (strcmp(s, "expired") == 0) { *out = FCI_DIST_JOB_EXPIRED; return true; }
+    return false;
+}
+
+static bool dist_jget_str(const JsonValue *obj, const char *key, char *out,
+                          size_t cap, bool allow_empty) {
+    JsonValue *v = NULL;
+    if (json_obj_get(obj, key, &v) != JSON_OK || !json_is_string(v)) return false;
+    const char *s = NULL;
+    uint32_t    n = 0U;
+    if (json_get_string(v, &s, &n) != JSON_OK || s == NULL) return false;
+    if ((!allow_empty && n == 0U) || (size_t)n >= cap) return false;
+    for (uint32_t i = 0U; i < n; ++i) {
+        if (s[i] == '\0') return false;
+    }
+    memcpy(out, s, (size_t)n);
+    out[n] = '\0';
+    return true;
+}
+
+static bool dist_jget_i64(const JsonValue *obj, const char *key, int64_t *out) {
+    JsonValue *v = NULL;
+    if (json_obj_get(obj, key, &v) != JSON_OK || !json_is_integer(v)) return false;
+    return json_get_int(v, out) == JSON_OK;
+}
+
+fci_status_t fci_dist_sched_save(const fci_dist_sched_t *s, const char *path,
+                                 int64_t now_ms, fci_err_t *err) {
+    if (s == NULL || path == NULL || path[0] == '\0') {
+        return fci_err_set(err, FCI_ERR_INVAL, "dist_sched_save: invalid arguments");
+    }
+
+    fci_mutex_lock(s->mu);
+    size_t arena_cap = (size_t)s->job_count * 1024U + 16384U;
+    JsonArena *ja = json_arena_create(NULL, arena_cap);
+    if (ja == NULL) {
+        fci_mutex_unlock(s->mu);
+        return fci_err_set(err, FCI_ERR_NOMEM, "dist_sched_save: OOM arena");
+    }
+    JsonValue *root = json_make_object(ja);
+    JsonValue *jobs = json_make_array(ja);
+    JsonValue *tot  = json_make_object(ja);
+    bool ok = (root != NULL && jobs != NULL && tot != NULL) &&
+              json_obj_setz(root, ja, "version", json_make_int(ja, 1)) == JSON_OK &&
+              json_obj_setz(root, ja, "next_job_id",
+                            json_make_int(ja, (int64_t)s->next_job_id)) == JSON_OK &&
+              json_obj_setz(tot, ja, "submitted",
+                            json_make_int(ja, (int64_t)s->total_submitted)) == JSON_OK &&
+              json_obj_setz(tot, ja, "dedup_hits",
+                            json_make_int(ja, (int64_t)s->total_dedup_hits)) == JSON_OK &&
+              json_obj_setz(tot, ja, "dispatched",
+                            json_make_int(ja, (int64_t)s->total_dispatched)) == JSON_OK &&
+              json_obj_setz(tot, ja, "completed",
+                            json_make_int(ja, (int64_t)s->total_completed)) == JSON_OK &&
+              json_obj_setz(tot, ja, "failed",
+                            json_make_int(ja, (int64_t)s->total_failed)) == JSON_OK &&
+              json_obj_setz(tot, ja, "expired",
+                            json_make_int(ja, (int64_t)s->total_expired)) == JSON_OK &&
+              json_obj_setz(tot, ja, "quota_rejected",
+                            json_make_int(ja, (int64_t)s->total_quota_rejected)) == JSON_OK &&
+              json_obj_setz(tot, ja, "queue_wait_ms",
+                            json_make_int(ja, (int64_t)s->total_queue_wait_ms)) == JSON_OK &&
+              json_obj_setz(tot, ja, "exec_ms",
+                            json_make_int(ja, (int64_t)s->total_exec_ms)) == JSON_OK &&
+              json_obj_setz(root, ja, "totals", tot) == JSON_OK;
+
+    for (uint32_t i = 0U; ok && i < s->max_jobs; ++i) {
+        const dist_job_t *j = &s->jobs[i];
+        if (!j->used) continue;
+        int64_t rem_ms = 0;
+        int64_t age_ms = 0;
+        if (j->state == FCI_DIST_JOB_PENDING || j->state == FCI_DIST_JOB_RUNNING) {
+            rem_ms = (j->deadline_ms > now_ms) ? (j->deadline_ms - now_ms) : 0;
+        } else if (j->has_finished) {
+            age_ms = (now_ms > j->finished_ms) ? (now_ms - j->finished_ms) : 0;
+        }
+        JsonValue *jo = json_make_object(ja);
+        JsonValue *ja_args = json_make_array(ja);
+        if (jo == NULL || ja_args == NULL) {
+            ok = false;
+            break;
+        }
+        size_t off = 0U;
+        while (off < (size_t)j->args_len) {
+            const char *arg = j->args + off;
+            size_t n = 0U;
+            while (off + n < (size_t)j->args_len && arg[n] != '\0') n++;
+            if (n == 0U || off + n >= (size_t)j->args_len ||
+                json_arr_push(ja_args, ja, json_make_stringz(ja, arg)) != JSON_OK) {
+                ok = false;
+                break;
+            }
+            off += n + 1U;
+        }
+        if (!ok) break;
+        const char *imode = j->input_mode[0] != '\0' ? j->input_mode : "preproc";
+        ok = json_obj_setz(jo, ja, "id", json_make_int(ja, (int64_t)j->id)) == JSON_OK &&
+             json_obj_setz(jo, ja, "state", json_make_stringz(ja, dist_state_str(j->state))) == JSON_OK &&
+             json_obj_setz(jo, ja, "os", json_make_stringz(ja, j->caps.os)) == JSON_OK &&
+             json_obj_setz(jo, ja, "arch", json_make_stringz(ja, j->caps.arch)) == JSON_OK &&
+             json_obj_setz(jo, ja, "compiler_id", json_make_stringz(ja, j->caps.compiler_id)) == JSON_OK &&
+             json_obj_setz(jo, ja, "request_key", json_make_stringz(ja, j->request_key)) == JSON_OK &&
+             json_obj_setz(jo, ja, "input_key", json_make_stringz(ja, j->input_key)) == JSON_OK &&
+             json_obj_setz(jo, ja, "object_key", json_make_stringz(ja, j->object_key)) == JSON_OK &&
+             json_obj_setz(jo, ja, "lang", json_make_stringz(ja, j->lang)) == JSON_OK &&
+             json_obj_setz(jo, ja, "input_mode", json_make_stringz(ja, imode)) == JSON_OK &&
+             json_obj_setz(jo, ja, "entry_path", json_make_stringz(ja, j->entry_path)) == JSON_OK &&
+             json_obj_setz(jo, ja, "args", ja_args) == JSON_OK &&
+             json_obj_setz(jo, ja, "exit_code", json_make_int(ja, (int64_t)j->exit_code)) == JSON_OK &&
+             json_obj_setz(jo, ja, "error", json_make_stringz(ja, j->error)) == JSON_OK &&
+             json_obj_setz(jo, ja, "timeout_ms", json_make_int(ja, (int64_t)j->timeout_ms)) == JSON_OK &&
+             json_obj_setz(jo, ja, "remaining_ms", json_make_int(ja, rem_ms)) == JSON_OK &&
+             json_obj_setz(jo, ja, "age_ms", json_make_int(ja, age_ms)) == JSON_OK &&
+             json_arr_push(jobs, ja, jo) == JSON_OK;
+    }
+    if (ok) {
+        ok = (json_obj_setz(root, ja, "jobs", jobs) == JSON_OK);
+    }
+
+    char  *out_str = NULL;
+    size_t out_len = 0U;
+    char  *copy    = NULL;
+    if (ok && json_write_arena(root, ja, &out_str, &out_len, NULL) == JSON_OK &&
+        out_str != NULL) {
+        copy = (char *)malloc(out_len + 1U);
+        if (copy != NULL) {
+            memcpy(copy, out_str, out_len);
+            copy[out_len] = '\0';
+        }
+    }
+    json_arena_destroy(ja);
+    fci_mutex_unlock(s->mu);
+
+    if (copy == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "dist_sched_save: serialize failed");
+    }
+    fci_status_t wst = fci_write_file_atomic(path, copy, out_len, 0600U, err);
+    free(copy);
+    return wst;
+}
+
+fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
+                                 int64_t now_ms, fci_err_t *err) {
+    if (s == NULL || path == NULL || path[0] == '\0' || now_ms < 0) {
+        return fci_err_set(err, FCI_ERR_INVAL, "dist_sched_load: invalid arguments");
+    }
+    uint8_t *raw = NULL;
+    size_t   len = 0U;
+    fci_status_t rst = fci_read_file(path, 16U * 1024U * 1024U, &raw, &len, err);
+    if (rst != FCI_OK) return rst;
+
+    JsonArena *ja = json_arena_create(NULL, len * 4U + 16384U);
+    if (ja == NULL) {
+        free(raw);
+        return fci_err_set(err, FCI_ERR_NOMEM, "dist_sched_load: OOM arena");
+    }
+    JsonError je = JSON_OK;
+    JsonValue *root = json_parse(ja, (const char *)raw, len, &je);
+    free(raw);
+    if (root == NULL || je != JSON_OK || !json_is_object(root)) {
+        json_arena_destroy(ja);
+        return fci_err_set(err, FCI_ERR_PARSE, "dist_sched_load: malformed JSON");
+    }
+
+    int64_t version = 0;
+    int64_t next_id = 0;
+    JsonValue *jobs = NULL;
+    if (!dist_jget_i64(root, "version", &version) || version != 1 ||
+        !dist_jget_i64(root, "next_job_id", &next_id) || next_id < 1 ||
+        json_obj_get(root, "jobs", &jobs) != JSON_OK || !json_is_array(jobs)) {
+        json_arena_destroy(ja);
+        return fci_err_set(err, FCI_ERR_PARSE, "dist_sched_load: invalid state header");
+    }
+
+    uint32_t n_jobs = 0U;
+    if (json_get_arr_len(jobs, &n_jobs) != JSON_OK || n_jobs > s->max_jobs) {
+        json_arena_destroy(ja);
+        return fci_err_set(err, FCI_ERR_LIMIT, "dist_sched_load: too many persisted jobs");
+    }
+
+    dist_job_t *loaded = (dist_job_t *)calloc(s->max_jobs, sizeof(dist_job_t));
+    char (*arg_buf)[FCI_DIST_ARG_CAP] =
+        (char (*)[FCI_DIST_ARG_CAP])calloc(FCI_DIST_MAX_ARGS, FCI_DIST_ARG_CAP);
+    if (loaded == NULL || arg_buf == NULL) {
+        free(loaded);
+        free(arg_buf);
+        json_arena_destroy(ja);
+        return fci_err_set(err, FCI_ERR_NOMEM, "dist_sched_load: OOM");
+    }
+
+    uint32_t loaded_count = 0U;
+    uint64_t max_seen_id  = (uint64_t)next_id - 1U;
+    bool parse_ok = true;
+
+    for (uint32_t i = 0U; i < n_jobs; ++i) {
+        JsonValue *jo = NULL;
+        if (json_arr_get(jobs, i, &jo) != JSON_OK || !json_is_object(jo)) {
+            parse_ok = false;
+            break;
+        }
+        int64_t id = 0, exit_code = 0, timeout_ms = 0, rem_ms = 0, age_ms = 0;
+        char st_str[16];
+        fci_dist_job_state_t jst = FCI_DIST_JOB_PENDING;
+        dist_job_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+
+        bool ok = dist_jget_i64(jo, "id", &id) && id >= 1 &&
+                  dist_jget_str(jo, "state", st_str, sizeof(st_str), false) &&
+                  dist_parse_state(st_str, &jst) &&
+                  dist_jget_str(jo, "os", tmp.caps.os, sizeof(tmp.caps.os), false) &&
+                  dist_jget_str(jo, "arch", tmp.caps.arch, sizeof(tmp.caps.arch), false) &&
+                  dist_jget_str(jo, "compiler_id", tmp.caps.compiler_id,
+                                sizeof(tmp.caps.compiler_id), false) &&
+                  dist_caps_valid(&tmp.caps) &&
+                  dist_jget_str(jo, "request_key", tmp.request_key,
+                                sizeof(tmp.request_key), false) &&
+                  dist_is_hex64(tmp.request_key) &&
+                  dist_jget_str(jo, "input_key", tmp.input_key,
+                                sizeof(tmp.input_key), false) &&
+                  dist_is_hex64(tmp.input_key) &&
+                  dist_jget_str(jo, "object_key", tmp.object_key,
+                                sizeof(tmp.object_key), true) &&
+                  (tmp.object_key[0] == '\0' || dist_is_hex64(tmp.object_key)) &&
+                  dist_jget_str(jo, "lang", tmp.lang, sizeof(tmp.lang), false) &&
+                  dist_lang_ok(tmp.lang) &&
+                  dist_jget_str(jo, "input_mode", tmp.input_mode,
+                                sizeof(tmp.input_mode), false) &&
+                  dist_jget_str(jo, "entry_path", tmp.entry_path,
+                                sizeof(tmp.entry_path), true) &&
+                  dist_input_mode_ok(tmp.lang, tmp.input_mode, tmp.entry_path) &&
+                  dist_jget_i64(jo, "exit_code", &exit_code) &&
+                  dist_jget_str(jo, "error", tmp.error, sizeof(tmp.error), true) &&
+                  dist_jget_i64(jo, "timeout_ms", &timeout_ms) &&
+                  timeout_ms >= 1 && timeout_ms <= (int64_t)FCI_DIST_MAX_JOB_TTL_MS &&
+                  dist_jget_i64(jo, "remaining_ms", &rem_ms) && rem_ms >= 0 &&
+                  dist_jget_i64(jo, "age_ms", &age_ms) && age_ms >= 0;
+
+        if (!ok) {
+            parse_ok = false;
+            break;
+        }
+        if (tmp.entry_path[0] != '\0') {
+            char canon[FCI_DIST_ENTRY_CAP];
+            if (!fci_dist_archive_canonical_path(tmp.entry_path, canon, sizeof(canon))) {
+                parse_ok = false;
+                break;
+            }
+            (void)snprintf(tmp.entry_path, sizeof(tmp.entry_path), "%s", canon);
+        }
+
+        const char *arg_ptrs[FCI_DIST_MAX_ARGS];
+        size_t argc = 0U;
+        JsonValue *jargs = NULL;
+        if (json_obj_get(jo, "args", &jargs) == JSON_OK) {
+            uint32_t alen = 0U;
+            if (!json_is_array(jargs) || json_get_arr_len(jargs, &alen) != JSON_OK ||
+                alen > FCI_DIST_MAX_ARGS) {
+                parse_ok = false;
+                break;
+            }
+            for (uint32_t k = 0U; k < alen; ++k) {
+                JsonValue *it = NULL;
+                const char *as = NULL;
+                uint32_t    an = 0U;
+                if (json_arr_get(jargs, k, &it) != JSON_OK || !json_is_string(it) ||
+                    json_get_string(it, &as, &an) != JSON_OK || as == NULL ||
+                    an == 0U || an >= FCI_DIST_ARG_CAP) {
+                    parse_ok = false;
+                    break;
+                }
+                for (uint32_t c = 0U; c < an; ++c) {
+                    if (as[c] == '\0') {
+                        parse_ok = false;
+                        break;
+                    }
+                }
+                if (!parse_ok) break;
+                memcpy(arg_buf[k], as, an);
+                arg_buf[k][an] = '\0';
+                arg_ptrs[k]    = arg_buf[k];
+            }
+            if (!parse_ok) break;
+            argc = (size_t)alen;
+        }
+        if (!dist_pack_args(arg_ptrs, argc, &tmp.args, &tmp.args_len)) {
+            parse_ok = false;
+            break;
+        }
+
+        for (uint32_t prev = 0U; prev < loaded_count; ++prev) {
+            if (loaded[prev].id == (uint64_t)id) {
+                dist_free_job_args(&tmp);
+                parse_ok = false;
+                break;
+            }
+        }
+        if (!parse_ok) break;
+
+        /* Terminal jobs past TTL are pruned during reload. */
+        if ((jst == FCI_DIST_JOB_DONE || jst == FCI_DIST_JOB_FAILED ||
+             jst == FCI_DIST_JOB_EXPIRED) &&
+            (uint64_t)age_ms > s->job_ttl_ms) {
+            dist_free_job_args(&tmp);
+            continue;
+        }
+
+        tmp.used       = true;
+        tmp.id         = (uint64_t)id;
+        tmp.exit_code  = (int)exit_code;
+        tmp.timeout_ms = (uint32_t)timeout_ms;
+        if (tmp.id > max_seen_id) max_seen_id = tmp.id;
+
+        if (jst == FCI_DIST_JOB_PENDING || jst == FCI_DIST_JOB_RUNNING) {
+            /* Re-queue interrupted RUNNING jobs as PENDING with remaining budget. */
+            if (rem_ms <= 0 || rem_ms > (int64_t)FCI_DIST_MAX_JOB_TTL_MS ||
+                now_ms > INT64_MAX - rem_ms) {
+                tmp.state        = FCI_DIST_JOB_EXPIRED;
+                tmp.submitted_ms = now_ms;
+                tmp.deadline_ms  = now_ms;
+                tmp.finished_ms  = now_ms;
+                tmp.has_finished = true;
+                (void)snprintf(tmp.error, sizeof(tmp.error), "expired during restart");
+            } else {
+                tmp.state        = FCI_DIST_JOB_PENDING;
+                tmp.submitted_ms = now_ms;
+                tmp.deadline_ms  = now_ms + rem_ms;
+            }
+        } else {
+            tmp.state        = jst;
+            tmp.submitted_ms = (now_ms > age_ms) ? (now_ms - age_ms) : 0;
+            tmp.finished_ms  = (now_ms > age_ms) ? (now_ms - age_ms) : 0;
+            tmp.deadline_ms  = tmp.finished_ms;
+            tmp.has_finished = true;
+        }
+        loaded[loaded_count++] = tmp;
+    }
+
+    if (!parse_ok) {
+        for (uint32_t i = 0U; i < loaded_count; ++i) {
+            dist_free_job_args(&loaded[i]);
+        }
+        free(loaded);
+        free(arg_buf);
+        json_arena_destroy(ja);
+        return fci_err_set(err, FCI_ERR_PARSE, "dist_sched_load: invalid job record");
+    }
+
+    /* Optional cumulative metrics snapshot */
+    uint64_t t_sub = 0U, t_dedup = 0U, t_disp = 0U, t_comp = 0U, t_fail = 0U;
+    uint64_t t_exp = 0U, t_qrej = 0U, t_qwait = 0U, t_exec = 0U;
+    JsonValue *tot = NULL;
+    if (json_obj_get(root, "totals", &tot) == JSON_OK && json_is_object(tot)) {
+        int64_t v = 0;
+        if (dist_jget_i64(tot, "submitted", &v) && v >= 0)      t_sub   = (uint64_t)v;
+        if (dist_jget_i64(tot, "dedup_hits", &v) && v >= 0)     t_dedup = (uint64_t)v;
+        if (dist_jget_i64(tot, "dispatched", &v) && v >= 0)     t_disp  = (uint64_t)v;
+        if (dist_jget_i64(tot, "completed", &v) && v >= 0)      t_comp  = (uint64_t)v;
+        if (dist_jget_i64(tot, "failed", &v) && v >= 0)         t_fail  = (uint64_t)v;
+        if (dist_jget_i64(tot, "expired", &v) && v >= 0)        t_exp   = (uint64_t)v;
+        if (dist_jget_i64(tot, "quota_rejected", &v) && v >= 0) t_qrej  = (uint64_t)v;
+        if (dist_jget_i64(tot, "queue_wait_ms", &v) && v >= 0)  t_qwait = (uint64_t)v;
+        if (dist_jget_i64(tot, "exec_ms", &v) && v >= 0)        t_exec  = (uint64_t)v;
+    }
+
+    free(arg_buf);
+    json_arena_destroy(ja);
+
+    fci_mutex_lock(s->mu);
+    for (uint32_t i = 0U; i < s->max_workers; ++i) {
+        s->workers[i].used = 0U;
+    }
+    for (uint32_t i = 0U; i < s->max_jobs; ++i) {
+        dist_free_job_args(&s->jobs[i]);
+    }
+    free(s->jobs);
+    s->jobs                 = loaded;
+    s->job_count            = loaded_count;
+    s->next_job_id          = max_seen_id + 1U;
+    s->total_submitted      = t_sub;
+    s->total_dedup_hits     = t_dedup;
+    s->total_dispatched     = t_disp;
+    s->total_completed      = t_comp;
+    s->total_failed         = t_fail;
+    s->total_expired        = t_exp;
+    s->total_quota_rejected = t_qrej;
+    s->total_queue_wait_ms  = t_qwait;
+    s->total_exec_ms        = t_exec;
+    s->state_version++;
+    fci_mutex_unlock(s->mu);
+    return FCI_OK;
 }
 
 uint32_t fci_dist_sched_worker_count(const fci_dist_sched_t *s) {

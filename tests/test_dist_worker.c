@@ -4,6 +4,7 @@
 #endif
 #include "fastci/cas.h"
 #include "fastci/ccache.h"
+#include "fastci/dist_archive.h"
 #include "fastci/dist_http.h"
 #include "fastci/dist_client.h"
 #include "fastci/dist_sched.h"
@@ -922,6 +923,420 @@ static void test_set_env_var(const char *k, const char *v) {
 #endif
 }
 
+static bool upload_bytes(const uint8_t *buf, size_t len,
+                         char out_hex[FCI_DIST_KEY_CAP]) {
+    fci_digest_t dig;
+    fci_blake3_hash(buf, len, &dig);
+    fci_digest_to_hex(&dig, out_hex);
+    fci_err_t err;
+    fci_err_clear(&err);
+    if (fci_cas_put_blob_mem(&g_local_cas, &dig, buf, len, &err) != FCI_OK) {
+        return false;
+    }
+    fci_remote_cas_push_blob(g_remote, &g_local_cas, &dig);
+    return true;
+}
+
+static int submit_archive_job(const svc_fixture_t *f,
+                              const fci_dist_http_client_t *client,
+                              const char *input_hex, const char *lang,
+                              const char *entry_path, uint32_t timeout_ms,
+                              uint64_t *id_out) {
+    (void)f;
+    fci_dist_caps_t caps;
+    make_caps(&caps);
+    char req_key[FCI_DIST_KEY_CAP];
+    fci_dist_request_key_v3(&caps, lang, "archive", entry_path, input_hex,
+                            NULL, 0U, req_key);
+    char body[1024];
+    (void)snprintf(body, sizeof(body),
+                   "{\"request_key\":\"%s\",\"input_key\":\"%s\","
+                   "\"input_mode\":\"archive\",\"entry_path\":\"%s\","
+                   "\"os\":\"%s\",\"arch\":\"%s\",\"compiler_id\":\"%s\","
+                   "\"lang\":\"%s\",\"timeout_ms\":%u}",
+                   req_key, input_hex, entry_path, caps.os, caps.arch,
+                   caps.compiler_id, lang, (unsigned)timeout_ms);
+    char *resp = NULL;
+    int st = call_http(client, "POST", "/dist/jobs", body, &resp);
+    if (st == 200 && id_out != NULL) {
+        *id_out = json_u64_field(resp, "id");
+    }
+    free(resp);
+    return st;
+}
+
+static void test_phase2_args_and_archive_safety(void) {
+    /* Multi-language arg allowlist (preproc vs archive). */
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("c", "archive", "-Iinc"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("c", "archive", "-I."));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("c", "archive", "-DFOO=1"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("c", "archive", "-UBAR"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "preproc", "-Iinc"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "archive", "-I../escape"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "archive", "-I/etc"));
+
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("msvc-c", "preproc", "/O2"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("msvc-c", "preproc", "/W4"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("msvc-c", "archive", "/Iinc"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("msvc-c++", "archive", "/std:c++20"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("msvc-c", "archive", "/DFOO=1"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("msvc-c", "preproc", "/Iinc"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("msvc-c", "archive", "/I../evil"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("msvc-c", "archive", "/Foout.obj"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("msvc-c", "archive", "/FIsecret.h"));
+
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("rust", "archive", "--edition=2021"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("rust", "archive", "--crate-type=lib"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("rust", "archive", "-Copt-level=3"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "-Clinker=/bin/sh"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "--extern=foo=/tmp/x.rlib"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("rust", "archive", "-L/etc"));
+
+    /* Archive source safety: C/C++/MSVC and Rust. */
+    const char *safe_c = "#include \"inc/val.h\"\nint x = 1;\n";
+    const char *bad_c1 = "#include \"../secret.h\"\n";
+    const char *bad_c2 = "#include \"/etc/passwd\"\n";
+    const char *bad_c3 = "#embed \"inc/val.h\"\n";
+    const char *bad_c4 = "#include_next \"val.h\"\n";
+    EXPECT_TRUE(fci_dist_worker_archive_source_safe((const uint8_t *)safe_c, strlen(safe_c), false));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c1, strlen(bad_c1), false));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c2, strlen(bad_c2), false));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c3, strlen(bad_c3), false));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c4, strlen(bad_c4), false));
+
+    const char *safe_rs = "mod helper;\npub fn f() -> i32 { 42 }\n";
+    const char *bad_rs1 = "const S: &str = include_str!(\"/etc/passwd\");\n";
+    const char *bad_rs2 = "const B: &[u8] = include_bytes!(\"../secret\");\n";
+    const char *bad_rs3 = "#[path = \"../evil.rs\"]\nmod evil;\n";
+    const char *bad_rs4 = "core::arch::global_asm!(\".incbin \\\"/etc/passwd\\\"\");\n";
+    EXPECT_TRUE(fci_dist_worker_archive_source_safe((const uint8_t *)safe_rs, strlen(safe_rs), true));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_rs1, strlen(bad_rs1), true));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_rs2, strlen(bad_rs2), true));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_rs3, strlen(bad_rs3), true));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_rs4, strlen(bad_rs4), true));
+
+    /* Extended language detection for MSVC and Rust drivers. */
+    EXPECT_TRUE(strcmp(fci_dist_client_lang("cl.exe", "a.c"), "msvc-c") == 0);
+    EXPECT_TRUE(strcmp(fci_dist_client_lang("cl.exe", "a.cpp"), "msvc-c++") == 0);
+    EXPECT_TRUE(strcmp(fci_dist_client_lang("clang-cl", "a.cc"), "msvc-c++") == 0);
+    EXPECT_TRUE(strcmp(fci_dist_client_lang("rustc", "lib.rs"), "rust") == 0);
+    EXPECT_TRUE(strcmp(fci_dist_client_lang("rustc.exe", "main.rs"), "rust") == 0);
+    EXPECT_TRUE(fci_dist_client_lang("rustc", "a.c") == NULL);
+
+    /* Extended toolchain fingerprint: base == compiler_id; tag/hash distinct. */
+    fci_err_t err;
+    char id_base[FCI_DIST_COMPILER_ID_CAP];
+    char id_tag[FCI_DIST_COMPILER_ID_CAP];
+    char id_bin[FCI_DIST_COMPILER_ID_CAP];
+    char id_both[FCI_DIST_COMPILER_ID_CAP];
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_toolchain_id(FASTCI_FAKE_CC, NULL, false, id_base, &err) == FCI_OK);
+    EXPECT_TRUE(strcmp(id_base, g_compiler_id) == 0);
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_toolchain_id(FASTCI_FAKE_CC, "sysroot-v2", false, id_tag, &err) == FCI_OK);
+    EXPECT_TRUE(strcmp(id_tag, id_base) != 0);
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_toolchain_id(FASTCI_FAKE_CC, NULL, true, id_bin, &err) == FCI_OK);
+    EXPECT_TRUE(strcmp(id_bin, id_base) != 0);
+    EXPECT_TRUE(strcmp(id_bin, id_tag) != 0);
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_toolchain_id(FASTCI_FAKE_CC, "sysroot-v2", true, id_both, &err) == FCI_OK);
+    EXPECT_TRUE(strcmp(id_both, id_tag) != 0);
+    EXPECT_TRUE(strcmp(id_both, id_bin) != 0);
+}
+
+static void test_phase2_archive_msvc_and_rust_e2e(const svc_fixture_t *svc,
+                                                  const char *url) {
+    char proj[FCI_MAX_PATH], inc_dir[FCI_MAX_PATH], src_dir[FCI_MAX_PATH];
+    char hdr[FCI_MAX_PATH], c_src[FCI_MAX_PATH], rs_src[FCI_MAX_PATH], rs_help[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_path_join(proj, sizeof(proj), g_root, "phase2_proj") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(inc_dir, sizeof(inc_dir), proj, "inc") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(src_dir, sizeof(src_dir), proj, "src") == FCI_OK);
+    EXPECT_TRUE(fci_mkdir_p(inc_dir, &err) == FCI_OK);
+    EXPECT_TRUE(fci_mkdir_p(src_dir, &err) == FCI_OK);
+
+    EXPECT_TRUE(fci_path_join(hdr, sizeof(hdr), inc_dir, "val.h") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(c_src, sizeof(c_src), src_dir, "main.c") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(rs_src, sizeof(rs_src), src_dir, "lib.rs") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(rs_help, sizeof(rs_help), src_dir, "helper.rs") == FCI_OK);
+
+    const char *hdr_txt  = "/*VAL_H*/\n#define VAL 77\n";
+    const char *c_txt    = "#include \"val.h\"\nint main_val = VAL;\n";
+    const char *rs_h_txt = "pub fn h() -> i32 { 7 }\n";
+    const char *rs_m_txt = "mod helper;\npub fn top() -> i32 { helper::h() }\n";
+    EXPECT_TRUE(fci_write_file_atomic(hdr, hdr_txt, strlen(hdr_txt), 0644U, &err) == FCI_OK);
+    EXPECT_TRUE(fci_write_file_atomic(c_src, c_txt, strlen(c_txt), 0644U, &err) == FCI_OK);
+    EXPECT_TRUE(fci_write_file_atomic(rs_help, rs_h_txt, strlen(rs_h_txt), 0644U, &err) == FCI_OK);
+    EXPECT_TRUE(fci_write_file_atomic(rs_src, rs_m_txt, strlen(rs_m_txt), 0644U, &err) == FCI_OK);
+
+    fci_dist_client_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.scheduler_url   = url;
+    copts.scheduler_token = "worker-test-token";
+    copts.cas_url         = g_remote_url;
+    copts.compiler_path   = FASTCI_FAKE_CC;
+    copts.compiler_id     = g_compiler_id;
+    copts.work_root       = g_root;
+    copts.timeout_ms      = 10000U;
+    copts.job_timeout_ms  = 10000U;
+    copts.http_timeout_ms = 3000U;
+
+    /* 1. GCC/Clang CAS archive mode packs local header + compiles on worker. */
+    copts.use_archive = true;
+    EXPECT_TRUE(fci_path_join(obj, sizeof(obj), g_root, "p2_gcc_arch.o") == FCI_OK);
+    (void)fci_remove_file(obj);
+    const char *gcc_argv[7] = {FASTCI_FAKE_CC, "-O2", "-Iinc", "-c", c_src, "-o", obj};
+    fci_dist_client_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.argv         = gcc_argv;
+    req.argc         = 7U;
+    req.src_file     = c_src;
+    req.obj_file     = obj;
+    req.lang         = "c";
+    req.archive_root = proj;
+    fci_err_clear(&err);
+    fci_status_t st = fci_dist_client_compile(&copts, &req, &err);
+    if (st != FCI_OK) fprintf(stderr, "p2 gcc archive failed: %s\n", err.msg);
+    EXPECT_TRUE(st == FCI_OK);
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    EXPECT_TRUE(fci_read_file(obj, 4096U, &data, &len, &err) == FCI_OK);
+    if (data != NULL) {
+        char *s = (char *)malloc(len + 1U);
+        if (s != NULL) {
+            memcpy(s, data, len);
+            s[len] = '\0';
+            EXPECT_TRUE(strstr(s, "FAKEOBJ\n") != NULL);
+            EXPECT_TRUE(strstr(s, "/*VAL_H*/") != NULL);
+            EXPECT_TRUE(strstr(s, "main_val") != NULL);
+            free(s);
+        }
+    }
+    free(data);
+
+    /* 2. MSVC preproc mode (/E -> /Tc + /Fo -> FAKEMSVC). */
+    copts.use_archive = false;
+    char msvc_src[FCI_MAX_PATH], msvc_fo[FCI_MAX_PATH + 4U];
+    EXPECT_TRUE(fci_path_join(msvc_src, sizeof(msvc_src), g_root, "p2_msvc_pre.c") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(obj, sizeof(obj), g_root, "p2_msvc_pre.obj") == FCI_OK);
+    const char *msvc_txt = "int msvc_preproc = 11;\n";
+    EXPECT_TRUE(fci_write_file_atomic(msvc_src, msvc_txt, strlen(msvc_txt), 0644U, &err) == FCI_OK);
+    (void)fci_remove_file(obj);
+    (void)snprintf(msvc_fo, sizeof(msvc_fo), "/Fo%s", obj);
+    const char *msvc_p_argv[6] = {FASTCI_FAKE_CC, "/nologo", "/O2", "/c", msvc_src, msvc_fo};
+    memset(&req, 0, sizeof(req));
+    req.argv     = msvc_p_argv;
+    req.argc     = 6U;
+    req.src_file = msvc_src;
+    req.obj_file = obj;
+    req.lang     = "msvc-c";
+    fci_err_clear(&err);
+    st = fci_dist_client_compile(&copts, &req, &err);
+    if (st != FCI_OK) fprintf(stderr, "p2 msvc preproc failed: %s\n", err.msg);
+    EXPECT_TRUE(st == FCI_OK);
+    data = NULL;
+    len  = 0U;
+    EXPECT_TRUE(fci_read_file(obj, 4096U, &data, &len, &err) == FCI_OK);
+    if (data != NULL) {
+        char *s = (char *)malloc(len + 1U);
+        if (s != NULL) {
+            memcpy(s, data, len);
+            s[len] = '\0';
+            EXPECT_TRUE(strstr(s, "FAKEMSVC\n") != NULL);
+            EXPECT_TRUE(strstr(s, "msvc_preproc") != NULL);
+            free(s);
+        }
+    }
+    free(data);
+
+    /* 3. MSVC archive mode (/Iinc + header expansion -> FAKEMSVC). */
+    copts.use_archive = true;
+    EXPECT_TRUE(fci_path_join(obj, sizeof(obj), g_root, "p2_msvc_arch.obj") == FCI_OK);
+    (void)fci_remove_file(obj);
+    (void)snprintf(msvc_fo, sizeof(msvc_fo), "/Fo%s", obj);
+    const char *msvc_a_argv[7] = {FASTCI_FAKE_CC, "/nologo", "/O2", "/Iinc", "/c", c_src, msvc_fo};
+    memset(&req, 0, sizeof(req));
+    req.argv         = msvc_a_argv;
+    req.argc         = 7U;
+    req.src_file     = c_src;
+    req.obj_file     = obj;
+    req.lang         = "msvc-c";
+    req.archive_root = proj;
+    fci_err_clear(&err);
+    st = fci_dist_client_compile(&copts, &req, &err);
+    if (st != FCI_OK) fprintf(stderr, "p2 msvc archive failed: %s\n", err.msg);
+    EXPECT_TRUE(st == FCI_OK);
+    data = NULL;
+    len  = 0U;
+    EXPECT_TRUE(fci_read_file(obj, 4096U, &data, &len, &err) == FCI_OK);
+    if (data != NULL) {
+        char *s = (char *)malloc(len + 1U);
+        if (s != NULL) {
+            memcpy(s, data, len);
+            s[len] = '\0';
+            EXPECT_TRUE(strstr(s, "FAKEMSVC\n") != NULL);
+            EXPECT_TRUE(strstr(s, "/*VAL_H*/") != NULL);
+            free(s);
+        }
+    }
+    free(data);
+
+    /* 4. Rust archive mode (packs lib.rs + helper.rs -> FAKERLIB). */
+    EXPECT_TRUE(fci_path_join(obj, sizeof(obj), g_root, "p2_rust.rlib") == FCI_OK);
+    (void)fci_remove_file(obj);
+    const char *rs_argv[6] = {
+        FASTCI_FAKE_CC, "--edition=2021", "--crate-type=lib", rs_src, "-o", obj
+    };
+    memset(&req, 0, sizeof(req));
+    req.argv         = rs_argv;
+    req.argc         = 6U;
+    req.src_file     = rs_src;
+    req.obj_file     = obj;
+    req.lang         = "rust";
+    req.archive_root = proj;
+    fci_err_clear(&err);
+    st = fci_dist_client_compile(&copts, &req, &err);
+    if (st != FCI_OK) fprintf(stderr, "p2 rust archive failed: %s\n", err.msg);
+    EXPECT_TRUE(st == FCI_OK);
+    data = NULL;
+    len  = 0U;
+    EXPECT_TRUE(fci_read_file(obj, 4096U, &data, &len, &err) == FCI_OK);
+    if (data != NULL) {
+        char *s = (char *)malloc(len + 1U);
+        if (s != NULL) {
+            memcpy(s, data, len);
+            s[len] = '\0';
+            EXPECT_TRUE(strstr(s, "FAKERLIB\n") != NULL);
+            EXPECT_TRUE(strstr(s, "pub fn h()") != NULL);
+            EXPECT_TRUE(strstr(s, "pub fn top()") != NULL);
+            free(s);
+        }
+    }
+    free(data);
+
+    /* 5. Worker rejects malicious raw FCIA archives (C escaping #include & Rust include_str!). */
+    fci_dist_http_client_t hc;
+    EXPECT_TRUE(make_client(svc, &hc));
+
+    const char *evil_c = "#include \"../escape.h\"\nint x;\n";
+    fci_dist_archive_entry_t ec[1] = {{ "src/evil.c", (const uint8_t *)evil_c, strlen(evil_c) }};
+    uint8_t *abuf = NULL;
+    size_t   alen = 0U;
+    EXPECT_TRUE(fci_dist_archive_pack(ec, 1U, 4096U, &abuf, &alen, &err) == FCI_OK);
+    char hex_ec[FCI_DIST_KEY_CAP];
+    EXPECT_TRUE(upload_bytes(abuf, alen, hex_ec));
+    free(abuf);
+    uint64_t bad_c_id = 0U;
+    EXPECT_STATUS(submit_archive_job(svc, &hc, hex_ec, "c", "src/evil.c", 5000U, &bad_c_id), 200);
+    char *done = wait_state(&hc, bad_c_id, "failed", 30000U);
+    EXPECT_TRUE(done != NULL);
+    EXPECT_TRUE(json_has(done, "archive rejected"));
+    free(done);
+
+    const char *evil_rs = "const P: &str = include_str!(\"/etc/passwd\");\n";
+    fci_dist_archive_entry_t ers[1] = {{ "src/evil.rs", (const uint8_t *)evil_rs, strlen(evil_rs) }};
+    abuf = NULL;
+    alen = 0U;
+    EXPECT_TRUE(fci_dist_archive_pack(ers, 1U, 4096U, &abuf, &alen, &err) == FCI_OK);
+    char hex_ers[FCI_DIST_KEY_CAP];
+    EXPECT_TRUE(upload_bytes(abuf, alen, hex_ers));
+    free(abuf);
+    uint64_t bad_rs_id = 0U;
+    EXPECT_STATUS(submit_archive_job(svc, &hc, hex_ers, "rust", "src/evil.rs", 5000U, &bad_rs_id), 200);
+    done = wait_state(&hc, bad_rs_id, "failed", 30000U);
+    EXPECT_TRUE(done != NULL);
+    EXPECT_TRUE(json_has(done, "archive rejected"));
+    free(done);
+}
+
+static void test_phase3_sandbox_modes(const char *url) {
+    /* Nonexistent bwrap binary must fail fast when FCI_DIST_SANDBOX_BWRAP is required. */
+    EXPECT_TRUE(!fci_dist_worker_bwrap_available("/nonexistent/fastci-bwrap-bin"));
+    fci_dist_http_ctl_t *ctl = fci_dist_http_ctl_create();
+    EXPECT_TRUE(ctl != NULL);
+    if (ctl != NULL) {
+        fci_dist_worker_opts_t wopts;
+        memset(&wopts, 0, sizeof(wopts));
+        wopts.scheduler_url   = url;
+        wopts.scheduler_token = "worker-test-token";
+        wopts.cas_url         = g_remote_url;
+        wopts.worker_id       = "sandbox-bwrap-fail";
+        wopts.compiler_path   = FASTCI_FAKE_CC;
+        wopts.compiler_id     = g_compiler_id;
+        wopts.work_root       = g_root;
+        wopts.slots           = 1U;
+        wopts.ctl             = ctl;
+        wopts.quiet           = true;
+        wopts.sandbox_mode    = FCI_DIST_SANDBOX_BWRAP;
+        wopts.bwrap_path      = "/nonexistent/fastci-bwrap-bin";
+        fci_err_t err;
+        fci_err_clear(&err);
+        EXPECT_TRUE(fci_dist_worker_run(&wopts, &err) != FCI_OK);
+        fci_dist_http_ctl_destroy(ctl);
+    }
+
+    /* RLIMIT/Job-Object sandbox worker executes a real job cleanly. */
+    worker_fixture_t rw;
+    memset(&rw, 0, sizeof(rw));
+    rw.ctl = fci_dist_http_ctl_create();
+    EXPECT_TRUE(rw.ctl != NULL);
+    if (rw.ctl == NULL) return;
+    EXPECT_TRUE(fci_path_join(rw.work_root, sizeof(rw.work_root), g_root, "worker_rlimit") == FCI_OK);
+    rw.opts.scheduler_url     = url;
+    rw.opts.scheduler_token   = "worker-test-token";
+    rw.opts.cas_url           = g_remote_url;
+    rw.opts.worker_id         = "worker-rlimit";
+    rw.opts.compiler_path     = FASTCI_FAKE_CC;
+    rw.opts.compiler_id       = g_compiler_id;
+    rw.opts.work_root         = rw.work_root;
+    rw.opts.slots             = 1U;
+    rw.opts.poll_interval_ms  = 20U;
+    rw.opts.http_timeout_ms   = 3000U;
+    rw.opts.ctl               = rw.ctl;
+    rw.opts.quiet             = true;
+    rw.opts.sandbox_mode      = FCI_DIST_SANDBOX_RLIMIT;
+    rw.opts.sandbox_max_procs = 32U;
+    rw.thread = fci_thread_create(worker_thread_main, &rw);
+    EXPECT_TRUE(rw.thread != NULL);
+
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_path_join(src, sizeof(src), g_root, "p3_rlimit.c") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(obj, sizeof(obj), g_root, "p3_rlimit.o") == FCI_OK);
+    const char *txt = "int rlimit_ok = 1;\n";
+    EXPECT_TRUE(fci_write_file_atomic(src, txt, strlen(txt), 0644U, &err) == FCI_OK);
+    (void)fci_remove_file(obj);
+
+    fci_dist_client_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.scheduler_url   = url;
+    copts.scheduler_token = "worker-test-token";
+    copts.cas_url         = g_remote_url;
+    copts.compiler_path   = FASTCI_FAKE_CC;
+    copts.compiler_id     = g_compiler_id;
+    copts.work_root       = g_root;
+    copts.timeout_ms      = 10000U;
+    copts.job_timeout_ms  = 10000U;
+    copts.http_timeout_ms = 3000U;
+
+    const char *argv[6] = {FASTCI_FAKE_CC, "-O2", "-c", src, "-o", obj};
+    fci_dist_client_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.argv     = argv;
+    req.argc     = 6U;
+    req.src_file = src;
+    req.obj_file = obj;
+    req.lang     = "c";
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_client_compile(&copts, &req, &err) == FCI_OK);
+    EXPECT_TRUE(fci_file_exists(obj));
+    stop_worker(&rw);
+}
+
 int main(void) {
     test_arg_safety();
     test_input_safety();
@@ -932,6 +1347,7 @@ int main(void) {
         return 1;
     }
     test_compiler_id();
+    test_phase2_args_and_archive_safety();
 
     /* Inject sensitive env vars BEFORE spawning worker threads so we can verify
      * end-to-end that dw_execute() scrubs them from compiler subprocesses. */
@@ -960,7 +1376,9 @@ int main(void) {
     test_client_flow(url);
     test_client_fallbacks(url);
     test_ccache_hook(url);
+    test_phase2_archive_msvc_and_rust_e2e(&svc, url);
     stop_worker(&worker);
+    test_phase3_sandbox_modes(url);
     stop_service(&svc);
     test_set_env_var("FASTCI_DIST_TOKEN",     NULL);
     test_set_env_var("FASTCI_DIST_CAS_TOKEN", NULL);

@@ -4,6 +4,7 @@
  */
 #include "fastci/dist_worker.h"
 #include "fastci/cas.h"
+#include "fastci/dist_archive.h"
 #include "fastci/hash.h"
 #include "fastci/os.h"
 #include "fastci/remote_cas.h"
@@ -37,6 +38,8 @@ typedef struct {
     uint64_t id;
     char     input_key[FCI_DIST_KEY_CAP];
     char     lang[FCI_DIST_LANG_CAP];
+    char     input_mode[FCI_DIST_INPUT_MODE_CAP];
+    char     entry_path[FCI_DIST_ENTRY_CAP];
     char   **args;
     size_t   argc;
     uint32_t timeout_ms;
@@ -48,12 +51,15 @@ typedef struct {
     char                          os[FCI_DIST_PLATFORM_CAP];
     char                          arch[FCI_DIST_PLATFORM_CAP];
     char                          compiler_id[FCI_DIST_COMPILER_ID_CAP];
+    char                          compiler_exec[FCI_MAX_PATH];
     char                          work_root[FCI_MAX_PATH];
+    char                          bwrap_path[FCI_MAX_PATH];
     fci_dist_http_client_t        sched;
     fci_remote_cas_t             *remote;
     fci_cas_t                     cas;
     fci_mutex_t                  *reg_mu;
     bool                          registered;
+    bool                          use_bwrap;
     uint32_t                      slots;
     uint64_t                      max_input;
     uint64_t                      max_object;
@@ -92,7 +98,50 @@ static bool dw_platform_ok(const char *s) {
 }
 
 static bool dw_lang_ok(const char *s) {
-    return s != NULL && (strcmp(s, "c") == 0 || strcmp(s, "c++") == 0);
+    return s != NULL &&
+           (strcmp(s, "c") == 0 || strcmp(s, "c++") == 0 ||
+            strcmp(s, "msvc-c") == 0 || strcmp(s, "msvc-c++") == 0 ||
+            strcmp(s, "rust") == 0);
+}
+
+static bool dw_is_msvc_lang(const char *lang) {
+    return lang != NULL &&
+           (strcmp(lang, "msvc-c") == 0 || strcmp(lang, "msvc-c++") == 0);
+}
+
+static bool dw_is_rust_lang(const char *lang) {
+    return lang != NULL && strcmp(lang, "rust") == 0;
+}
+
+static bool dw_ident_ok(const char *s) {
+    if (s == NULL || s[0] == '\0') return false;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!(isalpha(c0) || c0 == '_')) return false;
+    for (const char *p = s + 1; *p != '\0'; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_')) return false;
+    }
+    return true;
+}
+
+static bool dw_macro_def_ok(const char *s) {
+    if (s == NULL || s[0] == '\0') return false;
+    const char *eq = strchr(s, '=');
+    if (eq == NULL) return dw_ident_ok(s);
+    size_t nlen = (size_t)(eq - s);
+    if (nlen == 0U || nlen >= 128U) return false;
+    char name[128];
+    memcpy(name, s, nlen);
+    name[nlen] = '\0';
+    if (!dw_ident_ok(name)) return false;
+    const char *val = eq + 1;
+    if (val[0] == '\0') return true;
+    for (const char *p = val; *p != '\0'; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (isalnum(c) || c == '_' || c == '.' || c == '+' || c == '-') continue;
+        return false;
+    }
+    return true;
 }
 
 static bool dw_str_in_list(const char *s, const char *const *list, size_t count) {
@@ -371,6 +420,211 @@ bool fci_dist_worker_arg_safe(const char *arg) {
     }
 
     return false;
+}
+
+static bool dw_arg_safe_msvc(const char *arg, bool archive_mode) {
+    if (arg == NULL) return false;
+    size_t n = strlen(arg);
+    if (n < 2U || n >= (size_t)FCI_DIST_ARG_CAP) return false;
+    if (arg[0] != '/' && arg[0] != '-') return false;
+
+    const char *body = arg + 1;
+    if (archive_mode && body[0] == 'I' && body[1] != '\0') {
+        return strcmp(body + 1, ".") == 0 || fci_dist_archive_path_safe(body + 1);
+    }
+    for (size_t i = 1U; i < n; ++i) {
+        unsigned char c = (unsigned char)arg[i];
+        if (c <= 0x20U || c >= 0x7FU) return false;
+        if (c == '/' || c == '\\' || c == '@' || c == '\'' || c == '"' ||
+            c == '`' || c == '$' || c == ';' || c == '|' || c == '&' ||
+            c == '<' || c == '>' || c == '*' || c == '?') {
+            return false;
+        }
+    }
+    if (archive_mode) {
+        if (body[0] == 'D' && dw_macro_def_ok(body + 1)) return true;
+        if (body[0] == 'U' && dw_ident_ok(body + 1)) return true;
+    }
+
+    static const char *const k_msvc_exact[] = {
+        "O1", "O2", "Od", "Ox", "Ot", "Os", "Oy", "Oy-", "Oi", "Oi-",
+        "Ob0", "Ob1", "Ob2", "Ob3",
+        "W0", "W1", "W2", "W3", "W4", "Wall", "WX", "WX-", "w",
+        "MD", "MDd", "MT", "MTd", "LD", "LDd",
+        "EHsc", "EHa", "EHs", "EHc", "EHs-", "EHc-", "GX", "GX-",
+        "GS", "GS-", "GR", "GR-", "GF", "GF-", "Gy", "Gy-", "Gw", "Gw-",
+        "GT", "GA", "Gd", "Gr", "Gz", "Gv",
+        "nologo", "utf-8", "permissive-", "permissive", "bigobj", "J", "TC", "TP",
+        "fp:precise", "fp:fast", "fp:strict", "fp:except", "fp:except-",
+        "Qspectre", "Qpar", "guard:cf", "guard:cf-", "sdl", "sdl-",
+        "volatile:iso", "volatile:ms",
+        "diagnostics:classic", "diagnostics:column", "diagnostics:caret",
+        "fdist-fail", "fdist-hang"
+    };
+    if (dw_str_in_list(body, k_msvc_exact, sizeof(k_msvc_exact) / sizeof(k_msvc_exact[0]))) {
+        return true;
+    }
+    if (strncmp(body, "std:", 4U) == 0) {
+        return dw_chars_ok(body + 4U, "+_.-");
+    }
+    if (strncmp(body, "arch:", 5U) == 0) {
+        return dw_chars_ok(body + 5U, "._-");
+    }
+    if (strncmp(body, "Zc:", 3U) == 0) {
+        return dw_chars_ok(body + 3U, "_-");
+    }
+    if (strncmp(body, "favor:", 6U) == 0) {
+        static const char *const k_fav[] = { "blend", "ATOM", "AMD64", "INTEL64" };
+        return dw_str_in_list(body + 6U, k_fav, sizeof(k_fav) / sizeof(k_fav[0]));
+    }
+    if ((strncmp(body, "wd", 2U) == 0 || strncmp(body, "we", 2U) == 0 ||
+         strncmp(body, "wo", 2U) == 0 || strncmp(body, "w1", 2U) == 0 ||
+         strncmp(body, "w2", 2U) == 0 || strncmp(body, "w3", 2U) == 0 ||
+         strncmp(body, "w4", 2U) == 0) &&
+        dw_digits_ok(body + 2U, false)) {
+        return true;
+    }
+    return false;
+}
+
+static bool dw_arg_safe_rust(const char *arg) {
+    if (arg == NULL) return false;
+    size_t n = strlen(arg);
+    if (n < 2U || n >= (size_t)FCI_DIST_ARG_CAP || arg[0] != '-') return false;
+    for (size_t i = 0U; i < n; ++i) {
+        unsigned char c = (unsigned char)arg[i];
+        if (c <= 0x20U || c >= 0x7FU) return false;
+        if (c == '/' || c == '\\' || c == '@' || c == '\'' || c == '"' ||
+            c == '`' || c == '$' || c == ';' || c == '|' || c == '&' ||
+            c == '<' || c == '>' || c == '*' || c == '?' || c == ':') {
+            return false;
+        }
+    }
+    static const char *const k_rs_exact[] = {
+        "-O", "-g0", "-fdist-fail", "-fdist-hang"
+    };
+    if (dw_str_in_list(arg, k_rs_exact, sizeof(k_rs_exact) / sizeof(k_rs_exact[0]))) {
+        return true;
+    }
+    if (strncmp(arg, "--edition=", 10U) == 0) {
+        static const char *const k_ed[] = { "2015", "2018", "2021", "2024" };
+        return dw_str_in_list(arg + 10U, k_ed, sizeof(k_ed) / sizeof(k_ed[0]));
+    }
+    if (strncmp(arg, "--crate-type=", 13U) == 0) {
+        static const char *const k_ct[] = {
+            "lib", "rlib", "staticlib", "bin", "cdylib", "dylib"
+        };
+        return dw_str_in_list(arg + 13U, k_ct, sizeof(k_ct) / sizeof(k_ct[0]));
+    }
+    if (strncmp(arg, "--crate-name=", 13U) == 0) {
+        return dw_ident_ok(arg + 13U);
+    }
+    if (strncmp(arg, "--cap-lints=", 12U) == 0) {
+        static const char *const k_cl[] = { "allow", "warn", "deny", "forbid" };
+        return dw_str_in_list(arg + 12U, k_cl, sizeof(k_cl) / sizeof(k_cl[0]));
+    }
+    if (strncmp(arg, "--target=", 9U) == 0) {
+        return dw_chars_ok(arg + 9U, "._-");
+    }
+    if (strncmp(arg, "--cfg=", 6U) == 0) {
+        return dw_ident_ok(arg + 6U);
+    }
+    if (strncmp(arg, "--emit=", 7U) == 0) {
+        const char *p = arg + 7U;
+        if (*p == '\0') return false;
+        while (*p != '\0') {
+            const char *comma = strchr(p, ',');
+            size_t tlen = (comma != NULL) ? (size_t)(comma - p) : strlen(p);
+            if (tlen == 0U || tlen >= 16U) return false;
+            char tok[16];
+            memcpy(tok, p, tlen);
+            tok[tlen] = '\0';
+            if (strcmp(tok, "link") != 0 && strcmp(tok, "obj") != 0 &&
+                strcmp(tok, "metadata") != 0) {
+                return false;
+            }
+            if (comma == NULL) break;
+            p = comma + 1;
+            if (*p == '\0') return false;
+        }
+        return true;
+    }
+    if ((arg[1] == 'A' || arg[1] == 'W' || arg[1] == 'D' || arg[1] == 'F') &&
+        arg[2] != '\0') {
+        return dw_chars_ok(arg + 2U, "_-");
+    }
+    if (strncmp(arg, "-Copt-level=", 12U) == 0) {
+        static const char *const k_ol[] = { "0", "1", "2", "3", "s", "z" };
+        return dw_str_in_list(arg + 12U, k_ol, sizeof(k_ol) / sizeof(k_ol[0]));
+    }
+    if (strncmp(arg, "-Ccodegen-units=", 16U) == 0) {
+        return dw_digits_ok(arg + 16U, false);
+    }
+    if (strncmp(arg, "-Cpanic=", 8U) == 0) {
+        return strcmp(arg + 8U, "unwind") == 0 || strcmp(arg + 8U, "abort") == 0;
+    }
+    if (strncmp(arg, "-Coverflow-checks=", 18U) == 0 ||
+        strncmp(arg, "-Cdebug-assertions=", 19U) == 0 ||
+        strncmp(arg, "-Cforce-frame-pointers=", 23U) == 0) {
+        const char *eq = strchr(arg, '=');
+        static const char *const k_bool[] = {
+            "yes", "no", "on", "off", "y", "n", "true", "false"
+        };
+        return eq != NULL && dw_str_in_list(eq + 1U, k_bool, sizeof(k_bool) / sizeof(k_bool[0]));
+    }
+    if (strncmp(arg, "-Cembed-bitcode=", 16U) == 0) {
+        return strcmp(arg + 16U, "yes") == 0 || strcmp(arg + 16U, "no") == 0;
+    }
+    if (strncmp(arg, "-Cdebuginfo=", 12U) == 0) {
+        return strcmp(arg + 12U, "0") == 0 || strcmp(arg + 12U, "none") == 0;
+    }
+    if (strncmp(arg, "-Cstrip=", 8U) == 0) {
+        static const char *const k_st[] = { "none", "debuginfo", "symbols" };
+        return dw_str_in_list(arg + 8U, k_st, sizeof(k_st) / sizeof(k_st[0]));
+    }
+    if (strncmp(arg, "-Crelocation-model=", 19U) == 0) {
+        static const char *const k_rm[] = {
+            "static", "pic", "pie", "dynamic-no-pic", "ropi", "rwpi", "ropi-rwpi", "default"
+        };
+        return dw_str_in_list(arg + 19U, k_rm, sizeof(k_rm) / sizeof(k_rm[0]));
+    }
+    if (strncmp(arg, "-Ctarget-cpu=", 13U) == 0) {
+        return dw_chars_ok(arg + 13U, "._-");
+    }
+    if (strncmp(arg, "-Ctarget-feature=", 17U) == 0) {
+        return dw_chars_ok(arg + 17U, "+-._,");
+    }
+    return false;
+}
+
+bool fci_dist_worker_arg_safe_ex(const char *lang, const char *input_mode,
+                                 const char *arg) {
+    if (lang == NULL || arg == NULL) return false;
+    bool archive_mode = (input_mode != NULL && strcmp(input_mode, "archive") == 0);
+    if (input_mode != NULL && !archive_mode && strcmp(input_mode, "preproc") != 0) {
+        return false;
+    }
+    if (strcmp(lang, "c") == 0 || strcmp(lang, "c++") == 0) {
+        if (archive_mode) {
+            if (strncmp(arg, "-I", 2U) == 0 && arg[2] != '\0') {
+                return strcmp(arg + 2U, ".") == 0 || fci_dist_archive_path_safe(arg + 2U);
+            }
+            if (strncmp(arg, "-D", 2U) == 0) return dw_macro_def_ok(arg + 2U);
+            if (strncmp(arg, "-U", 2U) == 0) return dw_ident_ok(arg + 2U);
+        }
+        return fci_dist_worker_arg_safe(arg);
+    }
+    if (dw_is_msvc_lang(lang)) {
+        return dw_arg_safe_msvc(arg, archive_mode);
+    }
+    if (dw_is_rust_lang(lang)) {
+        return dw_arg_safe_rust(arg);
+    }
+    return false;
+}
+
+bool fci_dist_worker_arg_safe_for_lang(const char *lang, const char *arg) {
+    return fci_dist_worker_arg_safe_ex(lang, "preproc", arg);
 }
 
 /* ============================================================================
@@ -688,7 +942,41 @@ static size_t dw_read_ident(dw_scan_t *sc, char *out, size_t cap) {
     return n;
 }
 
-bool fci_dist_worker_input_safe(const uint8_t *buf, size_t len) {
+static bool dw_archive_include_target_safe(dw_scan_t *sc) {
+    if (!dw_skip_ws_and_comments(sc, true)) return false;
+    int open = dw_peek(sc);
+    if (open != '"' && open != '<') return false;
+    int close = (open == '"') ? '"' : '>';
+    (void)dw_next(sc);
+    char target[FCI_DIST_ARCHIVE_PATH_MAX];
+    size_t n = 0U;
+    for (;;) {
+        int ch = dw_next(sc);
+        if (ch < 0 || ch == '\n' || ch == '\r') return false;
+        if (ch == close) break;
+        if (n + 1U >= sizeof(target)) return false;
+        target[n++] = (char)ch;
+    }
+    target[n] = '\0';
+    if (n == 0U) return false;
+    if (open == '"') {
+        return fci_dist_archive_path_safe(target);
+    }
+    /* System header <...>: reject leading slash, backslash, drive letter, or '..'. */
+    if (target[0] == '/' || target[0] == '\\' || strstr(target, "..") != NULL) {
+        return false;
+    }
+    for (size_t i = 0U; i < n; ++i) {
+        unsigned char c = (unsigned char)target[i];
+        if (c == '\\' || c == ':' || c <= 0x20U || c >= 0x7FU) return false;
+        if (!(isalnum(c) || c == '_' || c == '.' || c == '-' || c == '+' || c == '/')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool dw_scan_c_source(const uint8_t *buf, size_t len, bool archive_mode) {
     if (buf == NULL) return len == 0U;
     dw_scan_t sc = { buf, len, 0U };
     bool at_line_start = true;
@@ -714,8 +1002,9 @@ bool fci_dist_worker_input_safe(const uint8_t *buf, size_t len) {
             }
         }
 
-        /* Preprocessor directives in preprocessed output: allow linemarkers
-         * (`# 123 "file"`) and `#pragma`/`#line`/`#ident`, reject file inclusion. */
+        /* Preprocessor directives: in preproc mode reject all file inclusion;
+         * in archive mode allow safe relative `#include "..."` and `<...>`,
+         * while rejecting escaping paths, `#include_next`, `#import`, `#embed`. */
         if (at_line_start && ch == '#') {
             (void)dw_next(&sc);
             if (!dw_skip_ws_and_comments(&sc, true)) return false;
@@ -723,12 +1012,17 @@ bool fci_dist_worker_input_safe(const uint8_t *buf, size_t len) {
             if (dw_is_ident_start(dch)) {
                 char dir[32];
                 size_t dlen = dw_read_ident(&sc, dir, sizeof(dir));
-                if (dlen < sizeof(dir) &&
-                    (strcmp(dir, "include") == 0 ||
-                     strcmp(dir, "include_next") == 0 ||
-                     strcmp(dir, "import") == 0 ||
-                     strcmp(dir, "embed") == 0)) {
-                    return false;
+                if (dlen < sizeof(dir)) {
+                    if (strcmp(dir, "include_next") == 0 ||
+                        strcmp(dir, "import") == 0 ||
+                        strcmp(dir, "embed") == 0) {
+                        return false;
+                    }
+                    if (strcmp(dir, "include") == 0) {
+                        if (!archive_mode || !dw_archive_include_target_safe(&sc)) {
+                            return false;
+                        }
+                    }
                 }
             }
             while ((ch = dw_peek(&sc)) >= 0 && ch != '\n') (void)dw_next(&sc);
@@ -883,13 +1177,221 @@ bool fci_dist_worker_input_safe(const uint8_t *buf, size_t len) {
     }
 }
 
+bool fci_dist_worker_input_safe(const uint8_t *buf, size_t len) {
+    return dw_scan_c_source(buf, len, false);
+}
+
+static bool dw_rs_skip_ws_comments(const uint8_t *buf, size_t len, size_t *pos) {
+    while (*pos < len) {
+        uint8_t c = buf[*pos];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') {
+            (*pos)++;
+            continue;
+        }
+        if (c == '/' && *pos + 1U < len && buf[*pos + 1U] == '/') {
+            *pos += 2U;
+            while (*pos < len && buf[*pos] != '\n') (*pos)++;
+            continue;
+        }
+        if (c == '/' && *pos + 1U < len && buf[*pos + 1U] == '*') {
+            *pos += 2U;
+            int depth = 1;
+            while (*pos < len && depth > 0) {
+                if (buf[*pos] == '/' && *pos + 1U < len && buf[*pos + 1U] == '*') {
+                    depth++;
+                    *pos += 2U;
+                } else if (buf[*pos] == '*' && *pos + 1U < len && buf[*pos + 1U] == '/') {
+                    depth--;
+                    *pos += 2U;
+                } else {
+                    (*pos)++;
+                }
+            }
+            if (depth != 0) return false;
+            continue;
+        }
+        break;
+    }
+    return true;
+}
+
+static bool dw_rs_skip_raw_string(const uint8_t *buf, size_t len, size_t *pos) {
+    /* Current *pos points at first '#' or '"' after 'r' (or 'br'/'cr'). */
+    size_t hashes = 0U;
+    while (*pos < len && buf[*pos] == '#') {
+        hashes++;
+        (*pos)++;
+    }
+    if (*pos >= len || buf[*pos] != '"') return false;
+    (*pos)++;
+    while (*pos < len) {
+        if (buf[*pos] == '"') {
+            (*pos)++;
+            size_t matched = 0U;
+            while (matched < hashes && *pos < len && buf[*pos] == '#') {
+                matched++;
+                (*pos)++;
+            }
+            if (matched == hashes) return true;
+            continue;
+        }
+        (*pos)++;
+    }
+    return false;
+}
+
+static bool dw_rs_skip_string(const uint8_t *buf, size_t len, size_t *pos) {
+    if (*pos >= len || buf[*pos] != '"') return false;
+    (*pos)++;
+    while (*pos < len) {
+        uint8_t c = buf[(*pos)++];
+        if (c == '"') return true;
+        if (c == '\\') {
+            if (*pos >= len) return false;
+            (*pos)++;
+        }
+    }
+    return false;
+}
+
+static bool dw_scan_rust_source(const uint8_t *buf, size_t len) {
+    if (buf == NULL) return len == 0U;
+    size_t pos = 0U;
+    while (pos < len) {
+        if (!dw_rs_skip_ws_comments(buf, len, &pos)) return false;
+        if (pos >= len) break;
+        uint8_t c = buf[pos];
+
+        /* Reject #[path = ...] and #![path = ...] module-file redirection attributes. */
+        if (c == '#') {
+            pos++;
+            if (pos < len && buf[pos] == '!') pos++;
+            if (!dw_rs_skip_ws_comments(buf, len, &pos)) return false;
+            if (pos < len && buf[pos] == '[') {
+                pos++;
+                if (!dw_rs_skip_ws_comments(buf, len, &pos)) return false;
+                size_t start = pos;
+                while (pos < len && (isalnum(buf[pos]) || buf[pos] == '_')) pos++;
+                if (pos - start == 4U && memcmp(buf + start, "path", 4U) == 0) {
+                    if (!dw_rs_skip_ws_comments(buf, len, &pos)) return false;
+                    if (pos < len && buf[pos] == '=') return false;
+                }
+            }
+            continue;
+        }
+
+        /* Skip string literals (normal, byte, raw). */
+        if (c == '"') {
+            if (!dw_rs_skip_string(buf, len, &pos)) return false;
+            continue;
+        }
+        if ((c == 'b' || c == 'c') && pos + 1U < len && buf[pos + 1U] == '"') {
+            pos++;
+            if (!dw_rs_skip_string(buf, len, &pos)) return false;
+            continue;
+        }
+        if ((c == 'b' || c == 'c') && pos + 2U < len && buf[pos + 1U] == 'r' &&
+            (buf[pos + 2U] == '#' || buf[pos + 2U] == '"')) {
+            pos += 2U;
+            if (!dw_rs_skip_raw_string(buf, len, &pos)) return false;
+            continue;
+        }
+        if (c == 'r' && pos + 1U < len && (buf[pos + 1U] == '#' || buf[pos + 1U] == '"')) {
+            /* Raw string literal r"..." or r#"..."# (not raw identifier r#ident). */
+            size_t probe = pos + 1U;
+            while (probe < len && buf[probe] == '#') probe++;
+            if (probe < len && buf[probe] == '"') {
+                pos++;
+                if (!dw_rs_skip_raw_string(buf, len, &pos)) return false;
+                continue;
+            }
+        }
+        /* Skip char literals (careful with Rust lifetimes `'a`). */
+        if (c == '\'') {
+            if (pos + 2U < len && buf[pos + 1U] == '\\') {
+                pos += 2U;
+                while (pos < len && buf[pos] != '\'' && buf[pos] != '\n') {
+                    if (buf[pos] == '\\' && pos + 1U < len) pos += 2U;
+                    else pos++;
+                }
+                if (pos < len && buf[pos] == '\'') pos++;
+                continue;
+            }
+            if (pos + 2U < len && buf[pos + 2U] == '\'') {
+                pos += 3U;
+                continue;
+            }
+            pos++;
+            continue;
+        }
+
+        if (isalpha(c) || c == '_') {
+            size_t start = pos;
+            while (pos < len && (isalnum(buf[pos]) || buf[pos] == '_')) pos++;
+            size_t ilen = pos - start;
+            if (ilen < 32U) {
+                char ident[32];
+                memcpy(ident, buf + start, ilen);
+                ident[ilen] = '\0';
+                size_t after = pos;
+                if (!dw_rs_skip_ws_comments(buf, len, &after)) return false;
+                if (after < len && buf[after] == '!') {
+                    if (strcmp(ident, "include") == 0 ||
+                        strcmp(ident, "include_str") == 0 ||
+                        strcmp(ident, "include_bytes") == 0 ||
+                        strcmp(ident, "global_asm") == 0 ||
+                        strcmp(ident, "naked_asm") == 0) {
+                        return false;
+                    }
+                    if (strcmp(ident, "asm") == 0) {
+                        size_t p = after + 1U;
+                        if (!dw_rs_skip_ws_comments(buf, len, &p)) return false;
+                        if (p >= len) return false;
+                        uint8_t open = buf[p];
+                        uint8_t close = (open == '(') ? ')' :
+                                        (open == '{') ? '}' :
+                                        (open == '[') ? ']' : 0U;
+                        if (close == 0U) return false;
+                        size_t body_start = p + 1U;
+                        int depth = 1;
+                        p++;
+                        while (p < len && depth > 0) {
+                            if (buf[p] == open) depth++;
+                            else if (buf[p] == close) depth--;
+                            p++;
+                        }
+                        if (depth != 0) return false;
+                        if (dw_asm_template_has_forbidden_dir(buf + body_start,
+                                                              (p - 1U) - body_start)) {
+                            return false;
+                        }
+                        pos = p;
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+
+        pos++;
+    }
+    return true;
+}
+
+bool fci_dist_worker_archive_source_safe(const uint8_t *buf, size_t len,
+                                         bool is_rust) {
+    return is_rust ? dw_scan_rust_source(buf, len)
+                   : dw_scan_c_source(buf, len, true);
+}
+
 static size_t dw_build_clean_env(const char *tmp_dir, fci_env_kv_t *out, size_t cap) {
     static const char *const k_pass[] = {
         "PATH", "HOME", "USERPROFILE",
         "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT",
         "LANG", "LC_ALL", "LC_CTYPE", "TZ",
         "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH",
-        "SDKROOT", "DEVELOPER_DIR"
+        "SDKROOT", "DEVELOPER_DIR",
+        "INCLUDE", "RUSTUP_HOME", "CARGO_HOME"
     };
     size_t n = 0U;
     for (size_t i = 0U; i < sizeof(k_pass) / sizeof(k_pass[0]) && n < cap; ++i) {
@@ -972,12 +1474,39 @@ static bool dw_parse_job(const char *body, size_t len, dw_job_t *job) {
     job->id = (uint64_t)id;
 
     int64_t timeout = 0;
+    (void)snprintf(job->input_mode, sizeof(job->input_mode), "preproc");
+    job->entry_path[0] = '\0';
+
     bool ok = json_obj_get(root, "timeout_ms", &v) == JSON_OK && json_is_integer(v) &&
               json_get_int(v, &timeout) == JSON_OK && timeout > 0 &&
               (uint64_t)timeout <= FCI_DIST_MAX_JOB_TTL_MS &&
               dw_str_field(root, "input_key", job->input_key, sizeof(job->input_key)) &&
               dw_str_field(root, "lang", job->lang, sizeof(job->lang)) &&
               dw_is_hex64(job->input_key) && dw_lang_ok(job->lang);
+    if (ok && json_obj_get(root, "input_mode", &v) == JSON_OK) {
+        ok = dw_str_field(root, "input_mode", job->input_mode, sizeof(job->input_mode));
+    }
+    if (ok && json_obj_get(root, "entry_path", &v) == JSON_OK && json_is_string(v)) {
+        const char *es = NULL;
+        uint32_t    en = 0U;
+        if (json_get_string(v, &es, &en) != JSON_OK || (size_t)en >= sizeof(job->entry_path)) {
+            ok = false;
+        } else if (en > 0U) {
+            if (es == NULL || memchr(es, '\0', (size_t)en) != NULL) {
+                ok = false;
+            } else {
+                memcpy(job->entry_path, es, (size_t)en);
+                job->entry_path[en] = '\0';
+            }
+        }
+    }
+    if (ok && strcmp(job->input_mode, "archive") == 0) {
+        ok = fci_dist_archive_path_safe(job->entry_path);
+    } else if (ok && strcmp(job->input_mode, "preproc") == 0) {
+        ok = (job->entry_path[0] == '\0' && !dw_is_rust_lang(job->lang));
+    } else {
+        ok = false;
+    }
     if (!ok) {
         json_arena_destroy(ja);
         return false;
@@ -1027,7 +1556,7 @@ static bool dw_parse_job(const char *body, size_t len, dw_job_t *job) {
             }
             memcpy(copy, s, (size_t)slen);
             copy[slen] = '\0';
-            if (!fci_dist_worker_arg_safe(copy)) {
+            if (!fci_dist_worker_arg_safe_ex(job->lang, job->input_mode, copy)) {
                 free(copy);
                 json_arena_destroy(ja);
                 dw_job_free(job);
@@ -1151,18 +1680,126 @@ static bool dw_fetch_input(dw_ctx_t *ctx, const dw_job_t *job, const char *path)
     return true;
 }
 
+typedef struct {
+    bool        is_rust;
+    const char *canon_entry;
+    bool        found_entry;
+} dw_archive_scan_t;
+
+static bool dw_archive_entry_check(const char *rel_path, const uint8_t *data,
+                                   size_t len, void *ctx) {
+    dw_archive_scan_t *st = (dw_archive_scan_t *)ctx;
+    if (st->canon_entry != NULL && strcmp(rel_path, st->canon_entry) == 0) {
+        st->found_entry = true;
+    }
+    return fci_dist_worker_archive_source_safe(data, len, st->is_rust);
+}
+
+bool fci_dist_worker_bwrap_available(const char *bwrap_path) {
+#if defined(__linux__)
+    const char *bin = (bwrap_path != NULL && bwrap_path[0] != '\0') ? bwrap_path : "bwrap";
+    const char *argv[16] = {
+        bin,
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+        "--unshare-net",
+        "--die-with-parent",
+        "--new-session",
+        "--",
+        "/bin/true",
+        NULL
+    };
+    fci_env_kv_t env[4];
+    memset(env, 0, sizeof(env));
+    size_t env_n = 0U;
+    const char *path_val = fci_getenv("PATH");
+    if (path_val != NULL && path_val[0] != '\0') {
+        env[env_n].key = "PATH";
+        env[env_n].val = path_val;
+        env_n++;
+    }
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 15U;
+    spec.env              = env;
+    spec.env_count        = env_n;
+    spec.clear_env        = true;
+    spec.timeout_ms       = 5000U;
+    spec.max_output_bytes = 4096U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    fci_status_t st = fci_proc_run(&spec, &res, NULL);
+    bool ok = (st == FCI_OK && !res.timed_out && res.exit_code == 0);
+    fci_proc_result_free(&res);
+    return ok;
+#else
+    (void)bwrap_path;
+    return false;
+#endif
+}
+
 static bool dw_build_argv(const dw_ctx_t *ctx, const dw_job_t *job,
-                          const char *in_path, const char *out_path,
+                          bool archive_mode,
+                          const char *in_arg, const char *out_path,
+                          char msvc_in_buf[FCI_MAX_PATH + 4U],
+                          char msvc_out_buf[FCI_MAX_PATH + 4U],
                           const char *argv[], size_t cap, size_t *argc_out) {
-    size_t need = job->argc + 7U; /* compiler + args + -x lang -c in -o out */
-    if (argv == NULL || argc_out == NULL || need > cap) return false;
+    if (argv == NULL || argc_out == NULL) return false;
     size_t k = 0U;
-    argv[k++] = ctx->opts->compiler_path;
+    const char *compiler = (ctx->compiler_exec[0] != '\0')
+                               ? ctx->compiler_exec
+                               : ctx->opts->compiler_path;
+
+    if (dw_is_rust_lang(job->lang)) {
+        if (!archive_mode || job->argc + 5U > cap) return false;
+        argv[k++] = compiler;
+        for (size_t i = 0U; i < job->argc; ++i) argv[k++] = job->args[i];
+        argv[k++] = in_arg;
+        argv[k++] = "-o";
+        argv[k++] = out_path;
+        argv[k]   = NULL;
+        *argc_out = k;
+        return true;
+    }
+
+    if (dw_is_msvc_lang(job->lang)) {
+        if (job->argc + 7U > cap) return false;
+        const char *tc = (strcmp(job->lang, "msvc-c++") == 0) ? "/Tp" : "/Tc";
+        int ni = snprintf(msvc_in_buf, FCI_MAX_PATH + 4U, "%s%s", tc, in_arg);
+        int no = snprintf(msvc_out_buf, FCI_MAX_PATH + 4U, "/Fo%s", out_path);
+        if (ni <= 0 || (size_t)ni >= FCI_MAX_PATH + 4U ||
+            no <= 0 || (size_t)no >= FCI_MAX_PATH + 4U) {
+            return false;
+        }
+        argv[k++] = compiler;
+        argv[k++] = "/nologo";
+        for (size_t i = 0U; i < job->argc; ++i) argv[k++] = job->args[i];
+        if (archive_mode) argv[k++] = "/I.";
+        argv[k++] = "/c";
+        argv[k++] = msvc_in_buf;
+        argv[k++] = msvc_out_buf;
+        argv[k]   = NULL;
+        *argc_out = k;
+        return true;
+    }
+
+    /* GCC / Clang C or C++. */
+    if (job->argc + 9U > cap) return false;
+    argv[k++] = compiler;
     for (size_t i = 0U; i < job->argc; ++i) argv[k++] = job->args[i];
-    argv[k++] = "-x";
-    argv[k++] = strcmp(job->lang, "c++") == 0 ? "c++-cpp-output" : "cpp-output";
+    if (archive_mode) {
+        argv[k++] = "-I.";
+        argv[k++] = "-x";
+        argv[k++] = (strcmp(job->lang, "c++") == 0) ? "c++" : "c";
+    } else {
+        argv[k++] = "-x";
+        argv[k++] = (strcmp(job->lang, "c++") == 0) ? "c++-cpp-output" : "cpp-output";
+    }
     argv[k++] = "-c";
-    argv[k++] = in_path;
+    argv[k++] = in_arg;
     argv[k++] = "-o";
     argv[k++] = out_path;
     argv[k]   = NULL;
@@ -1173,8 +1810,10 @@ static bool dw_build_argv(const dw_ctx_t *ctx, const dw_job_t *job,
 static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     char job_dir[FCI_MAX_PATH];
     char job_tmp[FCI_MAX_PATH];
+    char src_dir[FCI_MAX_PATH];
     char in_path[FCI_MAX_PATH];
     char out_path[FCI_MAX_PATH];
+    bool archive_mode = (strcmp(job->input_mode, "archive") == 0);
     int  n = snprintf(job_dir, sizeof(job_dir), "%s/jobs/%llu", ctx->work_root,
                       (unsigned long long)job->id);
     if (n <= 0 || (size_t)n >= sizeof(job_dir)) {
@@ -1188,8 +1827,10 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
         dw_report(ctx, job->id, false, NULL, 0, "job directory failed");
         return;
     }
+    const char *in_name = archive_mode ? "input.fcia" : "input.i";
     if (fci_path_join(job_tmp, sizeof(job_tmp), job_dir, "tmp") != FCI_OK ||
-        fci_path_join(in_path, sizeof(in_path), job_dir, "input.i") != FCI_OK ||
+        fci_path_join(src_dir, sizeof(src_dir), job_dir, "src") != FCI_OK ||
+        fci_path_join(in_path, sizeof(in_path), job_dir, in_name) != FCI_OK ||
         fci_path_join(out_path, sizeof(out_path), job_dir, "output.o") != FCI_OK ||
         fci_mkdir_p(job_tmp, &err) != FCI_OK) {
         dw_report(ctx, job->id, false, NULL, 0, "job path too long");
@@ -1203,36 +1844,124 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
         return;
     }
 
+    char canon_entry[FCI_DIST_ARCHIVE_PATH_MAX];
+    canon_entry[0] = '\0';
+
     uint8_t *in_buf = NULL;
     size_t   in_len = 0U;
-    if (fci_read_file(in_path, (size_t)ctx->max_input, &in_buf, &in_len, &err) != FCI_OK ||
-        !fci_dist_worker_input_safe(in_buf, in_len)) {
+    if (fci_read_file(in_path, (size_t)ctx->max_input, &in_buf, &in_len, &err) != FCI_OK) {
         free(in_buf);
-        dw_report(ctx, job->id, false, NULL, 0, "input contains disallowed directive");
+        dw_report(ctx, job->id, false, NULL, 0, "cannot read job input");
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
+
+    if (archive_mode) {
+        if (!fci_dist_archive_canonical_path(job->entry_path, canon_entry,
+                                             sizeof(canon_entry))) {
+            free(in_buf);
+            dw_report(ctx, job->id, false, NULL, 0, "unsafe archive entry path");
+            (void)fci_remove_tree(job_dir, NULL);
+            return;
+        }
+        dw_archive_scan_t scan_ctx;
+        scan_ctx.is_rust     = dw_is_rust_lang(job->lang);
+        scan_ctx.canon_entry = canon_entry;
+        scan_ctx.found_entry = false;
+        if (fci_dist_archive_visit(in_buf, in_len, ctx->max_input,
+                                   dw_archive_entry_check, &scan_ctx, &err) != FCI_OK ||
+            !scan_ctx.found_entry) {
+            free(in_buf);
+            dw_report(ctx, job->id, false, NULL, 0,
+                      "archive rejected or entry missing");
+            (void)fci_remove_tree(job_dir, NULL);
+            return;
+        }
+        if (fci_dist_archive_unpack(in_buf, in_len, src_dir, ctx->max_input,
+                                    NULL, &err) != FCI_OK) {
+            free(in_buf);
+            dw_report(ctx, job->id, false, NULL, 0, "archive unpack failed");
+            (void)fci_remove_tree(job_dir, NULL);
+            return;
+        }
+    } else {
+        if (!fci_dist_worker_input_safe(in_buf, in_len)) {
+            free(in_buf);
+            dw_report(ctx, job->id, false, NULL, 0, "input contains disallowed directive");
+            (void)fci_remove_tree(job_dir, NULL);
+            return;
+        }
+    }
     free(in_buf);
 
-    const char *argv[FCI_DIST_MAX_ARGS + 8U];
-    size_t      argv_count = 0U;
-    if (!dw_build_argv(ctx, job, in_path, out_path, argv,
-                       sizeof(argv) / sizeof(argv[0]), &argv_count)) {
+    const char *exec_in  = archive_mode ? canon_entry : (ctx->use_bwrap ? "/work/input.i" : in_path);
+    const char *exec_out = ctx->use_bwrap ? "/work/output.o" : out_path;
+    const char *exec_cwd = archive_mode ? src_dir : job_dir;
+    const char *env_tmp  = ctx->use_bwrap ? "/work/tmp" : job_tmp;
+
+    char msvc_in_buf[FCI_MAX_PATH + 4U];
+    char msvc_out_buf[FCI_MAX_PATH + 4U];
+    const char *cc_argv[FCI_DIST_MAX_ARGS + 12U];
+    size_t      cc_argc = 0U;
+    if (!dw_build_argv(ctx, job, archive_mode, exec_in, exec_out,
+                       msvc_in_buf, msvc_out_buf, cc_argv,
+                       sizeof(cc_argv) / sizeof(cc_argv[0]), &cc_argc)) {
         dw_report(ctx, job->id, false, NULL, 0, "cannot build compiler argv");
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
 
-    fci_env_kv_t clean_env[24];
+    const char *final_argv[FCI_DIST_MAX_ARGS + 36U];
+    size_t      final_argc = 0U;
+#if defined(__linux__)
+    if (ctx->use_bwrap) {
+        final_argv[final_argc++] = ctx->bwrap_path;
+        final_argv[final_argc++] = "--ro-bind";
+        final_argv[final_argc++] = "/";
+        final_argv[final_argc++] = "/";
+        final_argv[final_argc++] = "--dev";
+        final_argv[final_argc++] = "/dev";
+        final_argv[final_argc++] = "--proc";
+        final_argv[final_argc++] = "/proc";
+        final_argv[final_argc++] = "--tmpfs";
+        final_argv[final_argc++] = "/tmp";
+        if (strncmp(ctx->compiler_exec, "/tmp/", 5U) == 0) {
+            final_argv[final_argc++] = "--ro-bind";
+            final_argv[final_argc++] = ctx->compiler_exec;
+            final_argv[final_argc++] = ctx->compiler_exec;
+        }
+        final_argv[final_argc++] = "--bind";
+        final_argv[final_argc++] = job_dir;
+        final_argv[final_argc++] = "/work";
+        final_argv[final_argc++] = "--chdir";
+        final_argv[final_argc++] = archive_mode ? "/work/src" : "/work";
+        final_argv[final_argc++] = "--unshare-net";
+        final_argv[final_argc++] = "--die-with-parent";
+        final_argv[final_argc++] = "--new-session";
+        final_argv[final_argc++] = "--";
+        for (size_t i = 0U; i < cc_argc; ++i) {
+            final_argv[final_argc++] = cc_argv[i];
+        }
+        final_argv[final_argc] = NULL;
+    } else
+#endif
+    {
+        for (size_t i = 0U; i < cc_argc; ++i) {
+            final_argv[final_argc++] = cc_argv[i];
+        }
+        final_argv[final_argc] = NULL;
+    }
+
+    fci_env_kv_t clean_env[28];
     memset(clean_env, 0, sizeof(clean_env));
-    size_t       clean_env_n = dw_build_clean_env(job_tmp, clean_env,
-                                                  sizeof(clean_env) / sizeof(clean_env[0]));
+    size_t clean_env_n = dw_build_clean_env(env_tmp, clean_env,
+                                            sizeof(clean_env) / sizeof(clean_env[0]));
 
     fci_proc_spec_t spec;
     memset(&spec, 0, sizeof(spec));
-    spec.argv             = argv;
-    spec.argc             = argv_count;
-    spec.cwd              = job_dir;
+    spec.argv             = final_argv;
+    spec.argc             = final_argc;
+    spec.cwd              = ctx->use_bwrap ? NULL : exec_cwd;
     spec.env              = clean_env;
     spec.env_count        = clean_env_n;
     spec.clear_env        = true;
@@ -1241,6 +1970,22 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     spec.timeout_ms       = job->timeout_ms > 1000U ? job->timeout_ms - 500U
                                                     : job->timeout_ms;
     spec.max_output_bytes = DW_LOG_MAX;
+
+    if (ctx->opts->sandbox_mode != FCI_DIST_SANDBOX_OFF) {
+        spec.sandbox.enabled        = true;
+        spec.sandbox.disable_core   = true;
+        spec.sandbox.no_new_privs   = !ctx->use_bwrap;
+        spec.sandbox.max_file_bytes = (ctx->max_object > 0U && ctx->max_object <= (UINT64_MAX / 2U))
+                                          ? (ctx->max_object * 2U)
+                                          : (512ULL * 1024ULL * 1024ULL);
+        spec.sandbox.max_cpu_sec    = ((uint64_t)spec.timeout_ms / 1000U) * 4U + 30U;
+        spec.sandbox.max_open_files = 1024U;
+        spec.sandbox.max_mem_bytes  = ctx->opts->sandbox_mem_bytes;
+        spec.sandbox.max_procs      = (ctx->opts->sandbox_max_procs > 0U)
+                                          ? ctx->opts->sandbox_max_procs
+                                          : 64U;
+    }
+
     fci_proc_result_t res;
     memset(&res, 0, sizeof(res));
     fci_status_t st = fci_proc_run(&spec, &res, &err);
@@ -1359,6 +2104,53 @@ static void dw_worker_main(void *arg) {
     }
 }
 
+static bool dw_ieq(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return false;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool dw_is_rustc_base(const char *base) {
+    return strncmp(base, "rustc", 5U) == 0 ||
+           strncmp(base, "fake_rustc", 10U) == 0;
+}
+
+static bool dw_is_msvc_cl_base(const char *base) {
+    return dw_ieq(base, "cl") || dw_ieq(base, "cl.exe") ||
+           dw_ieq(base, "fake_cl") || dw_ieq(base, "fake_cl.exe");
+}
+
+static bool dw_run_version_probe(const char *compiler_path, const char *flag,
+                                 fci_proc_result_t *res, fci_err_t *err) {
+    const char *argv[3];
+    size_t      argc = 0U;
+    argv[argc++] = compiler_path;
+    if (flag != NULL) argv[argc++] = flag;
+    argv[argc] = NULL;
+    const fci_env_kv_t env[2] = {{"LC_ALL", "C"}, {"LANG", "C"}};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = argc;
+    spec.env              = env;
+    spec.env_count        = 2U;
+    spec.timeout_ms       = 10000U;
+    spec.max_output_bytes = DW_VERSION_MAX;
+    memset(res, 0, sizeof(*res));
+    if (fci_proc_run(&spec, res, err) != FCI_OK) {
+        fci_proc_result_free(res);
+        return false;
+    }
+    if (res->timed_out || res->exit_code != 0) {
+        return false;
+    }
+    return (res->stdout_buf != NULL && res->stdout_len > 0U) ||
+           (res->stderr_buf != NULL && res->stderr_len > 0U);
+}
+
 fci_status_t fci_dist_compiler_id(const char *compiler_path,
                                   char out[FCI_DIST_COMPILER_ID_CAP],
                                   fci_err_t *err) {
@@ -1371,27 +2163,33 @@ fci_status_t fci_dist_compiler_id(const char *compiler_path,
     for (const char *p = compiler_path; *p != '\0'; ++p) {
         if (*p == '/' || *p == '\\') base = p + 1;
     }
-    const char *argv[2] = {compiler_path, "--version"};
-    const fci_env_kv_t env[2] = {{"LC_ALL", "C"}, {"LANG", "C"}};
-    fci_proc_spec_t spec;
-    memset(&spec, 0, sizeof(spec));
-    spec.argv             = argv;
-    spec.argc             = 2U;
-    spec.env              = env;
-    spec.env_count        = 2U;
-    spec.timeout_ms       = 10000U;
-    spec.max_output_bytes = DW_VERSION_MAX;
+
     fci_proc_result_t res;
     memset(&res, 0, sizeof(res));
-    fci_status_t st = fci_proc_run(&spec, &res, err);
-    if (st != FCI_OK) {
-        fci_proc_result_free(&res);
-        return st;
+    bool ok = false;
+    if (dw_is_rustc_base(base)) {
+        ok = dw_run_version_probe(compiler_path, "-vV", &res, err);
+        if (!ok) {
+            fci_proc_result_free(&res);
+            ok = dw_run_version_probe(compiler_path, "--version", &res, err);
+        }
+    } else if (dw_is_msvc_cl_base(base)) {
+        /* MSVC cl.exe prints its compiler banner to stderr with zero arguments
+         * (some wrappers/test fakes accept --version). Try zero-arg banner
+         * after --version fails, or vice versa cleanly. */
+        ok = dw_run_version_probe(compiler_path, "--version", &res, err);
+        if (!ok) {
+            fci_proc_result_free(&res);
+            ok = dw_run_version_probe(compiler_path, NULL, &res, err);
+        }
+    } else {
+        ok = dw_run_version_probe(compiler_path, "--version", &res, err);
     }
-    if (res.timed_out || res.exit_code != 0) {
+
+    if (!ok) {
         char msg[128];
         (void)snprintf(msg, sizeof(msg),
-                       "compiler --version failed (exit=%d timeout=%d out=%zu)",
+                       "compiler version probe failed (exit=%d timeout=%d out=%zu)",
                        res.exit_code, res.timed_out ? 1 : 0, res.stdout_len);
         fci_proc_result_free(&res);
         return fci_err_set(err, FCI_ERR_SPAWN, "%s", msg);
@@ -1430,6 +2228,78 @@ fci_status_t fci_dist_compiler_id(const char *compiler_path,
     fci_digest_to_hex(&dig, out);
     fci_proc_result_free(&res);
     return FCI_OK;
+}
+
+fci_status_t fci_dist_toolchain_id(const char *compiler_path,
+                                   const char *toolchain_tag,
+                                   bool include_binary_hash,
+                                   char out[FCI_DIST_COMPILER_ID_CAP],
+                                   fci_err_t *err) {
+    if (out == NULL) return fci_err_set(err, FCI_ERR_INVAL, "invalid toolchain id output");
+    out[0] = '\0';
+    char base_id[FCI_DIST_COMPILER_ID_CAP];
+    fci_status_t st = fci_dist_compiler_id(compiler_path, base_id, err);
+    if (st != FCI_OK) return st;
+
+    bool has_tag = (toolchain_tag != NULL && toolchain_tag[0] != '\0');
+    if (!has_tag && !include_binary_hash) {
+        memcpy(out, base_id, sizeof(base_id));
+        return FCI_OK;
+    }
+    if (has_tag) {
+        size_t tlen = strlen(toolchain_tag);
+        if (tlen >= 128U) {
+            return fci_err_set(err, FCI_ERR_LIMIT, "toolchain_tag too long");
+        }
+        for (size_t i = 0U; i < tlen; ++i) {
+            unsigned char c = (unsigned char)toolchain_tag[i];
+            if (c < 0x20U || c >= 0x7FU) {
+                return fci_err_set(err, FCI_ERR_INVAL, "invalid toolchain_tag byte");
+            }
+        }
+    }
+
+    char bin_hex[FCI_DIST_KEY_CAP];
+    bin_hex[0] = '\0';
+    if (include_binary_hash) {
+        if (!fci_is_regular_file(compiler_path)) {
+            return fci_err_set(err, FCI_ERR_NOTFOUND,
+                               "toolchain binary hash requires direct compiler path");
+        }
+        fci_digest_t bin_dig;
+        uint64_t     bin_bytes = 0U;
+        st = fci_blake3_file(compiler_path, &bin_dig, &bin_bytes, err);
+        if (st != FCI_OK) return st;
+        fci_digest_to_hex(&bin_dig, bin_hex);
+    }
+
+    fci_blake3_t h;
+    fci_blake3_init(&h);
+    const char *dom = "fastci-dist-toolchain-v2";
+    fci_blake3_update(&h, dom, strlen(dom));
+    uint8_t le[8];
+    const char *parts[3] = {
+        base_id,
+        has_tag ? toolchain_tag : "",
+        bin_hex
+    };
+    for (size_t i = 0U; i < 3U; ++i) {
+        size_t plen = strlen(parts[i]);
+        fci_store_le64(le, (uint64_t)plen);
+        fci_blake3_update(&h, le, 8U);
+        fci_blake3_update(&h, parts[i], plen);
+    }
+    fci_digest_t dig;
+    fci_blake3_final(&h, &dig);
+    fci_digest_to_hex(&dig, out);
+    return FCI_OK;
+}
+
+static bool dw_path_is_abs(const char *p) {
+    if (p == NULL || p[0] == '\0') return false;
+    if (p[0] == '/' || p[0] == '\\') return true;
+    return isalpha((unsigned char)p[0]) && p[1] == ':' &&
+           (p[2] == '/' || p[2] == '\\');
 }
 
 fci_status_t fci_dist_worker_run(const fci_dist_worker_opts_t *opts, fci_err_t *err) {
@@ -1475,6 +2345,41 @@ fci_status_t fci_dist_worker_run(const fci_dist_worker_opts_t *opts, fci_err_t *
     (void)snprintf(ctx.arch, sizeof(ctx.arch), "%s", arch);
     (void)snprintf(ctx.compiler_id, sizeof(ctx.compiler_id), "%s", opts->compiler_id);
     (void)snprintf(ctx.work_root, sizeof(ctx.work_root), "%s", opts->work_root);
+    (void)snprintf(ctx.bwrap_path, sizeof(ctx.bwrap_path), "%s",
+                   (opts->bwrap_path != NULL && opts->bwrap_path[0] != '\0')
+                       ? opts->bwrap_path : "bwrap");
+
+    /* Resolve relative compiler paths containing a separator against cwd so
+     * sandboxed executions (which chdir to the job directory) still find it. */
+    if ((strchr(opts->compiler_path, '/') != NULL ||
+         strchr(opts->compiler_path, '\\') != NULL) &&
+        !dw_path_is_abs(opts->compiler_path)) {
+        char cwd[FCI_MAX_PATH];
+        if (fci_getcwd(cwd, sizeof(cwd), NULL) == FCI_OK &&
+            fci_path_join(ctx.compiler_exec, sizeof(ctx.compiler_exec),
+                          cwd, opts->compiler_path) == FCI_OK) {
+            /* resolved */
+        } else {
+            (void)snprintf(ctx.compiler_exec, sizeof(ctx.compiler_exec), "%s",
+                           opts->compiler_path);
+        }
+    } else {
+        (void)snprintf(ctx.compiler_exec, sizeof(ctx.compiler_exec), "%s",
+                       opts->compiler_path);
+    }
+
+    if (opts->sandbox_mode == FCI_DIST_SANDBOX_BWRAP) {
+        if (!fci_dist_worker_bwrap_available(ctx.bwrap_path)) {
+            return fci_err_set(err, FCI_ERR_UNSUP,
+                               "dist worker: bubblewrap sandbox unavailable");
+        }
+        ctx.use_bwrap = true;
+    } else if (opts->sandbox_mode == FCI_DIST_SANDBOX_AUTO) {
+        ctx.use_bwrap = fci_dist_worker_bwrap_available(ctx.bwrap_path);
+    } else {
+        ctx.use_bwrap = false;
+    }
+
     ctx.reg_mu = fci_mutex_create();
     if (ctx.reg_mu == NULL) {
         return fci_err_set(err, FCI_ERR_NOMEM, "dist worker: OOM registration mutex");
