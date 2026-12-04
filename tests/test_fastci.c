@@ -8715,6 +8715,7 @@ static void test_ccache_msvc_show_includes_localized(void) {
 #if defined(FASTCI_FAKE_CC)
     char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
     char fake_cl[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH], extra[FCI_MAX_PATH];
+    char extra_rel[FCI_MAX_PATH];
     fci_err_t err;
     fci_err_clear(&err);
     EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
@@ -8731,6 +8732,7 @@ static void test_ccache_msvc_show_includes_localized(void) {
     EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(extra, sizeof(extra), root, "localized.h"), FCI_OK);
+    (void)snprintf(extra_rel, sizeof(extra_rel), "%s/localized.h", rel);
     EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
     EXPECT_EQ_U64(fci_copy_file(FASTCI_FAKE_CC, fake_cl, &err), FCI_OK);
 
@@ -8745,7 +8747,8 @@ static void test_ccache_msvc_show_includes_localized(void) {
     saved[2].name = "FASTCI_MSVC_DEP_PREFIX";
     test_env_save_all(saved, 3U);
     test_env_set_var("FASTCI_FAKE_SHOW_INCLUDES", "1");
-    test_env_set_var("FASTCI_FAKE_INCLUDE_PATH", extra);
+    /* Relative path after localized words: exercises the token fallback. */
+    test_env_set_var("FASTCI_FAKE_INCLUDE_PATH", extra_rel);
     test_env_set_var("FASTCI_MSVC_DEP_PREFIX", "Prefisso localizzato: file incluso:");
 
     fci_ccache_opts_t copts;
