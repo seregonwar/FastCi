@@ -223,12 +223,12 @@ Measured on Windows 11 with `--scenarios 50 --steps 8 --seed 1`, which gives 450
 
 | Compiler | FastCi correct reuse | ccache correct reuse | sccache correct reuse |
 | --- | --- | --- | --- |
-| MSVC `cl` | 71.7% | 76.5% | 65.8% |
-| `clang-cl` | 76.3% | 95.2% | 88.2% |
-| `clang` | 77.1% | 93.0% | 87.1% |
-| `gcc` | 76.0% | 92.7% | 86.5% |
+| MSVC `cl` | **95.7%** | 76.5% | 65.8% |
+| `clang-cl` | 93.5% | **95.2%** | 88.2% |
+| `clang` | **97.0%** | 93.0% | 87.1% |
+| `gcc` | **96.9%** | 92.7% | 86.5% |
 
-*Correct reuse* is the share of builds that the cache could have served (the same object was already built earlier in the tree) and did serve correctly. When a header is added, moved or deleted near the include path, FastCi does not recompile straight away: it runs the preprocessor only, gets the exact dependency list from the compiler, and serves the cached object if that key exists. It skips this step, and recompiles, when a dependency uses `__has_include` or `__has_embed`: the compiler's list names only the files it found, so a target created later would not change the key. Most trees in this harness use `__has_include`, which is where FastCi's reuse is lower; ccache and sccache reuse more because they serve those builds without checking, which is also where most of their wrong hits come from. In this run, every tree where ccache went wrong started with a file that ccache did not look for: a header added or moved into a folder that is searched first (18 trees), or a `__has_include` target that was created (17). For sccache, the first wrong hit in a tree followed a header shadowed in a folder searched first (25 trees), changed `#embed` data (19), a created `__has_include` target (19), or a header that was moved, renamed or deleted (7). One sccache wrong hit came on a tree's first build.
+*Correct reuse* is the share of builds that the cache could have served (the same object was already built earlier in the tree) and did serve correctly. When a header is added, moved or deleted near the include path, FastCi does not recompile straight away: it runs the preprocessor only, gets the exact dependency list from the compiler, and serves the cached object if that key exists. The compiler's list names only the files it found, so for every `__has_include`, `__has_include_next` and `__has_embed` operand in the dependencies FastCi also records whether that name exists in each search directory, and that goes into the key. When it cannot read an operand (a macro, for example) it recompiles instead. In this run, every tree where ccache went wrong started with a file that ccache did not look for: a header added or moved into a folder that is searched first (18 trees), or a `__has_include` target that was created (17). For sccache, the first wrong hit in a tree followed a header shadowed in a folder searched first (25 trees), changed `#embed` data (19), a created `__has_include` target (19), or a header that was moved, renamed or deleted (7). One sccache wrong hit came on a tree's first build.
 
 The harness also caught two FastCi regressions before this run: 13 wrong hits at `787dcb8` (MSVC and clang-cl, headers found in the includer's folder) and 10 at `64d012a` (clang-cl, `#embed` data missing from `/showIncludes`). Both are fixed. To reproduce any line, run `python tools/cachefuzz/cachefuzz.py`. A failing tree can be rebuilt from its seed.
 

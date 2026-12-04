@@ -4956,10 +4956,13 @@ static bool cc_dep_manifest_path(const char *cdir, const fci_digest_t *key,
 
 /* Per-file safety scan bits persisted in statcache.bin upper flag bits
  * (FCI_SC_USER_FLAG_MASK). Cleared automatically whenever a file changes. */
-#define CC_SAFE_SCANNED (1U << 16)
-#define CC_SAFE_TIME    (1U << 17)
-#define CC_SAFE_ASMINC  (1U << 18)
-#define CC_SAFE_IMPORT  (1U << 19)
+#define CC_SAFE_TIME       (1U << 17)
+#define CC_SAFE_ASMINC     (1U << 18)
+#define CC_SAFE_IMPORT     (1U << 19)
+#define CC_SAFE_EXISTPROBE (1U << 20) /* __has_include / __has_embed */
+/* Bit 16 marked records scanned before CC_SAFE_EXISTPROBE existed; those are
+ * rescanned once instead of trusted. */
+#define CC_SAFE_SCANNED    (1U << 21)
 
 static bool cc_str_list_push_unique(fci_str_list_t *list, const char *s) {
     if (list == NULL || s == NULL || s[0] == '\0') {
@@ -5500,47 +5503,204 @@ static bool cc_dep_is_precompiled(const char *path) {
     return strstr(path, ".gch/") != NULL;
 }
 
-/* True when a dependency asks whether a file exists (__has_include,
- * __has_include_next, __has_embed). The compiler's dependency list names only
- * the files that were found and read, so a probe for a missing file leaves no
- * trace in it: creating that file later changes the output but not a key built
- * from the list. Callers that key on such a list must not serve a hit then. */
-static bool cc_deps_probe_file_existence(const fci_str_list_t *deps) {
-    static const char *const k_tokens[] = { "__has_include", "__has_embed" };
-    for (size_t i = 0U; i < deps->count; ++i) {
-        const char *p = deps->paths[i];
-        if (p == NULL || cc_dep_is_precompiled(p)) continue;
+/* Include search directories of one compile, for the existence fingerprint. */
+typedef struct {
+    const char *const *iquote;
+    size_t             iquote_count;
+    const char *const *scan;
+    size_t             scan_count;
+} cc_search_dirs_t;
+
+static bool cc_is_ident_char(uint8_t c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c >= 0x80U;
+}
+
+static bool cc_existence_probe_token(const uint8_t *w, size_t wl) {
+    return (wl == 13U && memcmp(w, "__has_include", 13U) == 0) ||
+           (wl == 18U && memcmp(w, "__has_include_next", 18U) == 0) ||
+           (wl == 11U && memcmp(w, "__has_embed", 11U) == 0);
+}
+
+static bool cc_buffer_has_existence_probe(const uint8_t *buf, size_t len) {
+    for (size_t i = 0U; i + 6U <= len; ++i) {
+        if (buf[i] != '_' || memcmp(buf + i, "__has_", 6U) != 0 ||
+            (i > 0U && cc_is_ident_char(buf[i - 1U]))) {
+            continue;
+        }
+        size_t j = i;
+        while (j < len && cc_is_ident_char(buf[j])) ++j;
+        if (cc_existence_probe_token(buf + i, j - i)) return true;
+        i = j;
+    }
+    return false;
+}
+
+/* Collects the operands of __has_include / __has_include_next / __has_embed as
+ * "q:<name>" or "a:<name>". Returns false for a use it cannot read (a macro
+ * operand, an alias such as `#define HI __has_include`, a line splice): the
+ * names it would probe are then unknown. A bare use as the operand of
+ * `defined` or `#ifdef` probes nothing and is skipped. */
+static bool cc_collect_existence_probes(const uint8_t *buf, size_t len, fci_str_list_t *names) {
+    for (size_t i = 0U; i + 6U <= len; ++i) {
+        if (buf[i] != '_' || memcmp(buf + i, "__has_", 6U) != 0 ||
+            (i > 0U && cc_is_ident_char(buf[i - 1U]))) {
+            continue;
+        }
+        size_t j = i;
+        while (j < len && cc_is_ident_char(buf[j])) ++j;
+        if (!cc_existence_probe_token(buf + i, j - i)) {
+            i = j;
+            continue;
+        }
+        size_t k = j;
+        while (k < len && (buf[k] == ' ' || buf[k] == '\t')) ++k;
+        if (k < len && buf[k] == '(') {
+            ++k;
+            while (k < len && (buf[k] == ' ' || buf[k] == '\t')) ++k;
+            if (k >= len || (buf[k] != '"' && buf[k] != '<')) return false;
+            const uint8_t close = (buf[k] == '"') ? '"' : '>';
+            const char    kind  = (buf[k] == '"') ? 'q' : 'a';
+            size_t m = k + 1U;
+            while (m < len && buf[m] != close && buf[m] != '\n' && buf[m] != '\r') ++m;
+            if (m >= len || buf[m] != close) return false;
+            const size_t nlen = m - (k + 1U);
+            if (nlen == 0U || nlen + 3U > FCI_MAX_PATH ||
+                memchr(buf + k + 1U, '\0', nlen) != NULL) {
+                return false;
+            }
+            char item[FCI_MAX_PATH];
+            item[0] = kind;
+            item[1] = ':';
+            memcpy(item + 2, buf + k + 1U, nlen);
+            item[nlen + 2U] = '\0';
+            if (!cc_str_list_push_unique(names, item)) return false;
+            i = m;
+            continue;
+        }
+        size_t b = i;
+        while (b > 0U && (buf[b - 1U] == ' ' || buf[b - 1U] == '\t')) --b;
+        if (b > 0U && buf[b - 1U] == '(') {
+            --b;
+            while (b > 0U && (buf[b - 1U] == ' ' || buf[b - 1U] == '\t')) --b;
+        }
+        size_t a = b;
+        while (a > 0U && cc_is_ident_char(buf[a - 1U])) --a;
+        const size_t wl = b - a;
+        const bool operand =
+            (wl == 7U && memcmp(buf + a, "defined", 7U) == 0) ||
+            (wl == 5U && memcmp(buf + a, "ifdef", 5U) == 0) ||
+            (wl == 6U && memcmp(buf + a, "ifndef", 6U) == 0) ||
+            (wl == 7U && memcmp(buf + a, "elifdef", 7U) == 0) ||
+            (wl == 8U && memcmp(buf + a, "elifndef", 8U) == 0);
+        if (!operand) return false;
+        i = j;
+    }
+    return true;
+}
+
+/* The compiler's dependency list names only the files it found, so a key built
+ * from it cannot see a file that was looked for and not found: creating it
+ * later changes the object, not the key. For every name a dependency probes
+ * with __has_include/__has_include_next/__has_embed, hash whether it exists in
+ * each directory the compile can search (the directories of the dependencies,
+ * which hold every includer, then the quote, -I, system and implicit
+ * directories). Only existence bits are hashed: the names and the directory
+ * order come from inputs that are already in the key. *complete_out is false
+ * when an operand could not be read; such a key still matches between the
+ * compile and the probe paths, but it does not cover creation, so the caller
+ * must not serve a hit from a dependency list that may be missing a probe. */
+static void cc_hash_existence_probes(fci_blake3_t *hasher,
+                                     const fci_str_list_t *probe_files,
+                                     const fci_str_list_t *deps,
+                                     const char *cwd,
+                                     const cc_search_dirs_t *sd,
+                                     bool *complete_out) {
+    bool           complete = (sd != NULL);
+    fci_str_list_t names;
+    fci_str_list_t dirs;
+    memset(&names, 0, sizeof(names));
+    memset(&dirs, 0, sizeof(dirs));
+    for (size_t i = 0U; i < probe_files->count && complete; ++i) {
         uint8_t   *buf = NULL;
         size_t     len = 0U;
         fci_stat_t meta;
         memset(&meta, 0, sizeof(meta));
-        if (fci_read_file_meta(p, 64U * 1024U * 1024U, &buf, &len, &meta, NULL) != FCI_OK) {
-            return true;
+        if (fci_read_file_meta(probe_files->paths[i], 64U * 1024U * 1024U,
+                               &buf, &len, &meta, NULL) != FCI_OK) {
+            complete = false;
+            break;
         }
-        bool found = false;
-        for (size_t t = 0U; t < sizeof(k_tokens) / sizeof(k_tokens[0]) && !found; ++t) {
-            const size_t tl = strlen(k_tokens[t]);
-            for (size_t j = 0U; j + tl <= len; ++j) {
-                if (buf[j] == '_' && memcmp(buf + j, k_tokens[t], tl) == 0) {
-                    found = true;
-                    break;
+        complete = cc_collect_existence_probes(buf, len, &names);
+        free(buf);
+    }
+    char nbuf[FCI_MAX_PATH];
+    for (size_t i = 0U; i < deps->count && complete; ++i) {
+        if (cc_norm_parent_dir(cwd, deps->paths[i], nbuf, sizeof(nbuf))) {
+            complete = cc_str_list_push_unique(&dirs, nbuf);
+        }
+    }
+    for (size_t i = 0U; sd != NULL && i < sd->iquote_count && complete; ++i) {
+        if (cc_norm_abs_path(cwd, sd->iquote[i], nbuf, sizeof(nbuf))) {
+            complete = cc_str_list_push_unique(&dirs, nbuf);
+        }
+    }
+    for (size_t i = 0U; sd != NULL && i < sd->scan_count && complete; ++i) {
+        if (cc_norm_abs_path(cwd, sd->scan[i], nbuf, sizeof(nbuf))) {
+            complete = cc_str_list_push_unique(&dirs, nbuf);
+        }
+    }
+
+    static const char k_tag[] = "fastci-exist-v1\0";
+    fci_blake3_update(hasher, k_tag, sizeof(k_tag));
+    const uint8_t cflag = complete ? 1U : 0U;
+    fci_blake3_update(hasher, &cflag, 1U);
+    if (complete) {
+        uint8_t le[8];
+        fci_store_le64(le, (uint64_t)names.count);
+        fci_blake3_update(hasher, le, 8U);
+        for (size_t n = 0U; n < names.count; ++n) {
+            const char  *item = names.paths[n];
+            const size_t il   = strlen(item);
+            fci_store_le64(le, (uint64_t)il);
+            fci_blake3_update(hasher, le, 8U);
+            fci_blake3_update(hasher, item, il);
+            const char *name = item + 2;
+            const bool  absolute =
+                name[0] == '/' || name[0] == '\\' ||
+                (((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z')) &&
+                 name[1] == ':');
+            if (absolute) {
+                const uint8_t bit = fci_file_exists(name) ? 1U : 0U;
+                fci_blake3_update(hasher, &bit, 1U);
+                continue;
+            }
+            for (size_t d = 0U; d < dirs.count; ++d) {
+                char cand[FCI_MAX_PATH];
+                uint8_t bit = 2U; /* path too long: hashed as its own state */
+                if (fci_path_join(cand, sizeof(cand), dirs.paths[d], name) == FCI_OK) {
+                    bit = fci_file_exists(cand) ? 1U : 0U;
                 }
+                fci_blake3_update(hasher, &bit, 1U);
             }
         }
-        free(buf);
-        if (found) return true;
     }
-    return false;
+    fci_str_list_free(&names);
+    fci_str_list_free(&dirs);
+    if (complete_out != NULL) *complete_out = complete;
 }
 
 static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
                                                const char *cwd,
                                                bool is_msvc,
+                                               const cc_search_dirs_t *sd,
                                                fci_statcache_t *sc,
                                                uint64_t compile_start_ns,
                                                fci_digest_t *combined_out,
-                                               const char **bail_reason_out) {
+                                               const char **bail_reason_out,
+                                               bool *exist_complete_out) {
     if (bail_reason_out != NULL) *bail_reason_out = NULL;
+    if (exist_complete_out != NULL) *exist_complete_out = true;
     if (deps == NULL || deps->count == 0U || combined_out == NULL) {
         return false;
     }
@@ -5571,8 +5731,10 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
     static const char k_tag[] = "fastci-deps-v2\0";
     fci_blake3_update(&hasher, k_tag, sizeof(k_tag));
 
-    const char *bail_reason = NULL;
-    bool        ok          = true;
+    const char    *bail_reason = NULL;
+    bool           ok          = true;
+    fci_str_list_t probe_files;
+    memset(&probe_files, 0, sizeof(probe_files));
 
     for (size_t i = 0U; i < deps->count; ++i) {
         if (i > 0U && strcmp(items[i].abs_path, items[i - 1U].abs_path) == 0) {
@@ -5633,16 +5795,18 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
                   (uint64_t)fmeta.ctime_ns >= compile_start_ns))) {
                 bail_reason = "input modified during compile";
             }
-            bool f_time = false, f_asminc = false, f_import = false;
+            bool f_time = false, f_asminc = false, f_import = false, f_exist = false;
             if (!is_pch) {
                 /* A PCH is a compiler binary; scanning it as C text produces
                  * false __DATE__/inline-asm hits. Its bytes are still hashed. */
                 fci_dep_check_c_safety(fbuf, flen, &f_time, &f_asminc, &f_import);
+                f_exist = cc_buffer_has_existence_probe(fbuf, flen);
             }
             sflags = CC_SAFE_SCANNED |
-                     (f_time   ? CC_SAFE_TIME   : 0U) |
-                     (f_asminc ? CC_SAFE_ASMINC : 0U) |
-                     (f_import ? CC_SAFE_IMPORT : 0U);
+                     (f_time   ? CC_SAFE_TIME       : 0U) |
+                     (f_asminc ? CC_SAFE_ASMINC     : 0U) |
+                     (f_import ? CC_SAFE_IMPORT     : 0U) |
+                     (f_exist  ? CC_SAFE_EXISTPROBE : 0U);
             if (sc != NULL) {
                 (void)fci_statcache_hash_buffer_ex(sc, abs_p, fbuf, flen, &fmeta, &fdig, NULL);
                 fci_statcache_set_user_flags(sc, abs_p, sflags);
@@ -5672,16 +5836,27 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
         fci_blake3_update(&hasher, len_le, 8U);
         fci_blake3_update(&hasher, p, (size_t)plen);
         fci_blake3_update(&hasher, fdig.bytes, 32U);
+        if (!is_pch && (sflags & CC_SAFE_EXISTPROBE) != 0U &&
+            !cc_str_list_push_unique(&probe_files, abs_p)) {
+            ok = false;
+            break;
+        }
     }
 
     free(items);
     if (!ok) {
+        fci_str_list_free(&probe_files);
         return false;
     }
     if (bail_reason != NULL) {
+        fci_str_list_free(&probe_files);
         if (bail_reason_out != NULL) *bail_reason_out = bail_reason;
         return true;
     }
+    if (probe_files.count > 0U) {
+        cc_hash_existence_probes(&hasher, &probe_files, deps, cwd, sd, exist_complete_out);
+    }
+    fci_str_list_free(&probe_files);
     fci_blake3_final(&hasher, combined_out);
     return true;
 }
@@ -6357,6 +6532,7 @@ static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
                                            const char *cwd, bool is_msvc,
                                            const char *const *skip_outs,
                                            size_t skip_out_count,
+                                           const cc_search_dirs_t *sd,
                                            fci_statcache_t *sc,
                                            fci_digest_t *combined_out,
                                            fci_str_list_t *files_out) {
@@ -6454,8 +6630,8 @@ static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
     }
 
     const char *bail_reason = NULL;
-    if (!cc_hash_dep_files_and_check_safety(files_out, cwd, is_msvc, sc, 0U,
-                                            combined_out, &bail_reason) ||
+    if (!cc_hash_dep_files_and_check_safety(files_out, cwd, is_msvc, sd, sc, 0U,
+                                            combined_out, &bail_reason, NULL) ||
         bail_reason != NULL) {
         fci_str_list_free(files_out);
         return false;
@@ -7554,6 +7730,8 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         goto bail_direct;
     }
 
+    const cc_search_dirs_t sdirs = { iquote_dirs, iquote_count,
+                                     scan_dirs.items, scan_dirs.count };
     uint64_t t_scan = fci_now_ns();
     char     cwd[FCI_MAX_PATH];
     if (fci_getcwd(cwd, sizeof(cwd), NULL) != FCI_OK) {
@@ -7830,8 +8008,8 @@ path_c_compiler_exact:;
     if (stale_files.count > 0U) {
         fci_digest_t stale_comb;
         const char  *stale_bail = NULL;
-        if (cc_hash_dep_files_and_check_safety(&stale_files, cwd, is_msvc, sc, 0U,
-                                               &stale_comb, &stale_bail) &&
+        if (cc_hash_dep_files_and_check_safety(&stale_files, cwd, is_msvc, &sdirs, sc, 0U,
+                                               &stale_comb, &stale_bail, NULL) &&
             stale_bail == NULL) {
             fci_blake3_t sh = prefix_h;
             fci_blake3_update(&sh, stale_comb.bytes, 32U);
@@ -7877,7 +8055,7 @@ path_c_compiler_exact:;
             memset(&rem_files, 0, sizeof(rem_files));
             fci_digest_t rem_comb;
             if (cc_dep_manifest_try_remote_hit(rem_man, rem_man_len, cwd, is_msvc,
-                                               cc_outs, cc_out_count,
+                                               cc_outs, cc_out_count, &sdirs,
                                                sc, &rem_comb, &rem_files)) {
                 fci_blake3_t rh = prefix_h;
                 fci_blake3_update(&rh, rem_comb.bytes, 32U);
@@ -7925,9 +8103,10 @@ path_c_compiler_exact:;
      * dependency list with a preprocess-only run, build the same key the compile
      * path would, and serve a hit without compiling. On a miss, compile below.
      * Skipped for -MMD (its list deliberately omits system headers, so the key
-     * would never match), when no manifest existed (a true first build) and when
-     * a dependency tests for a file's existence (__has_include/__has_embed): the
-     * list omits files that were looked for and not found. */
+     * would never match) and when no manifest existed (a true first build). The
+     * list omits files that were looked for and not found; the key covers those
+     * through the existence fingerprint of __has_include/__has_embed operands,
+     * and the probe gives up when an operand could not be read. */
     if (have_man_path && !user_has_mmd && fci_file_exists(man_path)) {
         char probe_tmp[FCI_MAX_PATH];
         fci_str_list_t pdeps;
@@ -7942,16 +8121,17 @@ path_c_compiler_exact:;
         const char  *probe_bail  = NULL;
         const char  *probe_stage = NULL;
         fci_digest_t probe_comb;
+        bool         probe_exist_complete = false;
         if (probe_ok) {
             probe_ok = cc_complete_dep_list(&pdeps, cwd, src_file, is_msvc,
                                             iquote_dirs, iquote_count, i_dirs, i_count,
                                             &probe_bail, &probe_stage) &&
                        probe_bail == NULL &&
-                       !cc_deps_probe_file_existence(&pdeps) &&
-                       cc_hash_dep_files_and_check_safety(&pdeps, cwd, is_msvc, sc,
+                       cc_hash_dep_files_and_check_safety(&pdeps, cwd, is_msvc, &sdirs, sc,
                                                           t_probe_start,
-                                                          &probe_comb, &probe_bail) &&
-                       probe_bail == NULL;
+                                                          &probe_comb, &probe_bail,
+                                                          &probe_exist_complete) &&
+                       probe_bail == NULL && probe_exist_complete;
         }
         if (probe_ok) {
             fci_blake3_t ph = prefix_h;
@@ -8207,9 +8387,10 @@ path_c_compiler_exact:;
     }
 
     if (deps_ok && bail_reason == NULL) {
-        deps_ok = cc_hash_dep_files_and_check_safety(&deps, cwd, is_msvc, sc,
+        deps_ok = cc_hash_dep_files_and_check_safety(&deps, cwd, is_msvc, &sdirs, sc,
                                                      t_compile_start,
-                                                     &combined_dep_digest, &bail_reason);
+                                                     &combined_dep_digest, &bail_reason,
+                                                     NULL);
         if (!deps_ok) deps_stage = "dependency hash";
     }
     st_local.scan_ns        = fci_now_ns() - t_post;

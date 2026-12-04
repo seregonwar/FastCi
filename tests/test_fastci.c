@@ -10643,7 +10643,8 @@ static void test_ccache_clang_cl_embed_change(void) {
 static void test_ccache_dir_change_probe_reuse(void) {
     char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
     char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], opt[FCI_MAX_PATH], unrel[FCI_MAX_PATH];
-    char qsrc[FCI_MAX_PATH], qobj[FCI_MAX_PATH];
+    char qsrc[FCI_MAX_PATH], qobj[FCI_MAX_PATH], rsrc[FCI_MAX_PATH], robj[FCI_MAX_PATH];
+    char opt2[FCI_MAX_PATH];
     EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
     char rel[64];
     (void)snprintf(rel, sizeof(rel), ".fastci_t_probe_%llu", (unsigned long long)fci_now_ns());
@@ -10653,6 +10654,8 @@ static void test_ccache_dir_change_probe_reuse(void) {
     EXPECT_EQ_U64(fci_path_join(opt, sizeof(opt), root, "opt.h"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(unrel, sizeof(unrel), root, "unrelated.h"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(qsrc, sizeof(qsrc), root, "q.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rsrc, sizeof(rsrc), root, "r.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(opt2, sizeof(opt2), root, "opt2.h"), FCI_OK);
     test_write_rel(root, "p.c", "#include \"a.h\"\nint fci_probe(void) { return A; }\n");
     test_write_rel(root, "a.h", "#define A 1\n");
     /* q.c tests for opt.h without including it: the dependency list never names
@@ -10661,6 +10664,13 @@ static void test_ccache_dir_change_probe_reuse(void) {
                    "#if defined(__has_include)\n#if __has_include(\"opt.h\")\n#define V 1\n"
                    "#else\n#define V 2\n#endif\n#else\n#define V 2\n#endif\n"
                    "int fci_probe_q(void) { return V; }\n");
+    /* r.c names the probed file through a macro: FastCi cannot tell which file
+     * is probed, so the include-path probe must not serve it. */
+    test_write_rel(root, "r.c",
+                   "#define OPT2 \"opt2.h\"\n"
+                   "#if defined(__has_include)\n#if __has_include(OPT2)\n#define W 1\n"
+                   "#else\n#define W 2\n#endif\n#else\n#define W 2\n#endif\n"
+                   "int fci_probe_r(void) { return W; }\n");
 
     fci_err_t err;
     fci_err_clear(&err);
@@ -10680,12 +10690,19 @@ static void test_ccache_dir_change_probe_reuse(void) {
     fn = snprintf(qfo, sizeof(qfo), "/Fo%s", qobj);
     EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(qfo));
     const char *qargv[6] = {FASTCI_TEST_CC, "/nologo", "/std:clatest", "/c", qsrc, qfo};
+    EXPECT_EQ_U64(fci_path_join(robj, sizeof(robj), root, "r.obj"), FCI_OK);
+    char rfo[FCI_MAX_PATH + 8U];
+    fn = snprintf(rfo, sizeof(rfo), "/Fo%s", robj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(rfo));
+    const char *rargv[6] = {FASTCI_TEST_CC, "/nologo", "/std:clatest", "/c", rsrc, rfo};
 #else
     EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "p.o"), FCI_OK);
     const char *argv[6] = {FASTCI_TEST_CC, "-O1", "-c", src, "-o", obj};
     size_t argc = 6U;
     EXPECT_EQ_U64(fci_path_join(qobj, sizeof(qobj), root, "q.o"), FCI_OK);
     const char *qargv[6] = {FASTCI_TEST_CC, "-O1", "-c", qsrc, "-o", qobj};
+    EXPECT_EQ_U64(fci_path_join(robj, sizeof(robj), root, "r.o"), FCI_OK);
+    const char *rargv[6] = {FASTCI_TEST_CC, "-O1", "-c", rsrc, "-o", robj};
 #endif
     EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
     EXPECT_EQ_U64(st.exit_code, 0U);
@@ -10693,6 +10710,9 @@ static void test_ccache_dir_change_probe_reuse(void) {
     EXPECT_EQ_U64(fci_ccache_exec(&copts, qargv, argc, &st, &err), FCI_OK);
     EXPECT_EQ_U64(st.exit_code, 0U);
     EXPECT_TRUE(st.cacheable && !st.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, rargv, argc, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0U);
+    EXPECT_TRUE(!st.cache_hit);
 
     /* Unrelated header added in a watched directory: same object, must hit. */
     test_write_rel(root, "unrelated.h", "#define U 1\n");
@@ -10711,6 +10731,19 @@ static void test_ccache_dir_change_probe_reuse(void) {
     EXPECT_TRUE(!st.cache_hit);
     EXPECT_EQ_U64(fci_ccache_exec(&copts, qargv, argc, &st, &err), FCI_OK);
     EXPECT_TRUE(st.cache_hit);
+
+    /* Deleted again: the first object is served through the existence
+     * fingerprint, without compiling. */
+    EXPECT_EQ_U64(fci_remove_file(opt), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, qargv, argc, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+
+    /* Probe through a macro operand: creating the file must not be served. */
+    test_write_rel(root, "opt2.h", "#define OPT2_PRESENT 1\n");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, rargv, argc, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0U);
+    EXPECT_TRUE(!st.cache_hit);
+    EXPECT_EQ_U64(fci_remove_file(opt2), FCI_OK);
     (void)fci_remove_tree(root, NULL);
 }
 
