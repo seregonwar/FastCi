@@ -8811,6 +8811,13 @@ static void test_ccache_unmodeled_file_flags_not_cached(void) {
         EXPECT_TRUE(strstr(st.reason, gcc_flags[i]) != NULL);
     }
 
+    /* ccache 3.2.7: a missing value for a value-taking option must not shift
+     * the arguments used for the key. */
+    const char *missing_argv[6] = {FASTCI_FAKE_CC, "-c", src, "-o", obj, "-I"};
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, missing_argv, 6U, &st, &err), FCI_OK);
+    EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(strstr(st.reason, "-I") != NULL);
+
     char fo[FCI_MAX_PATH + 8U];
     int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
     EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
