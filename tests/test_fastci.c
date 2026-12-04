@@ -13076,15 +13076,12 @@ static void test_ccache_audit_regressions(void) {
         copts.cache_dir = cdir;
         fci_ccache_stats_t st;
 
-        /* Joined -xc names a safe C dialect: cache it, and the normalized key
-         * keeps it distinct from a C++ compile of the same file. */
+        /* Joined -xc MUST bypass cache rather than colliding with C++ mode;
+         * only the separate `-x c` spelling is modeled. */
         const char *argv_xc[6] = {FASTCI_TEST_CC, "-xc", "-c", src, "-o", obj};
         EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_xc, 6U, &st, &err), FCI_OK);
         EXPECT_EQ_U64((uint64_t)st.exit_code, 0U);
-        EXPECT_TRUE(st.cacheable && !st.cache_hit);
-        EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
-        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_xc, 6U, &st, &err), FCI_OK);
-        EXPECT_TRUE(st.cache_hit);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
 
         /* Linker -Wl,-L<dir> MUST bypass link cache */
         char wl_flag[FCI_MAX_PATH + 8U];
