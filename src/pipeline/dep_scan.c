@@ -10,6 +10,10 @@
 #include <string.h>
 
 #define FCI_DEP_MAX_FILES   16384U
+/* MSVC includer-chain mode: most unique includer directories per visit, and most
+ * (file, chain) visits per scan. Exceeding either fails the scan (compile uncached). */
+#define DEP_MAX_CHAIN_DIRS   256U
+#define DEP_MAX_CHAIN_VISITS (FCI_DEP_MAX_FILES * 8U)
 #define FCI_DEP_MAX_FILE_SZ (16U * 1024U * 1024U)
 
 static bool dep_ascii_ieq(const char *a, const char *b) {
@@ -458,22 +462,34 @@ static void dir_of_path(const char *path, char *out, size_t out_cap) {
     out[len] = '\0';
 }
 
+#define DEP_CTX_NONE UINT32_MAX
+
+/* Work queue of files to scan. Each entry also records the include context it was
+ * reached from (cur_ctx at push time), so MSVC-style lookups can walk the chain of
+ * open includers ("parent, grandparent, ...") when resolving #include "...". */
 typedef struct {
-    char  **items;
-    size_t  head;
-    size_t  tail;
-    size_t  cap;
+    char     **items;
+    uint32_t  *ctx;
+    size_t     head;
+    size_t     tail;
+    size_t     cap;
+    uint32_t   cur_ctx;
 } path_queue_t;
 
 static bool pq_push(path_queue_t *q, const char *p) {
     if (q->tail == q->cap) {
-        size_t ncap = (q->cap == 0) ? 64U : (q->cap * 2U);
-        char **ni   = (char **)realloc(q->items, ncap * sizeof(char *));
+        size_t    ncap = (q->cap == 0) ? 64U : (q->cap * 2U);
+        char    **ni   = (char **)realloc(q->items, ncap * sizeof(char *));
         if (ni == NULL) {
             return false;
         }
         q->items = ni;
-        q->cap   = ncap;
+        uint32_t *nc = (uint32_t *)realloc(q->ctx, ncap * sizeof(uint32_t));
+        if (nc == NULL) {
+            return false;
+        }
+        q->ctx = nc;
+        q->cap = ncap;
     }
     size_t len = strlen(p);
     char  *cp  = (char *)malloc(len + 1U);
@@ -481,6 +497,7 @@ static bool pq_push(path_queue_t *q, const char *p) {
         return false;
     }
     memcpy(cp, p, len + 1U);
+    q->ctx[q->tail]     = q->cur_ctx;
     q->items[q->tail++] = cp;
     return true;
 }
@@ -490,7 +507,55 @@ static void pq_free(path_queue_t *q) {
         free(q->items[i]);
     }
     free(q->items);
+    free(q->ctx);
     memset(q, 0, sizeof(*q));
+}
+
+/* One visit of a file in MSVC includer-chain mode: its directory and the visit that
+ * included it. Visits form a tree rooted at the entry file. */
+typedef struct {
+    char    *dir;
+    uint32_t parent;
+} dep_ctx_t;
+
+typedef struct {
+    dep_ctx_t *items;
+    size_t     count;
+    size_t     cap;
+} dep_ctx_vec_t;
+
+static bool dep_ctx_push(dep_ctx_vec_t *v, const char *dir, uint32_t parent, uint32_t *id_out) {
+    if (v->count >= (size_t)DEP_CTX_NONE) {
+        return false;
+    }
+    if (v->count == v->cap) {
+        size_t     ncap = (v->cap == 0U) ? 64U : (v->cap * 2U);
+        dep_ctx_t *ni   = (dep_ctx_t *)realloc(v->items, ncap * sizeof(dep_ctx_t));
+        if (ni == NULL) {
+            return false;
+        }
+        v->items = ni;
+        v->cap   = ncap;
+    }
+    size_t len = strlen(dir);
+    char  *cp  = (char *)malloc(len + 1U);
+    if (cp == NULL) {
+        return false;
+    }
+    memcpy(cp, dir, len + 1U);
+    v->items[v->count].dir    = cp;
+    v->items[v->count].parent = parent;
+    *id_out                   = (uint32_t)v->count;
+    v->count++;
+    return true;
+}
+
+static void dep_ctx_free(dep_ctx_vec_t *v) {
+    for (size_t i = 0U; i < v->count; ++i) {
+        free(v->items[i].dir);
+    }
+    free(v->items);
+    memset(v, 0, sizeof(*v));
 }
 
 #define FCI_DEP_MAX_INCLUDE_LEN 65536U
@@ -810,6 +875,7 @@ static bool try_resolve_in_dir(const char *idir, const char *inc_name,
 
 static bool resolve_include_ex(const char *current_file, const char *inc_name, bool quoted,
                                const char *workspace_root, const char *relative_base,
+                               const char *const *chain_dirs, size_t chain_count,
                                const char *const *quote_dirs, size_t quote_dir_count,
                                const char *const *include_dirs, size_t include_dir_count,
                                char *resolved_out, size_t out_cap,
@@ -829,6 +895,13 @@ static bool resolve_include_ex(const char *current_file, const char *inc_name, b
         dir_of_path(current_file, cur_dir, sizeof(cur_dir));
         if (try_resolve_join_norm(cur_dir, inc_name, resolved_out, out_cap, path_overflow, pc)) {
             return true;
+        }
+        /* 1b. MSVC / clang-cl: then the directories of the currently open include files,
+         *     parent first, then grandparent, up to the source file (chain_dirs). */
+        for (size_t i = 0; i < chain_count; ++i) {
+            if (try_resolve_join_norm(chain_dirs[i], inc_name, resolved_out, out_cap, path_overflow, pc)) {
+                return true;
+            }
         }
         /* 2. For #include "...", search -iquote directories before -I / env paths */
         for (size_t i = 0; i < quote_dir_count; ++i) {
@@ -1056,7 +1129,7 @@ static bool resolve_include(const char *current_file, const char *inc_name, bool
                             const char *const *include_dirs, size_t include_dir_count,
                             char *resolved_out, size_t out_cap) {
     return resolve_include_ex(current_file, inc_name, quoted, workspace_root, NULL,
-                              NULL, 0U, include_dirs, include_dir_count,
+                              NULL, 0U, NULL, 0U, include_dirs, include_dir_count,
                               resolved_out, out_cap, NULL, NULL);
 }
 
@@ -1382,6 +1455,25 @@ static bool splice_buf_append(uint8_t **buf, size_t *len, size_t *cap,
 }
 
 /* Check whether an accumulated logical line prefix could be an include-like directive. */
+/* Length of a directive introducer at line[k]: '#', the digraph "%:" (C95/C++),
+ * or the trigraph "??=" (ISO modes / -trigraphs). Treating "??=" as '#' even when
+ * trigraphs are off only over-approximates: such a line is not valid code anyway. */
+static size_t c_directive_intro_len(const uint8_t *line, size_t len, size_t k) {
+    if (k >= len) {
+        return 0U;
+    }
+    if (line[k] == '#') {
+        return 1U;
+    }
+    if (line[k] == '%' && k + 1U < len && line[k + 1U] == ':') {
+        return 2U;
+    }
+    if (line[k] == '?' && k + 2U < len && line[k + 1U] == '?' && line[k + 2U] == '=') {
+        return 3U;
+    }
+    return 0U;
+}
+
 static bool c_prefix_could_be_include_dir(const uint8_t *line, size_t line_len) {
     size_t k        = 0U;
     bool   unclosed = false;
@@ -1392,10 +1484,13 @@ static bool c_prefix_could_be_include_dir(const uint8_t *line, size_t line_len) 
     if (k >= line_len) {
         return true;
     }
-    if (line[k] != '#') {
-        return false;
+    size_t intro = c_directive_intro_len(line, line_len, k);
+    if (intro == 0U) {
+        /* A partial "%" or "??" may still become a directive introducer. */
+        return (line_len - k == 1U && (line[k] == '%' || line[k] == '?')) ||
+               (line_len - k == 2U && line[k] == '?' && line[k + 1U] == '?');
     }
-    k++;
+    k += intro;
     skip_c_ws_and_comments(line, line_len, &k, &unclosed);
     if (unclosed) {
         return false;
@@ -1496,8 +1591,15 @@ static bool buffer_defines_macro(const uint8_t *buf, size_t len, const char *nam
         if (j < 6U || memcmp(buf + j - 6U, "define", 6U) != 0) continue;
         j -= 6U;
         j = skip_pp_ws_backward(buf, j);
-        if (j == 0U || buf[j - 1U] != '#') continue;
-        j--;
+        if (j >= 1U && buf[j - 1U] == '#') {
+            j--;
+        } else if (j >= 2U && buf[j - 2U] == '%' && buf[j - 1U] == ':') {
+            j -= 2U; /* digraph %: */
+        } else if (j >= 3U && buf[j - 3U] == '?' && buf[j - 2U] == '?' && buf[j - 1U] == '=') {
+            j -= 3U; /* trigraph ??= */
+        } else {
+            continue;
+        }
         j = skip_pp_ws_backward(buf, j);
         if (j == 0U || buf[j - 1U] == '\n') return true;
     }
@@ -1537,7 +1639,7 @@ static bool buffer_has_time_macro(const uint8_t *buf, size_t len) {
  * C scanner does not model. Any occurrence makes the translation unit unsafe
  * to reuse, because the embedded bytes are not part of the key.
  * Single-pass SIMD scan jumping via fci_find_byte('.'). */
-static bool buffer_has_asm_file_directive(const uint8_t *buf, size_t len) {
+static bool buffer_has_asm_file_directive_raw(const uint8_t *buf, size_t len) {
     size_t i = 0U;
     while (i + 7U < len) {
         size_t off = fci_find_byte(buf + i, len - i, '.');
@@ -1570,6 +1672,201 @@ static bool buffer_has_asm_file_directive(const uint8_t *buf, size_t len) {
     return false;
 }
 
+/* Copy of buf with Phase 2 backslash-newline splices removed, or NULL with
+ * *out_len = len when there is none. *oom is set if the copy cannot be made. */
+static uint8_t *dep_unsplice(const uint8_t *buf, size_t len, size_t *out_len, bool *oom) {
+    *out_len = len;
+    *oom     = false;
+    bool   any = false;
+    size_t i   = 0U;
+    while (i < len) {
+        i += fci_find_byte(buf + i, len - i, '\\');
+        if (i >= len) {
+            break;
+        }
+        if ((i + 1U < len && buf[i + 1U] == '\n') ||
+            (i + 2U < len && buf[i + 1U] == '\r' && buf[i + 2U] == '\n')) {
+            any = true;
+            break;
+        }
+        i++;
+    }
+    if (!any) {
+        return NULL;
+    }
+    uint8_t *out = (uint8_t *)malloc(len + 1U);
+    if (out == NULL) {
+        *oom = true;
+        return NULL;
+    }
+    size_t o = 0U;
+    for (i = 0U; i < len; ++i) {
+        if (buf[i] == '\\') {
+            if (i + 1U < len && buf[i + 1U] == '\n') {
+                i += 1U;
+                continue;
+            }
+            if (i + 2U < len && buf[i + 1U] == '\r' && buf[i + 2U] == '\n') {
+                i += 2U;
+                continue;
+            }
+        }
+        out[o++] = buf[i];
+    }
+    *out_len = o;
+    return out;
+}
+
+/* "incbin" as a token anywhere (with or without the dot): covers directives
+ * built by macros (STR(.incbin)) or spelled in uppercase-free helper macros. */
+static bool buffer_has_incbin_token(const uint8_t *b, size_t n) {
+    size_t i = 0U;
+    while (i + 6U <= n) {
+        i += fci_find_byte(b + i, n - i, 'i');
+        if (i + 6U > n) {
+            break;
+        }
+        if (memcmp(b + i, "incbin", 6U) == 0 &&
+            (i == 0U || !is_ident_char(b[i - 1U])) &&
+            (i + 6U >= n || !is_ident_char(b[i + 6U]))) {
+            return true;
+        }
+        i++;
+    }
+    return false;
+}
+
+static void dep_skip_ws_comments_ml(const uint8_t *b, size_t n, size_t *pos) {
+    size_t j = *pos;
+    while (j < n) {
+        if (b[j] == ' ' || b[j] == '\t' || b[j] == '\r' || b[j] == '\n' ||
+            b[j] == '\f' || b[j] == '\v') {
+            j++;
+        } else if (b[j] == '/' && j + 1U < n && b[j + 1U] == '/') {
+            while (j < n && b[j] != '\n') j++;
+        } else if (b[j] == '/' && j + 1U < n && b[j + 1U] == '*') {
+            j += 2U;
+            while (j + 1U < n && !(b[j] == '*' && b[j + 1U] == '/')) j++;
+            j = (j + 1U < n) ? j + 2U : n;
+        } else {
+            break;
+        }
+    }
+    *pos = j;
+}
+
+/* GNU inline asm operand whose concatenated string literals spell a file
+ * directive, e.g. asm(".inc" "bin \"f\""). The rolling window sees the text
+ * the assembler gets after literal concatenation. */
+static bool asm_operand_reads_file(const uint8_t *b, size_t n) {
+    size_t i = 0U;
+    while (i + 3U <= n) {
+        i += fci_find_byte(b + i, n - i, 'a');
+        if (i + 3U > n) {
+            break;
+        }
+        size_t s = i;
+        while (s > 0U && b[s - 1U] == '_') s--;
+        size_t e = i + 3U;
+        while (e < n && b[e] == '_') e++;
+        bool kw = memcmp(b + i, "asm", 3U) == 0 && (i - s == 0U || i - s == 2U) &&
+                  (e - (i + 3U) == 0U || e - (i + 3U) == 2U) &&
+                  (s == 0U || !is_ident_char(b[s - 1U])) &&
+                  (e >= n || !is_ident_char(b[e]));
+        if (!kw) {
+            i++;
+            continue;
+        }
+        size_t j = e;
+        for (;;) {
+            dep_skip_ws_comments_ml(b, n, &j);
+            size_t q0 = j;
+            while (j < n && is_ident_char(b[j])) j++;
+            if (j == q0) break; /* not a qualifier (volatile, goto, inline, ...) */
+        }
+        if (j >= n || b[j] != '(') {
+            i = e;
+            continue;
+        }
+        char   win[8];
+        size_t wn    = 0U;
+        int    depth = 0;
+        while (j < n) {
+            uint8_t c = b[j];
+            if (c == '(') {
+                depth++;
+            } else if (c == ')') {
+                if (--depth == 0) break;
+            } else if (c == '\'') {
+                j++;
+                while (j < n && b[j] != '\'' && b[j] != '\n') {
+                    if (b[j] == '\\') j++;
+                    j++;
+                }
+            } else if (c == '"') {
+                j++;
+                while (j < n && b[j] != '"' && b[j] != '\n') {
+                    uint8_t ch = b[j];
+                    if (ch == '\\' && j + 1U < n) {
+                        j++;
+                        ch = b[j];
+                    }
+                    if (wn == sizeof(win)) {
+                        memmove(win, win + 1, sizeof(win) - 1U);
+                        wn--;
+                    }
+                    win[wn++] = (char)tolower(ch);
+                    if ((wn >= 7U && memcmp(win + wn - 7U, ".incbin", 7U) == 0) ||
+                        (wn >= 8U && memcmp(win + wn - 8U, ".include", 8U) == 0)) {
+                        return true;
+                    }
+                    j++;
+                }
+            }
+            j++;
+        }
+        i = e;
+    }
+    return false;
+}
+
+/* Conservative: false positives only disable caching. */
+static bool buffer_has_asm_file_directive(const uint8_t *buf, size_t len) {
+    if (buffer_has_asm_file_directive_raw(buf, len)) {
+        return true;
+    }
+    size_t   ulen = len;
+    bool     oom  = false;
+    uint8_t *u    = dep_unsplice(buf, len, &ulen, &oom);
+    if (oom) {
+        return true;
+    }
+    const uint8_t *b = (u != NULL) ? u : buf;
+    bool r = (u != NULL && buffer_has_asm_file_directive_raw(b, ulen)) ||
+             buffer_has_incbin_token(b, ulen) ||
+             asm_operand_reads_file(b, ulen);
+    free(u);
+    return r;
+}
+
+/* Trigraph forms the scanner does not model: "??/" ending a line splices it
+ * (ISO modes / -trigraphs). Callers treat a hit as an opaque include. */
+static bool buffer_has_trigraph_splice(const uint8_t *buf, size_t len) {
+    size_t i = 0U;
+    while (i + 3U < len) {
+        i += fci_find_byte(buf + i, len - i, '?');
+        if (i + 3U >= len) {
+            break;
+        }
+        if (buf[i + 1U] == '?' && buf[i + 2U] == '/' &&
+            (buf[i + 3U] == '\n' || (buf[i + 3U] == '\r' && i + 4U < len && buf[i + 4U] == '\n'))) {
+            return true;
+        }
+        i++;
+    }
+    return false;
+}
+
 /* C23 __has_include / __has_embed (and the _next variant) reprobe the file
  * system during preprocessing. Hash literal operands exactly like an include;
  * for macro operands reuse the computed-include safety net. A newly created
@@ -1577,6 +1874,7 @@ static bool buffer_has_asm_file_directive(const uint8_t *buf, size_t len) {
 static fci_status_t scan_has_include_ops(
     const uint8_t *line, size_t len, size_t start,
     const char *current_file, const char *workspace_root, const char *relative_base,
+    const char *const *chain_dirs, size_t chain_count,
     const char *const *quote_dirs, size_t quote_dir_count,
     const char *const *include_dirs, size_t include_dir_count,
     path_queue_t *queue, size_t *unresolved_sys,
@@ -1656,6 +1954,7 @@ static fci_status_t scan_has_include_ops(
             } else {
                 found = resolve_include_ex(current_file, inc_name, quoted,
                                            workspace_root, relative_base,
+                                           chain_dirs, chain_count,
                                            quote_dirs, quote_dir_count,
                                            include_dirs, include_dir_count,
                                            resolved, sizeof(resolved),
@@ -1719,6 +2018,7 @@ static fci_status_t scan_has_include_ops(
 static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                                   const char *current_file,
                                   const char *workspace_root, const char *relative_base,
+                                  const char *const *chain_dirs, size_t chain_count,
                                   const char *const *quote_dirs, size_t quote_dir_count,
                                   const char *const *include_dirs, size_t include_dir_count,
                                   path_queue_t *queue,
@@ -1738,6 +2038,11 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
         !dep_is_preprocessed_asm(current_file) &&
         buffer_has_asm_file_directive(buf, len)) {
         *has_asm_file_directive = true;
+    }
+    if (buffer_has_trigraph_splice(buf, len)) {
+        /* A "??/" line splice can hide or build a directive the scanner cannot see. */
+        if (has_computed_include != NULL) *has_computed_include = true;
+        if (computed_opaque != NULL) *computed_opaque = true;
     }
     const size_t k_max_splice_len = FCI_DEP_MAX_INCLUDE_LEN + 4096U;
     bool         in_block_comment = false;
@@ -1831,8 +2136,9 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
         bool   unclosed_cmt = false;
         skip_c_ws_and_comments(logic_line, logic_len, &k, &unclosed_cmt);
 
-        if (!unclosed_cmt && k < logic_len && logic_line[k] == '#') {
-            k++;
+        size_t intro_len = unclosed_cmt ? 0U : c_directive_intro_len(logic_line, logic_len, k);
+        if (intro_len != 0U) {
+            k += intro_len;
             skip_c_ws_and_comments(logic_line, logic_len, &k, &unclosed_cmt);
             if (!unclosed_cmt && k < logic_len) {
                 size_t d0 = k;
@@ -1886,6 +2192,12 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                             }
                             memcpy(inc_name, logic_line + k, close_off);
                             inc_name[close_off] = '\0';
+                            if (strstr(inc_name, "??") != NULL) {
+                                /* Trigraphs in a header name are replaced in phase 1
+                                 * when enabled: the real name is not this spelling. */
+                                if (has_computed_include != NULL) *has_computed_include = true;
+                                if (computed_opaque != NULL) *computed_opaque = true;
+                            }
 
                             char resolved[FCI_MAX_PATH];
                             bool path_overflow = false;
@@ -1898,6 +2210,7 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                                                                            &path_overflow, pc)
                                                  : resolve_include_ex(current_file, inc_name, quoted,
                                                                       workspace_root, relative_base,
+                                                                      chain_dirs, chain_count,
                                                                       quote_dirs, quote_dir_count,
                                                                       include_dirs, include_dir_count,
                                                                       resolved, sizeof(resolved),
@@ -1932,6 +2245,7 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                      * macro definitions; their literal operands are real inputs. */
                     fci_status_t has_st = scan_has_include_ops(
                         logic_line, logic_len, k, current_file, workspace_root, relative_base,
+                        chain_dirs, chain_count,
                         quote_dirs, quote_dir_count, include_dirs, include_dir_count,
                         queue, unresolved_sys, has_computed_include,
                         computed_macros, computed_opaque, pc);
@@ -3510,6 +3824,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
     bool no_std_pp    = (c_opts != NULL) ? c_opts->no_std_inc_pp    : false;
     bool force_cpp    = (c_opts != NULL) ? c_opts->force_cpp        : false;
     bool force_objc   = (c_opts != NULL) ? c_opts->force_objc       : false;
+    bool chain_mode   = (c_opts != NULL) ? c_opts->msvc_includer_dirs : false;
     const char *relative_base = (c_opts != NULL) ? c_opts->relative_base : NULL;
 
     const char *const *quote_dirs           = (c_opts != NULL) ? c_opts->quote_dirs           : NULL;
@@ -3579,6 +3894,12 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
 
     dep_set_t seen;
     dep_set_t visited_dirs;
+    /* MSVC includer-chain mode: a file is (re)scanned once per distinct chain of
+     * includer directories, since that chain decides what its #include "..." finds. */
+    dep_ctx_vec_t ctxs;
+    dep_set_t     visited_ctx;
+    memset(&ctxs, 0, sizeof(ctxs));
+    memset(&visited_ctx, 0, sizeof(visited_ctx));
     if (!dep_set_init(&seen, 128U)) {
         dep_dir_vec_free(&eff_dirs);
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM initializing dep_scan hash set");
@@ -3589,8 +3910,18 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM initializing dep_scan dir set");
     }
 
+    if (chain_mode && !dep_set_init(&visited_ctx, 128U)) {
+        dep_set_free(&visited_dirs);
+        dep_ctx_free(&ctxs);
+        dep_set_free(&visited_ctx);
+        dep_set_free(&seen);
+        dep_dir_vec_free(&eff_dirs);
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM initializing dep_scan context set");
+    }
+
     path_queue_t q;
     memset(&q, 0, sizeof(q));
+    q.cur_ctx = DEP_CTX_NONE;
     dep_probe_cache_t pc;
     dep_probe_init(&pc, 256U);
 
@@ -3614,6 +3945,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                 dep_probe_free(&pc);
                 pq_free(&q);
                 dep_set_free(&visited_dirs);
+                dep_ctx_free(&ctxs);
+                dep_set_free(&visited_ctx);
                 dep_set_free(&seen);
                 dep_dir_vec_free(&eff_dirs);
                 return fci_err_set(err, FCI_ERR_NOMEM, "OOM joining entry file path");
@@ -3635,6 +3968,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
+            dep_ctx_free(&ctxs);
+            dep_set_free(&visited_ctx);
             dep_set_free(&seen);
             dep_dir_vec_free(&eff_dirs);
             return fci_err_set(err, FCI_ERR_LIMIT, "entry file path exceeds supported length limit");
@@ -3646,6 +3981,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
+            dep_ctx_free(&ctxs);
+            dep_set_free(&visited_ctx);
             dep_set_free(&seen);
             dep_dir_vec_free(&eff_dirs);
             return fci_err_set(err, FCI_ERR_NOMEM, "OOM queuing entry file");
@@ -3660,6 +3997,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
+            dep_ctx_free(&ctxs);
+            dep_set_free(&visited_ctx);
             dep_set_free(&seen);
             dep_dir_vec_free(&eff_dirs);
             return fci_err_set(err, FCI_ERR_INVAL, "empty forced include path");
@@ -3675,6 +4014,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
+            dep_ctx_free(&ctxs);
+            dep_set_free(&visited_ctx);
             dep_set_free(&seen);
             dep_dir_vec_free(&eff_dirs);
             if (path_overflow) {
@@ -3682,10 +4023,17 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             }
             return fci_err_set(err, FCI_ERR_NOTFOUND, "forced include not found: %s", fi);
         }
-        if (!pq_push(&q, resolved)) {
+        /* MSVC treats /FI as an #include "..." on the first line of the source:
+         * the source file (the first visit, id 0) is its includer. */
+        q.cur_ctx = (chain_mode && first_entry_dir[0] != '\0') ? 0U : DEP_CTX_NONE;
+        bool pushed = pq_push(&q, resolved);
+        q.cur_ctx   = DEP_CTX_NONE;
+        if (!pushed) {
             dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
+            dep_ctx_free(&ctxs);
+            dep_set_free(&visited_ctx);
             dep_set_free(&seen);
             dep_dir_vec_free(&eff_dirs);
             return fci_err_set(err, FCI_ERR_NOMEM, "OOM queuing forced include");
@@ -3701,17 +4049,109 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
     }
 
     while (q.head < q.tail) {
-        char    *path = q.items[q.head++];
-        uint64_t ph   = fci_mix64(path, strlen(path), 0x9E3779B97F4A7C15ULL);
-        if (dep_set_contains(&seen, path, ph)) {
+        uint32_t item_ctx = q.ctx[q.head];
+        char    *path     = q.items[q.head++];
+        uint64_t ph       = fci_mix64(path, strlen(path), 0x9E3779B97F4A7C15ULL);
+        bool     revisit  = dep_set_contains(&seen, path, ph);
+        if (revisit && !chain_mode) {
             free(path);
             continue;
         }
-        if (seen.count >= FCI_DEP_MAX_FILES) {
+
+        /* Includer chain for this visit: unique directories of the open include files,
+         * parent first, excluding this file's own directory (searched first anyway). */
+        const char *chain[DEP_MAX_CHAIN_DIRS];
+        size_t      chain_n = 0U;
+        uint32_t    my_ctx  = DEP_CTX_NONE;
+        if (chain_mode) {
+            char my_dir[FCI_MAX_PATH];
+            dir_of_path(path, my_dir, sizeof(my_dir));
+            bool   chain_over = false;
+            size_t key_len    = strlen(path) + 1U;
+            for (uint32_t c = item_ctx; c != DEP_CTX_NONE && c < ctxs.count; c = ctxs.items[c].parent) {
+                const char *d   = ctxs.items[c].dir;
+                bool        dup = dep_path_eq(d, my_dir);
+                for (size_t j = 0U; j < chain_n && !dup; ++j) {
+                    dup = dep_path_eq(chain[j], d);
+                }
+                if (dup) {
+                    continue;
+                }
+                if (chain_n == DEP_MAX_CHAIN_DIRS) {
+                    chain_over = true;
+                    break;
+                }
+                chain[chain_n++] = d;
+                key_len += strlen(d) + 1U;
+            }
+            if (chain_over || visited_ctx.count >= DEP_MAX_CHAIN_VISITS) {
+                free(path);
+                dep_probe_free(&pc);
+                pq_free(&q);
+                dep_set_free(&visited_dirs);
+                dep_ctx_free(&ctxs);
+                dep_set_free(&visited_ctx);
+                dep_set_free(&seen);
+                dep_dir_vec_free(&eff_dirs);
+                fci_dep_scan_result_free(out);
+                return fci_err_set(err, FCI_ERR_LIMIT,
+                                   "dep_scan exceeded MSVC includer-chain limits");
+            }
+            /* Visit key: path, then each chain dir, '\n'-separated (never in a path). */
+            char *vkey = (char *)malloc(key_len);
+            if (vkey == NULL) {
+                free(path);
+                dep_probe_free(&pc);
+                pq_free(&q);
+                dep_set_free(&visited_dirs);
+                dep_ctx_free(&ctxs);
+                dep_set_free(&visited_ctx);
+                dep_set_free(&seen);
+                dep_dir_vec_free(&eff_dirs);
+                fci_dep_scan_result_free(out);
+                return fci_err_set(err, FCI_ERR_NOMEM, "OOM building dep_scan visit key");
+            }
+            size_t off = strlen(path);
+            memcpy(vkey, path, off);
+            for (size_t j = 0U; j < chain_n; ++j) {
+                size_t dl = strlen(chain[j]);
+                vkey[off++] = '\n';
+                memcpy(vkey + off, chain[j], dl);
+                off += dl;
+            }
+            vkey[off]   = '\0';
+            uint64_t vh = fci_mix64(vkey, off, 0x9E3779B97F4A7C15ULL);
+            fci_digest_t no_dig;
+            memset(&no_dig, 0, sizeof(no_dig));
+            bool done   = dep_set_contains(&visited_ctx, vkey, vh);
+            bool ok     = done || (dep_set_insert(&visited_ctx, vkey, vh, &no_dig) &&
+                                   dep_ctx_push(&ctxs, my_dir, item_ctx, &my_ctx));
+            free(vkey);
+            if (!ok) {
+                free(path);
+                dep_probe_free(&pc);
+                pq_free(&q);
+                dep_set_free(&visited_dirs);
+                dep_ctx_free(&ctxs);
+                dep_set_free(&visited_ctx);
+                dep_set_free(&seen);
+                dep_dir_vec_free(&eff_dirs);
+                fci_dep_scan_result_free(out);
+                return fci_err_set(err, FCI_ERR_NOMEM, "OOM recording dep_scan visit");
+            }
+            if (done) {
+                free(path);
+                continue;
+            }
+        }
+        q.cur_ctx = my_ctx;
+        if (!revisit && seen.count >= FCI_DEP_MAX_FILES) {
             free(path);
             dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
+            dep_ctx_free(&ctxs);
+            dep_set_free(&visited_ctx);
             dep_set_free(&seen);
             dep_dir_vec_free(&eff_dirs);
             fci_dep_scan_result_free(out);
@@ -3729,6 +4169,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
+            dep_ctx_free(&ctxs);
+            dep_set_free(&visited_ctx);
             dep_set_free(&seen);
             dep_dir_vec_free(&eff_dirs);
             fci_dep_scan_result_free(out);
@@ -3736,22 +4178,28 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
         }
 
         fci_digest_t fdig;
-        fci_statcache_hash_buffer_ex(statcache, path, data, len, &fmeta, &fdig, NULL);
+        if (!revisit) {
+            fci_statcache_hash_buffer_ex(statcache, path, data, len, &fmeta, &fdig, NULL);
+        }
 
-        if (!dep_set_insert(&seen, path, ph, &fdig)) {
+        if (!revisit && !dep_set_insert(&seen, path, ph, &fdig)) {
             free(data);
             free(path);
             dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
+            dep_ctx_free(&ctxs);
+            dep_set_free(&visited_ctx);
             dep_set_free(&seen);
             dep_dir_vec_free(&eff_dirs);
             fci_dep_scan_result_free(out);
             return fci_err_set(err, FCI_ERR_NOMEM, "OOM inserting dep_scan node");
         }
 
-        out->files_scanned++;
-        out->bytes_scanned += (uint64_t)len;
+        if (!revisit) {
+            out->files_scanned++;
+            out->bytes_scanned += (uint64_t)len;
+        }
 
         if (dep_is_preprocessed_asm(path)) {
             in_preprocessed_asm = true;
@@ -3804,7 +4252,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             eff_lang = lang;
         }
 
-        if (!msvc_fi_ord &&
+        if (!msvc_fi_ord && !revisit &&
             (eff_lang == FCI_LANG_C || (eff_lang == FCI_LANG_ASM && in_preprocessed_asm)) &&
             !dep_is_primary_source_ext(path)) {
             fci_status_t gch_st = dep_hash_implicit_gch(statcache, path, &seen, out, err);
@@ -3814,6 +4262,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                 dep_probe_free(&pc);
                 pq_free(&q);
                 dep_set_free(&visited_dirs);
+                dep_ctx_free(&ctxs);
+                dep_set_free(&visited_ctx);
                 dep_set_free(&seen);
                 dep_dir_vec_free(&eff_dirs);
                 fci_dep_scan_result_free(out);
@@ -3821,13 +4271,18 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             }
         }
 
+        /* A revisit only re-resolves includes under a new includer chain: keep the
+         * unresolved counters from the first visit. */
+        size_t  unresolved_scratch = 0U;
+        size_t *unres = revisit ? &unresolved_scratch : &out->unresolved_system_includes;
         fci_status_t scan_st = FCI_OK;
         switch (eff_lang) {
             case FCI_LANG_C:
                 scan_st = scan_c_buffer(data, len, path, workspace_root, relative_base,
+                                        chain, chain_n,
                                         quote_dirs, quote_dir_count,
                                         eff_search_dirs, eff_search_count,
-                                        &q, &out->unresolved_system_includes,
+                                        &q, unres,
                                         &out->has_computed_include,
                                         &out->has_import_directive,
                                         &out->has_time_macros,
@@ -3835,11 +4290,11 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                                         &out->has_asm_file_directive, &pc);
                 break;
             case FCI_LANG_ASM: {
-                size_t unresolved_before = out->unresolved_system_includes;
+                size_t unresolved_before = *unres;
                 scan_st = scan_asm_buffer(data, len, path, workspace_root, relative_base,
                                           eff_search_dirs, eff_search_count,
-                                          &q, &out->unresolved_system_includes, &pc);
-                if (out->unresolved_system_includes > unresolved_before) {
+                                          &q, unres, &pc);
+                if (*unres > unresolved_before) {
                     out->unresolved_asm_include = true;
                 }
                 if (scan_st == FCI_OK && (dep_is_preprocessed_asm(path) || in_preprocessed_asm)) {
@@ -3848,9 +4303,10 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                      * Pass NULL for has_asm_file_directive because scan_asm_buffer above already
                      * modeled .include/.incbin in this assembly file. */
                     scan_st = scan_c_buffer(data, len, path, workspace_root, relative_base,
+                                            chain, chain_n,
                                             quote_dirs, quote_dir_count,
                                             eff_search_dirs, eff_search_count,
-                                            &q, &out->unresolved_system_includes,
+                                            &q, unres,
                                             &out->has_computed_include,
                                             &out->has_import_directive,
                                             &out->has_time_macros,
@@ -3910,6 +4366,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
+            dep_ctx_free(&ctxs);
+            dep_set_free(&visited_ctx);
             dep_set_free(&seen);
             dep_dir_vec_free(&eff_dirs);
             fci_dep_scan_result_free(out);
@@ -3922,6 +4380,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
     dep_probe_free(&pc);
     pq_free(&q);
     dep_set_free(&visited_dirs);
+    dep_ctx_free(&ctxs);
+    dep_set_free(&visited_ctx);
     dep_dir_vec_free(&eff_dirs);
 
     /* Computed includes only: is any of their macro names #defined in a scanned file? */

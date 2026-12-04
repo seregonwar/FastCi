@@ -10075,6 +10075,314 @@ static void test_dep_scan_relative_base(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+static bool test_res_has_suffix(const fci_dep_scan_result_t *r, const char *suffix) {
+    size_t sl = strlen(suffix);
+    for (size_t i = 0U; i < r->resolved_files.count; ++i) {
+        const char *p  = r->resolved_files.paths[i];
+        size_t      pl = strlen(p);
+        if (pl >= sl && strcmp(p + pl - sl, suffix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_write_rel(const char *root, const char *rel, const char *body) {
+    char path[FCI_MAX_PATH], dir[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_path_join(path, sizeof(path), root, rel), FCI_OK);
+    (void)snprintf(dir, sizeof(dir), "%s", path);
+    char *sl = strrchr(dir, '/');
+    char *bs = strrchr(dir, '\\');
+    if (bs != NULL && (sl == NULL || bs > sl)) sl = bs;
+    if (sl != NULL) {
+        *sl = '\0';
+        EXPECT_EQ_U64(fci_mkdir_p(dir, &err), FCI_OK);
+    }
+    EXPECT_EQ_U64(fci_write_file_atomic(path, body, strlen(body), 0644U, &err), FCI_OK);
+}
+
+/* MSVC / clang-cl: #include "..." that misses the including file's directory is
+ * searched in the directories of the open includers (parent, grandparent, ...)
+ * before /I. src/sub/a.h's "b.h" is src/b.h: it must be in the key. */
+static void test_dep_scan_msvc_includer_dirs(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_msvcchain_%llu",
+                   (unsigned long long)fci_now_ns());
+    test_write_rel(root, "src/main.c", "#include \"sub/a.h\"\nint main(void){ return VALUE; }\n");
+    test_write_rel(root, "src/sub/a.h", "#include \"b.h\"\n");
+    test_write_rel(root, "src/b.h", "#define VALUE 1\n");
+
+    const char *entries[1] = {"src/main.c"};
+    fci_dep_scan_c_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* GCC semantics (no includer chain): b.h is not visible from src/sub. */
+    fci_dep_scan_result_t gcc;
+    memset(&gcc, 0, sizeof(gcc));
+    EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_C, root, entries, 1U, NULL, 0U,
+                                  &copts, NULL, true, &gcc, &err), FCI_OK);
+    EXPECT_EQ_U64(gcc.files_scanned, 2U);
+    EXPECT_TRUE(!test_res_has_suffix(&gcc, "src/b.h"));
+    fci_dep_scan_result_free(&gcc);
+
+    copts.msvc_forced_include_order = true;
+    copts.msvc_includer_dirs        = true;
+    fci_dep_scan_result_t r1, r2;
+    memset(&r1, 0, sizeof(r1));
+    memset(&r2, 0, sizeof(r2));
+    EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_C, root, entries, 1U, NULL, 0U,
+                                  &copts, NULL, true, &r1, &err), FCI_OK);
+    EXPECT_EQ_U64(r1.files_scanned, 3U);
+    EXPECT_TRUE(test_res_has_suffix(&r1, "src/b.h"));
+
+    /* Changing b.h must change the combined digest (the stale-object bug). */
+    test_write_rel(root, "src/b.h", "#define VALUE 2\n");
+    EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_C, root, entries, 1U, NULL, 0U,
+                                  &copts, NULL, true, &r2, &err), FCI_OK);
+    EXPECT_TRUE(memcmp(r1.combined_digest.bytes, r2.combined_digest.bytes, 32U) != 0);
+    fci_dep_scan_result_free(&r1);
+    fci_dep_scan_result_free(&r2);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* The includer chain is per inclusion, not per file: src/x/c.h reached first from
+ * main.c (chain: src) and then from src/sub/a.h (chain: src/sub, src). Only the
+ * second finds src/sub/only_sub.h, so c.h must be rescanned under the new chain. */
+static void test_dep_scan_msvc_includer_dirs_per_chain(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_msvcchain2_%llu",
+                   (unsigned long long)fci_now_ns());
+    test_write_rel(root, "src/main.c",
+                   "#include \"sub/a.h\"\n#include \"x/c.h\"\nint main(void){ return 0; }\n");
+    test_write_rel(root, "src/sub/a.h", "#include \"../x/c.h\"\n");
+    test_write_rel(root, "src/x/c.h", "#include \"only_sub.h\"\n");
+    test_write_rel(root, "src/sub/only_sub.h", "#define ONLY_SUB 1\n");
+
+    const char *entries[1] = {"src/main.c"};
+    fci_dep_scan_c_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.msvc_forced_include_order = true;
+    copts.msvc_includer_dirs        = true;
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_dep_scan_result_t r;
+    memset(&r, 0, sizeof(r));
+    EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_C, root, entries, 1U, NULL, 0U,
+                                  &copts, NULL, true, &r, &err), FCI_OK);
+    EXPECT_TRUE(test_res_has_suffix(&r, "src/sub/only_sub.h"));
+    EXPECT_EQ_U64(r.files_scanned, 4U); /* revisits are not double counted */
+    fci_dep_scan_result_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_dep_scan_one(const char *root, const char *entry,
+                              fci_dep_scan_result_t *r) {
+    const char *entries[1] = {entry};
+    fci_dep_scan_c_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    fci_err_t err;
+    fci_err_clear(&err);
+    memset(r, 0, sizeof(*r));
+    EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_C, root, entries, 1U, NULL, 0U,
+                                  &copts, NULL, true, r, &err), FCI_OK);
+}
+
+/* Directive introducers other than '#': digraph %: and trigraph ??=. The compiler
+ * reads these headers, so they must be in the key. */
+static void test_dep_scan_digraph_trigraph_directives(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_digraph_%llu",
+                   (unsigned long long)fci_now_ns());
+    test_write_rel(root, "d.h", "#define D 1\n");
+    test_write_rel(root, "t.h", "#define T 1\n");
+    test_write_rel(root, "e.bin", "xyz");
+    test_write_rel(root, "main.c",
+                   "%:include \"d.h\"\n"
+                   "  %: /* c */ include \"t.h\"\n"
+                   "const char e[] = {\n%:embed \"e.bin\"\n};\n");
+    fci_dep_scan_result_t r;
+    test_dep_scan_one(root, "main.c", &r);
+    EXPECT_TRUE(test_res_has_suffix(&r, "d.h"));
+    EXPECT_TRUE(test_res_has_suffix(&r, "t.h"));
+    EXPECT_TRUE(test_res_has_suffix(&r, "e.bin"));
+    fci_dep_scan_result_free(&r);
+
+    test_write_rel(root, "tri.c", "??=include \"t.h\"\nint x;\n");
+    test_dep_scan_one(root, "tri.c", &r);
+    EXPECT_TRUE(test_res_has_suffix(&r, "t.h"));
+    fci_dep_scan_result_free(&r);
+
+    /* A computed include whose macro is defined with %:define is not inert. */
+    test_write_rel(root, "comp.c", "%:define HDR \"d.h\"\n#include HDR\n");
+    test_dep_scan_one(root, "comp.c", &r);
+    EXPECT_TRUE(r.has_computed_include);
+    EXPECT_TRUE(r.computed_macro_defined);
+    fci_dep_scan_result_free(&r);
+
+    /* "??/" trigraph line splice: not modeled, the include must be treated as opaque. */
+    test_write_rel(root, "spl.c", "#inc??/\nlude \"d.h\"\n");
+    test_dep_scan_one(root, "spl.c", &r);
+    EXPECT_TRUE(r.has_computed_include && r.computed_opaque);
+    fci_dep_scan_result_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* .incbin hidden by literal concatenation, a line splice or a macro: the
+ * assembler reads the file, so the scanner must flag it. */
+static void test_dep_scan_incbin_variants(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_incbin_%llu",
+                   (unsigned long long)fci_now_ns());
+    static const char *const bodies[] = {
+        "__asm__(\".inc\" \"bin \\\"f.bin\\\"\");\n",
+        "asm volatile(\".inc\\\nbin \\\"f.bin\\\"\");\n",
+        "#define S(x) #x\nasm(S(.incbin) \" \\\"f.bin\\\"\");\n",
+        "__asm(\".INCLUDE \\\"m.s\\\"\");\n",
+    };
+    for (size_t i = 0U; i < sizeof(bodies) / sizeof(bodies[0]); ++i) {
+        test_write_rel(root, "a.c", bodies[i]);
+        fci_dep_scan_result_t r;
+        test_dep_scan_one(root, "a.c", &r);
+        EXPECT_TRUE(r.has_asm_file_directive);
+        fci_dep_scan_result_free(&r);
+    }
+    /* Plain asm and ordinary strings stay cacheable. */
+    test_write_rel(root, "a.c", "void f(void){ __asm__ volatile(\"nop\"); }\n"
+                                "const char *s = \".inc\";\n");
+    fci_dep_scan_result_t r;
+    test_dep_scan_one(root, "a.c", &r);
+    EXPECT_TRUE(!r.has_asm_file_directive);
+    fci_dep_scan_result_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* -I pointing at a Clang header map (.hmap file): the scanner cannot model it. */
+static void test_ccache_header_map_not_cached(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], hmap[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_hmap_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hmap, sizeof(hmap), root, "proj.hmap"), FCI_OK);
+#if defined(_MSC_VER)
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+#endif
+    test_write_rel(root, "unit.c", "int fci_hmap(void) { return 1; }\n");
+    test_write_rel(root, "proj.hmap", "pamh");
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st;
+#if defined(_MSC_VER)
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[6] = {FASTCI_TEST_CC, "/I", hmap, "/c", src, fo};
+    size_t argc = 6U;
+#else
+    const char *argv[7] = {FASTCI_TEST_CC, "-I", hmap, "-c", src, "-o", obj};
+    size_t argc = 7U;
+#endif
+    (void)fci_ccache_exec(&copts, argv, argc, &st, &err);
+    EXPECT_TRUE(!st.cacheable);
+    (void)fci_remove_tree(root, NULL);
+}
+
+#if defined(_MSC_VER)
+/* End to end with cl.exe: the bug report repro. b.h changes, the object must too. */
+static void test_ccache_msvc_includer_dir_header_change(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvcinc_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "src/main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "main.obj"), FCI_OK);
+    test_write_rel(root, "src/main.c", "#include \"sub/a.h\"\nint fci_v(void){ return VALUE; }\n");
+    test_write_rel(root, "src/sub/a.h", "#include \"b.h\"\n");
+    test_write_rel(root, "src/b.h", "#define VALUE 1\n");
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st;
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[5] = {FASTCI_TEST_CC, "/nologo", "/c", src, fo};
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0U);
+    EXPECT_TRUE(st.cacheable && !st.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+
+    test_write_rel(root, "src/b.h", "#define VALUE 22\n");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(!st.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+    (void)fci_remove_tree(root, NULL);
+}
+#else
+/* -frecord-gcc-switches stores -o in the object: x.o built into a.dir and b.dir
+ * must not share a cache entry. Without the flag they still do. */
+static void test_ccache_record_command_line_output_key(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], oa[FCI_MAX_PATH], ob[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_reccmd_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "x.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(oa, sizeof(oa), root, "a.dir/x.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ob, sizeof(ob), root, "b.dir/x.o"), FCI_OK);
+    test_write_rel(root, "x.c", "int fci_rec(void) { return 7; }\n");
+    test_write_rel(root, "a.dir/.keep", "");
+    test_write_rel(root, "b.dir/.keep", "");
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st;
+
+    const char *pa[6] = {FASTCI_TEST_CC, "-O2", "-c", src, "-o", oa};
+    const char *pb[6] = {FASTCI_TEST_CC, "-O2", "-c", src, "-o", ob};
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, pa, 6U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cacheable && !st.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, pb, 6U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+
+    const char *ra[7] = {FASTCI_TEST_CC, "-O2", "-frecord-gcc-switches", "-c", src, "-o", oa};
+    const char *rb[7] = {FASTCI_TEST_CC, "-O2", "-frecord-gcc-switches", "-c", src, "-o", ob};
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, ra, 7U, &st, &err), FCI_OK);
+    if (st.exit_code == 0) {
+        EXPECT_TRUE(!st.cache_hit);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, rb, 7U, &st, &err), FCI_OK);
+        EXPECT_TRUE(!st.cache_hit);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, ra, 7U, &st, &err), FCI_OK);
+        EXPECT_TRUE(st.cache_hit);
+    }
+    (void)fci_remove_tree(root, NULL);
+}
+#endif
+
 /* A timeout must kill descendants or stop draining inherited capture pipes. */
 static void test_job_timeout_background_children(void) {
 #if defined(FCI_OS_WINDOWS)
@@ -14740,6 +15048,10 @@ int main(int argc, char **argv) {
     RUN_TEST(test_manifest_and_dag);
     RUN_TEST(test_dep_scanner);
     RUN_TEST(test_dep_scan_relative_base);
+    RUN_TEST(test_dep_scan_msvc_includer_dirs);
+    RUN_TEST(test_dep_scan_msvc_includer_dirs_per_chain);
+    RUN_TEST(test_dep_scan_digraph_trigraph_directives);
+    RUN_TEST(test_dep_scan_incbin_variants);
     RUN_TEST(test_cas_roundtrip_and_gc);
     RUN_TEST(test_read_file_meta_matches_stat);
     RUN_TEST(test_cas_concurrent_same_key);
@@ -14841,6 +15153,12 @@ int main(int argc, char **argv) {
     RUN_TEST(test_locale_env_cache_key);
     RUN_TEST(test_clang_config_env_not_cached);
     RUN_TEST(test_deployment_target_env_cache_key);
+    RUN_TEST(test_ccache_header_map_not_cached);
+#if defined(_MSC_VER)
+    RUN_TEST(test_ccache_msvc_includer_dir_header_change);
+#else
+    RUN_TEST(test_ccache_record_command_line_output_key);
+#endif
     RUN_TEST(test_msvc_cl_env_not_cached);
     RUN_TEST(test_rust_cargo_env_not_stale);
     RUN_TEST(test_rust_cache_cross_process_gc);
