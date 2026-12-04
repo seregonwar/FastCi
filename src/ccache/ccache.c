@@ -4844,6 +4844,31 @@ static bool cc_dir_entry_matches_skip_out(const char *name,
     return false;
 }
 
+/* Linked executables (and scripts) are build artifacts, not headers. On POSIX
+ * they often have no extension, so the extension list cannot recognize them;
+ * a later link step must not invalidate an otherwise valid manifest. */
+static bool cc_dir_entry_is_executable_artifact(const char *dir, const char *name) {
+#if defined(FCI_OS_WINDOWS)
+    (void)dir;
+    (void)name;
+    return false;
+#else
+    if (name == NULL || name[0] == '\0' || name[0] == '.' || strchr(name, '.') != NULL) {
+        return false;
+    }
+    char full[FCI_MAX_PATH];
+    if (fci_path_join(full, sizeof(full), dir, name) != FCI_OK) {
+        return false;
+    }
+    fci_stat_t st;
+    memset(&st, 0, sizeof(st));
+    if (fci_stat(full, &st) != FCI_OK || !st.exists || st.is_dir) {
+        return false;
+    }
+    return (st.mode & 0111U) != 0U;
+#endif
+}
+
 static bool cc_dir_name_hash(const char *dir,
                              const char *const *skip_outs,
                              size_t skip_out_count,
@@ -4894,6 +4919,7 @@ static bool cc_dir_name_hash(const char *dir,
     while ((de = readdir(dp)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
             cc_dir_entry_is_build_artifact(de->d_name) ||
+            cc_dir_entry_is_executable_artifact(dir, de->d_name) ||
             cc_dir_entry_matches_skip_out(de->d_name, skip_outs, skip_out_count)) {
             continue;
         }
