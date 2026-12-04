@@ -1,136 +1,136 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440" role="img">
-<title>FastCi Real-World Comparative Build Benchmarks (859f3da)</title>
+<title>FastCi Real-World Comparative Build Benchmarks (13da686)</title>
 <rect width="960" height="440" rx="12" fill="#ffffff" stroke="#d1d9e0" stroke-width="1"/>
 <text x="24" y="34" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="18" font-weight="700" fill="#1f2328">Real-World Build Benchmarks: Cold vs Incremental vs Cache-Restored</text>
-<text x="24" y="54" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" fill="#59636e">CMake+Ninja vs ccache/sccache/FastCi (cc+link) · Cargo vs sccache/FastCi · Gradle vs FastCi · commit 859f3da · 2026-12-04 (lower ms is faster)</text>
+<text x="24" y="54" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="12" fill="#59636e">CMake+Ninja vs ccache/sccache/FastCi (cc+link) · Cargo vs sccache/FastCi · Gradle vs FastCi · commit 13da686 · 2026-12-04 (lower ms is faster)</text>
 <line x1="24" y1="68" x2="936" y2="68" stroke="#d1d9e0" stroke-width="1"/>
 <rect x="24" y="82" width="294" height="334" rx="8" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
 <text x="38" y="106" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="600" fill="#1f2328">CMake + Ninja (32 C11 TUs)</text>
 <text x="38" y="122" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="8.5" fill="#59636e">Gray Cold · Amber ccache · Purple sccache · Blue FastCi cc+link · Green DAG</text>
 <text x="38" y="142" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">Linux x64 (GCC)</text>
-<text x="306" y="142" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">3.6x faster</text>
-<rect x="38" y="148" width="29.3" height="7" rx="2.5" fill="#afb8c1"/>
-<text x="72.3" y="154" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 346ms</text>
-<rect x="38" y="157" width="8.4" height="7" rx="2.5" fill="#9a6700"/>
-<text x="51.4" y="163" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">ccache 99.7ms</text>
-<rect x="38" y="166" width="9.8" height="7" rx="2.5" fill="#8250df"/>
-<text x="52.8" y="172" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 116ms</text>
-<rect x="38" y="175" width="8.0" height="7" rx="2.5" fill="#0969da"/>
-<text x="51.0" y="181" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 95.0ms</text>
+<text x="306" y="142" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">3.7x faster</text>
+<rect x="38" y="148" width="32.0" height="7" rx="2.5" fill="#afb8c1"/>
+<text x="75.0" y="154" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 347ms</text>
+<rect x="38" y="157" width="9.0" height="7" rx="2.5" fill="#9a6700"/>
+<text x="52.0" y="163" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">ccache 97.3ms</text>
+<rect x="38" y="166" width="10.5" height="7" rx="2.5" fill="#8250df"/>
+<text x="53.5" y="172" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 114ms</text>
+<rect x="38" y="175" width="8.7" height="7" rx="2.5" fill="#0969da"/>
+<text x="51.7" y="181" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 94.0ms</text>
 <rect x="38" y="184" width="3.0" height="7" rx="2.5" fill="#1a7f37"/>
 <text x="46.0" y="190" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 0.8ms</text>
 <text x="38" y="208" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">Windows x64 (MSVC+MASM64)</text>
-<text x="306" y="208" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">5.8x faster</text>
-<rect x="38" y="214" width="180.7" height="7" rx="2.5" fill="#afb8c1"/>
-<text x="223.7" y="220" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 2134ms</text>
-<rect x="38" y="223" width="129.0" height="7" rx="2.5" fill="#9a6700"/>
-<text x="172.0" y="229" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">ccache 1523ms</text>
-<rect x="38" y="232" width="208.0" height="7" rx="2.5" fill="#8250df"/>
-<text x="251.0" y="238" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 2456ms</text>
-<rect x="38" y="241" width="31.0" height="7" rx="2.5" fill="#0969da"/>
-<text x="74.0" y="247" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 366ms</text>
+<text x="306" y="208" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">6.6x faster</text>
+<rect x="38" y="214" width="207.0" height="7" rx="2.5" fill="#afb8c1"/>
+<text x="250.0" y="220" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 2241ms</text>
+<rect x="38" y="223" width="51.6" height="7" rx="2.5" fill="#9a6700"/>
+<text x="94.6" y="229" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">ccache 558ms</text>
+<rect x="38" y="232" width="137.6" height="7" rx="2.5" fill="#8250df"/>
+<text x="180.6" y="238" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 1489ms</text>
+<rect x="38" y="241" width="31.3" height="7" rx="2.5" fill="#0969da"/>
+<text x="74.3" y="247" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 339ms</text>
 <rect x="38" y="250" width="3.0" height="7" rx="2.5" fill="#1a7f37"/>
-<text x="46.0" y="256" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 7.9ms</text>
+<text x="46.0" y="256" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 9.2ms</text>
 <text x="38" y="274" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">macOS ARM64 (Clang)</text>
-<text x="306" y="274" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">2.3x faster</text>
-<rect x="38" y="280" width="52.6" height="7" rx="2.5" fill="#afb8c1"/>
-<text x="95.6" y="286" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 621ms</text>
-<rect x="38" y="289" width="19.8" height="7" rx="2.5" fill="#9a6700"/>
-<text x="62.8" y="295" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">ccache 234ms</text>
-<rect x="38" y="298" width="22.4" height="7" rx="2.5" fill="#8250df"/>
-<text x="65.4" y="304" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 265ms</text>
-<rect x="38" y="307" width="23.3" height="7" rx="2.5" fill="#0969da"/>
-<text x="66.3" y="313" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 276ms</text>
+<text x="306" y="274" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">3.5x faster</text>
+<rect x="38" y="280" width="84.3" height="7" rx="2.5" fill="#afb8c1"/>
+<text x="127.3" y="286" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 912ms</text>
+<rect x="38" y="289" width="31.9" height="7" rx="2.5" fill="#9a6700"/>
+<text x="74.9" y="295" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">ccache 346ms</text>
+<rect x="38" y="298" width="27.9" height="7" rx="2.5" fill="#8250df"/>
+<text x="70.9" y="304" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 301ms</text>
+<rect x="38" y="307" width="23.8" height="7" rx="2.5" fill="#0969da"/>
+<text x="66.8" y="313" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 257ms</text>
 <rect x="38" y="316" width="3.0" height="7" rx="2.5" fill="#1a7f37"/>
-<text x="46.0" y="322" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 1.9ms</text>
+<text x="46.0" y="322" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 3.0ms</text>
 <text x="38" y="340" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">Linux x64 (Fil-C)</text>
 <text x="306" y="340" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">2.9x faster</text>
-<rect x="38" y="346" width="29.6" height="7" rx="2.5" fill="#afb8c1"/>
-<text x="72.6" y="352" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 350ms</text>
-<rect x="38" y="355" width="9.0" height="7" rx="2.5" fill="#9a6700"/>
-<text x="52.0" y="361" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">ccache 107ms</text>
-<rect x="38" y="364" width="10.1" height="7" rx="2.5" fill="#8250df"/>
-<text x="53.1" y="370" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 119ms</text>
-<rect x="38" y="373" width="10.4" height="7" rx="2.5" fill="#0969da"/>
-<text x="53.4" y="379" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 123ms</text>
+<rect x="38" y="346" width="31.5" height="7" rx="2.5" fill="#afb8c1"/>
+<text x="74.5" y="352" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 341ms</text>
+<rect x="38" y="355" width="9.2" height="7" rx="2.5" fill="#9a6700"/>
+<text x="52.2" y="361" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">ccache 99.9ms</text>
+<rect x="38" y="364" width="10.4" height="7" rx="2.5" fill="#8250df"/>
+<text x="53.4" y="370" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 113ms</text>
+<rect x="38" y="373" width="10.8" height="7" rx="2.5" fill="#0969da"/>
+<text x="53.8" y="379" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 117ms</text>
 <rect x="38" y="382" width="3.0" height="7" rx="2.5" fill="#1a7f37"/>
 <text x="46.0" y="388" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 2.2ms</text>
 <rect x="333" y="82" width="294" height="334" rx="8" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
 <text x="347" y="106" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="600" fill="#1f2328">Cargo (3-crate Rust WS)</text>
 <text x="347" y="122" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="8.5" fill="#59636e">Gray Cold · Amber sccache · Blue FastCi · Green DAG</text>
 <text x="347" y="142" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">Linux x64 (GCC)</text>
-<text x="615" y="142" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">1.8x faster</text>
-<rect x="347" y="148" width="34.8" height="7" rx="2.5" fill="#afb8c1"/>
-<text x="386.8" y="154" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 136ms</text>
-<rect x="347" y="157" width="31.2" height="7" rx="2.5" fill="#9a6700"/>
-<text x="383.2" y="163" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 122ms</text>
-<rect x="347" y="166" width="19.0" height="7" rx="2.5" fill="#0969da"/>
-<text x="371.0" y="172" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 74.3ms</text>
+<text x="615" y="142" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">1.9x faster</text>
+<rect x="347" y="148" width="40.8" height="7" rx="2.5" fill="#afb8c1"/>
+<text x="392.8" y="154" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 147ms</text>
+<rect x="347" y="157" width="35.7" height="7" rx="2.5" fill="#9a6700"/>
+<text x="387.7" y="163" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 129ms</text>
+<rect x="347" y="166" width="21.5" height="7" rx="2.5" fill="#0969da"/>
+<text x="373.5" y="172" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 77.6ms</text>
 <rect x="347" y="175" width="3.0" height="7" rx="2.5" fill="#1a7f37"/>
 <text x="355.0" y="181" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 1.6ms</text>
 <text x="347" y="208" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">Windows x64 (MSVC+MASM64)</text>
-<text x="615" y="208" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">1.33x faster</text>
-<rect x="347" y="214" width="143.9" height="7" rx="2.5" fill="#afb8c1"/>
-<text x="495.9" y="220" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 562ms</text>
+<text x="615" y="208" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">1.37x faster</text>
+<rect x="347" y="214" width="145.6" height="7" rx="2.5" fill="#afb8c1"/>
+<text x="497.6" y="220" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 524ms</text>
 <rect x="347" y="223" width="208.0" height="7" rx="2.5" fill="#9a6700"/>
-<text x="560.0" y="229" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 812ms</text>
-<rect x="347" y="232" width="108.3" height="7" rx="2.5" fill="#0969da"/>
-<text x="460.3" y="238" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 423ms</text>
+<text x="560.0" y="229" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 749ms</text>
+<rect x="347" y="232" width="106.1" height="7" rx="2.5" fill="#0969da"/>
+<text x="458.1" y="238" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 382ms</text>
 <rect x="347" y="241" width="3.0" height="7" rx="2.5" fill="#1a7f37"/>
-<text x="355.0" y="247" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 7.2ms</text>
+<text x="355.0" y="247" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 9.1ms</text>
 <text x="347" y="274" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">macOS ARM64 (Clang)</text>
-<text x="615" y="274" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">1.47x faster</text>
-<rect x="347" y="280" width="95.1" height="7" rx="2.5" fill="#afb8c1"/>
-<text x="447.1" y="286" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 372ms</text>
-<rect x="347" y="289" width="99.6" height="7" rx="2.5" fill="#9a6700"/>
-<text x="451.6" y="295" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 389ms</text>
-<rect x="347" y="298" width="64.5" height="7" rx="2.5" fill="#0969da"/>
-<text x="416.5" y="304" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 252ms</text>
+<text x="615" y="274" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">1.36x faster</text>
+<rect x="347" y="280" width="122.9" height="7" rx="2.5" fill="#afb8c1"/>
+<text x="474.9" y="286" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 442ms</text>
+<rect x="347" y="289" width="174.4" height="7" rx="2.5" fill="#9a6700"/>
+<text x="526.4" y="295" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 628ms</text>
+<rect x="347" y="298" width="90.0" height="7" rx="2.5" fill="#0969da"/>
+<text x="442.0" y="304" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 324ms</text>
 <rect x="347" y="307" width="3.0" height="7" rx="2.5" fill="#1a7f37"/>
-<text x="355.0" y="313" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 2.3ms</text>
+<text x="355.0" y="313" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 3.7ms</text>
 <text x="347" y="340" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">Linux x64 (Fil-C)</text>
-<text x="615" y="340" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">1.6x faster</text>
-<rect x="347" y="346" width="37.3" height="7" rx="2.5" fill="#afb8c1"/>
-<text x="389.3" y="352" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 146ms</text>
-<rect x="347" y="355" width="32.6" height="7" rx="2.5" fill="#9a6700"/>
-<text x="384.6" y="361" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 127ms</text>
-<rect x="347" y="364" width="23.4" height="7" rx="2.5" fill="#0969da"/>
-<text x="375.4" y="370" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 91.5ms</text>
+<text x="615" y="340" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">1.42x faster</text>
+<rect x="347" y="346" width="37.4" height="7" rx="2.5" fill="#afb8c1"/>
+<text x="389.4" y="352" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 135ms</text>
+<rect x="347" y="355" width="31.6" height="7" rx="2.5" fill="#9a6700"/>
+<text x="383.6" y="361" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">sccache 114ms</text>
+<rect x="347" y="364" width="26.4" height="7" rx="2.5" fill="#0969da"/>
+<text x="378.4" y="370" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">FastCi 95.0ms</text>
 <rect x="347" y="373" width="3.0" height="7" rx="2.5" fill="#1a7f37"/>
 <text x="355.0" y="379" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 3.4ms</text>
 <rect x="642" y="82" width="294" height="334" rx="8" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1"/>
 <text x="656" y="106" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="13.5" font-weight="600" fill="#1f2328">Java / Gradle (24 classes)</text>
 <text x="656" y="122" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="8.5" fill="#59636e">Gray Cold · Amber Gradle cache · Green FastCi DAG</text>
 <text x="656" y="142" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">Linux x64 (GCC)</text>
-<text x="924" y="142" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">4994x faster</text>
-<rect x="656" y="148" width="104.4" height="9" rx="2.5" fill="#afb8c1"/>
-<text x="765.4" y="156" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 4145ms</text>
-<rect x="656" y="160" width="88.6" height="9" rx="2.5" fill="#9a6700"/>
-<text x="749.6" y="168" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Gradle 3516ms</text>
+<text x="924" y="142" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">4704x faster</text>
+<rect x="656" y="148" width="85.4" height="9" rx="2.5" fill="#afb8c1"/>
+<text x="746.4" y="156" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 3810ms</text>
+<rect x="656" y="160" width="80.1" height="9" rx="2.5" fill="#9a6700"/>
+<text x="741.1" y="168" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Gradle 3577ms</text>
 <rect x="656" y="172" width="3.0" height="9" rx="2.5" fill="#1a7f37"/>
 <text x="664.0" y="180" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 0.8ms</text>
 <text x="656" y="208" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">Windows x64 (MSVC+MASM64)</text>
-<text x="924" y="208" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">679x faster</text>
-<rect x="656" y="214" width="208.0" height="9" rx="2.5" fill="#afb8c1"/>
-<text x="869.0" y="222" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 8256ms</text>
-<rect x="656" y="226" width="195.3" height="9" rx="2.5" fill="#9a6700"/>
-<text x="856.3" y="234" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Gradle 7754ms</text>
+<text x="924" y="208" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">521x faster</text>
+<rect x="656" y="214" width="183.5" height="9" rx="2.5" fill="#afb8c1"/>
+<text x="844.5" y="222" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 8192ms</text>
+<rect x="656" y="226" width="169.3" height="9" rx="2.5" fill="#9a6700"/>
+<text x="830.3" y="234" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Gradle 7557ms</text>
 <rect x="656" y="238" width="3.0" height="9" rx="2.5" fill="#1a7f37"/>
-<text x="664.0" y="246" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 12.2ms</text>
+<text x="664.0" y="246" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 15.7ms</text>
 <text x="656" y="274" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">macOS ARM64 (Clang)</text>
-<text x="924" y="274" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">1652x faster</text>
-<rect x="656" y="280" width="134.9" height="9" rx="2.5" fill="#afb8c1"/>
-<text x="795.9" y="288" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 5353ms</text>
-<rect x="656" y="292" width="76.8" height="9" rx="2.5" fill="#9a6700"/>
-<text x="737.8" y="300" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Gradle 3050ms</text>
+<text x="924" y="274" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">3339x faster</text>
+<rect x="656" y="280" width="208.0" height="9" rx="2.5" fill="#afb8c1"/>
+<text x="869.0" y="288" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 9284ms</text>
+<rect x="656" y="292" width="110.6" height="9" rx="2.5" fill="#9a6700"/>
+<text x="771.6" y="300" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Gradle 4937ms</text>
 <rect x="656" y="304" width="3.0" height="9" rx="2.5" fill="#1a7f37"/>
-<text x="664.0" y="312" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 3.2ms</text>
+<text x="664.0" y="312" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 2.8ms</text>
 <text x="656" y="340" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="11" font-weight="600" fill="#1f2328">Linux x64 (Fil-C)</text>
-<text x="924" y="340" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">1976x faster</text>
-<rect x="656" y="346" width="94.1" height="9" rx="2.5" fill="#afb8c1"/>
-<text x="755.1" y="354" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 3736ms</text>
-<rect x="656" y="358" width="86.2" height="9" rx="2.5" fill="#9a6700"/>
-<text x="747.2" y="366" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Gradle 3421ms</text>
+<text x="924" y="340" text-anchor="end" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="600" fill="#1a7f37">1668x faster</text>
+<rect x="656" y="346" width="81.8" height="9" rx="2.5" fill="#afb8c1"/>
+<text x="742.8" y="354" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Cold 3652ms</text>
+<rect x="656" y="358" width="74.5" height="9" rx="2.5" fill="#9a6700"/>
+<text x="735.5" y="366" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">Gradle 3323ms</text>
 <rect x="656" y="370" width="3.0" height="9" rx="2.5" fill="#1a7f37"/>
-<text x="664.0" y="378" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 1.9ms</text>
+<text x="664.0" y="378" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','Noto Sans',Helvetica,Arial,sans-serif" font-size="9" fill="#1f2328">DAG 2.2ms</text>
 </svg>
