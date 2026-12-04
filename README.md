@@ -212,7 +212,7 @@ Additional correctness guarantees:
 
 [`tools/cachefuzz`](tools/cachefuzz/README.md) generates random include trees from a seed. Between builds it changes, shadows, deletes, renames and moves headers, changes `#embed` data, and creates or deletes `__has_include` targets. Each build is compiled once without a cache and once through each cache, and the objects are compared byte for byte. A **wrong hit** is a cache hit whose object is not the one the compiler produces.
 
-Measured on Windows 11 with `--scenarios 50 --steps 8 --seed 1`, which gives 450 builds per compiler. Toolchains: MSVC 19.44, clang/clang-cl 20.1.0 and MSYS2 gcc 16.2.0. Caches, all with default settings: FastCi at the commit that adds this section, ccache 4.14.3 (MSYS2) and sccache 0.20.1.
+Measured on Windows 11 with `--scenarios 50 --steps 8 --seed 1`, which gives 450 builds per compiler. Toolchains: MSVC 19.44, clang/clang-cl 20.1.0 and MSYS2 gcc 16.2.0. Caches, all with default settings: FastCi at the commit that last updated these tables, ccache 4.14.3 (MSYS2) and sccache 0.20.1.
 
 | Compiler | FastCi wrong hits | ccache wrong hits | sccache wrong hits |
 | --- | --- | --- | --- |
@@ -223,12 +223,12 @@ Measured on Windows 11 with `--scenarios 50 --steps 8 --seed 1`, which gives 450
 
 | Compiler | FastCi correct reuse | ccache correct reuse | sccache correct reuse |
 | --- | --- | --- | --- |
-| MSVC `cl` | 58.8% | 76.5% | 65.8% |
-| `clang-cl` | 62.4% | 95.2% | 88.2% |
-| `clang` | 62.2% | 93.0% | 87.1% |
-| `gcc` | 62.0% | 92.7% | 86.5% |
+| MSVC `cl` | **98.4%** | 76.5% | 65.8% |
+| `clang-cl` | **97.3%** | 95.2% | 88.2% |
+| `clang` | **99.0%** | 93.0% | 87.1% |
+| `gcc` | **99.0%** | 92.7% | 86.5% |
 
-*Correct reuse* is the share of builds that the cache could have served (the same object was already built earlier in the tree) and did serve correctly. In this run, every tree where ccache went wrong started with a file that ccache did not look for: a header added or moved into a folder that is searched first (18 trees), or a `__has_include` target that was created (17). For sccache, the first wrong hit in a tree followed a header shadowed in a folder searched first (25 trees), changed `#embed` data (19), a created `__has_include` target (19), or a header that was moved, renamed or deleted (7). One sccache wrong hit came on a tree's first build.
+*Correct reuse* is the share of builds that the cache could have served (the same object was already built earlier in the tree) and did serve correctly. When a header is added, moved or deleted near the include path, FastCi does not recompile straight away: it runs the preprocessor only, gets the exact dependency list from the compiler, and serves the cached object if that key exists. In this run, every tree where ccache went wrong started with a file that ccache did not look for: a header added or moved into a folder that is searched first (18 trees), or a `__has_include` target that was created (17). For sccache, the first wrong hit in a tree followed a header shadowed in a folder searched first (25 trees), changed `#embed` data (19), a created `__has_include` target (19), or a header that was moved, renamed or deleted (7). One sccache wrong hit came on a tree's first build.
 
 The harness also caught two FastCi regressions before this run: 13 wrong hits at `787dcb8` (MSVC and clang-cl, headers found in the includer's folder) and 10 at `64d012a` (clang-cl, `#embed` data missing from `/showIncludes`). Both are fixed. To reproduce any line, run `python tools/cachefuzz/cachefuzz.py`. A failing tree can be rebuilt from its seed.
 

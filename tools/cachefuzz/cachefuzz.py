@@ -691,7 +691,8 @@ def run_scenario(cc: Compiler, caches: List[Cache], seed: int, steps: int, work:
         if rrc != 0:
             ref_fail_steps += 1
         reusable = rdata is not None and rdata in seen_ref
-        line = f"[{cc.name} seed={seed} step={step}] {'; '.join(muts)} | ref rc={rrc}"
+        line = (f"[{cc.name} seed={seed} step={step}] {'; '.join(muts)} | ref rc={rrc}"
+                f"{' (reusable)' if reusable else ''}")
         for c in caches:
             st = stats[c.name]
             crc, cdata, outcome, cmsg = run_one(cc, cmd, proj, c, root / f"cache-{c.name}")

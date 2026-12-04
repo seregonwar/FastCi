@@ -9,6 +9,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - `tools/cachefuzz`: differential harness that compiles random include trees with and without a cache (FastCi, ccache, sccache) on MSVC, clang-cl, clang and gcc, and compares the objects byte for byte. Results are in the README.
 
+### Changed
+- **Reuse after include-path changes**: when a header is added, moved or deleted in a watched directory, the direct-mode manifest is invalidated. FastCi used to recompile straight away; it now runs a preprocess-only probe (`-M` on GCC/Clang, `/P` with `/showIncludes` on cl and clang-cl, plus the clang-cl depfile), builds the same key as a compile, and serves the cached object when it exists. In `tools/cachefuzz` (seed 1) correct reuse goes from about 60% to 97-99% on all four compilers, with no wrong hits. Builds that pass `-MMD` skip the probe.
+
 ### Fixed
 - **clang-cl stale objects with `#embed`**: `/showIncludes` does not list files read by `#embed`, so a changed embedded file returned the old object. On a miss FastCi now also asks clang-cl for a `/clang:-MD` depfile and merges it; compiles that already pass `/clang:-M*` options are not cached.
 - **MSVC / clang-cl stale objects**: the dependency scanner now models `cl`'s search of the directories of the open includers (parent, grandparent, ...) for `#include "..."` before `/I`. A header found only there (e.g. `src/sub/a.h` including `src/b.h` without `/I`) was missing from the key, so editing it returned the old object. The scan is context-sensitive (a header is rescanned per distinct includer chain, with limits that fall back to an uncached compile), and MSVC dependency manifests written before this fix are no longer reused.
