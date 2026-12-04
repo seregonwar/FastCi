@@ -8738,8 +8738,9 @@ static void test_ccache_msvc_show_includes_localized(void) {
 
     const char *body = "int fci_localized(void) { return 1; }\n";
     EXPECT_EQ_U64(fci_write_file_atomic(src, body, strlen(body), 0644U, &err), FCI_OK);
-    EXPECT_EQ_U64(fci_write_file_atomic(extra, "#define LOCALIZED 1\n", 22U, 0644U, &err),
-                  FCI_OK);
+    const char *localized_body = "#define LOCALIZED 1\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(extra, localized_body,
+                                        strlen(localized_body), 0644U, &err), FCI_OK);
 
     test_env_slot_t saved[3];
     saved[0].name = "FASTCI_FAKE_SHOW_INCLUDES";
