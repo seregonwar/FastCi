@@ -4847,90 +4847,6 @@ static bool cc_dir_entry_matches_skip_out(const char *name,
     return false;
 }
 
-/* Scan a local search directory for GCC implicit precompiled headers (*.gch).
- * GCC omits both the header and its .gch from -MD/-MMD depfiles when a .gch
- * replaces a leaf header, so we track regular .gch files in deps and bail on
- * multi-variant .gch directories. */
-static bool cc_collect_dir_gch_files(const char *dir,
-                                     fci_str_list_t *deps,
-                                     const char **bail_reason_out) {
-    if (dir == NULL || dir[0] == '\0' || deps == NULL) {
-        return true;
-    }
-    bool ok = true;
-#if defined(FCI_OS_WINDOWS)
-    char pattern[FCI_MAX_PATH + 16U];
-    char wbuf[FCI_MAX_PATH + 16U];
-    const char *wdir = fci_path_long(dir, wbuf, sizeof(wbuf));
-    int pn = snprintf(pattern, sizeof(pattern), "%s\\*.gch", wdir);
-    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) {
-        return true;
-    }
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
-    if (h == INVALID_HANDLE_VALUE) {
-        return true;
-    }
-    do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
-            continue;
-        }
-        char full[FCI_MAX_PATH];
-        if (fci_path_join(full, sizeof(full), dir, fd.cFileName) != FCI_OK) {
-            continue;
-        }
-        char norm[FCI_MAX_PATH];
-        if (!cc_norm_abs_path(NULL, full, norm, sizeof(norm))) {
-            continue;
-        }
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
-            if (bail_reason_out != NULL) {
-                *bail_reason_out = "implicit .gch directory";
-            }
-            break;
-        } else if (!cc_str_list_push_unique(deps, norm)) {
-            ok = false;
-            break;
-        }
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-#else
-    DIR *dp = opendir(dir);
-    if (dp == NULL) {
-        return true;
-    }
-    struct dirent *de;
-    while ((de = readdir(dp)) != NULL && ok &&
-           (bail_reason_out == NULL || *bail_reason_out == NULL)) {
-        size_t nlen = strlen(de->d_name);
-        if (nlen <= 4U || !cc_ascii_ieq(de->d_name + nlen - 4U, ".gch")) {
-            continue;
-        }
-        char full[FCI_MAX_PATH];
-        if (fci_path_join(full, sizeof(full), dir, de->d_name) != FCI_OK) {
-            continue;
-        }
-        char norm[FCI_MAX_PATH];
-        if (!cc_norm_abs_path(NULL, full, norm, sizeof(norm))) {
-            continue;
-        }
-        fci_stat_t gst;
-        memset(&gst, 0, sizeof(gst));
-        if (fci_stat(norm, &gst) == FCI_OK && gst.exists) {
-            if (gst.is_dir) {
-                if (bail_reason_out != NULL) {
-                    *bail_reason_out = "implicit .gch directory";
-                }
-            } else if (!cc_str_list_push_unique(deps, norm)) {
-                ok = false;
-            }
-        }
-    }
-    (void)closedir(dp);
-#endif
-    return ok;
-}
-
 static bool cc_dir_name_hash(const char *dir,
                              const char *const *skip_outs,
                              size_t skip_out_count,
@@ -5051,6 +4967,90 @@ static bool cc_str_list_push_unique(fci_str_list_t *list, const char *s) {
         }
     }
     return fci_str_list_push(list, s) == FCI_OK;
+}
+
+/* Scan a local search directory for GCC implicit precompiled headers (*.gch).
+ * GCC omits both the header and its .gch from -MD/-MMD depfiles when a .gch
+ * replaces a leaf header, so we track regular .gch files in deps and bail on
+ * multi-variant .gch directories. */
+static bool cc_collect_dir_gch_files(const char *dir,
+                                     fci_str_list_t *deps,
+                                     const char **bail_reason_out) {
+    if (dir == NULL || dir[0] == '\0' || deps == NULL) {
+        return true;
+    }
+    bool ok = true;
+#if defined(FCI_OS_WINDOWS)
+    char pattern[FCI_MAX_PATH + 16U];
+    char wbuf[FCI_MAX_PATH + 16U];
+    const char *wdir = fci_path_long(dir, wbuf, sizeof(wbuf));
+    int pn = snprintf(pattern, sizeof(pattern), "%s\\*.gch", wdir);
+    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) {
+        return true;
+    }
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return true;
+    }
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
+            continue;
+        }
+        char full[FCI_MAX_PATH];
+        if (fci_path_join(full, sizeof(full), dir, fd.cFileName) != FCI_OK) {
+            continue;
+        }
+        char norm[FCI_MAX_PATH];
+        if (!cc_norm_abs_path(NULL, full, norm, sizeof(norm))) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
+            if (bail_reason_out != NULL) {
+                *bail_reason_out = "implicit .gch directory";
+            }
+            break;
+        } else if (!cc_str_list_push_unique(deps, norm)) {
+            ok = false;
+            break;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *dp = opendir(dir);
+    if (dp == NULL) {
+        return true;
+    }
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL && ok &&
+           (bail_reason_out == NULL || *bail_reason_out == NULL)) {
+        size_t nlen = strlen(de->d_name);
+        if (nlen <= 4U || !cc_ascii_ieq(de->d_name + nlen - 4U, ".gch")) {
+            continue;
+        }
+        char full[FCI_MAX_PATH];
+        if (fci_path_join(full, sizeof(full), dir, de->d_name) != FCI_OK) {
+            continue;
+        }
+        char norm[FCI_MAX_PATH];
+        if (!cc_norm_abs_path(NULL, full, norm, sizeof(norm))) {
+            continue;
+        }
+        fci_stat_t gst;
+        memset(&gst, 0, sizeof(gst));
+        if (fci_stat(norm, &gst) == FCI_OK && gst.exists) {
+            if (gst.is_dir) {
+                if (bail_reason_out != NULL) {
+                    *bail_reason_out = "implicit .gch directory";
+                }
+            } else if (!cc_str_list_push_unique(deps, norm)) {
+                ok = false;
+            }
+        }
+    }
+    (void)closedir(dp);
+#endif
+    return ok;
 }
 
 static bool cc_make_tmp_dep_path(const char *cdir, char *out, size_t cap) {
