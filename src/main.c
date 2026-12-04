@@ -50,17 +50,19 @@ static void print_usage(void) {
         "                      [--cache-dir DIR] [--no-cache] [--no-stat-cache]\n"
         "                      [--verify-inputs fast|sample|strict]\n"
         "                      [--remote-cache URL] [--remote-read-only] [--remote-token TOK]\n"
-        "                      [--keep-going] [--dry-run] [--report FILE]\n"
+        "                      [--remote-sign-key KEY] [--keep-going] [--dry-run] [--report FILE]\n"
         "                      [--trace FILE] [--summary FILE] [-v]\n"
         "  fastci init         [--dir DIR] [-o fastci.json] [--force]\n"
         "  fastci validate     [-f fastci.json]\n"
         "  fastci plan         [-f fastci.json]\n"
         "  fastci wrap         [--cache-dir DIR] [--remote-cache URL] [--remote-read-only]\n"
+        "                      [--remote-token TOK] [--remote-sign-key KEY]\n"
         "                      [--verify-inputs fast|sample|strict] [-v] -- <tool> <args...>\n"
         "                      (also works directly as CMAKE_C_COMPILER_LAUNCHER / RUSTC_WRAPPER)\n"
         "  fastci cc           (alias for 'fastci wrap')\n"
         "  fastci remote-serve --dir DIR [--host 127.0.0.1] [--port 8980]\n"
         "                      [--workers N] [--max-mb N] [--token SECRET]\n"
+        "                      [--read-token SECRET] [--sign-key SECRET]\n"
         "                      [--read-only] [--max-requests N]\n"
         "  fastci dist-serve   --token SECRET [--host H] [--port N]\n"
         "                      [--max-jobs N] [--worker-ttl-ms N] [--job-ttl-ms N]\n"
@@ -211,6 +213,8 @@ static int cmd_run(int argc, char **argv) {
             opts.remote_cache_url = argv[++i];
         } else if (strcmp(argv[i], "--remote-token") == 0 && i + 1 < argc) {
             opts.remote_token = argv[++i];
+        } else if (strcmp(argv[i], "--remote-sign-key") == 0 && i + 1 < argc) {
+            opts.remote_sign_key = argv[++i];
         } else if (strcmp(argv[i], "--remote-read-only") == 0) {
             opts.remote_read_only = true;
         } else if (strcmp(argv[i], "--keep-going") == 0) {
@@ -318,6 +322,9 @@ static int cmd_cc(int argc, char **argv) {
         } else if (strcmp(argv[i], "--remote-token") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --remote-token requires a value\n"); return 2; }
             opts.remote_token = argv[++i];
+        } else if (strcmp(argv[i], "--remote-sign-key") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --remote-sign-key requires a value\n"); return 2; }
+            opts.remote_sign_key = argv[++i];
         } else if (strcmp(argv[i], "--remote-read-only") == 0) {
             opts.remote_read_only = true;
         } else if (strcmp(argv[i], "--dist-url") == 0) {
@@ -793,6 +800,10 @@ static int cmd_remote_serve(int argc, char **argv) {
             opts.port = (uint16_t)pv;
         } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
             opts.bearer_token = argv[++i];
+        } else if (strcmp(argv[i], "--read-token") == 0 && i + 1 < argc) {
+            opts.read_token = argv[++i];
+        } else if (strcmp(argv[i], "--sign-key") == 0 && i + 1 < argc) {
+            opts.signing_key = argv[++i];
         } else if (strcmp(argv[i], "--read-only") == 0) {
             opts.read_only = true;
         } else if ((strcmp(argv[i], "--workers") == 0 || strcmp(argv[i], "-j") == 0) &&
@@ -817,6 +828,12 @@ static int cmd_remote_serve(int argc, char **argv) {
     }
     if (opts.bearer_token == NULL) {
         opts.bearer_token = fci_getenv("FASTCI_REMOTE_TOKEN");
+    }
+    if (opts.read_token == NULL) {
+        opts.read_token = fci_getenv("FASTCI_REMOTE_READ_TOKEN");
+    }
+    if (opts.signing_key == NULL) {
+        opts.signing_key = fci_getenv("FASTCI_REMOTE_SIGN_KEY");
     }
 
     fci_err_t err;

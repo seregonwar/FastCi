@@ -33,13 +33,16 @@ typedef struct {
     uint8_t              cv_stack[(FCI_BLAKE3_MAX_DEPTH + 1U) * 32U];
 } fci_blake3_t;
 
-/* Streaming BLAKE3-256 (standard unkeyed mode) */
+/* Streaming BLAKE3-256 (standard unkeyed mode and official KEYED_HASH MAC mode) */
 void fci_blake3_init(fci_blake3_t *self);
+void fci_blake3_init_keyed(fci_blake3_t *self, const uint8_t key[FCI_BLAKE3_OUT_LEN]);
 void fci_blake3_update(fci_blake3_t *self, const void *input, size_t input_len);
 void fci_blake3_final(const fci_blake3_t *self, fci_digest_t *out);
 
-/* One-shot BLAKE3-256 over buffer or file */
+/* One-shot BLAKE3-256 (unkeyed and keyed MAC) over buffer or file */
 void         fci_blake3_hash(const void *input, size_t input_len, fci_digest_t *out);
+void         fci_blake3_keyed(const uint8_t key[FCI_BLAKE3_OUT_LEN],
+                              const void *input, size_t input_len, fci_digest_t *out);
 static inline void fci_blake3(const void *input, size_t input_len, fci_digest_t *out) {
     fci_blake3_hash(input, input_len, out);
 }

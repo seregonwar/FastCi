@@ -22,6 +22,7 @@ typedef enum {
 typedef struct {
     const char *url;          /* file://, http://, or https:// */
     const char *bearer_token; /* optional Authorization: Bearer token (or FASTCI_REMOTE_TOKEN) */
+    const char *signing_key;  /* optional keyed-BLAKE3 action manifest MAC secret (or FASTCI_REMOTE_SIGN_KEY) */
     uint32_t    timeout_ms;   /* default 10000 ms */
     bool        read_only;    /* pull-only mode (ideal for untrusted PR builds) */
 } fci_remote_cas_opts_t;
@@ -118,8 +119,10 @@ typedef struct {
     const char *storage_dir;  /* local root storing ac/, cas/, blobs/ */
     const char *bind_host;    /* default "127.0.0.1" */
     uint16_t    port;         /* 0 = ephemeral OS-assigned port */
-    const char *bearer_token; /* optional required Bearer token */
-    bool        read_only;    /* reject PUT requests with 403 */
+    const char *bearer_token; /* optional required read+write Bearer token */
+    const char *read_token;   /* optional read-only Bearer token (GET/HEAD only; PUT -> 403) */
+    const char *signing_key;  /* optional keyed-BLAKE3 secret enforcing X-FastCi-Action-Mac on PUT /ac */
+    bool        read_only;    /* reject all PUT requests with 403 */
     uint32_t    workers;      /* worker pool threads (0 = auto, capped 1..64) */
     uint64_t    max_mb;       /* optional soft storage quota in MiB (0 = unlimited) */
     uint32_t    max_requests; /* 0 = serve indefinitely */

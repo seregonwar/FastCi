@@ -69,6 +69,8 @@ struct fci_remote_cas {
     char                    port_str[16];
     char                    prefix[512];
     char                    bearer_token[512];
+    uint8_t                 sign_key[FCI_BLAKE3_OUT_LEN];
+    bool                    has_sign_key;
     uint32_t                timeout_ms;
     bool                    read_only;
     fci_remote_cas_stats_t  stats;
@@ -429,6 +431,34 @@ static bool ct_str_eq(const char *a, const char *b) {
     return diff == 0U;
 }
 
+static void rc_derive_sign_key(const char *secret, uint8_t key_out[FCI_BLAKE3_OUT_LEN]) {
+    static const char k_dom[] = "fastci-remote-mac-key-v1";
+    fci_blake3_t h;
+    fci_blake3_init(&h);
+    fci_blake3_update(&h, k_dom, sizeof(k_dom));
+    fci_blake3_update(&h, secret, strlen(secret));
+    fci_digest_t d;
+    fci_blake3_final(&h, &d);
+    memcpy(key_out, d.bytes, FCI_BLAKE3_OUT_LEN);
+}
+
+static void rc_compute_action_mac_buf(const uint8_t sign_key[FCI_BLAKE3_OUT_LEN],
+                                      const char ac_hex[65],
+                                      const uint8_t *data, size_t len,
+                                      char mac_hex_out[65]) {
+    static const char k_dom[] = "fastci-ac-mac-v1";
+    fci_blake3_t h;
+    fci_blake3_init_keyed(&h, sign_key);
+    fci_blake3_update(&h, k_dom, sizeof(k_dom));
+    fci_blake3_update(&h, ac_hex, 64U);
+    if (len > 0U && data != NULL) {
+        fci_blake3_update(&h, data, len);
+    }
+    fci_digest_t d;
+    fci_blake3_final(&h, &d);
+    fci_digest_to_hex(&d, mac_hex_out);
+}
+
 static bool ascii_starts_with_ci(const char *line, const char *prefix) {
     while (*prefix != '\0') {
         if (*line == '\0') return false;
@@ -662,6 +692,14 @@ fci_remote_cas_t *fci_remote_cas_open(const fci_remote_cas_opts_t *opts, fci_err
         }
         memcpy(rc->bearer_token, tok, tlen + 1U);
     }
+    const char *skey = opts->signing_key;
+    if (skey == NULL || skey[0] == '\0') {
+        skey = fci_getenv("FASTCI_REMOTE_SIGN_KEY");
+    }
+    if (skey != NULL && skey[0] != '\0') {
+        rc_derive_sign_key(skey, rc->sign_key);
+        rc->has_sign_key = true;
+    }
     rc->timeout_ms = (opts->timeout_ms > 0U) ? opts->timeout_ms : RC_DEFAULT_TO_MS;
     rc->read_only  = opts->read_only;
 
@@ -735,6 +773,7 @@ typedef struct {
     int      status_code;
     int64_t  content_length; /* -1 if omitted */
     char     blake3_hex[65]; /* from X-FastCi-Blake3 if present */
+    char     action_mac[65]; /* from X-FastCi-Action-Mac if present */
     uint64_t bytes_received;
     bool     keep_alive;
     bool     ok;
@@ -860,6 +899,13 @@ static bool http_parse_headers(const char *hdr, size_t hdr_len, http_resp_info_t
             if (strlen(v) >= 64U) {
                 memcpy(info->blake3_hex, v, 64U);
                 info->blake3_hex[64] = '\0';
+            }
+        } else if (ascii_starts_with_ci(line, "x-fastci-action-mac:")) {
+            const char *v = line + 20U;
+            while (*v == ' ' || *v == '\t') v++;
+            if (strlen(v) >= 64U) {
+                memcpy(info->action_mac, v, 64U);
+                info->action_mac[64] = '\0';
             }
         }
         pos = (nl != NULL) ? (lend + 1U) : hdr_len;
@@ -1050,7 +1096,8 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
 
 static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
                                const char *src_path, const char *content_type,
-                               const char *blake3_hex, uint64_t *bytes_sent_out) {
+                               const char *blake3_hex, const char *action_mac,
+                               uint64_t *bytes_sent_out) {
     fci_stat_t fst;
     if (fci_stat(src_path, &fst) != FCI_OK || !fst.exists || fst.is_dir ||
         fst.size > (uint64_t)RC_MAX_BODY_BYTES) {
@@ -1062,6 +1109,8 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
         return false;
     }
 
+    bool has_b3  = (blake3_hex != NULL && blake3_hex[0] != '\0');
+    bool has_mac = (action_mac != NULL && action_mac[0] != '\0');
     char req[3072];
     int  rlen = snprintf(req, sizeof(req),
                          "PUT %s/%s HTTP/1.1\r\n"
@@ -1071,12 +1120,16 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
                          "Content-Length: %llu\r\n"
                          "%s%s%s"
                          "%s%s%s"
+                         "%s%s%s"
                          "Connection: keep-alive\r\n\r\n",
                          rc->prefix, rel_uri, host_hdr, FCI_VERSION_STR,
                          content_type, (unsigned long long)fst.size,
-                         (blake3_hex != NULL && blake3_hex[0] != '\0') ? "X-FastCi-Blake3: " : "",
-                         (blake3_hex != NULL && blake3_hex[0] != '\0') ? blake3_hex : "",
-                         (blake3_hex != NULL && blake3_hex[0] != '\0') ? "\r\n" : "",
+                         has_b3 ? "X-FastCi-Blake3: " : "",
+                         has_b3 ? blake3_hex : "",
+                         has_b3 ? "\r\n" : "",
+                         has_mac ? "X-FastCi-Action-Mac: " : "",
+                         has_mac ? action_mac : "",
+                         has_mac ? "\r\n" : "",
                          (rc->bearer_token[0] != '\0') ? "Authorization: Bearer " : "",
                          (rc->bearer_token[0] != '\0') ? rc->bearer_token : "",
                          (rc->bearer_token[0] != '\0') ? "\r\n" : "");
@@ -1187,8 +1240,10 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
 
 static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
                                 const char *rel_uri, const char *local_file,
-                                const char *blake3_hex, const char *tmp_dir,
+                                const char *blake3_hex, const char *action_mac,
+                                char action_mac_out[65], const char *tmp_dir,
                                 uint64_t *bytes_out) {
+    if (action_mac_out != NULL) action_mac_out[0] = '\0';
     char full_url[FCI_MAX_PATH + 256U];
     int  un = snprintf(full_url, sizeof(full_url), "%s/%s", rc->raw_url, rel_uri);
     if (un < 0 || (size_t)un >= sizeof(full_url)) return false;
@@ -1239,13 +1294,31 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
         }
     }
 
+    char hdr_path[FCI_MAX_PATH + 128U];
+    hdr_path[0] = '\0';
+    if (!is_put && action_mac_out != NULL) {
+        uint64_t hseq = rc_next_seq();
+        int hn = snprintf(hdr_path, sizeof(hdr_path), "%s/rc_hdr_%lu_%llu_%llu.txt",
+                          tmp_dir, rc_pid(), (unsigned long long)fci_now_ns(),
+                          (unsigned long long)hseq);
+        if (hn <= 0 || (size_t)hn >= sizeof(hdr_path)) {
+            if (cfg_path[0] != '\0') (void)fci_remove_file(cfg_path);
+            return false;
+        }
+    }
+
     char b3_hdr[96];
     b3_hdr[0] = '\0';
     if (is_put && blake3_hex != NULL && blake3_hex[0] != '\0') {
         (void)snprintf(b3_hdr, sizeof(b3_hdr), "X-FastCi-Blake3: %s", blake3_hex);
     }
+    char mac_hdr[104];
+    mac_hdr[0] = '\0';
+    if (is_put && action_mac != NULL && action_mac[0] != '\0') {
+        (void)snprintf(mac_hdr, sizeof(mac_hdr), "X-FastCi-Action-Mac: %s", action_mac);
+    }
 
-    const char *argv[20];
+    const char *argv[24];
     size_t      argc = 0;
     argv[argc++] = "curl";
     argv[argc++] = "--silent";
@@ -1265,7 +1338,15 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
             argv[argc++] = "-H";
             argv[argc++] = b3_hdr;
         }
+        if (mac_hdr[0] != '\0') {
+            argv[argc++] = "-H";
+            argv[argc++] = mac_hdr;
+        }
     } else {
+        if (hdr_path[0] != '\0') {
+            argv[argc++] = "-D";
+            argv[argc++] = hdr_path;
+        }
         argv[argc++] = "-o";
         argv[argc++] = local_file;
     }
@@ -1286,6 +1367,22 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
     }
     bool ok = (st == FCI_OK && !pres.timed_out && pres.exit_code == 0);
     fci_proc_result_free(&pres);
+    if (hdr_path[0] != '\0') {
+        if (ok && action_mac_out != NULL) {
+            uint8_t *hdata = NULL;
+            size_t   hlen  = 0U;
+            if (fci_read_file(hdr_path, RC_HDR_BUF_MAX, &hdata, &hlen, NULL) == FCI_OK &&
+                hdata != NULL) {
+                http_resp_info_t hinfo;
+                if (http_parse_headers((const char *)hdata, hlen, &hinfo) &&
+                    hinfo.action_mac[0] != '\0') {
+                    memcpy(action_mac_out, hinfo.action_mac, 65U);
+                }
+            }
+            free(hdata);
+        }
+        (void)fci_remove_file(hdr_path);
+    }
     if (ok && bytes_out != NULL) {
         fci_stat_t fst;
         if (fci_stat(local_file, &fst) == FCI_OK && fst.exists) {
@@ -1310,8 +1407,10 @@ static fci_status_t file_remote_path(const fci_remote_cas_t *rc, const char *kin
 static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
                             const char *kind, const char *hex, const char *ext,
                             const char *dest_tmp, char exp_blake3_out[65],
+                            char action_mac_out[65],
                             uint64_t *bytes_out, bool *was_error) {
     if (exp_blake3_out != NULL) exp_blake3_out[0] = '\0';
+    if (action_mac_out != NULL) action_mac_out[0] = '\0';
     if (bytes_out != NULL)      *bytes_out = 0;
     if (was_error != NULL)      *was_error = false;
 
@@ -1345,6 +1444,20 @@ static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
                 free(b3d);
             }
         }
+        /* Optional sidecar .mac check for signed action manifests */
+        if (action_mac_out != NULL) {
+            char mpath[FCI_MAX_PATH + 128U];
+            if (file_remote_path(rc, kind, hex, ".mac", mpath, sizeof(mpath)) == FCI_OK &&
+                fci_file_exists(mpath)) {
+                uint8_t *md = NULL;
+                size_t   ml = 0;
+                if (fci_read_file(mpath, 128U, &md, &ml, NULL) == FCI_OK && ml >= 64U) {
+                    memcpy(action_mac_out, md, 64U);
+                    action_mac_out[64] = '\0';
+                }
+                free(md);
+            }
+        }
         return true;
     }
 
@@ -1361,6 +1474,9 @@ static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
             if (exp_blake3_out != NULL && info.blake3_hex[0] != '\0') {
                 memcpy(exp_blake3_out, info.blake3_hex, 65U);
             }
+            if (action_mac_out != NULL && info.action_mac[0] != '\0') {
+                memcpy(action_mac_out, info.action_mac, 65U);
+            }
             if (bytes_out != NULL) *bytes_out = info.bytes_received;
             return true;
         }
@@ -1373,7 +1489,9 @@ static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
     if (rc->scheme == FCI_REMOTE_HTTPS) {
         char tdir[FCI_MAX_PATH + 32U];
         (void)snprintf(tdir, sizeof(tdir), "%s/tmp", local_cas->root_dir);
-        return https_curl_transfer(rc, false, uri, dest_tmp, NULL, tdir, bytes_out);
+        return https_curl_transfer(rc, false, uri, dest_tmp, NULL, NULL,
+                                   rc->has_sign_key ? action_mac_out : NULL,
+                                   tdir, bytes_out);
     }
 
     return false;
@@ -1382,7 +1500,8 @@ static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
 static bool remote_put_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
                             const char *kind, const char *hex, const char *ext,
                             const char *src_path, const char *content_type,
-                            const char *blake3_hex, uint64_t *bytes_out) {
+                            const char *blake3_hex, const char *action_mac,
+                            uint64_t *bytes_out) {
     if (bytes_out != NULL) *bytes_out = 0;
     if (rc->read_only) return false;
 
@@ -1410,6 +1529,18 @@ static bool remote_put_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
                 (void)fci_write_file_atomic(b3path, blake3_hex, 64U, 0644U, NULL);
             }
         }
+        if (action_mac != NULL && action_mac[0] != '\0') {
+            char mpath[FCI_MAX_PATH + 128U];
+            if (file_remote_path(rc, kind, hex, ".mac", mpath, sizeof(mpath)) == FCI_OK) {
+                (void)fci_write_file_atomic(mpath, action_mac, 64U, 0644U, NULL);
+            }
+        } else if (strcmp(kind, "ac") == 0) {
+            char mpath[FCI_MAX_PATH + 128U];
+            if (file_remote_path(rc, kind, hex, ".mac", mpath, sizeof(mpath)) == FCI_OK &&
+                fci_file_exists(mpath)) {
+                (void)fci_remove_file(mpath);
+            }
+        }
         fci_stat_t fst;
         if (bytes_out != NULL && fci_stat(rpath, &fst) == FCI_OK && fst.exists) {
             *bytes_out = fst.size;
@@ -1421,12 +1552,13 @@ static bool remote_put_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
     (void)snprintf(uri, sizeof(uri), "%s/%s", kind, hex);
 
     if (rc->scheme == FCI_REMOTE_HTTP) {
-        return http_put_from_file(rc, uri, src_path, content_type, blake3_hex, bytes_out);
+        return http_put_from_file(rc, uri, src_path, content_type, blake3_hex, action_mac, bytes_out);
     }
     if (rc->scheme == FCI_REMOTE_HTTPS) {
         char tdir[FCI_MAX_PATH + 32U];
         (void)snprintf(tdir, sizeof(tdir), "%s/tmp", local_cas->root_dir);
-        return https_curl_transfer(rc, true, uri, src_path, blake3_hex, tdir, bytes_out);
+        return https_curl_transfer(rc, true, uri, src_path, blake3_hex, action_mac,
+                                   NULL, tdir, bytes_out);
     }
     return false;
 }
@@ -1461,7 +1593,10 @@ fci_status_t fci_remote_cas_fetch_action(fci_remote_cas_t *rc,
 
     uint64_t meta_rx = 0;
     bool     had_err = false;
-    if (!remote_get_file(rc, local_cas, "ac", hex, ".json", tmp_meta, NULL, &meta_rx, &had_err)) {
+    char     got_mac[65];
+    got_mac[0] = '\0';
+    if (!remote_get_file(rc, local_cas, "ac", hex, ".json", tmp_meta, NULL,
+                         rc->has_sign_key ? got_mac : NULL, &meta_rx, &had_err)) {
         (void)fci_remove_file(tmp_meta);
         fci_mutex_lock(rc->mu);
         rc->stats.misses++;
@@ -1476,6 +1611,21 @@ fci_status_t fci_remote_cas_fetch_action(fci_remote_cas_t *rc,
     if (fci_read_file(tmp_meta, RC_MAX_META_BYTES, &mdata, &mlen, NULL) != FCI_OK) {
         (void)fci_remove_file(tmp_meta);
         return FCI_OK;
+    }
+
+    /* When action manifest signing is enabled, authenticate the manifest bytes
+     * and action key before trusting or parsing the manifest. */
+    if (rc->has_sign_key) {
+        char exp_mac[65];
+        rc_compute_action_mac_buf(rc->sign_key, hex, mdata, mlen, exp_mac);
+        if (!is_valid_hex64(got_mac) || !ct_str_eq(got_mac, exp_mac)) {
+            free(mdata);
+            (void)fci_remove_file(tmp_meta);
+            fci_mutex_lock(rc->mu);
+            rc->stats.errors++;
+            fci_mutex_unlock(rc->mu);
+            return FCI_OK;
+        }
     }
 
     JsonArena *ja   = json_arena_create(NULL, mlen * 2U + 4096U);
@@ -1526,7 +1676,7 @@ fci_status_t fci_remote_cas_fetch_action(fci_remote_cas_t *rc,
             return FCI_OK;
         }
         bool oerr = false;
-        if (!remote_get_file(rc, local_cas, "cas", hex, ".slz", tmp_obj, NULL, &obj_rx, &oerr)) {
+        if (!remote_get_file(rc, local_cas, "cas", hex, ".slz", tmp_obj, NULL, NULL, &obj_rx, &oerr)) {
             (void)fci_remove_file(tmp_obj);
             (void)fci_remove_file(tmp_meta);
             fci_mutex_lock(rc->mu);
@@ -1607,7 +1757,7 @@ void fci_remote_cas_push_action(fci_remote_cas_t *rc,
         }
         uint64_t otx = 0;
         if (!remote_put_file(rc, local_cas, "cas", hex, ".slz", local_obj,
-                             "application/octet-stream", ohex, &otx)) {
+                             "application/octet-stream", ohex, NULL, &otx)) {
             fci_mutex_lock(rc->mu);
             rc->stats.errors++;
             fci_mutex_unlock(rc->mu);
@@ -1616,9 +1766,27 @@ void fci_remote_cas_push_action(fci_remote_cas_t *rc,
         tx_total += otx;
     }
 
+    char meta_mac[65];
+    meta_mac[0] = '\0';
+    if (rc->has_sign_key) {
+        uint8_t *mdata = NULL;
+        size_t   mlen  = 0U;
+        if (fci_read_file(local_meta, RC_MAX_META_BYTES, &mdata, &mlen, NULL) != FCI_OK ||
+            mdata == NULL) {
+            free(mdata);
+            fci_mutex_lock(rc->mu);
+            rc->stats.errors++;
+            fci_mutex_unlock(rc->mu);
+            return;
+        }
+        rc_compute_action_mac_buf(rc->sign_key, hex, mdata, mlen, meta_mac);
+        free(mdata);
+    }
+
     uint64_t mtx = 0;
     if (remote_put_file(rc, local_cas, "ac", hex, ".json", local_meta,
-                        "application/json", NULL, &mtx)) {
+                        "application/json", NULL,
+                        (meta_mac[0] != '\0') ? meta_mac : NULL, &mtx)) {
         tx_total += mtx;
         fci_mutex_lock(rc->mu);
         rc->stats.uploads++;
@@ -1652,7 +1820,7 @@ fci_status_t fci_remote_cas_fetch_blob(fci_remote_cas_t *rc,
 
     uint64_t rx      = 0;
     bool     had_err = false;
-    if (!remote_get_file(rc, local_cas, "blobs", hex, ".blob", tpath, NULL, &rx, &had_err)) {
+    if (!remote_get_file(rc, local_cas, "blobs", hex, ".blob", tpath, NULL, NULL, &rx, &had_err)) {
         (void)fci_remove_file(tpath);
         fci_mutex_lock(rc->mu);
         rc->stats.misses++;
@@ -1717,7 +1885,7 @@ static bool push_blob_internal(fci_remote_cas_t *rc,
 
     uint64_t tx = 0;
     bool ok = remote_put_file(rc, local_cas, "blobs", hex, ".blob", lpath,
-                              "application/octet-stream", bhex, &tx);
+                              "application/octet-stream", bhex, NULL, &tx);
     fci_mutex_lock(rc->mu);
     if (ok) {
         rc->stats.uploads++;
@@ -1792,7 +1960,7 @@ static bool cc_fetch_content_blob_staged(fci_remote_cas_t *rc,
     char exp_b3[65];
     bool had_err = false;
     if (!remote_get_file(rc, local_cas, "blobs", content_hex, ".blob", tmp_out,
-                         exp_b3, rx_out, &had_err)) {
+                         exp_b3, NULL, rx_out, &had_err)) {
         (void)fci_remove_file(tmp_out);
         tmp_out[0] = '\0';
         *was_error = had_err;
@@ -1849,8 +2017,11 @@ fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
     uint64_t meta_rx = 0;
     bool     had_err = false;
     char     exp_meta_b3[65];
+    char     got_mac[65];
+    got_mac[0] = '\0';
     if (!remote_get_file(rc, local_cas, "ac", ac_hex, ".json", tmp_meta,
-                         exp_meta_b3, &meta_rx, &had_err)) {
+                         exp_meta_b3, rc->has_sign_key ? got_mac : NULL,
+                         &meta_rx, &had_err)) {
         (void)fci_remove_file(tmp_meta);
         fci_mutex_lock(rc->mu);
         rc->stats.misses++;
@@ -1869,6 +2040,18 @@ fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
         return FCI_OK;
     }
     (void)fci_remove_file(tmp_meta);
+
+    if (rc->has_sign_key) {
+        char exp_mac[65];
+        rc_compute_action_mac_buf(rc->sign_key, ac_hex, mdata, mlen, exp_mac);
+        if (!is_valid_hex64(got_mac) || !ct_str_eq(got_mac, exp_mac)) {
+            free(mdata);
+            fci_mutex_lock(rc->mu);
+            rc->stats.errors++;
+            fci_mutex_unlock(rc->mu);
+            return FCI_OK;
+        }
+    }
 
     if (exp_meta_b3[0] != '\0') {
         fci_digest_t mdig;
@@ -2150,7 +2333,7 @@ static bool cc_push_local_blob_as_content(fci_remote_cas_t *rc,
     }
 
     return remote_put_file(rc, local_cas, "blobs", content_hex_out, ".blob", lpath,
-                           "application/octet-stream", content_hex_out, tx_out);
+                           "application/octet-stream", content_hex_out, NULL, tx_out);
 }
 
 void fci_remote_cas_push_cc_action(fci_remote_cas_t *rc,
@@ -2258,9 +2441,17 @@ void fci_remote_cas_push_cc_action(fci_remote_cas_t *rc,
     char ac_hex[65];
     fci_digest_to_hex(&ac_key, ac_hex);
 
+    char ac_mac[65];
+    ac_mac[0] = '\0';
+    if (rc->has_sign_key) {
+        rc_compute_action_mac_buf(rc->sign_key, ac_hex,
+                                  (const uint8_t *)json_buf, pos, ac_mac);
+    }
+
     uint64_t mtx = 0;
     bool     ok  = remote_put_file(rc, local_cas, "ac", ac_hex, ".json", tmp_meta,
-                                   "application/json", mhex, &mtx);
+                                   "application/json", mhex,
+                                   (ac_mac[0] != '\0') ? ac_mac : NULL, &mtx);
     (void)fci_remove_file(tmp_meta);
 
     fci_mutex_lock(rc->mu);
@@ -2426,6 +2617,8 @@ bool fci_remote_cas_validate_route(const char *uri,
 
 typedef struct {
     const fci_remote_serve_opts_t *opts;
+    uint8_t                        sign_key[FCI_BLAKE3_OUT_LEN];
+    bool                           has_sign_key;
     fci_mutex_t                   *mu;
     fci_cond_t                    *cv;
     fci_mutex_t                   *prune_mu;
@@ -2451,6 +2644,7 @@ typedef struct {
     int64_t  mtime_ns;
     uint64_t size;
     bool     is_action;
+    bool     is_mac;
     bool     is_blob;
     bool     referenced;
     bool     removed;
@@ -2478,6 +2672,11 @@ static bool srv_extract_blob_hex(const char *path, char hex_out[65]) {
 static bool srv_is_action_json(const char *path) {
     size_t n = strlen(path);
     return n > 5U && strcmp(path + n - 5U, ".json") == 0;
+}
+
+static bool srv_is_action_mac(const char *path) {
+    size_t n = strlen(path);
+    return n > 9U && strcmp(path + n - 9U, ".json.mac") == 0;
 }
 
 typedef struct {
@@ -2671,6 +2870,7 @@ static void srv_maybe_prune(srv_ctx_t *ctx, const char *keep_path) {
                         ents[ecnt].mtime_ns  = fst.mtime_ns;
                         ents[ecnt].size      = fst.size;
                         ents[ecnt].is_action = srv_is_action_json(fp);
+                        ents[ecnt].is_mac    = srv_is_action_mac(fp);
                         ents[ecnt].is_blob   = srv_extract_blob_hex(fp, ents[ecnt].hex);
                         sum += fst.size;
                         ecnt++;
@@ -2682,11 +2882,11 @@ static void srv_maybe_prune(srv_ctx_t *ctx, const char *keep_path) {
                 uint64_t target = (limit_bytes * 85ULL) / 100ULL;
 
                 /* Pass 1: evict oldest unreferenced blobs and misc files while
-                 * preserving every blob referenced by a live action manifest
-                 * as well as the just-committed keep_path. */
+                 * preserving every blob referenced by a live action manifest,
+                 * action MAC sidecars, and the just-committed keep_path. */
                 srv_mark_referenced_blobs(ents, ecnt);
                 for (size_t i = 0; i < ecnt && sum > target; ++i) {
-                    if (ents[i].removed || ents[i].is_action || ents[i].referenced) continue;
+                    if (ents[i].removed || ents[i].is_action || ents[i].is_mac || ents[i].referenced) continue;
                     if (keep_path != NULL && strcmp(ents[i].path, keep_path) == 0) continue;
                     if (fci_remove_file(ents[i].path) == FCI_OK) {
                         ents[i].removed = true;
@@ -2695,8 +2895,8 @@ static void srv_maybe_prune(srv_ctx_t *ctx, const char *keep_path) {
                 }
 
                 /* Pass 2: if still over target, evict oldest action manifests first
-                 * and then any blobs they no longer reference so live manifests
-                 * never point to missing blobs. */
+                 * (along with their optional .mac sidecars) and then any blobs they
+                 * no longer reference so live manifests never point to missing blobs. */
                 if (sum > target) {
                     for (size_t i = 0; i < ecnt && sum > target; ++i) {
                         if (ents[i].removed || !ents[i].is_action) continue;
@@ -2704,6 +2904,16 @@ static void srv_maybe_prune(srv_ctx_t *ctx, const char *keep_path) {
                         if (fci_remove_file(ents[i].path) == FCI_OK) {
                             ents[i].removed = true;
                             sum = (sum >= ents[i].size) ? (sum - ents[i].size) : 0ULL;
+                            char mpath[FCI_MAX_PATH + 16U];
+                            int  mn = snprintf(mpath, sizeof(mpath), "%s.mac", ents[i].path);
+                            if (mn > 0 && (size_t)mn < sizeof(mpath) && fci_file_exists(mpath)) {
+                                fci_stat_t mst;
+                                uint64_t   msz = 0ULL;
+                                if (fci_stat(mpath, &mst) == FCI_OK && mst.exists) msz = mst.size;
+                                if (fci_remove_file(mpath) == FCI_OK) {
+                                    sum = (sum >= msz) ? (sum - msz) : 0ULL;
+                                }
+                            }
                             srv_mark_referenced_blobs(ents, ecnt);
                             for (size_t j = 0; j < ecnt && sum > target; ++j) {
                                 if (ents[j].removed || !ents[j].is_blob || ents[j].referenced) {
@@ -3061,11 +3271,14 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
         bool     dup_content_length    = false;
         bool     bad_content_length    = false;
         bool     bad_blake3_hdr        = false;
+        bool     bad_mac_hdr           = false;
         uint64_t content_len           = 0;
         char     auth_tok[512];
         char     req_b3[65];
+        char     req_mac[65];
         auth_tok[0] = '\0';
         req_b3[0]   = '\0';
+        req_mac[0]  = '\0';
 
         /* Parse header fields directly from hbuf (no truncation blind spots) */
         size_t pos       = first_crlf + 2U;
@@ -3167,6 +3380,13 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 } else {
                     bad_blake3_hdr = true;
                 }
+            } else if (http_name_ieq(name, nlen, "x-fastci-action-mac")) {
+                if (vlen == 64U) {
+                    memcpy(req_mac, val, 64U);
+                    req_mac[64] = '\0';
+                } else {
+                    bad_mac_hdr = true;
+                }
             }
         }
 
@@ -3230,14 +3450,24 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
             continue;
         }
 
-        /* Enforce optional Bearer token in constant time */
-        if (opts->bearer_token != NULL && opts->bearer_token[0] != '\0') {
-            if (!ct_str_eq(auth_tok, opts->bearer_token)) {
+        /* Enforce optional Bearer tokens in constant time.
+         * Supports split RBAC: bearer_token grants read+write, read_token
+         * grants GET/HEAD/metrics only and returns 403 Forbidden on PUT. */
+        bool has_rw_tok  = (opts->bearer_token != NULL && opts->bearer_token[0] != '\0');
+        bool has_ro_tok  = (opts->read_token != NULL && opts->read_token[0] != '\0');
+        bool token_is_ro = false;
+        if (has_rw_tok || has_ro_tok) {
+            bool rw_match = has_rw_tok && ct_str_eq(auth_tok, opts->bearer_token);
+            bool ro_match = has_ro_tok && ct_str_eq(auth_tok, opts->read_token);
+            if (!rw_match && !ro_match) {
                 fci_mutex_lock(ctx->mu);
                 ctx->errors++;
                 fci_mutex_unlock(ctx->mu);
                 srv_send_simple(c, 401, "Unauthorized", "{\"error\":\"invalid bearer token\"}", false);
                 return;
+            }
+            if (!rw_match && ro_match) {
+                token_is_ro = true;
             }
         }
 
@@ -3349,15 +3579,40 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 return;
             }
 
-            char hdr[512];
+            char fmac[65];
+            fmac[0] = '\0';
+            if (strcmp(route_kind, "ac") == 0) {
+                char mpath[FCI_MAX_PATH + 16U];
+                int  mn = snprintf(mpath, sizeof(mpath), "%s.mac", fs_path);
+                if (mn > 0 && (size_t)mn < sizeof(mpath) && fci_file_exists(mpath)) {
+                    uint8_t *md = NULL;
+                    size_t   ml = 0U;
+                    if (fci_read_file(mpath, 128U, &md, &ml, NULL) == FCI_OK &&
+                        md != NULL && ml >= 64U) {
+                        char cand[65];
+                        memcpy(cand, md, 64U);
+                        cand[64] = '\0';
+                        if (is_valid_hex64(cand)) {
+                            memcpy(fmac, cand, 65U);
+                        }
+                    }
+                    free(md);
+                }
+            }
+
+            char hdr[640];
             int  hn = snprintf(hdr, sizeof(hdr),
                                "HTTP/1.1 200 OK\r\n"
                                "Server: FastCi/%s\r\n"
                                "Content-Type: application/octet-stream\r\n"
                                "Content-Length: %llu\r\n"
                                "X-FastCi-Blake3: %s\r\n"
+                               "%s%s%s"
                                "Connection: %s\r\n\r\n",
                                FCI_VERSION_STR, (unsigned long long)fsize, fhex,
+                               (fmac[0] != '\0') ? "X-FastCi-Action-Mac: " : "",
+                               (fmac[0] != '\0') ? fmac : "",
+                               (fmac[0] != '\0') ? "\r\n" : "",
                                keep_alive ? "keep-alive" : "close");
             if (hn <= 0 || (size_t)hn >= sizeof(hdr) ||
                 !sock_send_all(c, (const uint8_t *)hdr, (size_t)hn)) {
@@ -3407,14 +3662,29 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
         }
 
         if (strcmp(method, "PUT") == 0) {
-            if (opts->read_only) {
+            if (opts->read_only || token_is_ro) {
                 srv_count_error(ctx);
-                srv_send_simple(c, 403, "Forbidden", "{\"error\":\"server is read-only\"}", false);
+                srv_send_simple(c, 403, "Forbidden",
+                                token_is_ro ? "{\"error\":\"token is read-only\"}"
+                                            : "{\"error\":\"server is read-only\"}",
+                                false);
                 return;
             }
             if (bad_blake3_hdr) {
                 srv_count_error(ctx);
                 srv_send_simple(c, 400, "Bad Request", "{\"error\":\"invalid blake3 header\"}", false);
+                return;
+            }
+            if (bad_mac_hdr || (req_mac[0] != '\0' && !is_valid_hex64(req_mac))) {
+                srv_count_error(ctx);
+                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"invalid action-mac header\"}", false);
+                return;
+            }
+            bool is_ac = (strcmp(route_kind, "ac") == 0);
+            if (ctx->has_sign_key && is_ac && req_mac[0] == '\0') {
+                srv_count_error(ctx);
+                srv_send_simple(c, 403, "Forbidden",
+                                "{\"error\":\"missing action manifest signature\"}", false);
                 return;
             }
             if (content_len > (uint64_t)RC_MAX_BODY_BYTES) {
@@ -3458,6 +3728,15 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
             fci_blake3_t up_hash;
             fci_blake3_init(&up_hash);
 
+            fci_blake3_t up_mac;
+            bool verify_mac = (ctx->has_sign_key && is_ac);
+            if (verify_mac) {
+                static const char k_ac_mac_dom[] = "fastci-ac-mac-v1";
+                fci_blake3_init_keyed(&up_mac, ctx->sign_key);
+                fci_blake3_update(&up_mac, k_ac_mac_dom, sizeof(k_ac_mac_dom));
+                fci_blake3_update(&up_mac, route_hex, 64U);
+            }
+
             uint64_t got          = 0;
             size_t   avail        = hlen - hdr_end;
             size_t   buffered     = avail;
@@ -3473,6 +3752,9 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                     return;
                 }
                 fci_blake3_update(&up_hash, hbuf + hdr_end, buffered);
+                if (verify_mac) {
+                    fci_blake3_update(&up_mac, hbuf + hdr_end, buffered);
+                }
                 got += (uint64_t)buffered;
             }
 
@@ -3498,6 +3780,9 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                     break;
                 }
                 fci_blake3_update(&up_hash, chunk, (size_t)n);
+                if (verify_mac) {
+                    fci_blake3_update(&up_mac, chunk, (size_t)n);
+                }
                 got += (uint64_t)n;
             }
             free(chunk);
@@ -3532,6 +3817,21 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 }
             }
 
+            /* Verify keyed-BLAKE3 action manifest MAC before committing */
+            if (verify_mac) {
+                fci_digest_t mdig;
+                char         mhex[65];
+                fci_blake3_final(&up_mac, &mdig);
+                fci_digest_to_hex(&mdig, mhex);
+                if (!ct_str_eq(req_mac, mhex)) {
+                    (void)fci_remove_file(tmp_path);
+                    srv_count_error(ctx);
+                    srv_send_simple(c, 403, "Forbidden",
+                                    "{\"error\":\"invalid action manifest signature\"}", false);
+                    return;
+                }
+            }
+
             /* Content-addressed /blobs/<hex> objects are immutable once stored:
              * an already-present blob with matching key succeeds idempotently
              * without overwriting or double-counting storage_bytes. For mutable
@@ -3555,6 +3855,18 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 (void)fci_remove_file(tmp_path);
                 srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"commit failed\"}", false);
                 return;
+            }
+
+            if (is_ac) {
+                char mpath[FCI_MAX_PATH + 16U];
+                int  mn = snprintf(mpath, sizeof(mpath), "%s.mac", fs_path);
+                if (mn > 0 && (size_t)mn < sizeof(mpath)) {
+                    if (req_mac[0] != '\0') {
+                        (void)fci_write_file_atomic(mpath, req_mac, 64U, 0644U, NULL);
+                    } else if (fci_file_exists(mpath)) {
+                        (void)fci_remove_file(mpath);
+                    }
+                }
             }
 
             fci_mutex_lock(ctx->mu);
@@ -3670,6 +3982,10 @@ fci_status_t fci_remote_cas_serve(const fci_remote_serve_opts_t *opts, fci_err_t
     srv_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.opts          = opts;
+    if (opts->signing_key != NULL && opts->signing_key[0] != '\0') {
+        rc_derive_sign_key(opts->signing_key, ctx.sign_key);
+        ctx.has_sign_key = true;
+    }
     ctx.workers       = workers;
     ctx.mu            = fci_mutex_create();
     ctx.cv            = fci_cond_create();
@@ -3709,10 +4025,13 @@ fci_status_t fci_remote_cas_serve(const fci_remote_serve_opts_t *opts, fci_err_t
         *opts->ready_flag = 1;
     }
     if (!opts->quiet) {
-        printf("FastCi Remote CAS listening on http://%s:%u (dir=%s, workers=%u%s%s",
+        bool has_auth = (opts->bearer_token != NULL && opts->bearer_token[0] != '\0') ||
+                        (opts->read_token != NULL && opts->read_token[0] != '\0');
+        printf("FastCi Remote CAS listening on http://%s:%u (dir=%s, workers=%u%s%s%s",
                host, (unsigned)bound_port, opts->storage_dir, (unsigned)spawned,
                opts->read_only ? ", read-only" : "",
-               (opts->bearer_token != NULL && opts->bearer_token[0] != '\0') ? ", bearer-auth" : "");
+               has_auth ? ", bearer-auth" : "",
+               ctx.has_sign_key ? ", action-mac" : "");
         if (opts->max_mb > 0U) {
             printf(", max=%llu MiB", (unsigned long long)opts->max_mb);
         }

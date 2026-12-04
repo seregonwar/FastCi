@@ -36,6 +36,7 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  include <bcrypt.h>
 #  include <winioctl.h>
 #  include <direct.h>
 #  include <fcntl.h>
@@ -155,6 +156,64 @@ void fci_sleep_ms(uint32_t ms) {
         req = rem;
     }
 #endif
+}
+
+static uint64_t fci_splitmix64(uint64_t *state) {
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+void fci_random_bytes(uint8_t *out, size_t len) {
+    if (out == NULL || len == 0U) {
+        return;
+    }
+    size_t got = 0U;
+#if defined(FCI_OS_WINDOWS)
+    while (got < len) {
+        size_t rem  = len - got;
+        ULONG  want = (rem > (size_t)0x7FFFFFFFU) ? (ULONG)0x7FFFFFFFU : (ULONG)rem;
+        if (BCryptGenRandom(NULL, out + got, want, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+            break;
+        }
+        got += (size_t)want;
+    }
+#else
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        while (got < len) {
+            ssize_t r = read(fd, out + got, len - got);
+            if (r < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            if (r == 0) {
+                break;
+            }
+            got += (size_t)r;
+        }
+        (void)close(fd);
+    }
+#endif
+    if (got < len) {
+        /* Fallback entropy mix only if OS CSPRNG was unavailable */
+        uint64_t st = fci_now_ns() ^ ((uint64_t)fci_wall_time_ms() << 17) ^
+                      (uint64_t)(uintptr_t)out ^ (uint64_t)(uintptr_t)&st;
+#if defined(FCI_OS_WINDOWS)
+        st ^= ((uint64_t)GetCurrentProcessId() << 32) ^ (uint64_t)GetCurrentThreadId();
+#else
+        st ^= ((uint64_t)getpid() << 32);
+#endif
+        while (got < len) {
+            uint64_t w = fci_splitmix64(&st);
+            for (size_t b = 0U; b < 8U && got < len; ++b) {
+                out[got++] = (uint8_t)((w >> (b * 8U)) & 0xFFU);
+            }
+        }
+    }
 }
 
 uint32_t fci_os_cpu_count(void) {
@@ -1074,6 +1133,10 @@ fci_status_t fci_read_file_meta(const char *path, size_t max_bytes,
     if (h == INVALID_HANDLE_VALUE) {
         return fci_err_set(err, FCI_ERR_NOTFOUND, "cannot open file: %s", path);
     }
+    if (GetFileType(h) != FILE_TYPE_DISK) {
+        CloseHandle(h);
+        return fci_err_set(err, FCI_ERR_INVAL, "not a regular file: %s", path);
+    }
     LARGE_INTEGER fsz;
     if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0) {
         CloseHandle(h);
@@ -1169,14 +1232,25 @@ fci_status_t fci_read_file_meta(const char *path, size_t max_bytes,
     *out_len  = off;
     return FCI_OK;
 #else
-    FILE *fp = fopen(path, "rb");
-    if (fp == NULL) {
+    /* Open non-blocking first so named pipes (FIFOs) cannot hang the reader,
+     * and verify S_ISREG before reading to reject devices/sockets/directories. */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
         return fci_err_set(err, FCI_ERR_NOTFOUND, "cannot open file: %s", path);
+    }
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 0) {
+        (void)close(fd);
+        return fci_err_set(err, FCI_ERR_INVAL, "not a regular file: %s", path);
+    }
+    FILE *fp = fdopen(fd, "rb");
+    if (fp == NULL) {
+        (void)close(fd);
+        return fci_err_set(err, FCI_ERR_IO, "cannot stream file: %s", path);
     }
 
     size_t cap = 4096U;
-    struct stat fst;
-    bool have_pre = (fstat(fileno(fp), &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size >= 0);
+    bool have_pre = true;
     if (have_pre) {
         uint64_t fsz = (uint64_t)fst.st_size;
         if (max_bytes > 0 && fsz > (uint64_t)max_bytes) {

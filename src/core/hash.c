@@ -336,7 +336,8 @@ enum {
     B3_FLAG_CHUNK_START = 1U << 0,
     B3_FLAG_CHUNK_END   = 1U << 1,
     B3_FLAG_PARENT      = 1U << 2,
-    B3_FLAG_ROOT        = 1U << 3
+    B3_FLAG_ROOT        = 1U << 3,
+    B3_FLAG_KEYED_HASH  = 1U << 4
 };
 
 static const uint32_t k_b3_iv[8] = {
@@ -537,6 +538,17 @@ void fci_blake3_init(fci_blake3_t *self) {
     self->cv_stack_len = 0;
 }
 
+void fci_blake3_init_keyed(fci_blake3_t *self, const uint8_t key[FCI_BLAKE3_OUT_LEN]) {
+    if (self == NULL || key == NULL) {
+        return;
+    }
+    for (size_t i = 0U; i < 8U; ++i) {
+        self->key[i] = fci_load_le32(key + i * 4U);
+    }
+    b3_chunk_init(&self->chunk, self->key, 0, (uint8_t)B3_FLAG_KEYED_HASH);
+    self->cv_stack_len = 0;
+}
+
 void fci_blake3_update(fci_blake3_t *self, const void *input, size_t input_len) {
     if (self == NULL || input == NULL || input_len == 0) {
         return;
@@ -613,6 +625,17 @@ void fci_blake3_final(const fci_blake3_t *self, fci_digest_t *out) {
 void fci_blake3_hash(const void *input, size_t input_len, fci_digest_t *out) {
     fci_blake3_t ctx;
     fci_blake3_init(&ctx);
+    fci_blake3_update(&ctx, input, input_len);
+    fci_blake3_final(&ctx, out);
+}
+
+void fci_blake3_keyed(const uint8_t key[FCI_BLAKE3_OUT_LEN],
+                      const void *input, size_t input_len, fci_digest_t *out) {
+    if (key == NULL || out == NULL) {
+        return;
+    }
+    fci_blake3_t ctx;
+    fci_blake3_init_keyed(&ctx, key);
     fci_blake3_update(&ctx, input, input_len);
     fci_blake3_final(&ctx, out);
 }

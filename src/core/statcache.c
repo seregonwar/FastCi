@@ -1,4 +1,4 @@
-/* FastCi - Persistent CRC32C-verified stat+BLAKE3 cache implementation.
+/* FastCi - Persistent keyed-BLAKE3 stat+content cache implementation.
  * Copyright (c) 2026 Seregon.
  * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
  */
@@ -31,17 +31,18 @@
 #endif
 
 enum {
-    SC_MAGIC          = 0x32534346U, /* "FCS2" */
-    SC_VERSION        = 4U,
-    SC_HEADER_SIZE    = 16U,
-    SC_RECORD_FIXED   = 84U, /* plen(4)+size(8)+mt(8)+ct(8)+ino(8)+chg(8)+scrc(4)+flags(4)+dig(32) */
-    SC_FLAG_HAS_CRC   = 1U,
+    SC_MAGIC           = 0x32534346U, /* "FCS2" */
+    SC_VERSION         = 5U,
+    SC_HEADER_SIZE     = 48U, /* magic(4)+ver(4)+count(4)+crc(4)+sample_key(32) */
+    SC_RECORD_FIXED    = 96U, /* plen(4)+size(8)+mt(8)+ct(8)+ino(8)+chg(8)+flags(4)+mac(16)+dig(32) */
+    SC_MAC_LEN         = 16U,
+    SC_FLAG_HAS_MAC    = 1U,
     SC_FLAG_EXACT_META = 2U,
-    SC_SAMPLE_SLICE   = 4096U,
-    SC_SAMPLE_MAX     = 12288U, /* 3 x 4 KiB: head + middle + tail */
-    SC_MAX_ENTRIES    = 65536U,
-    SC_INIT_CAP       = 256U,
-    SC_MAX_FILE       = 16U * 1024U * 1024U
+    SC_SAMPLE_SLICE    = 4096U,
+    SC_SAMPLE_MAX      = 16384U, /* <= 16 KiB hashed in full; > 16 KiB: head+mid+tail+secret 4 KiB */
+    SC_MAX_ENTRIES     = 65536U,
+    SC_INIT_CAP        = 256U,
+    SC_MAX_FILE        = 16U * 1024U * 1024U
 };
 
 #define SC_HASH_SEED 0x517CC1B727220A95ULL
@@ -56,13 +57,15 @@ typedef struct {
     int64_t      ctime_ns;
     uint64_t     inode_id;
     uint64_t     change_id;
-    uint32_t     sample_crc32c;
     uint32_t     flags;
+    uint8_t      sample_mac[SC_MAC_LEN];
     fci_digest_t digest;
 } sc_slot_t;
 
 struct fci_statcache {
     char                   file_path[FCI_MAX_PATH];
+    uint8_t                sample_key[FCI_BLAKE3_OUT_LEN]; /* immutable after open */
+    bool                   has_sample_key;
     sc_slot_t             *slots;
     char                  *path_arena;
     size_t                 cap;
@@ -110,22 +113,78 @@ const char *fci_statcache_verify_name(fci_statcache_verify_t mode) {
     }
 }
 
-/* Sample head (4 KiB) + middle (4 KiB) + tail (4 KiB) — or full file if <= 12 KiB —
- * and digest with hardware CRC32C. Catches same-size + same-mtime in-place modifications. */
+static bool sc_mac_eq(const uint8_t a[SC_MAC_LEN], const uint8_t b[SC_MAC_LEN]) {
+    uint8_t diff = 0U;
+    for (size_t i = 0U; i < (size_t)SC_MAC_LEN; ++i) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0U;
+}
+
+static uint64_t sc_secret_interior_offset(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
+                                          const char *path, size_t path_len,
+                                          uint64_t file_size, int64_t mtime_ns) {
+    uint64_t lo   = (uint64_t)SC_SAMPLE_SLICE;
+    uint64_t span = (file_size > 2U * (uint64_t)SC_SAMPLE_SLICE)
+                    ? (file_size - 2U * (uint64_t)SC_SAMPLE_SLICE) : 1U;
+    fci_blake3_t h;
+    fci_blake3_init_keyed(&h, sample_key);
+    fci_blake3_update(&h, "fci-sc-off-v1", 13U);
+    uint8_t meta[16];
+    fci_store_le64(meta + 0U, file_size);
+    fci_store_le64(meta + 8U, (uint64_t)mtime_ns);
+    fci_blake3_update(&h, meta, 16U);
+    if (path != NULL && path_len > 0U) {
+        fci_blake3_update(&h, path, path_len);
+    }
+    fci_digest_t d;
+    fci_blake3_final(&h, &d);
+    return lo + (fci_load_le64(d.bytes) % span);
+}
+
+static void sc_compute_sample_mac(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
+                                  uint64_t file_size,
+                                  const uint8_t *sample_bytes, size_t sample_len,
+                                  uint8_t mac_out[SC_MAC_LEN]) {
+    fci_blake3_t h;
+    fci_blake3_init_keyed(&h, sample_key);
+    fci_blake3_update(&h, "fci-sc-mac-v1", 13U);
+    uint8_t sz_le[8];
+    fci_store_le64(sz_le, file_size);
+    fci_blake3_update(&h, sz_le, 8U);
+    if (sample_len > 0U && sample_bytes != NULL) {
+        fci_blake3_update(&h, sample_bytes, sample_len);
+    }
+    fci_digest_t d;
+    fci_blake3_final(&h, &d);
+    memcpy(mac_out, d.bytes, (size_t)SC_MAC_LEN);
+}
+
+/* Sample entire file when <= 16 KiB, or head + middle + tail + per-cache secret
+ * interior 4 KiB window when > 16 KiB, and authenticate with keyed BLAKE3-256.
+ * Eliminates linear CRC32C collision forgery and predictable interior-hole gaps. */
 #if defined(FCI_OS_WINDOWS)
-static bool sc_sample_handle_crc32c(HANDLE h, uint64_t file_size, uint32_t *crc_out) {
-    if (crc_out == NULL) {
+static bool sc_sample_handle_mac(HANDLE h, const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
+                                 const char *path, size_t path_len,
+                                 uint64_t file_size, int64_t mtime_ns,
+                                 uint8_t mac_out[SC_MAC_LEN]) {
+    if (mac_out == NULL) {
         return false;
     }
     if (file_size == 0U) {
-        *crc_out = 0U;
+        sc_compute_sample_mac(sample_key, 0U, NULL, 0U, mac_out);
         return true;
     }
     uint8_t buf[SC_SAMPLE_MAX];
     size_t  total_read = 0U;
     if (file_size <= (uint64_t)SC_SAMPLE_MAX) {
+        LARGE_INTEGER zero;
+        zero.QuadPart = 0;
+        if (!SetFilePointerEx(h, zero, NULL, FILE_BEGIN)) {
+            return false;
+        }
         while (total_read < (size_t)file_size) {
-            DWORD got = 0;
+            DWORD got  = 0;
             DWORD want = (DWORD)((size_t)file_size - total_read);
             if (!ReadFile(h, buf + total_read, want, &got, NULL) || got == 0U) {
                 return false;
@@ -133,11 +192,12 @@ static bool sc_sample_handle_crc32c(HANDLE h, uint64_t file_size, uint32_t *crc_
             total_read += (size_t)got;
         }
     } else {
-        uint64_t offsets[3];
+        uint64_t offsets[4];
         offsets[0] = 0U;
         offsets[1] = (file_size / 2U) - ((uint64_t)SC_SAMPLE_SLICE / 2U);
         offsets[2] = file_size - (uint64_t)SC_SAMPLE_SLICE;
-        for (size_t s = 0; s < 3U; ++s) {
+        offsets[3] = sc_secret_interior_offset(sample_key, path, path_len, file_size, mtime_ns);
+        for (size_t s = 0; s < 4U; ++s) {
             LARGE_INTEGER li;
             li.QuadPart = (LONGLONG)offsets[s];
             if (!SetFilePointerEx(h, li, NULL, FILE_BEGIN)) {
@@ -145,7 +205,7 @@ static bool sc_sample_handle_crc32c(HANDLE h, uint64_t file_size, uint32_t *crc_
             }
             size_t slice_read = 0U;
             while (slice_read < (size_t)SC_SAMPLE_SLICE) {
-                DWORD got = 0;
+                DWORD got  = 0;
                 DWORD want = (DWORD)((size_t)SC_SAMPLE_SLICE - slice_read);
                 if (!ReadFile(h, buf + total_read + slice_read, want, &got, NULL) || got == 0U) {
                     return false;
@@ -155,7 +215,7 @@ static bool sc_sample_handle_crc32c(HANDLE h, uint64_t file_size, uint32_t *crc_
             total_read += slice_read;
         }
     }
-    *crc_out = fci_crc32c(buf, total_read);
+    sc_compute_sample_mac(sample_key, file_size, buf, total_read, mac_out);
     return true;
 }
 
@@ -218,12 +278,15 @@ static bool sc_pread_exact(int fd, uint8_t *dst, size_t need, off_t off) {
     return true;
 }
 
-static bool sc_sample_fd_crc32c(int fd, uint64_t file_size, uint32_t *crc_out) {
-    if (crc_out == NULL) {
+static bool sc_sample_fd_mac(int fd, const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
+                             const char *path, size_t path_len,
+                             uint64_t file_size, int64_t mtime_ns,
+                             uint8_t mac_out[SC_MAC_LEN]) {
+    if (mac_out == NULL) {
         return false;
     }
     if (file_size == 0U) {
-        *crc_out = 0U;
+        sc_compute_sample_mac(sample_key, 0U, NULL, 0U, mac_out);
         return true;
     }
     uint8_t buf[SC_SAMPLE_MAX];
@@ -234,18 +297,20 @@ static bool sc_sample_fd_crc32c(int fd, uint64_t file_size, uint32_t *crc_out) {
         }
         total_read = (size_t)file_size;
     } else {
-        off_t offsets[3];
+        off_t offsets[4];
         offsets[0] = 0;
         offsets[1] = (off_t)((file_size / 2U) - ((uint64_t)SC_SAMPLE_SLICE / 2U));
         offsets[2] = (off_t)(file_size - (uint64_t)SC_SAMPLE_SLICE);
-        for (size_t s = 0; s < 3U; ++s) {
+        offsets[3] = (off_t)sc_secret_interior_offset(sample_key, path, path_len,
+                                                      file_size, mtime_ns);
+        for (size_t s = 0; s < 4U; ++s) {
             if (!sc_pread_exact(fd, buf + total_read, (size_t)SC_SAMPLE_SLICE, offsets[s])) {
                 return false;
             }
             total_read += (size_t)SC_SAMPLE_SLICE;
         }
     }
-    *crc_out = fci_crc32c(buf, total_read);
+    sc_compute_sample_mac(sample_key, file_size, buf, total_read, mac_out);
     return true;
 }
 
@@ -272,12 +337,15 @@ static bool sc_stat_posix_fd(int fd, fci_stat_t *out) {
 }
 #endif
 
-static bool sc_sample_file_crc32c(const char *path, uint64_t file_size, uint32_t *crc_out) {
-    if (crc_out == NULL) {
+static bool sc_sample_file_mac(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
+                               const char *path, size_t path_len,
+                               uint64_t file_size, int64_t mtime_ns,
+                               uint8_t mac_out[SC_MAC_LEN]) {
+    if (mac_out == NULL) {
         return false;
     }
     if (file_size == 0U) {
-        *crc_out = 0U;
+        sc_compute_sample_mac(sample_key, 0U, NULL, 0U, mac_out);
         return true;
     }
 
@@ -291,35 +359,43 @@ static bool sc_sample_file_crc32c(const char *path, uint64_t file_size, uint32_t
     if (h == INVALID_HANDLE_VALUE) {
         return false;
     }
-    bool ok = sc_sample_handle_crc32c(h, file_size, crc_out);
+    bool ok = sc_sample_handle_mac(h, sample_key, path, path_len, file_size, mtime_ns, mac_out);
     CloseHandle(h);
     return ok;
 #else
-    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         return false;
     }
-    bool ok = sc_sample_fd_crc32c(fd, file_size, crc_out);
+    bool ok = sc_sample_fd_mac(fd, sample_key, path, path_len, file_size, mtime_ns, mac_out);
     (void)close(fd);
     return ok;
 #endif
 }
 
-/* Identical head/middle/tail CRC32C sample computed directly from an in-memory buffer. */
-static uint32_t sc_sample_buf_crc32c(const uint8_t *data, size_t len) {
+/* Identical keyed-BLAKE3 sample MAC computed directly from an in-memory buffer. */
+static void sc_sample_buf_mac(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
+                              const char *path, size_t path_len,
+                              int64_t mtime_ns,
+                              const uint8_t *data, size_t len,
+                              uint8_t mac_out[SC_MAC_LEN]) {
     if (len == 0U || data == NULL) {
-        return 0U;
+        sc_compute_sample_mac(sample_key, 0U, NULL, 0U, mac_out);
+        return;
     }
     if (len <= (size_t)SC_SAMPLE_MAX) {
-        return fci_crc32c(data, len);
+        sc_compute_sample_mac(sample_key, (uint64_t)len, data, len, mac_out);
+        return;
     }
-    uint8_t buf[SC_SAMPLE_MAX];
-    size_t  mid = (len / 2U) - ((size_t)SC_SAMPLE_SLICE / 2U);
-    memcpy(buf, data, (size_t)SC_SAMPLE_SLICE);
-    memcpy(buf + (size_t)SC_SAMPLE_SLICE, data + mid, (size_t)SC_SAMPLE_SLICE);
-    memcpy(buf + (2U * (size_t)SC_SAMPLE_SLICE),
+    uint8_t  buf[SC_SAMPLE_MAX];
+    size_t   mid = (len / 2U) - ((size_t)SC_SAMPLE_SLICE / 2U);
+    uint64_t sec = sc_secret_interior_offset(sample_key, path, path_len, (uint64_t)len, mtime_ns);
+    memcpy(buf + 0U * (size_t)SC_SAMPLE_SLICE, data, (size_t)SC_SAMPLE_SLICE);
+    memcpy(buf + 1U * (size_t)SC_SAMPLE_SLICE, data + mid, (size_t)SC_SAMPLE_SLICE);
+    memcpy(buf + 2U * (size_t)SC_SAMPLE_SLICE,
            data + (len - (size_t)SC_SAMPLE_SLICE), (size_t)SC_SAMPLE_SLICE);
-    return fci_crc32c(buf, (size_t)SC_SAMPLE_MAX);
+    memcpy(buf + 3U * (size_t)SC_SAMPLE_SLICE, data + (size_t)sec, (size_t)SC_SAMPLE_SLICE);
+    sc_compute_sample_mac(sample_key, (uint64_t)len, buf, (size_t)SC_SAMPLE_MAX, mac_out);
 }
 
 static bool sc_grow(fci_statcache_t *sc, size_t min_cap) {
@@ -374,19 +450,23 @@ static sc_slot_t *sc_find_slot(const fci_statcache_t *sc, const char *path,
 static bool sc_upsert_unlocked(fci_statcache_t *sc, const char *path, uint32_t path_len,
                                uint64_t size, int64_t mtime_ns, int64_t ctime_ns,
                                uint64_t inode_id, uint64_t change_id,
-                               uint32_t sample_crc, uint32_t flags,
+                               const uint8_t sample_mac[SC_MAC_LEN], uint32_t flags,
                                const fci_digest_t *digest) {
     uint64_t   h = fci_mix64(path, path_len, SC_HASH_SEED);
     sc_slot_t *s = sc_find_slot(sc, path, path_len, h);
     if (s != NULL) {
-        s->size          = size;
-        s->mtime_ns      = mtime_ns;
-        s->ctime_ns      = ctime_ns;
-        s->inode_id      = inode_id;
-        s->change_id     = change_id;
-        s->sample_crc32c = sample_crc;
-        s->flags         = flags;
-        s->digest        = *digest;
+        s->size      = size;
+        s->mtime_ns  = mtime_ns;
+        s->ctime_ns  = ctime_ns;
+        s->inode_id  = inode_id;
+        s->change_id = change_id;
+        s->flags     = flags;
+        if (sample_mac != NULL) {
+            memcpy(s->sample_mac, sample_mac, (size_t)SC_MAC_LEN);
+        } else {
+            memset(s->sample_mac, 0, (size_t)SC_MAC_LEN);
+        }
+        s->digest = *digest;
         return true;
     }
     if (sc->count >= SC_MAX_ENTRIES) {
@@ -409,18 +489,22 @@ static bool sc_upsert_unlocked(fci_statcache_t *sc, const char *path, uint32_t p
     while (sc->slots[pos].path != NULL) {
         pos = (pos + 1U) & mask;
     }
-    sc->slots[pos].path          = dup;
-    sc->slots[pos].path_len      = path_len;
-    sc->slots[pos].path_owned    = 1U;
-    sc->slots[pos].path_hash     = h;
-    sc->slots[pos].size          = size;
-    sc->slots[pos].mtime_ns      = mtime_ns;
-    sc->slots[pos].ctime_ns      = ctime_ns;
-    sc->slots[pos].inode_id      = inode_id;
-    sc->slots[pos].change_id     = change_id;
-    sc->slots[pos].sample_crc32c = sample_crc;
-    sc->slots[pos].flags         = flags;
-    sc->slots[pos].digest        = *digest;
+    sc->slots[pos].path       = dup;
+    sc->slots[pos].path_len   = path_len;
+    sc->slots[pos].path_owned = 1U;
+    sc->slots[pos].path_hash  = h;
+    sc->slots[pos].size       = size;
+    sc->slots[pos].mtime_ns   = mtime_ns;
+    sc->slots[pos].ctime_ns   = ctime_ns;
+    sc->slots[pos].inode_id   = inode_id;
+    sc->slots[pos].change_id  = change_id;
+    sc->slots[pos].flags      = flags;
+    if (sample_mac != NULL) {
+        memcpy(sc->slots[pos].sample_mac, sample_mac, (size_t)SC_MAC_LEN);
+    } else {
+        memset(sc->slots[pos].sample_mac, 0, (size_t)SC_MAC_LEN);
+    }
+    sc->slots[pos].digest = *digest;
     sc->count++;
     return true;
 }
@@ -428,19 +512,23 @@ static bool sc_upsert_unlocked(fci_statcache_t *sc, const char *path, uint32_t p
 static bool sc_insert_arena_unlocked(fci_statcache_t *sc, char *arena_path, uint32_t path_len,
                                      uint64_t size, int64_t mtime_ns, int64_t ctime_ns,
                                      uint64_t inode_id, uint64_t change_id,
-                                     uint32_t sample_crc, uint32_t flags,
+                                     const uint8_t sample_mac[SC_MAC_LEN], uint32_t flags,
                                      const fci_digest_t *digest) {
     uint64_t   h = fci_mix64(arena_path, path_len, SC_HASH_SEED);
     sc_slot_t *s = sc_find_slot(sc, arena_path, path_len, h);
     if (s != NULL) {
-        s->size          = size;
-        s->mtime_ns      = mtime_ns;
-        s->ctime_ns      = ctime_ns;
-        s->inode_id      = inode_id;
-        s->change_id     = change_id;
-        s->sample_crc32c = sample_crc;
-        s->flags         = flags;
-        s->digest        = *digest;
+        s->size      = size;
+        s->mtime_ns  = mtime_ns;
+        s->ctime_ns  = ctime_ns;
+        s->inode_id  = inode_id;
+        s->change_id = change_id;
+        s->flags     = flags;
+        if (sample_mac != NULL) {
+            memcpy(s->sample_mac, sample_mac, (size_t)SC_MAC_LEN);
+        } else {
+            memset(s->sample_mac, 0, (size_t)SC_MAC_LEN);
+        }
+        s->digest = *digest;
         return true;
     }
     if (sc->count >= SC_MAX_ENTRIES) {
@@ -456,18 +544,22 @@ static bool sc_insert_arena_unlocked(fci_statcache_t *sc, char *arena_path, uint
     while (sc->slots[pos].path != NULL) {
         pos = (pos + 1U) & mask;
     }
-    sc->slots[pos].path          = arena_path;
-    sc->slots[pos].path_len      = path_len;
-    sc->slots[pos].path_owned    = 0U;
-    sc->slots[pos].path_hash     = h;
-    sc->slots[pos].size          = size;
-    sc->slots[pos].mtime_ns      = mtime_ns;
-    sc->slots[pos].ctime_ns      = ctime_ns;
-    sc->slots[pos].inode_id      = inode_id;
-    sc->slots[pos].change_id     = change_id;
-    sc->slots[pos].sample_crc32c = sample_crc;
-    sc->slots[pos].flags         = flags;
-    sc->slots[pos].digest        = *digest;
+    sc->slots[pos].path       = arena_path;
+    sc->slots[pos].path_len   = path_len;
+    sc->slots[pos].path_owned = 0U;
+    sc->slots[pos].path_hash  = h;
+    sc->slots[pos].size       = size;
+    sc->slots[pos].mtime_ns   = mtime_ns;
+    sc->slots[pos].ctime_ns   = ctime_ns;
+    sc->slots[pos].inode_id   = inode_id;
+    sc->slots[pos].change_id  = change_id;
+    sc->slots[pos].flags      = flags;
+    if (sample_mac != NULL) {
+        memcpy(sc->slots[pos].sample_mac, sample_mac, (size_t)SC_MAC_LEN);
+    } else {
+        memset(sc->slots[pos].sample_mac, 0, (size_t)SC_MAC_LEN);
+    }
+    sc->slots[pos].digest = *digest;
     sc->count++;
     return true;
 }
@@ -508,11 +600,13 @@ static void sc_load_file(fci_statcache_t *sc) {
         free(data);
         return;
     }
-    uint32_t got_crc = fci_crc32c(data + SC_HEADER_SIZE, len - SC_HEADER_SIZE);
+    uint32_t got_crc = fci_crc32c(data + 16U, len - 16U);
     if (got_crc != exp_crc) {
         free(data);
         return;
     }
+    memcpy(sc->sample_key, data + 16U, FCI_BLAKE3_OUT_LEN);
+    sc->has_sample_key = true;
 
     /* Pre-scan total path bytes to pack all loaded paths into one contiguous arena. */
     size_t   arena_bytes = 0U;
@@ -560,17 +654,18 @@ static void sc_load_file(fci_statcache_t *sc) {
         int64_t  ct    = (int64_t)fci_load_le64(data + off + 20U);
         uint64_t ino   = fci_load_le64(data + off + 28U);
         uint64_t chg   = fci_load_le64(data + off + 36U);
-        uint32_t scrc  = fci_load_le32(data + off + 44U);
-        uint32_t flags = fci_load_le32(data + off + 48U);
+        uint32_t flags = fci_load_le32(data + off + 44U);
+        uint8_t  smac[SC_MAC_LEN];
+        memcpy(smac, data + off + 48U, (size_t)SC_MAC_LEN);
         fci_digest_t dig;
-        memcpy(dig.bytes, data + off + 52U, 32U);
+        memcpy(dig.bytes, data + off + 64U, 32U);
         off += SC_RECORD_FIXED;
         char *dst = arena + a_off;
         memcpy(dst, data + off, (size_t)plen);
         dst[plen] = '\0';
         a_off += (size_t)plen + 1U;
         (void)sc_insert_arena_unlocked(sc, dst, plen,
-                                       sz, mt, ct, ino, chg, scrc, flags, &dig);
+                                       sz, mt, ct, ino, chg, smac, flags, &dig);
         off += (size_t)plen;
     }
     free(data);
@@ -594,6 +689,10 @@ fci_statcache_t *fci_statcache_open(const char *file_path) {
         }
     }
     sc_load_file(sc);
+    if (!sc->has_sample_key) {
+        fci_random_bytes(sc->sample_key, FCI_BLAKE3_OUT_LEN);
+        sc->has_sample_key = true;
+    }
     return sc;
 }
 
@@ -674,7 +773,8 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
     bool     have_prev     = false;
     bool     meta_same_mt  = false;
     bool     need_sample   = (verify == FCI_STATCACHE_SAMPLE);
-    uint32_t sample_crc    = 0U;
+    uint8_t  sample_mac[SC_MAC_LEN];
+    memset(sample_mac, 0, sizeof(sample_mac));
     uint32_t sample_flags  = 0U;
     fci_digest_t prev_dig;
     memset(&prev_dig, 0, sizeof(prev_dig));
@@ -707,22 +807,28 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                 return FCI_OK;
             }
             if (verify == FCI_STATCACHE_SAMPLE && meta_ok &&
-                (slot->flags & SC_FLAG_HAS_CRC) != 0U) {
-                uint32_t     exp_crc = slot->sample_crc32c;
-                fci_digest_t cand    = slot->digest;
+                (slot->flags & SC_FLAG_HAS_MAC) != 0U) {
+                uint8_t      exp_mac[SC_MAC_LEN];
+                memcpy(exp_mac, slot->sample_mac, sizeof(exp_mac));
+                fci_digest_t cand = slot->digest;
                 fci_mutex_unlock(sc->mu);
 
-                uint32_t got_crc = 0U;
+                uint8_t got_mac[SC_MAC_LEN];
+                memset(got_mac, 0, sizeof(got_mac));
 #if defined(FCI_OS_WINDOWS)
-                bool sampled = sc_sample_handle_crc32c(sample_h, fst.size, &got_crc);
+                bool sampled = sc_sample_handle_mac(sample_h, sc->sample_key,
+                                                    file_path, plen_sz,
+                                                    fst.size, fst.mtime_ns, got_mac);
                 CloseHandle(sample_h);
                 sample_h = INVALID_HANDLE_VALUE;
 #else
-                bool sampled = sc_sample_fd_crc32c(sample_fd, fst.size, &got_crc);
+                bool sampled = sc_sample_fd_mac(sample_fd, sc->sample_key,
+                                                file_path, plen_sz,
+                                                fst.size, fst.mtime_ns, got_mac);
                 (void)close(sample_fd);
                 sample_fd = -1;
 #endif
-                if (sampled && got_crc == exp_crc) {
+                if (sampled && sc_mac_eq(got_mac, exp_mac)) {
                     fci_mutex_lock(sc->mu);
                     sc->hits++;
                     sc->verified_hits++;
@@ -733,7 +839,7 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                     return FCI_OK;
                 }
                 /* Sample mismatch (or transient sample failure) on matching mtime+size.
-                 * Only count tamper and cache got_crc when sampling succeeded. */
+                 * Only count tamper and cache got_mac when sampling succeeded. */
                 fci_mutex_lock(sc->mu);
                 sc->misses++;
                 if (sampled) {
@@ -741,8 +847,8 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                 }
                 fci_mutex_unlock(sc->mu);
                 if (sampled) {
-                    sample_crc   = got_crc;
-                    sample_flags = SC_FLAG_HAS_CRC;
+                    memcpy(sample_mac, got_mac, sizeof(sample_mac));
+                    sample_flags = SC_FLAG_HAS_MAC;
                 }
                 goto do_rehash;
             }
@@ -759,8 +865,10 @@ do_rehash:
 #if defined(FCI_OS_WINDOWS)
         if (sample_h != INVALID_HANDLE_VALUE) {
             if (need_sample && sample_flags == 0U &&
-                sc_sample_handle_crc32c(sample_h, fst.size, &sample_crc)) {
-                sample_flags = SC_FLAG_HAS_CRC;
+                sc_sample_handle_mac(sample_h, sc->sample_key,
+                                     file_path, plen_sz,
+                                     fst.size, fst.mtime_ns, sample_mac)) {
+                sample_flags = SC_FLAG_HAS_MAC;
             }
             CloseHandle(sample_h);
             sample_h = INVALID_HANDLE_VALUE;
@@ -768,8 +876,10 @@ do_rehash:
 #else
         if (sample_fd >= 0) {
             if (need_sample && sample_flags == 0U &&
-                sc_sample_fd_crc32c(sample_fd, fst.size, &sample_crc)) {
-                sample_flags = SC_FLAG_HAS_CRC;
+                sc_sample_fd_mac(sample_fd, sc->sample_key,
+                                 file_path, plen_sz,
+                                 fst.size, fst.mtime_ns, sample_mac)) {
+                sample_flags = SC_FLAG_HAS_MAC;
             }
             (void)close(sample_fd);
             sample_fd = -1;
@@ -790,13 +900,15 @@ do_rehash:
         }
 
         if (need_sample && sample_flags == 0U) {
-            if (sc_sample_file_crc32c(file_path, nb, &sample_crc)) {
-                sample_flags = SC_FLAG_HAS_CRC;
+            if (sc_sample_file_mac(sc->sample_key, file_path, plen_sz,
+                                   nb, fst.mtime_ns, sample_mac)) {
+                sample_flags = SC_FLAG_HAS_MAC;
             }
         } else if (sample_flags != 0U && nb != fst.size) {
             sample_flags = 0U;
-            if (sc_sample_file_crc32c(file_path, nb, &sample_crc)) {
-                sample_flags = SC_FLAG_HAS_CRC;
+            if (sc_sample_file_mac(sc->sample_key, file_path, plen_sz,
+                                   nb, fst.mtime_ns, sample_mac)) {
+                sample_flags = SC_FLAG_HAS_MAC;
             }
         }
 
@@ -806,7 +918,7 @@ do_rehash:
                                   (fst.identity_exact ? SC_FLAG_EXACT_META : 0U);
             if (sc_upsert_unlocked(sc, file_path, (uint32_t)plen_sz,
                                    nb, fst.mtime_ns, fst.ctime_ns, fst.inode_id,
-                                   fst.change_id, sample_crc, meta_flags, &dig)) {
+                                   fst.change_id, sample_mac, meta_flags, &dig)) {
                 sc->dirty = true;
             }
             fci_mutex_unlock(sc->mu);
@@ -873,7 +985,8 @@ void fci_statcache_hash_buffer_ex(fci_statcache_t *sc,
     uint64_t               h            = fci_mix64(file_path, plen, SC_HASH_SEED);
     bool                   have_prev    = false;
     bool                   meta_same_mt = false;
-    uint32_t               sample_crc   = 0U;
+    uint8_t                sample_mac[SC_MAC_LEN];
+    memset(sample_mac, 0, sizeof(sample_mac));
     uint32_t               sample_flags = 0U;
     fci_statcache_verify_t verify       = FCI_STATCACHE_FAST;
     fci_digest_t           prev_dig;
@@ -910,13 +1023,16 @@ void fci_statcache_hash_buffer_ex(fci_statcache_t *sc,
             return;
         }
         if (verify == FCI_STATCACHE_SAMPLE && meta_ok &&
-            (slot->flags & SC_FLAG_HAS_CRC) != 0U) {
-            uint32_t     exp_crc = slot->sample_crc32c;
-            fci_digest_t cand    = slot->digest;
+            (slot->flags & SC_FLAG_HAS_MAC) != 0U) {
+            uint8_t      exp_mac[SC_MAC_LEN];
+            memcpy(exp_mac, slot->sample_mac, sizeof(exp_mac));
+            fci_digest_t cand = slot->digest;
             fci_mutex_unlock(sc->mu);
 
-            uint32_t got_crc = sc_sample_buf_crc32c(data, len);
-            if (got_crc == exp_crc) {
+            uint8_t got_mac[SC_MAC_LEN];
+            sc_sample_buf_mac(sc->sample_key, file_path, plen_sz, fst.mtime_ns,
+                              data, len, got_mac);
+            if (sc_mac_eq(got_mac, exp_mac)) {
                 fci_mutex_lock(sc->mu);
                 sc->hits++;
                 sc->verified_hits++;
@@ -931,8 +1047,8 @@ void fci_statcache_hash_buffer_ex(fci_statcache_t *sc,
             sc->misses++;
             sc->tamper_detected++;
             fci_mutex_unlock(sc->mu);
-            sample_crc   = got_crc;
-            sample_flags = SC_FLAG_HAS_CRC;
+            memcpy(sample_mac, got_mac, sizeof(sample_mac));
+            sample_flags = SC_FLAG_HAS_MAC;
             goto do_hash;
         }
         if (meta_same_mt && !meta_ok) {
@@ -955,8 +1071,9 @@ do_hash:
         }
 
         if (verify == FCI_STATCACHE_SAMPLE && sample_flags == 0U) {
-            sample_crc   = sc_sample_buf_crc32c(data, len);
-            sample_flags = SC_FLAG_HAS_CRC;
+            sc_sample_buf_mac(sc->sample_key, file_path, plen_sz, fst.mtime_ns,
+                              data, len, sample_mac);
+            sample_flags = SC_FLAG_HAS_MAC;
         }
 
         fci_mutex_lock(sc->mu);
@@ -964,7 +1081,7 @@ do_hash:
                               (fst.identity_exact ? SC_FLAG_EXACT_META : 0U);
         if (sc_upsert_unlocked(sc, file_path, plen,
                                fst.size, fst.mtime_ns, fst.ctime_ns, fst.inode_id,
-                               fst.change_id, sample_crc, meta_flags, &dig)) {
+                               fst.change_id, sample_mac, meta_flags, &dig)) {
             sc->dirty = true;
         }
         fci_mutex_unlock(sc->mu);
@@ -1081,15 +1198,17 @@ static void sc_merge_disk_entries(fci_statcache_t *sc) {
     if (disk == NULL) {
         return;
     }
+    bool same_key = (memcmp(disk->sample_key, sc->sample_key, FCI_BLAKE3_OUT_LEN) == 0);
     for (size_t i = 0; i < disk->cap; ++i) {
         const sc_slot_t *d = &disk->slots[i];
         if (d->path == NULL) {
             continue;
         }
         if (sc_find_slot(sc, d->path, d->path_len, d->path_hash) == NULL) {
+            uint32_t mflags = same_key ? d->flags : (d->flags & ~(uint32_t)SC_FLAG_HAS_MAC);
             (void)sc_upsert_unlocked(sc, d->path, d->path_len, d->size, d->mtime_ns,
                                      d->ctime_ns, d->inode_id, d->change_id,
-                                     d->sample_crc32c, d->flags, &d->digest);
+                                     same_key ? d->sample_mac : NULL, mflags, &d->digest);
         }
     }
     fci_statcache_close(disk);
@@ -1156,15 +1275,16 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
         fci_store_le64(buf + off + 20U, (uint64_t)s->ctime_ns);
         fci_store_le64(buf + off + 28U, s->inode_id);
         fci_store_le64(buf + off + 36U, s->change_id);
-        fci_store_le32(buf + off + 44U, s->sample_crc32c);
-        fci_store_le32(buf + off + 48U, s->flags);
-        memcpy(buf + off + 52U, s->digest.bytes, 32U);
+        fci_store_le32(buf + off + 44U, s->flags);
+        memcpy(buf + off + 48U, s->sample_mac, (size_t)SC_MAC_LEN);
+        memcpy(buf + off + 64U, s->digest.bytes, 32U);
         memcpy(buf + off + SC_RECORD_FIXED, s->path, s->path_len);
         off += SC_RECORD_FIXED + (size_t)s->path_len;
         written++;
     }
 
-    uint32_t crc = fci_crc32c(buf + SC_HEADER_SIZE, off - SC_HEADER_SIZE);
+    memcpy(buf + 16U, sc->sample_key, FCI_BLAKE3_OUT_LEN);
+    uint32_t crc = fci_crc32c(buf + 16U, off - 16U);
     fci_store_le32(buf + 0U, SC_MAGIC);
     fci_store_le32(buf + 4U, SC_VERSION);
     fci_store_le32(buf + 8U, written);
@@ -1172,7 +1292,7 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
     sc->dirty = false;
     fci_mutex_unlock(sc->mu);
 
-    fci_status_t st = fci_write_file_atomic(sc->file_path, buf, off, 0644U, err);
+    fci_status_t st = fci_write_file_atomic(sc->file_path, buf, off, 0600U, err);
     if (st != FCI_OK) {
         fci_mutex_lock(sc->mu);
         sc->dirty = true;

@@ -59,17 +59,25 @@ static bool cc_ascii_istarts(const char *s, const char *prefix) {
  * inputs are modeled. Exact forms and `=` forms are both covered. */
 static bool cc_flag_reads_unmodeled_file(const char *a) {
     static const char *const k_exact[] = {
-        "-specs", "--specs", "-fplugin", "-fauto-profile", "-wrapper",
+        "-specs", "--specs", "-fplugin", "-fpass-plugin", "-fauto-profile", "-wrapper",
         "-fprofile-instr-use", "-fprofile-sample-use",
         "-fprofile-remapping-file", "-fprofile-list",
         "-fbranch-probabilities", "-fvpt",
-        "-fsanitize-blacklist", "-fsanitize-ignorelist", "--config"
+        "-fsanitize-blacklist", "-fsanitize-ignorelist",
+        "-fsanitize-coverage-allowlist", "-fsanitize-coverage-ignorelist",
+        "-fxray-attr-list", "-fxray-always-instrument", "-fxray-never-instrument",
+        "-fthinlto-index", "-fembed-bitcode", "-fembed-bitcode-marker",
+        "--config"
     };
     static const char *const k_prefix[] = {
-        "-specs=", "--specs=", "-fplugin=", "-fauto-profile=",
+        "-specs=", "--specs=", "-fplugin=", "-fpass-plugin=", "-fauto-profile=",
         "-fprofile-use=", "-fprofile-instr-use=", "-fprofile-sample-use=",
         "-fprofile-remapping-file=", "-fprofile-list=",
-        "-fsanitize-blacklist=", "-fsanitize-ignorelist=", "--config="
+        "-fprofile-exclude-files=", "-fprofile-filter-files=",
+        "-fsanitize-blacklist=", "-fsanitize-ignorelist=",
+        "-fsanitize-coverage-allowlist=", "-fsanitize-coverage-ignorelist=",
+        "-fxray-attr-list=", "-fxray-always-instrument=", "-fxray-never-instrument=",
+        "-fthinlto-index=", "-fembed-bitcode=", "--config="
     };
     for (size_t i = 0U; i < sizeof(k_exact) / sizeof(k_exact[0]); ++i) {
         if (strcmp(a, k_exact[i]) == 0) return true;
@@ -183,7 +191,7 @@ static bool cc_xclang_reads_file(const char *flag, const char *next) {
         "-fmodule-", "-fmodules-", "-fprofile-instr-use=",
         "-fprofile-sample-use=", "-fprofile-instrument-use-path=",
         "-fprebuilt-module-path=", "-dependency-file=", "-fplugin=",
-        "-specs="
+        "-fpass-plugin=", "-fthinlto-index=", "-specs="
     };
     for (size_t i = 0U; i < sizeof(k_exact) / sizeof(k_exact[0]); ++i) {
         if (strcmp(next, k_exact[i]) == 0) return true;
@@ -687,6 +695,12 @@ static bool rsp_expand_token(const char *tok, size_t len, rsp_vec_t *out, uint32
 }
 
 static bool rsp_expand_file(const char *path, rsp_vec_t *out, uint32_t depth) {
+    const char *ws_only = fci_getenv("FASTCI_RSP_WORKSPACE_ONLY");
+    if (ws_only != NULL && (strcmp(ws_only, "1") == 0 || strcmp(ws_only, "true") == 0)) {
+        if (!fci_path_is_safe_rel(path)) {
+            return false;
+        }
+    }
     uint8_t *data = NULL;
     size_t   len  = 0;
     if (fci_read_file(path, RSP_MAX_FILE_SIZE, &data, &len, NULL) != FCI_OK || data == NULL) {
@@ -851,6 +865,7 @@ static fci_remote_cas_t *open_remote_cas_if_configured(const fci_ccache_opts_t *
     memset(&ropts, 0, sizeof(ropts));
     ropts.url          = rurl;
     ropts.bearer_token = (opts != NULL) ? opts->remote_token : NULL;
+    ropts.signing_key  = (opts != NULL) ? opts->remote_sign_key : NULL;
     ropts.read_only    = ro;
     return fci_remote_cas_open(&ropts, NULL);
 }
@@ -3063,7 +3078,8 @@ static void cc_hash_diag_and_codegen_env(fci_blake3_t *h) {
     /* Diagnostics language/colours are replayed from the cache, and MSVC's
      * /showIncludes prefix follows VSLANG. ccache treats these as inputs. */
     static const char *const k_diag_env[] = {
-        "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "GCC_COLORS", "VSLANG"
+        "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "GCC_COLORS", "VSLANG",
+        "FORCE_COLOR", "NO_COLOR", "CLICOLOR_FORCE", "GCC_EXTRA_DIAGNOSTIC_OUTPUT"
     };
     for (size_t i = 0; i < sizeof(k_diag_env) / sizeof(k_diag_env[0]); ++i) {
         const char *ev      = fci_getenv(k_diag_env[i]);
@@ -3074,11 +3090,13 @@ static void cc_hash_diag_and_codegen_env(fci_blake3_t *h) {
             hash_str(h, ev);
         }
     }
-    /* Toolchain/platform variables that change code generation or compiler
-     * selection without necessarily changing the probed include dirs. */
+    /* Toolchain/platform variables that change code generation, embedded
+     * timestamps, or compiler selection without changing probed include dirs. */
     static const char *const k_codegen_env[] = {
         "GCC_COMPARE_DEBUG", "I_MPI_CC", "I_MPI_CXX", "CCC_OVERRIDE_OPTIONS",
-        "MACOSX_DEPLOYMENT_TARGET", "DEVELOPER_DIR", "SDKROOT"
+        "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
+        "DEVELOPER_DIR", "SDKROOT", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE",
+        "CLANG_CONFIG_FILE_SYSTEM_DIR", "CLANG_CONFIG_FILE_USER_DIR"
     };
     for (size_t i = 0; i < sizeof(k_codegen_env) / sizeof(k_codegen_env[0]); ++i) {
         const char *ev      = fci_getenv(k_codegen_env[i]);
@@ -5226,6 +5244,16 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                               (env_disable != NULL && strcmp(env_disable, "1") == 0);
     if (disabled) {
         (void)snprintf(st_local.reason, sizeof(st_local.reason), "cache disabled (--no-cache/FASTCI_CC_DISABLE)");
+        fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
+        st_local.total_ns = fci_now_ns() - t_total;
+        if (stats_out != NULL) *stats_out = st_local;
+        return st;
+    }
+
+    /* Dynamic linker preload can intercept compiler I/O, time, or codegen
+     * invisibly; bail safely to direct execution so poisoned output is never cached. */
+    if (cc_env_nonempty("LD_PRELOAD") || cc_env_nonempty("DYLD_INSERT_LIBRARIES")) {
+        (void)snprintf(st_local.reason, sizeof(st_local.reason), "dynamic linker preload env set");
         fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
         st_local.total_ns = fci_now_ns() - t_total;
         if (stats_out != NULL) *stats_out = st_local;

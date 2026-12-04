@@ -55,6 +55,7 @@ typedef struct {
     fci_statcache_verify_t verify_inputs;    /* fast | sample | strict */
     const char            *remote_cache_url; /* override pipeline/env remote CAS URL */
     const char            *remote_token;     /* optional bearer token */
+    const char            *remote_sign_key;  /* optional action manifest MAC secret */
     bool                   remote_read_only; /* disable remote pushes */
     bool                   fail_fast;        /* default true */
     bool        verbose;

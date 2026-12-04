@@ -7612,7 +7612,7 @@ static void test_globs_exclusions_and_toolchain_cmd(void) {
     EXPECT_TRUE(!fci_glob_match("src/**/*.c", "src/foo/../evil.c"));
     EXPECT_TRUE(!fci_glob_match("**/*.c", "src/../evil.c"));
     EXPECT_TRUE(!fci_glob_match("src/*/evil.c", "src/../evil.c"));
-    EXPECT_TRUE(!fci_glob_match("src/??/evil.c", "src/../evil.c"));
+    EXPECT_TRUE(!fci_glob_match("src/?" "?/evil.c", "src/../evil.c"));
     EXPECT_TRUE(!fci_glob_match("src/**", "src\\..\\evil.c"));
     EXPECT_TRUE(!fci_glob_match("**", "../evil.c"));
     EXPECT_TRUE(!fci_glob_match("../evil.c", "../evil.c"));
@@ -13965,6 +13965,526 @@ static void test_perf_bottlenecks_dag_cond_and_remote_pool(void) {
     }
 }
 
+static void test_arch_security_hardening_all_five(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_archsec_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+
+    /* 1a. Official BLAKE3 KEYED_HASH: streaming == one-shot, differs from unkeyed & key-sensitive */
+    {
+        uint8_t key1[32], key2[32], msg[3072];
+        for (size_t i = 0U; i < 32U; ++i) {
+            key1[i] = (uint8_t)(0xA0U + i);
+            key2[i] = key1[i];
+        }
+        key2[15] ^= 0x01U;
+        for (size_t i = 0U; i < sizeof(msg); ++i) {
+            msg[i] = (uint8_t)((i * 73U + 19U) & 0xFFU);
+        }
+
+        fci_digest_t k_one_small, k_str_small, unkeyed_small, k2_small;
+        fci_blake3_keyed(key1, msg, 123U, &k_one_small);
+        fci_blake3(msg, 123U, &unkeyed_small);
+        fci_blake3_keyed(key2, msg, 123U, &k2_small);
+        fci_blake3_t hs;
+        fci_blake3_init_keyed(&hs, key1);
+        fci_blake3_update(&hs, msg, 50U);
+        fci_blake3_update(&hs, msg + 50U, 73U);
+        fci_blake3_final(&hs, &k_str_small);
+        EXPECT_TRUE(fci_digest_eq(&k_one_small, &k_str_small));
+        EXPECT_TRUE(!fci_digest_eq(&k_one_small, &unkeyed_small));
+        EXPECT_TRUE(!fci_digest_eq(&k_one_small, &k2_small));
+
+        /* Multi-chunk (3072 bytes > 1024) streaming == one-shot */
+        fci_digest_t k_one_big, k_str_big, unkeyed_big;
+        fci_blake3_keyed(key1, msg, sizeof(msg), &k_one_big);
+        fci_blake3(msg, sizeof(msg), &unkeyed_big);
+        fci_blake3_init_keyed(&hs, key1);
+        fci_blake3_update(&hs, msg, 777U);
+        fci_blake3_update(&hs, msg + 777U, 1500U);
+        fci_blake3_update(&hs, msg + 2277U, sizeof(msg) - 2277U);
+        fci_blake3_final(&hs, &k_str_big);
+        EXPECT_TRUE(fci_digest_eq(&k_one_big, &k_str_big));
+        EXPECT_TRUE(!fci_digest_eq(&k_one_big, &unkeyed_big));
+
+        /* OS CSPRNG entropy helper */
+        uint8_t r1[32], r2[32];
+        fci_random_bytes(r1, sizeof(r1));
+        fci_random_bytes(r2, sizeof(r2));
+        EXPECT_TRUE(memcmp(r1, r2, sizeof(r1)) != 0);
+    }
+
+    /* 1b. Statcache v5 keyed BLAKE3 sample MAC: <= 16 KiB full coverage + > 16 KiB persistence */
+    {
+        char sc_path[FCI_MAX_PATH], f15k[FCI_MAX_PATH], f24k[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(sc_path, sizeof(sc_path), root, "sc_v5.bin"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(f15k,    sizeof(f15k),    root, "file_15k.bin"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(f24k,    sizeof(f24k),    root, "file_24k.bin"), FCI_OK);
+
+        const size_t n15 = 15U * 1024U;
+        const size_t n24 = 24U * 1024U;
+        uint8_t *b15 = (uint8_t *)malloc(n15);
+        uint8_t *b24 = (uint8_t *)malloc(n24);
+        EXPECT_TRUE(b15 != NULL && b24 != NULL);
+        for (size_t i = 0U; i < n15; ++i) b15[i] = (uint8_t)((i * 13U + 5U) & 0xFFU);
+        for (size_t i = 0U; i < n24; ++i) b24[i] = (uint8_t)((i * 29U + 11U) & 0xFFU);
+        EXPECT_EQ_U64(fci_write_file_atomic(f15k, b15, n15, 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(f24k, b24, n24, 0644U, &err), FCI_OK);
+        fci_digest_t exp15, exp24;
+        fci_blake3(b15, n15, &exp15);
+        fci_blake3(b24, n24, &exp24);
+
+        fci_statcache_t *sc = fci_statcache_open(sc_path);
+        EXPECT_TRUE(sc != NULL);
+        fci_digest_t d15, d24;
+        bool h15 = true, h24 = true;
+        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f15k, FCI_STATCACHE_SAMPLE, &d15, NULL, &h15, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f24k, FCI_STATCACHE_SAMPLE, &d24, NULL, &h24, &err), FCI_OK);
+        EXPECT_TRUE(!h15 && !h24);
+        EXPECT_TRUE(fci_digest_eq(&d15, &exp15) && fci_digest_eq(&d24, &exp24));
+        EXPECT_EQ_U64(fci_statcache_flush(sc, &err), FCI_OK);
+        fci_statcache_close(sc);
+
+        /* Reopen v5 cache: persisted secret key reproduces exact sample_mac hits */
+        sc = fci_statcache_open(sc_path);
+        EXPECT_TRUE(sc != NULL);
+        h15 = false; h24 = false;
+        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f15k, FCI_STATCACHE_SAMPLE, &d15, NULL, &h15, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f24k, FCI_STATCACHE_SAMPLE, &d24, NULL, &h24, &err), FCI_OK);
+        EXPECT_TRUE(h15 && h24);
+
+        /* Mutate 1 byte at offset 4500 in 15 KiB file (was a blind spot under old 12 KiB threshold!) */
+        b15[4500] ^= 0xFFU;
+        EXPECT_EQ_U64(fci_write_file_atomic(f15k, b15, n15, 0644U, &err), FCI_OK);
+        fci_digest_t exp15_new;
+        fci_blake3(b15, n15, &exp15_new);
+        h15 = true;
+        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f15k, FCI_STATCACHE_SAMPLE, &d15, NULL, &h15, &err), FCI_OK);
+        EXPECT_TRUE(!h15);
+        EXPECT_TRUE(fci_digest_eq(&d15, &exp15_new));
+
+        /* Mutate 1 byte in tail of 24 KiB file -> detected via keyed BLAKE3 sample MAC */
+        b24[n24 - 100U] ^= 0xA5U;
+        EXPECT_EQ_U64(fci_write_file_atomic(f24k, b24, n24, 0644U, &err), FCI_OK);
+        fci_digest_t exp24_new;
+        fci_blake3(b24, n24, &exp24_new);
+        h24 = true;
+        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f24k, FCI_STATCACHE_SAMPLE, &d24, NULL, &h24, &err), FCI_OK);
+        EXPECT_TRUE(!h24);
+        EXPECT_TRUE(fci_digest_eq(&d24, &exp24_new));
+
+        fci_statcache_close(sc);
+        free(b15);
+        free(b24);
+    }
+
+    /* 2. Local trust model: non-blocking regular-file-only fci_read_file_meta rejects FIFO */
+#if !defined(FCI_OS_WINDOWS)
+    {
+        char fifo_path[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(fifo_path, sizeof(fifo_path), root, "trap.fifo"), FCI_OK);
+        if (mkfifo(fifo_path, 0600) == 0) {
+            uint8_t *fdata = NULL;
+            size_t   flen  = 0U;
+            fci_file_meta_t fmeta;
+            fci_err_clear(&err);
+            fci_status_t st = fci_read_file_meta(fifo_path, 4096U, &fdata, &flen, &fmeta, &err);
+            EXPECT_TRUE(st != FCI_OK);
+            EXPECT_TRUE(fdata == NULL);
+            (void)unlink(fifo_path);
+        }
+    }
+#endif
+
+    /* 3. Cache key soundness + FASTCI_RSP_WORKSPACE_ONLY in ccache */
+    {
+        char cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH], rsp[FCI_MAX_PATH];
+        char cwd[FCI_MAX_PATH], abs_rsp[FCI_MAX_PATH], at_rsp[FCI_MAX_PATH + 2U];
+        EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cc_hard"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(src,  sizeof(src),  root, "unit.c"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(rsp,  sizeof(rsp),  root, "flags.rsp"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(abs_rsp, sizeof(abs_rsp), cwd, rsp), FCI_OK);
+        (void)snprintf(at_rsp, sizeof(at_rsp), "@%s", abs_rsp);
+        const char *utxt = "int fci_archsec_unit(void) { return 7; }\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(src, utxt, strlen(utxt), 0644U, &err), FCI_OK);
+
+        fci_ccache_opts_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.cache_dir = cdir;
+
+        test_env_slot_t env_slots[4];
+        env_slots[0].name = "SOURCE_DATE_EPOCH";
+        env_slots[1].name = "FASTCI_RSP_WORKSPACE_ONLY";
+        env_slots[2].name = "DYLD_INSERT_LIBRARIES";
+        env_slots[3].name = "LD_PRELOAD";
+        test_env_save_all(env_slots, 4U);
+        test_env_set_var("SOURCE_DATE_EPOCH", NULL);
+        test_env_set_var("FASTCI_RSP_WORKSPACE_ONLY", NULL);
+        test_env_set_var("DYLD_INSERT_LIBRARIES", NULL);
+        test_env_set_var("LD_PRELOAD", NULL);
+
+#if !defined(FCI_OS_WINDOWS)
+        const char *cc = fci_getenv("CC");
+        if (cc == NULL || cc[0] == '\0') cc = "cc";
+        const char *probe[2] = {cc, "--version"};
+        fci_proc_spec_t pspec;
+        memset(&pspec, 0, sizeof(pspec));
+        pspec.argv = probe; pspec.argc = 2U;
+        fci_proc_result_t pres;
+        bool has_cc = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+        fci_proc_result_free(&pres);
+        if (has_cc) {
+            EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+            EXPECT_EQ_U64(fci_write_file_atomic(rsp, "-O1\n", 4U, 0644U, &err), FCI_OK);
+            const char *argv_base[5] = {cc, "-c", src, "-o", obj};
+            fci_ccache_stats_t s1, s2, s3;
+
+            /* 3a. SOURCE_DATE_EPOCH changes cache key */
+            test_env_set_var("SOURCE_DATE_EPOCH", "1700000000");
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_base, 5U, &s1, &err), FCI_OK);
+            EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
+
+            test_env_set_var("SOURCE_DATE_EPOCH", "1700000001");
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_base, 5U, &s2, &err), FCI_OK);
+            EXPECT_TRUE(s2.cacheable && !s2.cache_hit && s2.exit_code == 0);
+
+            test_env_set_var("SOURCE_DATE_EPOCH", "1700000000");
+            (void)fci_remove_file(obj);
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_base, 5U, &s3, &err), FCI_OK);
+            EXPECT_TRUE(s3.cache_hit && s3.exit_code == 0);
+            test_env_set_var("SOURCE_DATE_EPOCH", NULL);
+
+            /* 3b. Dynamic linker preload env forces uncacheable pass-through.
+             * Use the non-native preload var so the host loader ignores it while
+             * FastCi's cross-platform preload guard triggers cleanly. */
+#  if defined(__APPLE__)
+            const char *safe_preload_var = "LD_PRELOAD";
+#  else
+            const char *safe_preload_var = "DYLD_INSERT_LIBRARIES";
+#  endif
+            test_env_set_var(safe_preload_var, "/nonexistent/preload.so");
+            fci_ccache_stats_t sp;
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_base, 5U, &sp, &err), FCI_OK);
+            EXPECT_TRUE(!sp.cacheable && !sp.cache_hit && sp.exit_code == 0);
+            test_env_set_var(safe_preload_var, NULL);
+
+            /* 3c. FASTCI_RSP_WORKSPACE_ONLY=1 blocks absolute @file.rsp expansion */
+            const char *argv_rsp[6] = {cc, "-c", at_rsp, src, "-o", obj};
+            test_env_set_var("FASTCI_RSP_WORKSPACE_ONLY", "1");
+            fci_ccache_stats_t sr1, sr2;
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_rsp, 6U, &sr1, &err), FCI_OK);
+            EXPECT_TRUE(!sr1.cacheable && !sr1.cache_hit && sr1.exit_code == 0);
+
+            test_env_set_var("FASTCI_RSP_WORKSPACE_ONLY", NULL);
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_rsp, 6U, &sr2, &err), FCI_OK);
+            EXPECT_TRUE(sr2.cacheable && sr2.exit_code == 0);
+        }
+#else
+        const char *probe[1] = {"cl"};
+        fci_proc_spec_t pspec;
+        memset(&pspec, 0, sizeof(pspec));
+        pspec.argv = probe; pspec.argc = 1U;
+        fci_proc_result_t pres;
+        bool has_cl = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK &&
+                       (pres.stdout_len > 0U || pres.stderr_len > 0U));
+        fci_proc_result_free(&pres);
+        if (has_cl) {
+            char fo_arg[FCI_MAX_PATH + 8U];
+            EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+            (void)snprintf(fo_arg, sizeof(fo_arg), "/Fo:%s", obj);
+            EXPECT_EQ_U64(fci_write_file_atomic(rsp, "/O1\n", 4U, 0644U, &err), FCI_OK);
+            const char *argv_base[5] = {"cl", "/nologo", "/c", src, fo_arg};
+            fci_ccache_stats_t s1, s2, s3;
+
+            test_env_set_var("SOURCE_DATE_EPOCH", "1700000000");
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_base, 5U, &s1, &err), FCI_OK);
+            EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
+
+            test_env_set_var("SOURCE_DATE_EPOCH", "1700000001");
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_base, 5U, &s2, &err), FCI_OK);
+            EXPECT_TRUE(s2.cacheable && !s2.cache_hit && s2.exit_code == 0);
+
+            test_env_set_var("SOURCE_DATE_EPOCH", "1700000000");
+            (void)fci_remove_file(obj);
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_base, 5U, &s3, &err), FCI_OK);
+            EXPECT_TRUE(s3.cache_hit && s3.exit_code == 0);
+            test_env_set_var("SOURCE_DATE_EPOCH", NULL);
+
+            test_env_set_var("LD_PRELOAD", "/nonexistent/preload.so");
+            fci_ccache_stats_t sp;
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_base, 5U, &sp, &err), FCI_OK);
+            EXPECT_TRUE(!sp.cacheable && !sp.cache_hit && sp.exit_code == 0);
+            test_env_set_var("LD_PRELOAD", NULL);
+
+            const char *argv_rsp[6] = {"cl", "/nologo", "/c", at_rsp, src, fo_arg};
+            test_env_set_var("FASTCI_RSP_WORKSPACE_ONLY", "1");
+            fci_ccache_stats_t sr1, sr2;
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_rsp, 6U, &sr1, &err), FCI_OK);
+            EXPECT_TRUE(!sr1.cacheable && !sr1.cache_hit && sr1.exit_code == 0);
+
+            test_env_set_var("FASTCI_RSP_WORKSPACE_ONLY", NULL);
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_rsp, 6U, &sr2, &err), FCI_OK);
+            EXPECT_TRUE(sr2.cacheable && sr2.exit_code == 0);
+        }
+#endif
+        test_env_restore_all(env_slots, 4U);
+    }
+
+    /* 5a. Remote CAS file:// backend keyed-BLAKE3 action manifest MAC */
+    {
+        char fdir[FCI_MAX_PATH], cas1_d[FCI_MAX_PATH], cas2_d[FCI_MAX_PATH];
+        char ws1[FCI_MAX_PATH], ws2[FCI_MAX_PATH], out1[FCI_MAX_PATH], out2[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(fdir,   sizeof(fdir),   root, "file_rem"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cas1_d, sizeof(cas1_d), root, "fcas1"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cas2_d, sizeof(cas2_d), root, "fcas2"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(ws1,    sizeof(ws1),    root, "fws1"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(ws2,    sizeof(ws2),    root, "fws2"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(fdir, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(ws1,  &err), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(ws2,  &err), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(out1, sizeof(out1), ws1, "art.txt"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(out2, sizeof(out2), ws2, "art.txt"), FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(out1, "signed-artifact\n", 16U, 0644U, &err), FCI_OK);
+
+        fci_cas_t c1, c2;
+        EXPECT_EQ_U64(fci_cas_open(&c1, cas1_d, 1U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_cas_open(&c2, cas2_d, 1U, &err), FCI_OK);
+        fci_digest_t akey;
+        fci_blake3("file-signed-action-key", 22U, &akey);
+        const char *outs[1] = {"art.txt"};
+        EXPECT_EQ_U64(fci_cas_put(&c1, &akey, "signed_job", ws1, outs, 1U, 0, 1ULL,
+                                  "", 0U, "", 0U, NULL, &err), FCI_OK);
+
+        char furl[FCI_MAX_PATH + 16U];
+        (void)snprintf(furl, sizeof(furl), "file://%s", fdir);
+
+        fci_remote_cas_opts_t ro_good, ro_bad;
+        memset(&ro_good, 0, sizeof(ro_good));
+        memset(&ro_bad,  0, sizeof(ro_bad));
+        ro_good.url         = furl;
+        ro_good.signing_key = "file-mac-secret-k1";
+        ro_bad.url          = furl;
+        ro_bad.signing_key  = "wrong-mac-secret-k2";
+
+        fci_remote_cas_t *rc_good = fci_remote_cas_open(&ro_good, &err);
+        fci_remote_cas_t *rc_bad  = fci_remote_cas_open(&ro_bad,  &err);
+        EXPECT_TRUE(rc_good != NULL && rc_bad != NULL);
+
+        fci_remote_cas_push_action(rc_good, &c1, &akey);
+
+        /* Wrong key MUST reject MAC */
+        bool hit_bad = true;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc_bad, &c2, &akey, &hit_bad), FCI_OK);
+        EXPECT_TRUE(!hit_bad);
+
+        /* Correct key MUST accept MAC and restore identical artifact */
+        bool hit_good = false;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc_good, &c2, &akey, &hit_good), FCI_OK);
+        EXPECT_TRUE(hit_good);
+        {
+            fci_cas_restore_t rest;
+            EXPECT_EQ_U64(fci_cas_get(&c2, &akey, ws2, &rest, &err), FCI_OK);
+            EXPECT_TRUE(rest.hit);
+            fci_cas_restore_free(&rest);
+            uint8_t *obuf = NULL;
+            size_t   olen = 0U;
+            EXPECT_EQ_U64(fci_read_file(out2, 1024U, &obuf, &olen, &err), FCI_OK);
+            EXPECT_TRUE(obuf != NULL && olen == 16U && memcmp(obuf, "signed-artifact\n", 16U) == 0);
+            free(obuf);
+        }
+
+        /* Tamper with on-disk remote manifest JSON -> correct key MUST reject! */
+        char hex[65], ac_dir[FCI_MAX_PATH], ac_sub[FCI_MAX_PATH], ac_json[FCI_MAX_PATH], fn[80];
+        fci_digest_to_hex(&akey, hex);
+        char shard[3] = {hex[0], hex[1], '\0'};
+        EXPECT_EQ_U64(fci_path_join(ac_dir, sizeof(ac_dir), fdir, "ac"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(ac_sub, sizeof(ac_sub), ac_dir, shard), FCI_OK);
+        (void)snprintf(fn, sizeof(fn), "%s.json", hex);
+        EXPECT_EQ_U64(fci_path_join(ac_json, sizeof(ac_json), ac_sub, fn), FCI_OK);
+        {
+            uint8_t *jbuf = NULL;
+            size_t   jlen = 0U;
+            EXPECT_EQ_U64(fci_read_file(ac_json, 1048576U, &jbuf, &jlen, &err), FCI_OK);
+            EXPECT_TRUE(jbuf != NULL && jlen > 2U);
+            jbuf[jlen - 1U] = (jbuf[jlen - 1U] == ' ') ? '\n' : ' ';
+            EXPECT_EQ_U64(fci_write_file_atomic(ac_json, jbuf, jlen, 0644U, &err), FCI_OK);
+            free(jbuf);
+        }
+        char cas3_d[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(cas3_d, sizeof(cas3_d), root, "fcas3"), FCI_OK);
+        fci_cas_t c3;
+        EXPECT_EQ_U64(fci_cas_open(&c3, cas3_d, 1U, &err), FCI_OK);
+        bool hit_tampered = true;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc_good, &c3, &akey, &hit_tampered), FCI_OK);
+        EXPECT_TRUE(!hit_tampered);
+
+        fci_remote_cas_close(rc_good);
+        fci_remote_cas_close(rc_bad);
+    }
+
+    /* 5b. Remote CAS HTTP server split --token / --read-token RBAC + X-FastCi-Action-Mac */
+    {
+        char srv_dir[FCI_MAX_PATH], c_rw_d[FCI_MAX_PATH], c_ro_d[FCI_MAX_PATH], c_tmp_d[FCI_MAX_PATH];
+        char ws_rw[FCI_MAX_PATH], ws_ro[FCI_MAX_PATH], out_rw[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "http_srv"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(c_rw_d,  sizeof(c_rw_d),  root, "hcas_rw"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(c_ro_d,  sizeof(c_ro_d),  root, "hcas_ro"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(c_tmp_d, sizeof(c_tmp_d), root, "hcas_tmp"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(ws_rw,   sizeof(ws_rw),   root, "hws_rw"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(ws_ro,   sizeof(ws_ro),   root, "hws_ro"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(ws_rw, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(ws_ro, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(out_rw, sizeof(out_rw), ws_rw, "bin.dat"), FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(out_rw, "http-signed-payload", 19U, 0644U, &err), FCI_OK);
+
+        fci_cas_t cas_rw, cas_ro, cas_tmp;
+        EXPECT_EQ_U64(fci_cas_open(&cas_rw,  c_rw_d,  1U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_cas_open(&cas_ro,  c_ro_d,  1U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_cas_open(&cas_tmp, c_tmp_d, 1U, &err), FCI_OK);
+
+        fci_digest_t akey1, akey2, bdig;
+        fci_blake3("http-signed-ac-1", 16U, &akey1);
+        fci_blake3("http-unsigned-ac-2", 18U, &akey2);
+        fci_blake3("ro-forbidden-blob", 17U, &bdig);
+        const char *outs[1] = {"bin.dat"};
+        EXPECT_EQ_U64(fci_cas_put(&cas_rw, &akey1, "j1", ws_rw, outs, 1U, 0, 1ULL,
+                                  "", 0U, "", 0U, NULL, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_cas_put(&cas_rw, &akey2, "j2", ws_rw, outs, 1U, 0, 1ULL,
+                                  "", 0U, "", 0U, NULL, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_rw, &bdig, "ro-forbidden-blob", 17U, &err), FCI_OK);
+
+        uint16_t       bound_port = 0U;
+        volatile int   ready      = 0;
+        test_srv_arg_t srv_arg;
+        memset(&srv_arg, 0, sizeof(srv_arg));
+        srv_arg.opts.bind_host      = "127.0.0.1";
+        srv_arg.opts.port           = 0U;
+        srv_arg.opts.storage_dir    = srv_dir;
+        srv_arg.opts.bearer_token   = "rw-prod-token-999";
+        srv_arg.opts.read_token     = "ro-pr-token-111";
+        srv_arg.opts.signing_key    = "http-shared-mac-secret";
+        srv_arg.opts.workers        = 4U;
+        srv_arg.opts.max_requests   = 11U;
+        srv_arg.opts.quiet          = true;
+        srv_arg.opts.bound_port_out = &bound_port;
+        srv_arg.opts.ready_flag     = &ready;
+
+#if defined(FCI_OS_WINDOWS)
+        uintptr_t th = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+        EXPECT_TRUE(th != 0U);
+#else
+        pthread_t th;
+        EXPECT_EQ_U64((uint64_t)pthread_create(&th, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+        for (uint32_t w = 0U; w < 400U && !ready; ++w) test_sleep_ms(5U);
+        EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+        char url[128];
+        (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)bound_port);
+
+        /* 1. RW signed client pushes action akey1 -> succeeds */
+        fci_remote_cas_opts_t o_rw;
+        memset(&o_rw, 0, sizeof(o_rw));
+        o_rw.url          = url;
+        o_rw.bearer_token = "rw-prod-token-999";
+        o_rw.signing_key  = "http-shared-mac-secret";
+        o_rw.timeout_ms   = 5000U;
+        fci_remote_cas_t *rc_rw = fci_remote_cas_open(&o_rw, &err);
+        EXPECT_TRUE(rc_rw != NULL);
+        fci_remote_cas_push_action(rc_rw, &cas_rw, &akey1);
+
+        /* 2. RO signed client fetches akey1 -> HIT! And RO PUT blob -> 403 error! */
+        fci_remote_cas_opts_t o_ro;
+        memset(&o_ro, 0, sizeof(o_ro));
+        o_ro.url          = url;
+        o_ro.bearer_token = "ro-pr-token-111";
+        o_ro.signing_key  = "http-shared-mac-secret";
+        o_ro.timeout_ms   = 5000U;
+        fci_remote_cas_t *rc_ro = fci_remote_cas_open(&o_ro, &err);
+        EXPECT_TRUE(rc_ro != NULL);
+        bool ro_hit = false;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc_ro, &cas_ro, &akey1, &ro_hit), FCI_OK);
+        EXPECT_TRUE(ro_hit);
+        {
+            fci_cas_restore_t rest;
+            EXPECT_EQ_U64(fci_cas_get(&cas_ro, &akey1, ws_ro, &rest, &err), FCI_OK);
+            EXPECT_TRUE(rest.hit);
+            fci_cas_restore_free(&rest);
+        }
+        EXPECT_TRUE(fci_remote_cas_push_blob_checked(rc_ro, &cas_rw, &bdig) != FCI_OK);
+
+        /* 3. Unauthorized token -> cannot fetch */
+        fci_remote_cas_opts_t o_unauth = o_ro;
+        o_unauth.bearer_token = "invalid-token";
+        fci_remote_cas_t *rc_unauth = fci_remote_cas_open(&o_unauth, &err);
+        EXPECT_TRUE(rc_unauth != NULL);
+        bool unauth_hit = true;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc_unauth, &cas_tmp, &akey1, &unauth_hit), FCI_OK);
+        EXPECT_TRUE(!unauth_hit);
+
+        /* 4. RO client with wrong MAC key -> rejects server's valid MAC */
+        fci_remote_cas_opts_t o_badmac = o_ro;
+        o_badmac.signing_key = "wrong-http-mac-secret";
+        fci_remote_cas_t *rc_badmac = fci_remote_cas_open(&o_badmac, &err);
+        EXPECT_TRUE(rc_badmac != NULL);
+        bool badmac_hit = true;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc_badmac, &cas_tmp, &akey1, &badmac_hit), FCI_OK);
+        EXPECT_TRUE(!badmac_hit);
+
+        /* 5. RW client WITHOUT signing_key tries to push akey2 -> server rejects unsigned PUT (403) */
+        fci_remote_cas_opts_t o_nosign = o_rw;
+        o_nosign.signing_key = NULL;
+        fci_remote_cas_t *rc_nosign = fci_remote_cas_open(&o_nosign, &err);
+        EXPECT_TRUE(rc_nosign != NULL);
+        fci_remote_cas_push_action(rc_nosign, &cas_rw, &akey2);
+        bool akey2_hit = true;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc_ro, &cas_tmp, &akey2, &akey2_hit), FCI_OK);
+        EXPECT_TRUE(!akey2_hit);
+
+        /* 6. Tamper with server's stored akey1 .json on disk -> RO signed client MUST reject! */
+        {
+            char hex[65], ac_dir[FCI_MAX_PATH], ac_sub[FCI_MAX_PATH], ac_json[FCI_MAX_PATH], fn[80];
+            fci_digest_to_hex(&akey1, hex);
+            char shard[3] = {hex[0], hex[1], '\0'};
+            EXPECT_EQ_U64(fci_path_join(ac_dir, sizeof(ac_dir), srv_dir, "ac"), FCI_OK);
+            EXPECT_EQ_U64(fci_path_join(ac_sub, sizeof(ac_sub), ac_dir, shard), FCI_OK);
+            (void)snprintf(fn, sizeof(fn), "%s.json", hex);
+            EXPECT_EQ_U64(fci_path_join(ac_json, sizeof(ac_json), ac_sub, fn), FCI_OK);
+            uint8_t *jbuf = NULL;
+            size_t   jlen = 0U;
+            EXPECT_EQ_U64(fci_read_file(ac_json, 1048576U, &jbuf, &jlen, &err), FCI_OK);
+            EXPECT_TRUE(jbuf != NULL && jlen > 2U);
+            jbuf[jlen - 1U] = (jbuf[jlen - 1U] == ' ') ? '\n' : ' ';
+            EXPECT_EQ_U64(fci_write_file_atomic(ac_json, jbuf, jlen, 0644U, &err), FCI_OK);
+            free(jbuf);
+
+            bool tamp_hit = true;
+            EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc_ro, &cas_tmp, &akey1, &tamp_hit), FCI_OK);
+            EXPECT_TRUE(!tamp_hit);
+        }
+
+        fci_remote_cas_close(rc_rw);
+        fci_remote_cas_close(rc_ro);
+        fci_remote_cas_close(rc_unauth);
+        fci_remote_cas_close(rc_badmac);
+        fci_remote_cas_close(rc_nosign);
+
+#if defined(FCI_OS_WINDOWS)
+        (void)WaitForSingleObject((HANDLE)th, 5000U);
+        CloseHandle((HANDLE)th);
+#else
+        (void)pthread_join(th, NULL);
+#endif
+        EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -14276,6 +14796,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_audit_regressions_128_core);
     RUN_TEST(test_perf_hotpath_manifest_statcache_and_simd);
     RUN_TEST(test_perf_bottlenecks_dag_cond_and_remote_pool);
+    RUN_TEST(test_arch_security_hardening_all_five);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

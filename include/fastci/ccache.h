@@ -14,6 +14,7 @@ typedef struct {
     const char            *cache_dir;
     const char            *remote_url;
     const char            *remote_token;
+    const char            *remote_sign_key;
     bool                   remote_read_only;
     /* Optional distributed compilation. Empty/unset disables it. */
     const char            *dist_url;

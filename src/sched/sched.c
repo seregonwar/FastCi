@@ -191,7 +191,10 @@ static bool is_non_semantic_inherited_env(const char *key) {
         "FASTCI_CACHE_DIR",
         "FASTCI_REMOTE_CACHE",
         "FASTCI_REMOTE_TOKEN",
+        "FASTCI_REMOTE_READ_TOKEN",
+        "FASTCI_REMOTE_SIGN_KEY",
         "FASTCI_REMOTE_READ_ONLY",
+        "FASTCI_RSP_WORKSPACE_ONLY",
         "FASTCI_NO_CACHE",
         "FASTCI_STAT_CACHE",
         "FASTCI_VERIFY_INPUTS",
@@ -1189,6 +1192,7 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
             memset(&ropts, 0, sizeof(ropts));
             ropts.url          = rurl;
             ropts.bearer_token = opts->remote_token;
+            ropts.signing_key  = opts->remote_sign_key;
             ropts.read_only    = ro;
             ctx.remote_cas     = fci_remote_cas_open(&ropts, err);
             if (ctx.remote_cas == NULL) {

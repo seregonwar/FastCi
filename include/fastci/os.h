@@ -13,6 +13,8 @@ uint64_t fci_now_ns(void);
 int64_t  fci_wall_time_ms(void);
 /* Sleep for at least `ms` milliseconds (interruptible retry on POSIX). */
 void     fci_sleep_ms(uint32_t ms);
+/* Fill `out[0..len)` with OS CSPRNG bytes (BCryptGenRandom / /dev/urandom). */
+void     fci_random_bytes(uint8_t *out, size_t len);
 
 /* System & self resource telemetry */
 uint32_t fci_os_cpu_count(void);

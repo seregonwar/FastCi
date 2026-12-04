@@ -153,7 +153,7 @@ if(NOT WIN32)
   find_package(Threads REQUIRED)
   target_link_libraries(fastci_core PUBLIC Threads::Threads)
 else()
-  target_link_libraries(fastci_core PUBLIC ws2_32)
+  target_link_libraries(fastci_core PUBLIC ws2_32 bcrypt)
 endif()
 
 # MinGW's default printf family is msvcrt's, which lacks %zu/%llu checks under -Wformat=2:
@@ -165,7 +165,7 @@ endif()
 # Strict compiler hardening flags on FastCi's own C11 code
 if(MSVC)
   target_compile_options(fastci_core PRIVATE
-    $<$<COMPILE_LANGUAGE:C>:/W4 /WX /D_CRT_SECURE_NO_WARNINGS /wd4127 /wd4204>
+    $<$<COMPILE_LANGUAGE:C>:/W4 /WX /GS /D_CRT_SECURE_NO_WARNINGS /wd4127 /wd4204>
   )
 else()
   target_compile_options(fastci_core PRIVATE
@@ -173,14 +173,19 @@ else()
       -Wall -Wextra -Werror -Wpedantic
       -Wshadow -Wconversion -Wsign-conversion
       -Wstrict-prototypes -Wmissing-prototypes
-      -Wformat=2 -Wundef -fno-common
+      -Wformat=2 -Wformat-security -Wundef -fno-common
     >
   )
-  # Fil-C provides memory safety via InvisiCaps + FUGC; enable stack-protector on native builds
+  # Fil-C provides memory safety via InvisiCaps + FUGC; enable native binary hardening elsewhere
   if(NOT FASTCI_IS_FILC)
     target_compile_options(fastci_core PRIVATE
       $<$<COMPILE_LANGUAGE:C>:-fstack-protector-strong>
     )
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT FASTCI_SANITIZE AND NOT FASTCI_FUZZ)
+      target_compile_options(fastci_core PRIVATE
+        $<$<AND:$<COMPILE_LANGUAGE:C>,$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>>:-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2>
+      )
+    endif()
   endif()
   if(FASTCI_SANITIZE AND NOT FASTCI_IS_FILC)
     target_compile_options(fastci_core PUBLIC
@@ -219,10 +224,16 @@ if(NOT FASTCI_FUZZ)
   add_executable(fastci src/main.c ${FCI_WIN_MANIFEST_RC})
   target_link_libraries(fastci PRIVATE fastci_core)
   if(MSVC)
-    target_compile_options(fastci PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
-    target_link_options(fastci PRIVATE /MANIFEST:NO)
+    target_compile_options(fastci PRIVATE /W4 /WX /GS /D_CRT_SECURE_NO_WARNINGS)
+    target_link_options(fastci PRIVATE /MANIFEST:NO /DYNAMICBASE /NXCOMPAT)
   else()
-    target_compile_options(fastci PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+    target_compile_options(fastci PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wformat-security)
+    if(NOT FASTCI_IS_FILC)
+      target_compile_options(fastci PRIVATE -fstack-protector-strong)
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT FASTCI_SANITIZE AND NOT FASTCI_FUZZ)
+        target_link_options(fastci PRIVATE -Wl,-z,relro,-z,now)
+      endif()
+    endif()
   endif()
 endif()
 
