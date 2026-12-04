@@ -13833,7 +13833,7 @@ static void test_perf_bottlenecks_dag_cond_and_remote_pool(void) {
                 EXPECT_EQ_U64(p.topo_order[0], 0U);
                 EXPECT_EQ_U64(p.topo_order[127], 127U);
             }
-            fci_pipeline_free(&p);
+            fci_pipeline_destroy(&p);
 
             const char *dup_json =
                 "{\"name\":\"dup\",\"jobs\":["
@@ -13867,26 +13867,28 @@ static void test_perf_bottlenecks_dag_cond_and_remote_pool(void) {
         EXPECT_EQ_U64(fci_cas_open(&cas_a, cas_a_dir, 1U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_cas_open(&cas_b, cas_b_dir, 1U, &err), FCI_OK);
 
-        volatile uint16_t bound_port = 0;
-        test_srv_arg_t    srv_arg;
+        uint16_t       bound_port = 0U;
+        volatile int   ready      = 0;
+        test_srv_arg_t srv_arg;
         memset(&srv_arg, 0, sizeof(srv_arg));
-        srv_arg.opts.bind_host       = "127.0.0.1";
-        srv_arg.opts.port            = 0;
-        srv_arg.opts.storage_dir     = srv_dir;
-        srv_arg.opts.workers         = 4U;
-        srv_arg.opts.max_requests    = 12U; /* 6 PUTs + 6 GETs */
-        srv_arg.opts.quiet           = true;
-        srv_arg.opts.bound_port_out  = &bound_port;
+        srv_arg.opts.bind_host      = "127.0.0.1";
+        srv_arg.opts.port           = 0U;
+        srv_arg.opts.storage_dir    = srv_dir;
+        srv_arg.opts.workers        = 4U;
+        srv_arg.opts.max_requests   = 12U; /* 6 PUTs + 6 GETs */
+        srv_arg.opts.quiet          = true;
+        srv_arg.opts.bound_port_out = &bound_port;
+        srv_arg.opts.ready_flag     = &ready;
 
 #if defined(FCI_OS_WINDOWS)
-        uintptr_t th = _beginthreadex(NULL, 0, test_srv_thread, &srv_arg, 0, NULL);
-        EXPECT_TRUE(th != 0);
+        uintptr_t th = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+        EXPECT_TRUE(th != 0U);
 #else
         pthread_t th;
-        EXPECT_EQ_U64((uint64_t)pthread_create(&th, NULL, test_srv_thread, &srv_arg), 0U);
+        EXPECT_EQ_U64((uint64_t)pthread_create(&th, NULL, test_http_srv_thread, &srv_arg), 0U);
 #endif
-        for (int w = 0; w < 200 && bound_port == 0; ++w) test_sleep_ms(10U);
-        EXPECT_TRUE(bound_port != 0);
+        for (uint32_t w = 0U; w < 400U && !ready; ++w) test_sleep_ms(5U);
+        EXPECT_TRUE(ready != 0 && bound_port != 0U);
 
         char url[128];
         (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)bound_port);
