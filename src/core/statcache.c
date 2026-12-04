@@ -1128,6 +1128,138 @@ void fci_statcache_hash_buffer(fci_statcache_t *sc,
     fci_statcache_hash_buffer_ex(sc, file_path, data, len, NULL, out, hit_out);
 }
 
+void fci_statcache_get_sample_key(fci_statcache_t *sc, uint8_t key_out[FCI_BLAKE3_OUT_LEN]) {
+    if (key_out == NULL) {
+        return;
+    }
+    if (sc == NULL) {
+        memset(key_out, 0, FCI_BLAKE3_OUT_LEN);
+        return;
+    }
+    fci_mutex_lock(sc->mu);
+    memcpy(key_out, sc->sample_key, FCI_BLAKE3_OUT_LEN);
+    fci_mutex_unlock(sc->mu);
+}
+
+bool fci_statcache_get_record(fci_statcache_t *sc, const char *file_path,
+                              fci_statcache_record_t *rec_out) {
+    if (sc == NULL || file_path == NULL || file_path[0] == '\0' || rec_out == NULL) {
+        return false;
+    }
+    size_t plen_sz = strlen(file_path);
+    if (plen_sz == 0U || plen_sz >= FCI_MAX_PATH) {
+        return false;
+    }
+    uint32_t plen = (uint32_t)plen_sz;
+    uint64_t h    = fci_mix64(file_path, plen, SC_HASH_SEED);
+
+    fci_mutex_lock(sc->mu);
+    sc_slot_t *slot = sc_find_slot(sc, file_path, plen, h);
+    if (slot == NULL) {
+        fci_mutex_unlock(sc->mu);
+        return false;
+    }
+    rec_out->size      = slot->size;
+    rec_out->mtime_ns  = slot->mtime_ns;
+    rec_out->ctime_ns  = slot->ctime_ns;
+    rec_out->inode_id  = slot->inode_id;
+    rec_out->change_id = slot->change_id;
+    rec_out->flags     = slot->flags;
+    memcpy(rec_out->sample_mac, slot->sample_mac, (size_t)SC_MAC_LEN);
+    rec_out->digest = slot->digest;
+    fci_mutex_unlock(sc->mu);
+    return true;
+}
+
+bool fci_statcache_verify_record(const char *file_path,
+                                 const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
+                                 fci_statcache_verify_t verify,
+                                 const fci_statcache_record_t *rec) {
+    if (file_path == NULL || file_path[0] == '\0' || rec == NULL ||
+        strstr(file_path, "..") != NULL) {
+        return false;
+    }
+    size_t plen_sz = strlen(file_path);
+    if (plen_sz == 0U || plen_sz >= FCI_MAX_PATH) {
+        return false;
+    }
+#if defined(FCI_OS_WINDOWS)
+    if (verify == FCI_STATCACHE_FAST) {
+        verify = FCI_STATCACHE_SAMPLE;
+    }
+#endif
+    if (verify == FCI_STATCACHE_STRICT) {
+        fci_digest_t cur;
+        if (fci_blake3_file(file_path, &cur, NULL, NULL) != FCI_OK) {
+            return false;
+        }
+        return fci_digest_eq(&cur, &rec->digest);
+    }
+
+    fci_stat_t fst;
+    memset(&fst, 0, sizeof(fst));
+    if (verify == FCI_STATCACHE_FAST) {
+        if ((rec->flags & SC_FLAG_EXACT_META) == 0U) {
+            return false;
+        }
+        if (fci_stat_exact(file_path, &fst) != FCI_OK ||
+            !fst.exists || fst.is_dir || !fst.identity_exact) {
+            return false;
+        }
+        return fst.size == rec->size &&
+               fst.mtime_ns == rec->mtime_ns &&
+               fst.ctime_ns == rec->ctime_ns &&
+               fst.inode_id == rec->inode_id &&
+               fst.change_id == rec->change_id;
+    }
+
+    if (sample_key == NULL || (rec->flags & SC_FLAG_HAS_MAC) == 0U) {
+        return false;
+    }
+    uint8_t got_mac[SC_MAC_LEN];
+    memset(got_mac, 0, sizeof(got_mac));
+    bool ok = false;
+#if defined(FCI_OS_WINDOWS)
+    char        wbuf[FCI_MAX_PATH + 16U];
+    const char *wpath = fci_path_long(file_path, wbuf, sizeof(wbuf));
+    HANDLE h = CreateFileA(wpath, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        if (sc_stat_win_handle(h, &fst) && fst.exists && !fst.is_dir &&
+            fst.size == rec->size && fst.mtime_ns == rec->mtime_ns &&
+            fst.ctime_ns == rec->ctime_ns && fst.inode_id == rec->inode_id &&
+            fst.change_id == rec->change_id &&
+            sc_sample_handle_mac(h, sample_key, file_path, plen_sz,
+                                 fst.size, fst.mtime_ns, got_mac) &&
+            sc_mac_eq(got_mac, rec->sample_mac)) {
+            ok = true;
+        }
+        CloseHandle(h);
+    }
+#else
+#  if defined(O_CLOEXEC)
+    int fd = open(file_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+#  else
+    int fd = open(file_path, O_RDONLY | O_NONBLOCK);
+#  endif
+    if (fd >= 0) {
+        if (sc_stat_posix_fd(fd, &fst) && fst.exists && !fst.is_dir &&
+            fst.size == rec->size && fst.mtime_ns == rec->mtime_ns &&
+            fst.ctime_ns == rec->ctime_ns && fst.inode_id == rec->inode_id &&
+            fst.change_id == rec->change_id &&
+            sc_sample_fd_mac(fd, sample_key, file_path, plen_sz,
+                             fst.size, fst.mtime_ns, got_mac) &&
+            sc_mac_eq(got_mac, rec->sample_mac)) {
+            ok = true;
+        }
+        (void)close(fd);
+    }
+#endif
+    return ok;
+}
+
 void fci_statcache_stats(fci_statcache_t *sc, fci_statcache_stats_t *out) {
     if (out == NULL) {
         return;

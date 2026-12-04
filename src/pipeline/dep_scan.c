@@ -495,6 +495,149 @@ static void pq_free(path_queue_t *q) {
 
 #define FCI_DEP_MAX_INCLUDE_LEN 65536U
 
+enum {
+    DEP_PROBE_REG_CHECKED = 0x01U,
+    DEP_PROBE_REG_YES     = 0x02U,
+    DEP_PROBE_DIR_CHECKED = 0x04U,
+    DEP_PROBE_DIR_YES     = 0x08U,
+    DEP_PROBE_MAX_CAP     = 65536U
+};
+
+typedef struct {
+    char    *path;
+    uint64_t hash;
+    uint8_t  state;
+} dep_probe_slot_t;
+
+typedef struct {
+    dep_probe_slot_t *slots;
+    size_t            cap;
+    size_t            count;
+} dep_probe_cache_t;
+
+static void dep_probe_init(dep_probe_cache_t *pc, size_t init_cap) {
+    memset(pc, 0, sizeof(*pc));
+    size_t cap = 64U;
+    while (cap < init_cap) {
+        cap <<= 1U;
+    }
+    pc->slots = (dep_probe_slot_t *)calloc(cap, sizeof(dep_probe_slot_t));
+    if (pc->slots != NULL) {
+        pc->cap = cap;
+    }
+}
+
+static void dep_probe_free(dep_probe_cache_t *pc) {
+    if (pc == NULL) {
+        return;
+    }
+    for (size_t i = 0U; i < pc->cap; ++i) {
+        free(pc->slots[i].path);
+    }
+    free(pc->slots);
+    memset(pc, 0, sizeof(*pc));
+}
+
+static bool dep_probe_grow(dep_probe_cache_t *pc) {
+    if (pc->cap >= (size_t)DEP_PROBE_MAX_CAP) {
+        return false;
+    }
+    size_t            ncap   = pc->cap * 2U;
+    dep_probe_slot_t *nslots = (dep_probe_slot_t *)calloc(ncap, sizeof(dep_probe_slot_t));
+    if (nslots == NULL) {
+        return false;
+    }
+    size_t mask = ncap - 1U;
+    for (size_t i = 0U; i < pc->cap; ++i) {
+        if (pc->slots[i].path != NULL) {
+            size_t idx = (size_t)(pc->slots[i].hash & mask);
+            while (nslots[idx].path != NULL) {
+                idx = (idx + 1U) & mask;
+            }
+            nslots[idx] = pc->slots[i];
+        }
+    }
+    free(pc->slots);
+    pc->slots = nslots;
+    pc->cap   = ncap;
+    return true;
+}
+
+static dep_probe_slot_t *dep_probe_lookup_or_insert(dep_probe_cache_t *pc,
+                                                    const char *path,
+                                                    size_t plen) {
+    if (pc == NULL || pc->slots == NULL || pc->cap == 0U || plen == 0U) {
+        return NULL;
+    }
+    uint64_t h    = fci_mix64(path, plen, 0xA0761D6478BD642FULL);
+    size_t   mask = pc->cap - 1U;
+    size_t   idx  = (size_t)(h & mask);
+    while (pc->slots[idx].path != NULL) {
+        if (pc->slots[idx].hash == h && strcmp(pc->slots[idx].path, path) == 0) {
+            return &pc->slots[idx];
+        }
+        idx = (idx + 1U) & mask;
+    }
+    if ((pc->count + 1U) * 10U >= pc->cap * 7U) {
+        if (!dep_probe_grow(pc)) {
+            return NULL;
+        }
+        mask = pc->cap - 1U;
+        idx  = (size_t)(h & mask);
+        while (pc->slots[idx].path != NULL) {
+            idx = (idx + 1U) & mask;
+        }
+    }
+    char *copy = (char *)malloc(plen + 1U);
+    if (copy == NULL) {
+        return NULL;
+    }
+    memcpy(copy, path, plen + 1U);
+    pc->slots[idx].path  = copy;
+    pc->slots[idx].hash  = h;
+    pc->slots[idx].state = 0U;
+    pc->count++;
+    return &pc->slots[idx];
+}
+
+static bool dep_probe_is_reg_file(dep_probe_cache_t *pc, const char *path) {
+    dep_probe_slot_t *slot = dep_probe_lookup_or_insert(pc, path, strlen(path));
+    if (slot != NULL && (slot->state & DEP_PROBE_REG_CHECKED) != 0U) {
+        return (slot->state & DEP_PROBE_REG_YES) != 0U;
+    }
+    bool yes = fci_is_regular_file(path);
+    if (slot != NULL) {
+        slot->state |= (uint8_t)DEP_PROBE_REG_CHECKED;
+        if (yes) {
+            slot->state |= (uint8_t)(DEP_PROBE_REG_YES | DEP_PROBE_DIR_CHECKED);
+        }
+    }
+    return yes;
+}
+
+static bool dep_probe_is_dir(dep_probe_cache_t *pc, const char *path) {
+    dep_probe_slot_t *slot = dep_probe_lookup_or_insert(pc, path, strlen(path));
+    if (slot != NULL && (slot->state & DEP_PROBE_DIR_CHECKED) != 0U) {
+        return (slot->state & DEP_PROBE_DIR_YES) != 0U;
+    }
+    bool yes = fci_is_dir(path);
+    if (slot != NULL) {
+        slot->state |= (uint8_t)DEP_PROBE_DIR_CHECKED;
+        if (yes) {
+            slot->state |= (uint8_t)(DEP_PROBE_DIR_YES | DEP_PROBE_REG_CHECKED);
+        }
+    }
+    return yes;
+}
+
+static bool dep_path_eq(const char *a, const char *b) {
+#if defined(FCI_OS_WINDOWS)
+    return dep_ascii_ieq(a, b);
+#else
+    return strcmp(a, b) == 0;
+#endif
+}
+
 static bool is_abs_path_str(const char *p) {
     if (p == NULL || p[0] == '\0') {
         return false;
@@ -507,7 +650,7 @@ static bool is_abs_path_str(const char *p) {
  * Sets *path_overflow if the normalized path itself exceeds out_cap or cannot be allocated. */
 static bool try_resolve_join_norm(const char *base_dir, const char *rel_path,
                                   char *resolved_out, size_t out_cap,
-                                  bool *path_overflow) {
+                                  bool *path_overflow, dep_probe_cache_t *pc) {
     if (rel_path == NULL || rel_path[0] == '\0' || out_cap == 0U) {
         return false;
     }
@@ -547,7 +690,7 @@ static bool try_resolve_join_norm(const char *base_dir, const char *rel_path,
         return false;
     }
 
-    if (fci_is_regular_file(norm)) {
+    if (dep_probe_is_reg_file(pc, norm)) {
         size_t nlen = strlen(norm);
         if (nlen >= out_cap) {
             if (path_overflow != NULL) *path_overflow = true;
@@ -561,14 +704,14 @@ static bool try_resolve_join_norm(const char *base_dir, const char *rel_path,
 
 static bool try_resolve_base(const char *base, const char *inc_name,
                              char *resolved_out, size_t out_cap,
-                             bool *path_overflow);
+                             bool *path_overflow, dep_probe_cache_t *pc);
 
 /* Apple frameworks are directories named Foo.framework. An include such as
  * <Foo/Foo.h> resolves to <search-dir>/Foo.framework/Headers/Foo.h (or the
  * private/versioned variants), not to <search-dir>/Foo/Foo.h. */
 static bool try_resolve_framework(const char *base, const char *inc_name,
                                   char *resolved_out, size_t out_cap,
-                                  bool *path_overflow) {
+                                  bool *path_overflow, dep_probe_cache_t *pc) {
     const char *slash = strchr(inc_name, '/');
     if (slash == NULL || slash == inc_name || slash[1] == '\0') {
         return false;
@@ -584,7 +727,7 @@ static bool try_resolve_framework(const char *base, const char *inc_name,
         memcpy(fw_rel, inc_name, flen);
         memcpy(fw_rel + flen, ".framework", 11U);
         if (fci_path_join(fw_dir, sizeof(fw_dir), base, fw_rel) == FCI_OK &&
-            !fci_is_dir(fw_dir)) {
+            !dep_probe_is_dir(pc, fw_dir)) {
             return false;
         }
     }
@@ -610,7 +753,7 @@ static bool try_resolve_framework(const char *base, const char *inc_name,
         p += slen;
         size_t rlen = strlen(rest);
         memcpy(p, rest, rlen + 1U);
-        if (try_resolve_join_norm(base, rel, resolved_out, out_cap, path_overflow)) {
+        if (try_resolve_join_norm(base, rel, resolved_out, out_cap, path_overflow, pc)) {
             return true;
         }
     }
@@ -619,48 +762,50 @@ static bool try_resolve_framework(const char *base, const char *inc_name,
 
 static bool try_resolve_base(const char *base, const char *inc_name,
                              char *resolved_out, size_t out_cap,
-                             bool *path_overflow) {
-    if (try_resolve_join_norm(base, inc_name, resolved_out, out_cap, path_overflow)) {
+                             bool *path_overflow, dep_probe_cache_t *pc) {
+    if (try_resolve_join_norm(base, inc_name, resolved_out, out_cap, path_overflow, pc)) {
         return true;
     }
-    return try_resolve_framework(base, inc_name, resolved_out, out_cap, path_overflow);
+    return try_resolve_framework(base, inc_name, resolved_out, out_cap, path_overflow, pc);
 }
 
 static bool try_resolve_in_dir(const char *idir, const char *inc_name,
                                const char *workspace_root, const char *relative_base,
                                char *resolved_out, size_t out_cap,
-                               bool *path_overflow) {
+                               bool *path_overflow, dep_probe_cache_t *pc) {
     if (idir == NULL || idir[0] == '\0') {
         return false;
     }
 
     if (is_abs_path_str(idir)) {
-        return try_resolve_base(idir, inc_name, resolved_out, out_cap, path_overflow);
+        return try_resolve_base(idir, inc_name, resolved_out, out_cap, path_overflow, pc);
     }
 
     /* Relative dir: try the compiler's working directory first (job cwd / ccache cwd),
-     * then workspace_root/idir, then idir relative to process CWD. */
-    if (relative_base != NULL && relative_base[0] != '\0') {
+     * then workspace_root/idir (skipping when identical to relative_base), then raw idir. */
+    bool have_rel = (relative_base != NULL && relative_base[0] != '\0');
+    if (have_rel) {
         char base_dir[FCI_MAX_PATH];
         if (fci_path_join(base_dir, sizeof(base_dir), relative_base, idir) == FCI_OK) {
-            if (try_resolve_base(base_dir, inc_name, resolved_out, out_cap, path_overflow)) {
+            if (try_resolve_base(base_dir, inc_name, resolved_out, out_cap, path_overflow, pc)) {
                 return true;
             }
         } else if (path_overflow != NULL) {
             *path_overflow = true;
         }
     }
-    if (workspace_root != NULL && workspace_root[0] != '\0') {
+    if (workspace_root != NULL && workspace_root[0] != '\0' &&
+        (!have_rel || !dep_path_eq(relative_base, workspace_root))) {
         char base_dir[FCI_MAX_PATH];
         if (fci_path_join(base_dir, sizeof(base_dir), workspace_root, idir) == FCI_OK) {
-            if (try_resolve_base(base_dir, inc_name, resolved_out, out_cap, path_overflow)) {
+            if (try_resolve_base(base_dir, inc_name, resolved_out, out_cap, path_overflow, pc)) {
                 return true;
             }
         } else if (path_overflow != NULL) {
             *path_overflow = true;
         }
     }
-    return try_resolve_base(idir, inc_name, resolved_out, out_cap, path_overflow);
+    return try_resolve_base(idir, inc_name, resolved_out, out_cap, path_overflow, pc);
 }
 
 static bool resolve_include_ex(const char *current_file, const char *inc_name, bool quoted,
@@ -668,27 +813,27 @@ static bool resolve_include_ex(const char *current_file, const char *inc_name, b
                                const char *const *quote_dirs, size_t quote_dir_count,
                                const char *const *include_dirs, size_t include_dir_count,
                                char *resolved_out, size_t out_cap,
-                               bool *path_overflow) {
+                               bool *path_overflow, dep_probe_cache_t *pc) {
     if (path_overflow != NULL) {
         *path_overflow = false;
     }
 
     /* 0. Direct absolute #include path (e.g. #include "/abs/path/header.h") */
     if (is_abs_path_str(inc_name)) {
-        return try_resolve_join_norm(NULL, inc_name, resolved_out, out_cap, path_overflow);
+        return try_resolve_join_norm(NULL, inc_name, resolved_out, out_cap, path_overflow, pc);
     }
 
     /* 1. For #include "...", search directory of current file first */
     if (quoted) {
         char cur_dir[FCI_MAX_PATH];
         dir_of_path(current_file, cur_dir, sizeof(cur_dir));
-        if (try_resolve_join_norm(cur_dir, inc_name, resolved_out, out_cap, path_overflow)) {
+        if (try_resolve_join_norm(cur_dir, inc_name, resolved_out, out_cap, path_overflow, pc)) {
             return true;
         }
         /* 2. For #include "...", search -iquote directories before -I / env paths */
         for (size_t i = 0; i < quote_dir_count; ++i) {
             if (try_resolve_in_dir(quote_dirs[i], inc_name, workspace_root, relative_base,
-                                   resolved_out, out_cap, path_overflow)) {
+                                   resolved_out, out_cap, path_overflow, pc)) {
                 return true;
             }
         }
@@ -697,27 +842,19 @@ static bool resolve_include_ex(const char *current_file, const char *inc_name, b
     /* 3. Search explicit + compiler-ordered include_dirs */
     for (size_t i = 0; i < include_dir_count; ++i) {
         if (try_resolve_in_dir(include_dirs[i], inc_name, workspace_root, relative_base,
-                               resolved_out, out_cap, path_overflow)) {
+                               resolved_out, out_cap, path_overflow, pc)) {
             return true;
         }
     }
 
     /* 4. For quoted includes, also check workspace root as fallback */
     if (quoted && workspace_root != NULL && workspace_root[0] != '\0') {
-        if (try_resolve_join_norm(workspace_root, inc_name, resolved_out, out_cap, path_overflow)) {
+        if (try_resolve_join_norm(workspace_root, inc_name, resolved_out, out_cap, path_overflow, pc)) {
             return true;
         }
     }
 
     return false;
-}
-
-static bool dep_path_eq(const char *a, const char *b) {
-#if defined(FCI_OS_WINDOWS)
-    return dep_ascii_ieq(a, b);
-#else
-    return strcmp(a, b) == 0;
-#endif
 }
 
 static bool dep_dir_contains_file(const char *norm_dir, const char *norm_file) {
@@ -788,12 +925,12 @@ static bool resolve_include_next_ex(const char *current_file, const char *inc_na
                                     const char *const *quote_dirs, size_t quote_dir_count,
                                     const char *const *include_dirs, size_t include_dir_count,
                                     char *resolved_out, size_t out_cap,
-                                    bool *path_overflow) {
+                                    bool *path_overflow, dep_probe_cache_t *pc) {
     if (path_overflow != NULL) {
         *path_overflow = false;
     }
     if (is_abs_path_str(inc_name)) {
-        return try_resolve_join_norm(NULL, inc_name, resolved_out, out_cap, path_overflow);
+        return try_resolve_join_norm(NULL, inc_name, resolved_out, out_cap, path_overflow, pc);
     }
 
     char norm_cur[FCI_MAX_PATH];
@@ -838,7 +975,7 @@ static bool resolve_include_next_ex(const char *current_file, const char *inc_na
     for (size_t i = start_idx; i < total; ++i) {
         const char *d = (i < q_count) ? quote_dirs[i] : include_dirs[i - q_count];
         if (try_resolve_in_dir(d, inc_name, workspace_root, relative_base,
-                               resolved_out, out_cap, path_overflow)) {
+                               resolved_out, out_cap, path_overflow, pc)) {
             if (norm_cur[0] != '\0' && dep_path_eq(resolved_out, norm_cur)) {
                 continue;
             }
@@ -854,7 +991,7 @@ static bool resolve_forced_include(const char *inc_name, const char *entry_dir,
                                    const char *const *quote_dirs, size_t quote_dir_count,
                                    const char *const *include_dirs, size_t include_dir_count,
                                    char *resolved_out, size_t out_cap,
-                                   bool *path_overflow) {
+                                   bool *path_overflow, dep_probe_cache_t *pc) {
     if (path_overflow != NULL) {
         *path_overflow = false;
     }
@@ -862,53 +999,53 @@ static bool resolve_forced_include(const char *inc_name, const char *entry_dir,
         return false;
     }
     if (is_abs_path_str(inc_name)) {
-        return try_resolve_join_norm(NULL, inc_name, resolved_out, out_cap, path_overflow);
+        return try_resolve_join_norm(NULL, inc_name, resolved_out, out_cap, path_overflow, pc);
     }
 
     if (use_msvc_env) {
         if (entry_dir != NULL && entry_dir[0] != '\0' &&
-            try_resolve_join_norm(entry_dir, inc_name, resolved_out, out_cap, path_overflow)) {
+            try_resolve_join_norm(entry_dir, inc_name, resolved_out, out_cap, path_overflow, pc)) {
             return true;
         }
         for (size_t i = 0; i < include_dir_count; ++i) {
             if (try_resolve_in_dir(include_dirs[i], inc_name, workspace_root, relative_base,
-                                   resolved_out, out_cap, path_overflow)) {
+                                   resolved_out, out_cap, path_overflow, pc)) {
                 return true;
             }
         }
         if (relative_base != NULL && relative_base[0] != '\0' &&
-            try_resolve_join_norm(relative_base, inc_name, resolved_out, out_cap, path_overflow)) {
+            try_resolve_join_norm(relative_base, inc_name, resolved_out, out_cap, path_overflow, pc)) {
             return true;
         }
         if (workspace_root != NULL && workspace_root[0] != '\0' &&
-            try_resolve_join_norm(workspace_root, inc_name, resolved_out, out_cap, path_overflow)) {
+            try_resolve_join_norm(workspace_root, inc_name, resolved_out, out_cap, path_overflow, pc)) {
             return true;
         }
         return false;
     }
 
     if (relative_base != NULL && relative_base[0] != '\0' &&
-        try_resolve_join_norm(relative_base, inc_name, resolved_out, out_cap, path_overflow)) {
+        try_resolve_join_norm(relative_base, inc_name, resolved_out, out_cap, path_overflow, pc)) {
         return true;
     }
     if (workspace_root != NULL && workspace_root[0] != '\0' &&
-        try_resolve_join_norm(workspace_root, inc_name, resolved_out, out_cap, path_overflow)) {
+        try_resolve_join_norm(workspace_root, inc_name, resolved_out, out_cap, path_overflow, pc)) {
         return true;
     }
     for (size_t i = 0; i < quote_dir_count; ++i) {
         if (try_resolve_in_dir(quote_dirs[i], inc_name, workspace_root, relative_base,
-                               resolved_out, out_cap, path_overflow)) {
+                               resolved_out, out_cap, path_overflow, pc)) {
             return true;
         }
     }
     for (size_t i = 0; i < include_dir_count; ++i) {
         if (try_resolve_in_dir(include_dirs[i], inc_name, workspace_root, relative_base,
-                               resolved_out, out_cap, path_overflow)) {
+                               resolved_out, out_cap, path_overflow, pc)) {
             return true;
         }
     }
     if (entry_dir != NULL && entry_dir[0] != '\0' &&
-        try_resolve_join_norm(entry_dir, inc_name, resolved_out, out_cap, path_overflow)) {
+        try_resolve_join_norm(entry_dir, inc_name, resolved_out, out_cap, path_overflow, pc)) {
         return true;
     }
     return false;
@@ -920,7 +1057,7 @@ static bool resolve_include(const char *current_file, const char *inc_name, bool
                             char *resolved_out, size_t out_cap) {
     return resolve_include_ex(current_file, inc_name, quoted, workspace_root, NULL,
                               NULL, 0U, include_dirs, include_dir_count,
-                              resolved_out, out_cap, NULL);
+                              resolved_out, out_cap, NULL, NULL);
 }
 
 static size_t skip_quoted_span(const uint8_t *line, size_t line_len, size_t pos,
@@ -1443,7 +1580,8 @@ static fci_status_t scan_has_include_ops(
     const char *const *quote_dirs, size_t quote_dir_count,
     const char *const *include_dirs, size_t include_dir_count,
     path_queue_t *queue, size_t *unresolved_sys,
-    bool *has_computed_include, fci_str_list_t *computed_macros, bool *computed_opaque) {
+    bool *has_computed_include, fci_str_list_t *computed_macros, bool *computed_opaque,
+    dep_probe_cache_t *pc) {
     static const char *const names[] = {
         "__has_include_next", "__has_include", "__has_embed"
     };
@@ -1514,14 +1652,14 @@ static fci_status_t scan_has_include_ops(
                                                 quote_dirs, quote_dir_count,
                                                 include_dirs, include_dir_count,
                                                 resolved, sizeof(resolved),
-                                                &path_overflow);
+                                                &path_overflow, pc);
             } else {
                 found = resolve_include_ex(current_file, inc_name, quoted,
                                            workspace_root, relative_base,
                                            quote_dirs, quote_dir_count,
                                            include_dirs, include_dir_count,
                                            resolved, sizeof(resolved),
-                                           &path_overflow);
+                                           &path_overflow, pc);
             }
             if (inc_name != stack_inc) {
                 free(inc_name);
@@ -1590,7 +1728,8 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                                   bool *has_time_macros,
                                   fci_str_list_t *computed_macros,
                                   bool *computed_opaque,
-                                  bool *has_asm_file_directive) {
+                                  bool *has_asm_file_directive,
+                                  dep_probe_cache_t *pc) {
     if (has_time_macros != NULL && !*has_time_macros &&
         buffer_has_time_macro(buf, len)) {
         *has_time_macros = true;
@@ -1756,13 +1895,13 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                                                                            quote_dirs, quote_dir_count,
                                                                            include_dirs, include_dir_count,
                                                                            resolved, sizeof(resolved),
-                                                                           &path_overflow)
+                                                                           &path_overflow, pc)
                                                  : resolve_include_ex(current_file, inc_name, quoted,
                                                                       workspace_root, relative_base,
                                                                       quote_dirs, quote_dir_count,
                                                                       include_dirs, include_dir_count,
                                                                       resolved, sizeof(resolved),
-                                                                      &path_overflow);
+                                                                      &path_overflow, pc);
                             if (inc_name != stack_inc) {
                                 free(inc_name);
                             }
@@ -1795,7 +1934,7 @@ static fci_status_t scan_c_buffer(const uint8_t *buf, size_t len,
                         logic_line, logic_len, k, current_file, workspace_root, relative_base,
                         quote_dirs, quote_dir_count, include_dirs, include_dir_count,
                         queue, unresolved_sys, has_computed_include,
-                        computed_macros, computed_opaque);
+                        computed_macros, computed_opaque, pc);
                     if (has_st != FCI_OK) {
                         status = has_st;
                         break;
@@ -1817,7 +1956,8 @@ static fci_status_t scan_asm_buffer(const uint8_t *buf, size_t len,
                                     const char *workspace_root, const char *relative_base,
                                     const char *const *search_dirs, size_t search_dir_count,
                                     path_queue_t *queue,
-                                    size_t *unresolved_sys) {
+                                    size_t *unresolved_sys,
+                                    dep_probe_cache_t *pc) {
     size_t pos = 0;
     while (pos < len) {
         size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
@@ -1902,7 +2042,7 @@ static fci_status_t scan_asm_buffer(const uint8_t *buf, size_t len,
 
                     if (is_abs_path_str(inc_name)) {
                         if (try_resolve_join_norm(NULL, inc_name, resolved,
-                                                  sizeof(resolved), &path_overflow)) {
+                                                  sizeof(resolved), &path_overflow, pc)) {
                             if (!pq_push(queue, resolved)) {
                                 if (inc_name != stack_inc) free(inc_name);
                                 return FCI_ERR_NOMEM;
@@ -1931,7 +2071,7 @@ static fci_status_t scan_asm_buffer(const uint8_t *buf, size_t len,
                             if (base == NULL || base[0] == '\0') continue;
                             if (try_resolve_in_dir(base, inc_name, workspace_root,
                                                    relative_base, resolved,
-                                                   sizeof(resolved), &path_overflow)) {
+                                                   sizeof(resolved), &path_overflow, pc)) {
                                 if (!pq_push(queue, resolved)) {
                                     if (inc_name != stack_inc) free(inc_name);
                                     return FCI_ERR_NOMEM;
@@ -3261,6 +3401,26 @@ static void dep_detect_entry_c_dialects(const char *const *entry_files, size_t e
     }
 }
 
+static bool dep_is_primary_source_ext(const char *path) {
+    if (path == NULL) {
+        return false;
+    }
+    const char *slash = strrchr(path, '/');
+    const char *bs    = strrchr(path, '\\');
+    const char *base  = (slash != NULL && (bs == NULL || slash > bs)) ? (slash + 1)
+                        : ((bs != NULL) ? (bs + 1) : path);
+    const char *dot   = strrchr(base, '.');
+    if (dot == NULL) {
+        return false;
+    }
+    return dep_ascii_ieq(dot, ".c")   || dep_ascii_ieq(dot, ".cc")  ||
+           dep_ascii_ieq(dot, ".cpp") || dep_ascii_ieq(dot, ".cxx") ||
+           dep_ascii_ieq(dot, ".c++") || dep_ascii_ieq(dot, ".cp")  ||
+           dep_ascii_ieq(dot, ".m")   || dep_ascii_ieq(dot, ".mm")  ||
+           dep_ascii_ieq(dot, ".cu")  || dep_ascii_ieq(dot, ".s")   ||
+           dep_ascii_ieq(dot, ".sx");
+}
+
 /* GCC automatically prefers <header>.gch (a PCH file, or a directory of
  * flag-specific PCHs) when it resolves an include. The header bytes alone do
  * not describe the compiled result, so hash the implicit PCH tree as part of
@@ -3431,6 +3591,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
 
     path_queue_t q;
     memset(&q, 0, sizeof(q));
+    dep_probe_cache_t pc;
+    dep_probe_init(&pc, 256U);
 
     char first_entry_dir[FCI_MAX_PATH];
     first_entry_dir[0] = '\0';
@@ -3449,6 +3611,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             char   stack_full[FCI_MAX_PATH];
             char  *full = (need <= sizeof(stack_full)) ? stack_full : (char *)malloc(need);
             if (full == NULL) {
+                dep_probe_free(&pc);
                 pq_free(&q);
                 dep_set_free(&visited_dirs);
                 dep_set_free(&seen);
@@ -3469,6 +3632,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             norm_ok = normalize_path_checked(entry_files[i], norm, sizeof(norm));
         }
         if (!norm_ok) {
+            dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
             dep_set_free(&seen);
@@ -3479,6 +3643,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             dir_of_path(norm, first_entry_dir, sizeof(first_entry_dir));
         }
         if (!pq_push(&q, norm)) {
+            dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
             dep_set_free(&seen);
@@ -3492,6 +3657,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
     for (size_t i = 0; i < forced_include_count; ++i) {
         const char *fi = forced_includes[i];
         if (fi == NULL || fi[0] == '\0') {
+            dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
             dep_set_free(&seen);
@@ -3504,8 +3670,9 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                                                     relative_base, msvc_fi_ord,
                                                     quote_dirs, quote_dir_count,
                                                     eff_search_dirs, eff_search_count,
-                                                    resolved, sizeof(resolved), &path_overflow);
+                                                    resolved, sizeof(resolved), &path_overflow, &pc);
         if (!found) {
+            dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
             dep_set_free(&seen);
@@ -3516,6 +3683,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             return fci_err_set(err, FCI_ERR_NOTFOUND, "forced include not found: %s", fi);
         }
         if (!pq_push(&q, resolved)) {
+            dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
             dep_set_free(&seen);
@@ -3541,6 +3709,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
         }
         if (seen.count >= FCI_DEP_MAX_FILES) {
             free(path);
+            dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
             dep_set_free(&seen);
@@ -3557,6 +3726,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                                                &fmeta, err);
         if (st != FCI_OK) {
             free(path);
+            dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
             dep_set_free(&seen);
@@ -3571,6 +3741,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
         if (!dep_set_insert(&seen, path, ph, &fdig)) {
             free(data);
             free(path);
+            dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
             dep_set_free(&seen);
@@ -3581,20 +3752,6 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
 
         out->files_scanned++;
         out->bytes_scanned += (uint64_t)len;
-
-        if (!msvc_fi_ord) {
-            fci_status_t gch_st = dep_hash_implicit_gch(statcache, path, &seen, out, err);
-            if (gch_st != FCI_OK) {
-                free(data);
-                free(path);
-                pq_free(&q);
-                dep_set_free(&visited_dirs);
-                dep_set_free(&seen);
-                dep_dir_vec_free(&eff_dirs);
-                fci_dep_scan_result_free(out);
-                return gch_st;
-            }
-        }
 
         if (dep_is_preprocessed_asm(path)) {
             in_preprocessed_asm = true;
@@ -3647,6 +3804,23 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             eff_lang = lang;
         }
 
+        if (!msvc_fi_ord &&
+            (eff_lang == FCI_LANG_C || (eff_lang == FCI_LANG_ASM && in_preprocessed_asm)) &&
+            !dep_is_primary_source_ext(path)) {
+            fci_status_t gch_st = dep_hash_implicit_gch(statcache, path, &seen, out, err);
+            if (gch_st != FCI_OK) {
+                free(data);
+                free(path);
+                dep_probe_free(&pc);
+                pq_free(&q);
+                dep_set_free(&visited_dirs);
+                dep_set_free(&seen);
+                dep_dir_vec_free(&eff_dirs);
+                fci_dep_scan_result_free(out);
+                return gch_st;
+            }
+        }
+
         fci_status_t scan_st = FCI_OK;
         switch (eff_lang) {
             case FCI_LANG_C:
@@ -3658,13 +3832,13 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                                         &out->has_import_directive,
                                         &out->has_time_macros,
                                         &out->computed_macros, &out->computed_opaque,
-                                        &out->has_asm_file_directive);
+                                        &out->has_asm_file_directive, &pc);
                 break;
             case FCI_LANG_ASM: {
                 size_t unresolved_before = out->unresolved_system_includes;
                 scan_st = scan_asm_buffer(data, len, path, workspace_root, relative_base,
                                           eff_search_dirs, eff_search_count,
-                                          &q, &out->unresolved_system_includes);
+                                          &q, &out->unresolved_system_includes, &pc);
                 if (out->unresolved_system_includes > unresolved_before) {
                     out->unresolved_asm_include = true;
                 }
@@ -3681,7 +3855,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                                             &out->has_import_directive,
                                             &out->has_time_macros,
                                             &out->computed_macros, &out->computed_opaque,
-                                            NULL);
+                                            NULL, &pc);
                 }
                 break;
             }
@@ -3733,6 +3907,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
         free(data);
         free(path);
         if (scan_st != FCI_OK) {
+            dep_probe_free(&pc);
             pq_free(&q);
             dep_set_free(&visited_dirs);
             dep_set_free(&seen);
@@ -3744,6 +3919,7 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                                : "OOM while scanning dependencies");
         }
     }
+    dep_probe_free(&pc);
     pq_free(&q);
     dep_set_free(&visited_dirs);
     dep_dir_vec_free(&eff_dirs);

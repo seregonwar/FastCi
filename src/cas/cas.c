@@ -797,9 +797,10 @@ fci_status_t fci_cas_get_blob(const fci_cas_t *cas, const fci_digest_t *key,
     }
     fci_err_t rerr;
     fci_err_clear(&rerr);
-    st = fci_restore_file(bpath, dest_path, &rerr);
+    int64_t src_mtime_ns = 0;
+    st = fci_restore_file_meta(bpath, dest_path, &src_mtime_ns, &rerr);
     if (st == FCI_OK) {
-        cas_touch_mtime(bpath);
+        cas_touch_mtime_known(bpath, src_mtime_ns);
         *hit_out = true;
         return FCI_OK;
     }

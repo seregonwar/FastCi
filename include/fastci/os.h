@@ -79,6 +79,8 @@ fci_status_t fci_append_file_bounded(const char *path, const void *data, size_t 
 bool fci_stderr_is_tty(void);
 fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err);
 fci_status_t fci_restore_file(const char *src, const char *dst, fci_err_t *err);
+fci_status_t fci_restore_file_meta(const char *src, const char *dst,
+                                   int64_t *src_mtime_ns_out, fci_err_t *err);
 fci_status_t fci_link_or_copy_file(const char *src, const char *dst, fci_err_t *err);
 fci_status_t fci_move_file(const char *src, const char *dst, fci_err_t *err);
 fci_status_t fci_remove_file(const char *path);

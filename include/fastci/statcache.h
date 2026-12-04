@@ -32,6 +32,17 @@ typedef struct {
     size_t   entries;
 } fci_statcache_stats_t;
 
+typedef struct {
+    uint64_t     size;
+    int64_t      mtime_ns;
+    int64_t      ctime_ns;
+    uint64_t     inode_id;
+    uint64_t     change_id;
+    uint32_t     flags;
+    uint8_t      sample_mac[16];
+    fci_digest_t digest;
+} fci_statcache_record_t;
+
 bool        fci_statcache_verify_from_name(const char *name, fci_statcache_verify_t *out);
 const char *fci_statcache_verify_name(fci_statcache_verify_t mode);
 
@@ -74,6 +85,19 @@ void fci_statcache_hash_buffer(fci_statcache_t *sc,
                                const uint8_t *data, size_t len,
                                fci_digest_t *out,
                                bool *hit_out);
+
+/* Export the per-cache 32-byte sample key from an open statcache. */
+void fci_statcache_get_sample_key(fci_statcache_t *sc, uint8_t key_out[FCI_BLAKE3_OUT_LEN]);
+
+/* Copy the cached record for an already-hashed path (returns false if absent). */
+bool fci_statcache_get_record(fci_statcache_t *sc, const char *file_path,
+                              fci_statcache_record_t *rec_out);
+
+/* Verify a single file directly against a stored record without loading statcache.bin. */
+bool fci_statcache_verify_record(const char *file_path,
+                                 const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
+                                 fci_statcache_verify_t verify,
+                                 const fci_statcache_record_t *rec);
 
 /* Query hit/miss/entry counters (thread-safe). */
 void fci_statcache_stats(fci_statcache_t *sc, fci_statcache_stats_t *out);

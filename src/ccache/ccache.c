@@ -4566,10 +4566,11 @@ static void cc_toolset_hash(fci_blake3_t *h, const cc_toolset_t *ts) {
  *   directives, MSVC #import, unresolved asm includes, or non-regular entries (.gch/ dirs). */
 enum {
     CC_MAN_MAGIC           = 0x4D444346U, /* "FCDM" */
-    CC_MAN_VERSION         = 1U,
-    CC_MAN_HEADER_BYTES    = 56U,
+    CC_MAN_VERSION         = 2U,
+    CC_MAN_CRC_OFFSET      = 56U,
+    CC_MAN_HEADER_BYTES    = 88U, /* 56B fixed header + 32B statcache sample_key */
     CC_MAN_DIR_FIXED       = 24U,
-    CC_MAN_FILE_FIXED      = 36U,
+    CC_MAN_FILE_FIXED      = 96U, /* 4B plen + 44B stat meta/flags + 16B MAC + 32B digest */
     CC_MAN_MAX_DIRS        = 128U,
     CC_MAN_MAX_FILES       = 2048U,
     CC_MAN_MAX_BYTES       = 2U * 1024U * 1024U,
@@ -4874,11 +4875,10 @@ static void cc_dep_manifest_key(fci_lang_t src_lang, bool is_msvc,
 }
 
 static bool cc_dep_manifest_try_hit(const char *man_path,
-                                    fci_statcache_t *sc,
                                     fci_statcache_verify_t verify_mode,
                                     fci_digest_t *combined_out,
                                     size_t *files_out) {
-    if (man_path == NULL || man_path[0] == '\0' || sc == NULL ||
+    if (man_path == NULL || man_path[0] == '\0' ||
         combined_out == NULL || files_out == NULL) {
         return false;
     }
@@ -4903,12 +4903,13 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
         free(data);
         return false;
     }
-    uint32_t got_crc = fci_crc32c(data + (size_t)CC_MAN_HEADER_BYTES,
-                                  len - (size_t)CC_MAN_HEADER_BYTES);
+    uint32_t got_crc = fci_crc32c(data + (size_t)CC_MAN_CRC_OFFSET,
+                                  len - (size_t)CC_MAN_CRC_OFFSET);
     if (got_crc != exp_crc) {
         free(data);
         return false;
     }
+    const uint8_t *sample_key = data + (size_t)CC_MAN_CRC_OFFSET;
 
     int64_t now_wall_ns = fci_wall_time_ms() * 1000000LL;
     size_t  off         = (size_t)CC_MAN_HEADER_BYTES;
@@ -4975,9 +4976,16 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
             free(data);
             return false;
         }
-        uint32_t     plen = fci_load_le32(data + off + 0U);
-        fci_digest_t exp_dig;
-        memcpy(exp_dig.bytes, data + off + 4U, 32U);
+        uint32_t               plen = fci_load_le32(data + off + 0U);
+        fci_statcache_record_t rec;
+        rec.size      = fci_load_le64(data + off + 4U);
+        rec.mtime_ns  = (int64_t)fci_load_le64(data + off + 12U);
+        rec.ctime_ns  = (int64_t)fci_load_le64(data + off + 20U);
+        rec.inode_id  = fci_load_le64(data + off + 28U);
+        rec.change_id = fci_load_le64(data + off + 36U);
+        rec.flags     = fci_load_le32(data + off + 44U);
+        memcpy(rec.sample_mac, data + off + 48U, sizeof(rec.sample_mac));
+        memcpy(rec.digest.bytes, data + off + 64U, 32U);
         off += (size_t)CC_MAN_FILE_FIXED;
         if (plen == 0U || plen >= FCI_MAX_PATH || off + (size_t)plen > len ||
             memchr(data + off, '\0', (size_t)plen) != NULL) {
@@ -4992,10 +5000,7 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
             return false;
         }
 
-        fci_digest_t cur_dig;
-        if (fci_statcache_hash_file_ex(sc, pbuf, verify_mode, &cur_dig,
-                                       NULL, NULL, NULL) != FCI_OK ||
-            !fci_digest_eq(&cur_dig, &exp_dig)) {
+        if (!fci_statcache_verify_record(pbuf, sample_key, verify_mode, &rec)) {
             free(data);
             return false;
         }
@@ -5113,12 +5118,15 @@ static void cc_dep_manifest_save(const char *man_path,
             return;
         }
     }
-    fci_digest_t *fdigs = (fci_digest_t *)calloc(dres->resolved_files.count, sizeof(fci_digest_t));
-    if (fdigs == NULL) {
+    fci_statcache_record_t *frecs =
+        (fci_statcache_record_t *)calloc(dres->resolved_files.count, sizeof(fci_statcache_record_t));
+    if (frecs == NULL) {
         free(dmeta);
         fci_str_list_free(&watch_dirs);
         return;
     }
+    fci_str_list_t fpaths;
+    memset(&fpaths, 0, sizeof(fpaths));
 
     int64_t now_wall_ns = fci_wall_time_ms() * 1000000LL;
     size_t  total_bytes = (size_t)CC_MAN_HEADER_BYTES;
@@ -5158,22 +5166,34 @@ static void cc_dep_manifest_save(const char *man_path,
     }
 
     for (size_t i = 0U; i < dres->resolved_files.count && ok; ++i) {
-        const char *fp   = dres->resolved_files.paths[i];
-        size_t      plen = strlen(fp);
-        if (plen == 0U || plen >= FCI_MAX_PATH || strstr(fp, "..") != NULL) {
-            ok = false;
+        const char *fp = dres->resolved_files.paths[i];
+        char        abs_fp[FCI_MAX_PATH];
+        const char *key_p = NULL;
+        if (cc_norm_abs_path(cwd, fp, abs_fp, sizeof(abs_fp)) &&
+            strstr(abs_fp, "..") == NULL &&
+            fci_statcache_get_record(sc, abs_fp, &frecs[i])) {
+            key_p = abs_fp;
+        } else if (strstr(fp, "..") == NULL &&
+                   fci_statcache_get_record(sc, fp, &frecs[i])) {
+            key_p = fp;
+        }
+        if (key_p == NULL) {
+            ok = false; /* e.g., synthetic .gch directory entry or uncached file */
             break;
         }
-        if (fci_statcache_hash_file_ex(sc, fp, FCI_STATCACHE_FAST, &fdigs[i],
-                                       NULL, NULL, NULL) != FCI_OK) {
-            ok = false; /* e.g., synthetic .gch directory entry or vanished file */
+        size_t plen = strlen(key_p);
+        if (plen == 0U || plen >= FCI_MAX_PATH ||
+            fci_str_list_push(&fpaths, key_p) != FCI_OK) {
+            ok = false;
             break;
         }
         total_bytes += (size_t)CC_MAN_FILE_FIXED + plen;
     }
 
-    if (!ok || total_bytes > (size_t)CC_MAN_MAX_BYTES) {
-        free(fdigs);
+    if (!ok || fpaths.count != dres->resolved_files.count ||
+        total_bytes > (size_t)CC_MAN_MAX_BYTES) {
+        fci_str_list_free(&fpaths);
+        free(frecs);
         free(dmeta);
         fci_str_list_free(&watch_dirs);
         return;
@@ -5181,11 +5201,16 @@ static void cc_dep_manifest_save(const char *man_path,
 
     uint8_t *buf = (uint8_t *)malloc(total_bytes);
     if (buf == NULL) {
-        free(fdigs);
+        fci_str_list_free(&fpaths);
+        free(frecs);
         free(dmeta);
         fci_str_list_free(&watch_dirs);
         return;
     }
+
+    uint8_t sample_key[FCI_BLAKE3_OUT_LEN];
+    fci_statcache_get_sample_key(sc, sample_key);
+    memcpy(buf + (size_t)CC_MAN_CRC_OFFSET, sample_key, FCI_BLAKE3_OUT_LEN);
 
     size_t off = (size_t)CC_MAN_HEADER_BYTES;
     for (size_t i = 0U; i < watch_dirs.count; ++i) {
@@ -5200,28 +5225,36 @@ static void cc_dep_manifest_save(const char *man_path,
         memcpy(buf + off, watch_dirs.paths[i], (size_t)dmeta[i].plen);
         off += (size_t)dmeta[i].plen;
     }
-    for (size_t i = 0U; i < dres->resolved_files.count; ++i) {
-        uint32_t plen = (uint32_t)strlen(dres->resolved_files.paths[i]);
+    for (size_t i = 0U; i < fpaths.count; ++i) {
+        uint32_t plen = (uint32_t)strlen(fpaths.paths[i]);
         fci_store_le32(buf + off + 0U, plen);
-        memcpy(buf + off + 4U, fdigs[i].bytes, 32U);
+        fci_store_le64(buf + off + 4U, frecs[i].size);
+        fci_store_le64(buf + off + 12U, (uint64_t)frecs[i].mtime_ns);
+        fci_store_le64(buf + off + 20U, (uint64_t)frecs[i].ctime_ns);
+        fci_store_le64(buf + off + 28U, frecs[i].inode_id);
+        fci_store_le64(buf + off + 36U, frecs[i].change_id);
+        fci_store_le32(buf + off + 44U, frecs[i].flags);
+        memcpy(buf + off + 48U, frecs[i].sample_mac, sizeof(frecs[i].sample_mac));
+        memcpy(buf + off + 64U, frecs[i].digest.bytes, 32U);
         off += (size_t)CC_MAN_FILE_FIXED;
-        memcpy(buf + off, dres->resolved_files.paths[i], (size_t)plen);
+        memcpy(buf + off, fpaths.paths[i], (size_t)plen);
         off += (size_t)plen;
     }
 
-    uint32_t crc = fci_crc32c(buf + (size_t)CC_MAN_HEADER_BYTES,
-                              off - (size_t)CC_MAN_HEADER_BYTES);
+    uint32_t crc = fci_crc32c(buf + (size_t)CC_MAN_CRC_OFFSET,
+                              off - (size_t)CC_MAN_CRC_OFFSET);
     fci_store_le32(buf + 0U, (uint32_t)CC_MAN_MAGIC);
     fci_store_le32(buf + 4U, (uint32_t)CC_MAN_VERSION);
     fci_store_le32(buf + 8U, (uint32_t)watch_dirs.count);
-    fci_store_le32(buf + 12U, (uint32_t)dres->resolved_files.count);
+    fci_store_le32(buf + 12U, (uint32_t)fpaths.count);
     memcpy(buf + 16U, dres->combined_digest.bytes, 32U);
     fci_store_le32(buf + 48U, crc);
     fci_store_le32(buf + 52U, 0U);
 
     (void)fci_write_file_atomic(man_path, buf, off, 0644U, NULL);
     free(buf);
-    free(fdigs);
+    fci_str_list_free(&fpaths);
+    free(frecs);
     free(dmeta);
     fci_str_list_free(&watch_dirs);
 }
@@ -5849,14 +5882,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         cwd[0] = '\0';
     }
 
-    char                   scpath[FCI_MAX_PATH];
     fci_statcache_verify_t vmode = resolve_verify_mode(opts);
-    if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
-        sc = fci_statcache_open(scpath);
-        if (sc != NULL) {
-            fci_statcache_set_verify(sc, vmode);
-        }
-    }
 
     fci_lang_t src_lang = fci_lang_detect_ext(src_file);
     if (src_lang == FCI_LANG_AUTO) {
@@ -5878,18 +5904,20 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     memset(&combined_dep_digest, 0, sizeof(combined_dep_digest));
     size_t man_files    = 0U;
     bool   manifest_hit = have_man_path &&
-                          cc_dep_manifest_try_hit(man_path, sc, vmode,
+                          cc_dep_manifest_try_hit(man_path, vmode,
                                                   &combined_dep_digest, &man_files);
 
     if (manifest_hit) {
-        if (sc != NULL) {
-            (void)fci_statcache_flush(sc, NULL);
-            fci_statcache_close(sc);
-            sc = NULL;
-        }
         st_local.scan_ns        = fci_now_ns() - t_scan;
         st_local.headers_hashed = man_files;
     } else {
+        char scpath[FCI_MAX_PATH];
+        if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
+            sc = fci_statcache_open(scpath);
+            if (sc != NULL) {
+                fci_statcache_set_verify(sc, vmode);
+            }
+        }
         fci_dep_scan_c_opts_t copts;
         memset(&copts, 0, sizeof(copts));
         copts.quote_dirs                = iquote_dirs;

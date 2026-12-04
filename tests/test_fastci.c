@@ -13577,6 +13577,23 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
         EXPECT_TRUE(hit);
         EXPECT_TRUE(memcmp(d.bytes, expected_digs[i].bytes, 32U) == 0);
     }
+    /* Standalone self-contained record verification (used by direct manifest v2) */
+    {
+        uint8_t                skey[FCI_BLAKE3_OUT_LEN];
+        fci_statcache_record_t rec;
+        fci_statcache_get_sample_key(sc, skey);
+        EXPECT_TRUE(fci_statcache_get_record(sc, sc_files[0], &rec));
+        EXPECT_TRUE(fci_statcache_verify_record(sc_files[0], skey, FCI_STATCACHE_SAMPLE, &rec));
+        EXPECT_TRUE(fci_statcache_verify_record(sc_files[0], skey, FCI_STATCACHE_STRICT, &rec));
+
+        fci_statcache_record_t bad_mac = rec;
+        bad_mac.sample_mac[0] ^= 0xFFU;
+        EXPECT_TRUE(!fci_statcache_verify_record(sc_files[0], skey, FCI_STATCACHE_SAMPLE, &bad_mac));
+
+        fci_statcache_record_t bad_dig = rec;
+        bad_dig.digest.bytes[0] ^= 0xFFU;
+        EXPECT_TRUE(!fci_statcache_verify_record(sc_files[0], skey, FCI_STATCACHE_STRICT, &bad_dig));
+    }
     /* Modify large file (> 12 KiB) in the middle sample window, keeping size identical */
     {
         uint8_t *buf = NULL;
@@ -13710,13 +13727,17 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
         const char *run_argv[1]  = {exe};
         fci_ccache_stats_t s1, s2, s3, s4;
 
-        /* Cold miss -> creates manifest */
+        /* Cold miss -> creates self-contained manifest v2 */
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 7U, &s1, &err), FCI_OK);
         EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
-        /* Warm hit -> served via direct-mode manifest */
+        /* Remove statcache.bin -> warm hit MUST still succeed without opening/recreating it */
+        char cc_sc_path[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(cc_sc_path, sizeof(cc_sc_path), cdir, "statcache.bin"), FCI_OK);
+        (void)fci_remove_file(cc_sc_path);
         (void)fci_remove_file(obj);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 7U, &s2, &err), FCI_OK);
         EXPECT_TRUE(s2.cache_hit && s2.exit_code == 0);
+        EXPECT_TRUE(!fci_file_exists(cc_sc_path));
         /* Edit included header -> manifest invalidates, recompiles with VAL=20 */
         EXPECT_EQ_U64(fci_write_file_atomic(hdr2, "#define VAL 20\n", 15U, 0644U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 7U, &s3, &err), FCI_OK);
@@ -13759,9 +13780,13 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
 
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 7U, &s1, &err), FCI_OK);
         EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
+        char cc_sc_path[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(cc_sc_path, sizeof(cc_sc_path), cdir, "statcache.bin"), FCI_OK);
+        (void)fci_remove_file(cc_sc_path);
         (void)fci_remove_file(obj);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 7U, &s2, &err), FCI_OK);
         EXPECT_TRUE(s2.cache_hit && s2.exit_code == 0);
+        EXPECT_TRUE(!fci_file_exists(cc_sc_path));
         EXPECT_EQ_U64(fci_write_file_atomic(hdr2, "#define VAL 20\n", 15U, 0644U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 7U, &s3, &err), FCI_OK);
         EXPECT_TRUE(!s3.cache_hit && s3.exit_code == 0);
@@ -13778,6 +13803,58 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
         }
     }
 #endif
+
+    /* 4. Zero-extra-stat fci_restore_file_meta() and opt-in FASTCI_HARDLINK=1 */
+    {
+        char rdir[FCI_MAX_PATH], rsrc[FCI_MAX_PATH], rdst1[FCI_MAX_PATH], rdst2[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(rdir, sizeof(rdir), root, "restore"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(rdir, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(rsrc, sizeof(rsrc), rdir, "blob.bin"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(rdst1, sizeof(rdst1), rdir, "out1.bin"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(rdst2, sizeof(rdst2), rdir, "out2.bin"), FCI_OK);
+        const char *payload = "fastci-restore-meta-payload-0123456789";
+        EXPECT_EQ_U64(fci_write_file_atomic(rsrc, payload, strlen(payload), 0644U, &err), FCI_OK);
+
+        int64_t mtime_ns = 0;
+        EXPECT_EQ_U64(fci_restore_file_meta(rsrc, rdst1, &mtime_ns, &err), FCI_OK);
+#if !defined(FCI_OS_WINDOWS)
+        EXPECT_TRUE(mtime_ns > 0);
+#else
+        EXPECT_EQ_U64((uint64_t)mtime_ns, 0U);
+#endif
+        uint8_t *rbuf = NULL;
+        size_t   rlen = 0U;
+        EXPECT_EQ_U64(fci_read_file(rdst1, 1024U, &rbuf, &rlen, &err), FCI_OK);
+        EXPECT_EQ_U64(rlen, strlen(payload));
+        EXPECT_TRUE(memcmp(rbuf, payload, rlen) == 0);
+        free(rbuf);
+
+#if defined(FCI_OS_WINDOWS)
+        (void)_putenv_s("FASTCI_HARDLINK", "1");
+#else
+        (void)setenv("FASTCI_HARDLINK", "1", 1);
+#endif
+        EXPECT_EQ_U64(fci_restore_file_meta(rsrc, rdst2, NULL, &err), FCI_OK);
+        /* Repeated restore onto same hardlinked destination must succeed without leaking temp files */
+        EXPECT_EQ_U64(fci_restore_file_meta(rsrc, rdst2, NULL, &err), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+        (void)_putenv_s("FASTCI_HARDLINK", "");
+#else
+        (void)unsetenv("FASTCI_HARDLINK");
+#endif
+        rbuf = NULL;
+        rlen = 0U;
+        EXPECT_EQ_U64(fci_read_file(rdst2, 1024U, &rbuf, &rlen, &err), FCI_OK);
+        EXPECT_EQ_U64(rlen, strlen(payload));
+        EXPECT_TRUE(memcmp(rbuf, payload, rlen) == 0);
+        free(rbuf);
+
+        fci_str_list_t rfiles;
+        memset(&rfiles, 0, sizeof(rfiles));
+        EXPECT_EQ_U64(fci_walk_files(rdir, false, &rfiles, &err), FCI_OK);
+        EXPECT_EQ_U64(rfiles.count, 3U);
+        fci_str_list_free(&rfiles);
+    }
 
     (void)fci_remove_tree(root, NULL);
 }

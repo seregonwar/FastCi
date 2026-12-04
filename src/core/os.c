@@ -1700,8 +1700,32 @@ static int copy_fd_to_fd(int in_fd, int out_fd) {
 }
 #endif
 
+#if !defined(FCI_OS_WINDOWS)
+static int64_t os_stat_mtime_ns(const struct stat *sb) {
+#  if defined(FCI_OS_MACOS) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+    return (int64_t)sb->st_mtimespec.tv_sec * 1000000000LL +
+           (int64_t)sb->st_mtimespec.tv_nsec;
+#  else
+    return (int64_t)sb->st_mtim.tv_sec * 1000000000LL +
+           (int64_t)sb->st_mtim.tv_nsec;
+#  endif
+}
+#endif
+
+static bool os_hardlink_enabled(void) {
+    const char *v = fci_getenv("FASTCI_HARDLINK");
+    if (v == NULL || v[0] == '\0') {
+        return false;
+    }
+    return (strcmp(v, "1") == 0 || strcmp(v, "true") == 0 || strcmp(v, "TRUE") == 0);
+}
+
 static fci_status_t os_copy_file_impl(const char *src, const char *dst,
-                                      bool allow_clone, fci_err_t *err) {
+                                      bool allow_clone, int64_t *src_mtime_ns_out,
+                                      fci_err_t *err) {
+    if (src_mtime_ns_out != NULL) {
+        *src_mtime_ns_out = 0;
+    }
     if (src == NULL || dst == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid copy_file arguments");
     }
@@ -1785,6 +1809,9 @@ static fci_status_t os_copy_file_impl(const char *src, const char *dst,
         }
         if (cr == 0) {
             if (rename(tmp_path, dst) == 0) {
+                if (src_mtime_ns_out != NULL) {
+                    *src_mtime_ns_out = os_stat_mtime_ns(&msb);
+                }
                 return FCI_OK;
             }
             (void)unlink(tmp_path);
@@ -1845,16 +1872,30 @@ static fci_status_t os_copy_file_impl(const char *src, const char *dst,
         return fci_err_set(err, FCI_ERR_IO, "atomic rename failed: %s -> %s (%s)",
                            tmp_path, dst, strerror(rn_er));
     }
+    if (src_mtime_ns_out != NULL) {
+        *src_mtime_ns_out = os_stat_mtime_ns(&sb);
+    }
     return FCI_OK;
 #endif
 }
 
 fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
-    return os_copy_file_impl(src, dst, false, err);
+    return os_copy_file_impl(src, dst, false, NULL, err);
+}
+
+fci_status_t fci_restore_file_meta(const char *src, const char *dst,
+                                   int64_t *src_mtime_ns_out, fci_err_t *err) {
+    if (src_mtime_ns_out != NULL) {
+        *src_mtime_ns_out = 0;
+    }
+    if (os_hardlink_enabled()) {
+        return fci_link_or_copy_file(src, dst, err);
+    }
+    return os_copy_file_impl(src, dst, true, src_mtime_ns_out, err);
 }
 
 fci_status_t fci_restore_file(const char *src, const char *dst, fci_err_t *err) {
-    return os_copy_file_impl(src, dst, true, err);
+    return fci_restore_file_meta(src, dst, NULL, err);
 }
 
 static bool os_same_file(const char *a, const char *b) {
@@ -1905,36 +1946,52 @@ fci_status_t fci_link_or_copy_file(const char *src, const char *dst, fci_err_t *
     if (os_same_file(src, dst)) {
         return FCI_OK;
     }
-    fci_status_t rc = ensure_parent_dir(dst, err);
-    if (rc != FCI_OK) {
-        return rc;
-    }
-    char     tmp_path[FCI_MAX_PATH + 8U];
+    char     tmp_path[FCI_MAX_PATH + 64U];
     uint64_t seq = next_tmp_seq();
     uint64_t ts  = fci_now_ns();
 #if defined(FCI_OS_WINDOWS)
-    char wsrc_buf[FCI_MAX_PATH + 8U];
-    char wdst_buf[FCI_MAX_PATH + 8U];
+    char wsrc_buf[FCI_MAX_PATH + 16U];
+    char wdst_buf[FCI_MAX_PATH + 16U];
     const char *wsrc = fci_path_long(src, wsrc_buf, sizeof(wsrc_buf));
     const char *wdst = fci_path_long(dst, wdst_buf, sizeof(wdst_buf));
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.lnk.%lu.%llu.%llu",
                      wdst, tmp_pid(), (unsigned long long)ts,
                      (unsigned long long)seq);
-    if (n > 0 && (size_t)n < sizeof(tmp_path) && CreateHardLinkA(tmp_path, wsrc, NULL)) {
-        if (win_move_replace_retry(tmp_path, wdst)) {
-            return FCI_OK;
+    if (n > 0 && (size_t)n < sizeof(tmp_path)) {
+        BOOL linked = CreateHardLinkA(tmp_path, wsrc, NULL);
+        if (!linked && GetLastError() == ERROR_PATH_NOT_FOUND) {
+            fci_status_t rc = ensure_parent_dir(dst, err);
+            if (rc != FCI_OK) {
+                return rc;
+            }
+            linked = CreateHardLinkA(tmp_path, wsrc, NULL);
         }
-        (void)win_delete_file_retry(tmp_path);
+        if (linked) {
+            if (win_move_replace_retry(tmp_path, wdst)) {
+                return FCI_OK;
+            }
+            (void)win_delete_file_retry(tmp_path);
+        }
     }
 #else
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.lnk.%lu.%llu.%llu",
                      dst, tmp_pid(), (unsigned long long)ts,
                      (unsigned long long)seq);
-    if (n > 0 && (size_t)n < sizeof(tmp_path) && link(src, tmp_path) == 0) {
-        if (rename(tmp_path, dst) == 0) {
-            return FCI_OK;
+    if (n > 0 && (size_t)n < sizeof(tmp_path)) {
+        int lr = link(src, tmp_path);
+        if (lr != 0 && errno == ENOENT) {
+            fci_status_t rc = ensure_parent_dir(dst, err);
+            if (rc != FCI_OK) {
+                return rc;
+            }
+            lr = link(src, tmp_path);
         }
-        (void)unlink(tmp_path);
+        if (lr == 0) {
+            if (rename(tmp_path, dst) == 0) {
+                return FCI_OK;
+            }
+            (void)unlink(tmp_path);
+        }
     }
 #endif
     return fci_copy_file(src, dst, err);
