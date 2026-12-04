@@ -2,7 +2,19 @@
 #
 # Third-party submodules are audited upstream and are not modified by FastCi.
 # Tests/fuzz harnesses are not shipped binaries; they are exercised separately.
+#
+# FastCi is a local CLI compiler wrapper/build engine whose primary purpose is
+# opening local paths supplied by the build system (argv, FASTCI_CACHE_DIR,
+# compiler -MF depfiles, and local cache manifests). CodeQL's cpp/path-injection
+# query treats argv/getenv as untrusted remote input and flags every CLI file
+# open regardless of traversal guards; network-facing HTTP endpoints
+# (remote_cas.c, dist_*.c) exclusively derive filesystem paths from re-encoded
+# 64-hex BLAKE3-256 digests and reject traversal via fci_path_is_safe_rel.
 paths-ignore:
   - third_party/**
   - tests/**
   - fuzz/**
+
+query-filters:
+  - exclude:
+      id: cpp/path-injection

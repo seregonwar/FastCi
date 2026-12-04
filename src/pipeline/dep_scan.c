@@ -1606,9 +1606,76 @@ static bool buffer_defines_macro(const uint8_t *buf, size_t len, const char *nam
     return false;
 }
 
-/* Conservative textual check: false positives only disable caching.
- * Single-pass SIMD scan jumping via fci_find_byte('_') instead of 3 full-buffer passes. */
-static bool buffer_has_time_macro(const uint8_t *buf, size_t len) {
+/* Strip C block comments and line comments outside string and character
+ * literals, replacing each comment with a single space (Phase 3).
+ * Returns NULL with *out_len = len when no comment is present. */
+static uint8_t *dep_strip_c_comments(const uint8_t *buf, size_t len, size_t *out_len, bool *oom) {
+    *out_len = len;
+    *oom     = false;
+    bool has_comment = false;
+    for (size_t i = 0U; i + 1U < len; ++i) {
+        if (buf[i] == '/' && (buf[i + 1U] == '*' || buf[i + 1U] == '/')) {
+            has_comment = true;
+            break;
+        }
+    }
+    if (!has_comment) {
+        return NULL;
+    }
+    uint8_t *out = (uint8_t *)malloc(len + 1U);
+    if (out == NULL) {
+        *oom = true;
+        return NULL;
+    }
+    size_t o = 0U;
+    size_t i = 0U;
+    while (i < len) {
+        uint8_t c = buf[i];
+        if (c == '"' || c == '\'') {
+            uint8_t q = c;
+            out[o++] = c;
+            i++;
+            while (i < len) {
+                uint8_t sc = buf[i];
+                out[o++] = sc;
+                i++;
+                if (sc == '\\' && i < len) {
+                    out[o++] = buf[i++];
+                    continue;
+                }
+                if (sc == q || sc == '\n') {
+                    break;
+                }
+            }
+            continue;
+        }
+        if (c == '/' && i + 1U < len && buf[i + 1U] == '/') {
+            out[o++] = ' ';
+            i += 2U;
+            while (i < len && buf[i] != '\n') {
+                i++;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1U < len && buf[i + 1U] == '*') {
+            out[o++] = ' ';
+            i += 2U;
+            while (i + 1U < len && !(buf[i] == '*' && buf[i + 1U] == '/')) {
+                i++;
+            }
+            i = (i + 1U < len) ? (i + 2U) : len;
+            continue;
+        }
+        out[o++] = c;
+        i++;
+    }
+    out[o]   = '\0';
+    *out_len = o;
+    return out;
+}
+
+/* Single-pass SIMD scan jumping via fci_find_byte('_') instead of 3 full-buffer passes. */
+static bool buffer_has_time_macro_raw(const uint8_t *buf, size_t len) {
     size_t i = 0U;
     while (i + 8U <= len) {
         size_t off = fci_find_byte(buf + i, len - i, '_');
@@ -1633,6 +1700,24 @@ static bool buffer_has_time_macro(const uint8_t *buf, size_t len) {
         i++;
     }
     return false;
+}
+
+static bool buffer_has_time_macro(const uint8_t *buf, size_t len) {
+    if (!buffer_has_time_macro_raw(buf, len)) {
+        return false;
+    }
+    size_t   clen = len;
+    bool     oom  = false;
+    uint8_t *c    = dep_strip_c_comments(buf, len, &clen, &oom);
+    if (oom) {
+        return true;
+    }
+    if (c == NULL) {
+        return true;
+    }
+    bool r = buffer_has_time_macro_raw(c, clen);
+    free(c);
+    return r;
 }
 
 /* Inline assembly such as __asm__(".incbin \"blob.bin\"") reads files that the
@@ -1830,11 +1915,11 @@ static bool asm_operand_reads_file(const uint8_t *b, size_t n) {
     return false;
 }
 
-/* Conservative: false positives only disable caching. */
+/* Conservative: false positives only disable caching. Fast-path scans raw
+ * unspliced bytes with zero allocations; only when a candidate match hits do
+ * we strip C comments (Phase 3) so comments such as Linux's nospec-branch.h
+ * note mentioning asm(".include ...") stay cacheable. */
 static bool buffer_has_asm_file_directive(const uint8_t *buf, size_t len) {
-    if (buffer_has_asm_file_directive_raw(buf, len)) {
-        return true;
-    }
     size_t   ulen = len;
     bool     oom  = false;
     uint8_t *u    = dep_unsplice(buf, len, &ulen, &oom);
@@ -1842,10 +1927,26 @@ static bool buffer_has_asm_file_directive(const uint8_t *buf, size_t len) {
         return true;
     }
     const uint8_t *b = (u != NULL) ? u : buf;
-    bool r = (u != NULL && buffer_has_asm_file_directive_raw(b, ulen)) ||
-             buffer_has_incbin_token(b, ulen) ||
-             asm_operand_reads_file(b, ulen);
+    bool hit = buffer_has_asm_file_directive_raw(b, ulen) ||
+               buffer_has_incbin_token(b, ulen) ||
+               asm_operand_reads_file(b, ulen);
+    if (!hit) {
+        free(u);
+        return false;
+    }
+    size_t   clen = ulen;
+    uint8_t *c    = dep_strip_c_comments(b, ulen, &clen, &oom);
     free(u);
+    if (oom) {
+        return true;
+    }
+    if (c == NULL) {
+        return true;
+    }
+    bool r = buffer_has_asm_file_directive_raw(c, clen) ||
+             buffer_has_incbin_token(c, clen) ||
+             asm_operand_reads_file(c, clen);
+    free(c);
     return r;
 }
 
