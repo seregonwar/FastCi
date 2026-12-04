@@ -218,6 +218,9 @@ static fci_status_t cas_blob_path(const fci_cas_t *cas, const fci_digest_t *key,
     if (n < 0 || (size_t)n >= blob_cap) {
         return fci_err_set(err, FCI_ERR_LIMIT, "CAS blob path too long");
     }
+    if (strstr(blob_path, "..") != NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid CAS blob path");
+    }
     return FCI_OK;
 }
 
@@ -798,6 +801,9 @@ fci_status_t fci_cas_get_blob(const fci_cas_t *cas, const fci_digest_t *key,
     fci_err_t rerr;
     fci_err_clear(&rerr);
     int64_t src_mtime_ns = 0;
+    if (strstr(bpath, "..") != NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid CAS blob path");
+    }
     st = fci_restore_file_meta(bpath, dest_path, &src_mtime_ns, &rerr);
     if (st == FCI_OK) {
         cas_touch_mtime_known(bpath, src_mtime_ns);

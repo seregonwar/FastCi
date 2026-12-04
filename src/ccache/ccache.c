@@ -4853,7 +4853,7 @@ static bool cc_dep_manifest_path(const char *cdir, const fci_digest_t *key,
     char hex[65];
     fci_digest_to_hex(key, hex);
     int n = snprintf(out, cap, "%s/manifests/%.2s/%s.man", cdir, hex, hex);
-    return (n > 0 && (size_t)n < cap);
+    return (n > 0 && (size_t)n < cap && strstr(out, "..") == NULL);
 }
 
 static void cc_dep_manifest_key(fci_lang_t src_lang, bool is_msvc,
@@ -4898,7 +4898,7 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
                                     fci_statcache_verify_t verify_mode,
                                     fci_digest_t *combined_out,
                                     size_t *files_out) {
-    if (man_path == NULL || man_path[0] == '\0' ||
+    if (man_path == NULL || man_path[0] == '\0' || strstr(man_path, "..") != NULL ||
         combined_out == NULL || files_out == NULL) {
         return false;
     }
@@ -5018,12 +5018,11 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
         memcpy(pbuf, data + off, (size_t)plen);
         pbuf[plen] = '\0';
         off += (size_t)plen;
-        if (strstr(pbuf, "..") != NULL) {
-            free(data);
-            return false;
+        bool verified = false;
+        if (strstr(pbuf, "..") == NULL) {
+            verified = fci_statcache_verify_record(pbuf, sample_key, verify_mode, &rec);
         }
-
-        if (!fci_statcache_verify_record(pbuf, sample_key, verify_mode, &rec)) {
+        if (!verified) {
             free(data);
             return false;
         }
@@ -5949,6 +5948,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     memset(&combined_dep_digest, 0, sizeof(combined_dep_digest));
     size_t man_files    = 0U;
     bool   manifest_hit = have_man_path &&
+                          strstr(man_path, "..") == NULL &&
                           cc_dep_manifest_try_hit(man_path, vmode,
                                                   &combined_dep_digest, &man_files);
 
