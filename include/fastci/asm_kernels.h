@@ -46,7 +46,7 @@ extern uint64_t fci_asm_mix64(const uint8_t *buf, size_t len, uint64_t seed);
 #  define FCI_HAS_ASM_KERNELS 0
 #endif
 
-/* Bit-exact pure-C11 reference kernels (always compiled for fallback & differential tests) */
+/* Bit-exact pure-C17 reference kernels (always compiled for fallback & differential tests) */
 void     fci_c_blake3_rounds(uint32_t state[16], const uint32_t msg[16]);
 void     fci_c_blake3_hash4(uint32_t out_cvs[32],
                             const uint8_t *chunks4,

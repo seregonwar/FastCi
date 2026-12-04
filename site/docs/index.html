@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Documentation &amp; Getting Started — FastCi</title>
-  <meta name="description" content="Official FastCi documentation: install FastCi, wire GitHub Actions, CMake, Ninja, or Cargo in under 2 minutes, and master its C11 + Assembly architecture." />
+  <meta name="description" content="Official FastCi documentation: install FastCi, wire GitHub Actions, CMake, Ninja, or Cargo in under 2 minutes, and master its C17 + Assembly architecture." />
   <link rel="canonical" href="https://fastci.dev/docs/" />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
   <link rel="stylesheet" href="../assets/style.css" />
@@ -69,7 +69,7 @@
 
       <header class="docs-header">
         <h1>Getting Started &amp; Architecture</h1>
-        <p class="lead">Install FastCi, pick the right acceleration tier for your repository, and see why a single native C11 + Assembly binary cuts build latency across Linux, macOS, and Windows.</p>
+        <p class="lead">Install FastCi, pick the right acceleration tier for your repository, and see why a single native C17 + Assembly binary cuts build latency across Linux, macOS, and Windows.</p>
         <div class="docs-meta-bar">
           <button type="button" class="meta-btn" data-copy-md>Copy page as Markdown</button>
           <a class="meta-btn" href="../llms-full.txt">View llms-full.txt</a>
@@ -192,7 +192,7 @@ fastci run -f fastci.json --trace trace.json --report report.json</code></pre>
 
       <h2 id="architecture">5. Why FastCi Is Fast Under the Hood</h2>
       <ul>
-        <li><strong>Zero-dependency C11 + Assembly core:</strong> No JVM, Go runtime, or Node startup tax. Sub-millisecond process launch keeps wrapper overhead tiny across hundreds of compiler invocations.</li>
+        <li><strong>Zero-dependency C17 + Assembly core:</strong> No JVM, Go runtime, or Node startup tax. Sub-millisecond process launch keeps wrapper overhead tiny across hundreds of compiler invocations.</li>
         <li><strong>BLAKE3-256 + SaRCAsm SIMD kernels:</strong> AVX2, SSE4.2, and ARM64 NEON assembly routines accelerate hashing, globbing, and line/dependency scanning.</li>
         <li><strong>Statcache v4 + Windows NTFS USN Journal:</strong> Unchanged files are skipped via <code>(mtime_ns, size, inode/file_index)</code> and NTFS USN Journal tracking instead of re-hashing every input.</li>
         <li><strong>Compiler-Exact Direct-Mode Cache:</strong> Captures the exact header list emitted by the real compiler (<code>-MD -MF</code> on GCC/Clang, <code>/showIncludes</code> on MSVC) into a self-contained manifest — no hand-rolled C/C++ include guessing — and skips compiler spawns entirely on warm hits.</li>

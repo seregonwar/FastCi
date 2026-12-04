@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- **MSVC / clang-cl stale objects**: the dependency scanner now models `cl`'s search of the directories of the open includers (parent, grandparent, ...) for `#include "..."` before `/I`. A header found only there (e.g. `src/sub/a.h` including `src/b.h` without `/I`) was missing from the key, so editing it returned the old object. The scan is context-sensitive (a header is rescanned per distinct includer chain, with limits that fall back to an uncached compile), and MSVC dependency manifests written before this fix are no longer reused.
+- Directives introduced by the digraph `%:` or the trigraph `??=` (`%:include`, `%:embed`, `%:define` for computed includes) are now recognised; `??/` trigraph line splices and trigraphs in header names make the compile uncached.
+- Inline-assembly `.incbin` / `.include` hidden by string-literal concatenation (`".inc" "bin"`), line splices, macros or upper case now disable caching.
+- `-I`/`-iquote`/`-isystem`/`-idirafter` naming a Clang header map (`.hmap` or any non-directory file) now compiles uncached instead of silently ignoring it.
+- `-frecord-command-line`, `-frecord-gcc-switches`, `-grecord-command-line` and `-grecord-gcc-switches` add the output path and working directory to the key, because the object stores the command line.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

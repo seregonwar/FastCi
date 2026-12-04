@@ -6,7 +6,7 @@ Ephemeral CI runners (GitHub Actions, GitLab CI, Buildkite, LocalCI) discard loc
 
 | Scheme | Transport | Best For |
 | --- | --- | --- |
-| `http://host:port[/prefix]` | Native C11 POSIX/Winsock2 HTTP/1.1 with **Keep-Alive connection pooling** + `TCP_NODELAY` | Private VPCs, LAN build farms, self-hosted runners, sidecar containers |
+| `http://host:port[/prefix]` | Native C17 POSIX/Winsock2 HTTP/1.1 with **Keep-Alive connection pooling** + `TCP_NODELAY` | Private VPCs, LAN build farms, self-hosted runners, sidecar containers |
 | `https://host[:port][/prefix]` | TLS via system `curl` (`0600` Bearer auth config file) | Internet-facing GitHub Actions / GitLab CI runners behind Nginx, Caddy, or ALB |
 | `file:///mnt/shared-cache` | Atomic local filesystem writes | NFS / EFS / SMB / Docker named volumes |
 

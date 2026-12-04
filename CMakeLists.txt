@@ -1,10 +1,10 @@
-# FastCi - Hardened C11 + Assembly CI/CD pipeline engine (Fil-C + Native)
+# FastCi - Hardened C17 + Assembly CI/CD pipeline engine (Fil-C + Native)
 # Copyright (c) 2026 Seregon.
 # SPDX-License-Identifier: GPL-3.0-only
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.21)
 project(FastCi VERSION 0.3.0 LANGUAGES C)
 
-set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
@@ -89,7 +89,7 @@ if(FASTCI_ASM)
       set(FASTCI_ASM_SOURCES src/asm/x86_64_win64.asm)
       message(STATUS "FastCi: Enabling Windows x64 MASM64 Assembly kernels: ${FASTCI_ASM_SOURCES}")
     else()
-      message(STATUS "FastCi: Using portable C11 reference kernels on MSVC/${CMAKE_SYSTEM_PROCESSOR}")
+      message(STATUS "FastCi: Using portable C17 reference kernels on MSVC/${CMAKE_SYSTEM_PROCESSOR}")
     endif()
   else()
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT WIN32 AND NOT APPLE)
@@ -134,7 +134,7 @@ if(FASTCI_ASM)
         endif()
       endif()
     else()
-      message(STATUS "FastCi: Using portable C11 reference kernels on ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}")
+      message(STATUS "FastCi: Using portable C17 reference kernels on ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}")
     endif()
   endif()
 endif()
@@ -185,7 +185,7 @@ if(MINGW)
   target_compile_definitions(fastci_core PUBLIC __USE_MINGW_ANSI_STDIO=1)
 endif()
 
-# Strict compiler hardening flags on FastCi's own C11 code
+# Strict compiler hardening flags on FastCi's own C17 code
 if(MSVC)
   target_compile_options(fastci_core PRIVATE
     $<$<COMPILE_LANGUAGE:C>:/W4 /WX /GS /D_CRT_SECURE_NO_WARNINGS /wd4127 /wd4204>

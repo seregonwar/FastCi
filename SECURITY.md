@@ -8,7 +8,7 @@
 
 ## Security Architecture & Threat Model
 
-FastCi is engineered as a hardened C11 + Assembly CI/CD execution engine designed to process repository manifests, source files, and shared Remote CAS artifacts safely.
+FastCi is engineered as a hardened C17 + Assembly CI/CD execution engine designed to process repository manifests, source files, and shared Remote CAS artifacts safely.
 
 ### 1. Memory Safety & Compiler Hardening
 - **Linux Fil-C builds** (`x86_64` and `aarch64`) compile the C codebase (including vendored `sJson` and `slibz`) with **Fil-C** (**InvisiCaps + FUGC**), validated on every CI push with `FUGC_VERIFY=1`. **Scope boundary**: Fil-C memory safety applies to the C code only — the optional hand-written assembly kernels (`src/asm/*.s`, ~2.4k LOC per target / ~7.3k LOC across all architectures) execute outside Fil-C's pointer-capability model. Build with `-DFASTCI_ASM=OFF` for a 100% pure Fil-C memory-safe binary using the portable C fallback kernels.

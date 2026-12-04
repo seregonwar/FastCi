@@ -15,7 +15,7 @@
 
 <p align="center">
   <strong>A cross-platform acceleration engine for modern CI/CD pipelines.</strong><br>
-  Strict C11 &amp; optional Assembly · Fil-C memory-safe C on Linux · Native MASM64 on Windows &amp; Mach-O ARM64 on macOS
+  Strict C17 &amp; optional Assembly · Fil-C memory-safe C on Linux · Native MASM64 on Windows &amp; Mach-O ARM64 on macOS
 </p>
 
 <p align="center">
@@ -30,7 +30,7 @@
 
 ---
 
-FastCi is a standalone, minimal-resource execution engine written in strict **C11 + Assembly** designed to slash build latency and runner costs through **DAG scheduling**, **local & remote content-addressable caching (CAS)**, **tamper-aware persistent stat caching**, **native compiler integration**, and **platform-specific SIMD/hardware kernels**.
+FastCi is a standalone, minimal-resource execution engine written in strict **C17 + Assembly** designed to slash build latency and runner costs through **DAG scheduling**, **local & remote content-addressable caching (CAS)**, **tamper-aware persistent stat caching**, **native compiler integration**, and **platform-specific SIMD/hardware kernels**.
 
 > [!WARNING]
 > **Early Stage — Not Ready for Production (Pre-v1.0.0)**  
@@ -177,7 +177,7 @@ FastCi never blindly trusts `(mtime, size)` alone. `statcache.bin` v4 records `(
 
 Additional correctness guarantees:
 - **Per-job `"critical_inputs"`**: Always forces full BLAKE3-256 hashing regardless of the global verification mode.
-- **Globs & exclusions**: Pure C11 `*`, `?`, `**`, and `!exclude` pattern matching in `inputs` and `critical_inputs`.
+- **Globs & exclusions**: Pure C17 `*`, `?`, `**`, and `!exclude` pattern matching in `inputs` and `critical_inputs`.
 - **Shim-resilient compiler fingerprinting**: Caches real compiler identity (`rustc -vV`, `zig version`, MSVC `cl` banner, `--version`) rather than hashing proxy wrappers like `rustup` or `xcrun`.
 - **Response-file expansion (`@file.rsp`)**: Bounded recursive parsing in `fastci wrap` for cache keying while passing original unexpanded `argv` to the compiler (respecting Windows' 32 KiB command-line limit).
 - **Final link cache**: Set `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.21+) to reuse executables/shared libraries. Link keys hash every object/library by content and ignore build-directory paths; MinGW `--out-implib` side outputs are restored too. MSVC `cl.exe` link steps are transparent pass-throughs (not cached) until the CRT/import-library set is fingerprinted; the compiler cache still applies.
@@ -187,7 +187,7 @@ Additional correctness guarantees:
 
 Share build outputs and compiler-cache entries across ephemeral GitHub Actions, GitLab CI, and LocalCI runners:
 
-- **Backends**: Native C11 **`http://`** (POSIX + Winsock2 with **Keep-Alive connection pooling** and `TCP_NODELAY`), **`https://`** (TLS + `0600` Bearer config), and **`file://`** (NFS/SMB/shared volumes).
+- **Backends**: Native C17 **`http://`** (POSIX + Winsock2 with **Keep-Alive connection pooling** and `TCP_NODELAY`), **`https://`** (TLS + `0600` Bearer config), and **`file://`** (NFS/SMB/shared volumes).
 - **Built-in Server**: `FASTCI_REMOTE_TOKEN="$SECRET" fastci remote-serve --host 0.0.0.0 --port 8980 --dir /var/cache/fastci --workers 16 --max-mb 20480` with bounded thread pool, oldest-`mtime` quota eviction, `/healthz`, and authenticated JSON `/metrics`. (Always prefer `FASTCI_REMOTE_TOKEN` / `FASTCI_DIST_TOKEN` env vars over CLI `--token`/`--remote-token`, which are visible in `ps` before startup.)
 - **Cryptographic Verification & PR Isolation**: Every downloaded archive is verified locally against its **BLAKE3-256** digest before commit. Use `--remote-read-only` (`FASTCI_REMOTE_READ_ONLY=1` — automatic on `pull_request` in the GitHub Action) so untrusted forks can read hits without writing to the shared cache.
 

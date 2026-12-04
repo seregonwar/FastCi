@@ -123,6 +123,53 @@ static bool cc_debug_info_requested(const char *const *argv, size_t argc, bool i
     return false;
 }
 
+/* -frecord-command-line / -frecord-gcc-switches (object section) and
+ * -grecord-command-line / -grecord-gcc-switches (DW_AT_producer) store the
+ * driver command line, -o included, in the object. Last option wins. */
+static bool cc_records_command_line(const char *const *argv, size_t argc, bool is_msvc) {
+    bool on = false;
+    for (size_t i = 1U; i < argc; ++i) {
+        const char *a = argv[i];
+        if (is_msvc && (cc_ascii_istarts(a, "/clang:") || cc_ascii_istarts(a, "-clang:"))) {
+            a += 7;
+        }
+        if (strcmp(a, "-frecord-command-line") == 0 || strcmp(a, "-frecord-gcc-switches") == 0 ||
+            strcmp(a, "-grecord-command-line") == 0 || strcmp(a, "-grecord-gcc-switches") == 0) {
+            on = true;
+        } else if (strcmp(a, "-fno-record-command-line") == 0 ||
+                   strcmp(a, "-fno-record-gcc-switches") == 0 ||
+                   strcmp(a, "-gno-record-command-line") == 0 ||
+                   strcmp(a, "-gno-record-gcc-switches") == 0) {
+            on = false;
+        }
+    }
+    return on;
+}
+
+/* Clang header maps: with the Xcode generator -I/-iquote may name a .hmap file
+ * instead of a directory. The scanner does not read header maps, so includes
+ * they resolve would be missing from the key. */
+static bool cc_is_header_map(const char *dir) {
+    if (dir == NULL || dir[0] == '\0') {
+        return false;
+    }
+    size_t n = strlen(dir);
+    if (n >= 5U && cc_ascii_ieq(dir + n - 5U, ".hmap")) {
+        return true;
+    }
+    fci_stat_t st;
+    return !fci_is_dir(dir) && fci_stat(dir, &st) == FCI_OK;
+}
+
+static bool cc_any_header_map(const char *const *dirs, size_t count) {
+    for (size_t i = 0U; i < count; ++i) {
+        if (cc_is_header_map(dirs[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* C++ module builds read/write compiler-specific side files (gcm.cache, .ifc,
  * .pcm). The compile cache stores only the object, so a HIT would leave the
  * module artifact missing and break the next import. Compile directly until
@@ -6709,6 +6756,13 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         (void)snprintf(st_local.reason, sizeof(st_local.reason),
                        "Clang config file directory");
         bail = true;
+    } else if (cc_any_header_map(i_dirs, i_count) ||
+               cc_any_header_map(iquote_dirs, iquote_count) ||
+               cc_any_header_map(isystem_dirs, isystem_count) ||
+               cc_any_header_map(idirafter_dirs, idirafter_count)) {
+        (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                       "Clang header map (.hmap) include path");
+        bail = true;
     } else if (argv_uses_time_macros(parse_argv, parse_argc)) {
         /* The object would embed the compile time: a cached copy is a different object. */
         (void)snprintf(st_local.reason, sizeof(st_local.reason),
@@ -6841,6 +6895,12 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         hash_str(&prefix_h, "debug_cwd");
         hash_str(&prefix_h, cwd);
     }
+    if (cc_records_command_line(parse_argv, parse_argc, is_msvc)) {
+        /* The object stores the command line, -o included, as passed. */
+        hash_str(&prefix_h, "record_cmdline");
+        hash_str(&prefix_h, obj_file != NULL ? obj_file : "");
+        hash_str(&prefix_h, cwd);
+    }
     /* Hash compiler environment include-path inputs (distinguishing unset vs set) */
     static const char *const k_inc_env[] = {
         "CPATH",
@@ -6951,6 +7011,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         copts.use_env_includes          = false;
         copts.use_msvc_env              = false;
         copts.msvc_forced_include_order = is_msvc;
+        copts.msvc_includer_dirs        = is_msvc;
         copts.no_std_inc                = no_std_inc;
         copts.no_std_inc_pp             = no_std_inc_pp;
         copts.force_cpp                 = cpp_driver;
@@ -7051,7 +7112,6 @@ path_c_compiler_exact:;
             }
         }
     }
-
     if (rc != NULL) {
         uint8_t *rem_man     = NULL;
         size_t   rem_man_len = 0U;

@@ -172,7 +172,7 @@ static inline uint64_t mod_{m}_step(uint64_t a, uint64_t b) {{
     sources_block = "\n  ".join(tu_names)
     cmake_txt = f"""cmake_minimum_required(VERSION 3.16)
 project(fci_bench_c C)
-set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD 17)
 add_library(fci_core STATIC
   {sources_block}
 )

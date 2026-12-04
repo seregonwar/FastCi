@@ -15,7 +15,7 @@ typedef struct fci_remote_cas fci_remote_cas_t;
 typedef enum {
     FCI_REMOTE_NONE  = 0,
     FCI_REMOTE_FILE  = 1, /* file:///path (NFS / SMB / shared CI volume) */
-    FCI_REMOTE_HTTP  = 2, /* http://host[:port][/prefix] (native C11 HTTP/1.1 sockets) */
+    FCI_REMOTE_HTTP  = 2, /* http://host[:port][/prefix] (native C17 HTTP/1.1 sockets) */
     FCI_REMOTE_HTTPS = 3  /* https://host[:port][/prefix] (TLS via curl direct-exec) */
 } fci_remote_scheme_t;
 

@@ -59,6 +59,8 @@ typedef struct {
     bool               use_env_includes;  /* Append CPATH / C*_INCLUDE_PATH automatically */
     bool               use_msvc_env;      /* Append INCLUDE / EXTERNAL_INCLUDE (MSVC) */
     bool               msvc_forced_include_order; /* Search entry dir before search dirs (/FI) */
+    bool               msvc_includer_dirs; /* MSVC/clang-cl: #include "..." also searches the dirs of
+                                            * the open includers (parent, grandparent, ...) before /I */
     bool               no_std_inc;        /* Respect -nostdinc / /X */
     bool               no_std_inc_pp;     /* Respect -nostdinc++ */
     bool               force_cpp;         /* Treat entry as C++ (e.g. g++ / clang++ / zig c++) */

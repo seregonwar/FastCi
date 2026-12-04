@@ -1,4 +1,4 @@
-/* FastCi - Hardened C11 + Assembly CI/CD acceleration engine CLI.
+/* FastCi - Hardened C17 + Assembly CI/CD acceleration engine CLI.
  * Copyright (c) 2026 Seregon.
  * SPDX-License-Identifier: GPL-3.0-only
  */
@@ -140,7 +140,7 @@ static int cmd_version(void) {
                ? (FCI_HAS_ASM_KERNELS
                       ? "Fil-C (memory-safe C; ASM kernels outside Fil-C — build with -DFASTCI_ASM=OFF for 100% Fil-C)"
                       : "Fil-C (100% memory-safe pure C)")
-               : "Native C11");
+               : "Native C17");
     printf("  ASM Kernels : %s (SSE2=%d SSE4.2=%d AVX2=%d NEON=%d ARM-CRC32=%d)\n",
            FCI_HAS_ASM_KERNELS ? "enabled" : "portable-c-fallback",
            caps->has_sse2 ? 1 : 0, caps->has_sse42 ? 1 : 0, caps->has_avx2 ? 1 : 0,
@@ -1289,7 +1289,7 @@ static int cmd_doctor(int argc, char **argv) {
         (void)json_obj_setz(root, ja, "cpus", json_make_int(ja, (int64_t)fci_os_cpu_count()));
         (void)json_obj_setz(root, ja, "ram_mb", json_make_int(ja, (int64_t)fci_os_total_ram_mb()));
         (void)json_obj_setz(root, ja, "runtime",
-                            json_make_stringz(ja, FCI_IS_FILC ? "fil-c" : "native-c11"));
+                            json_make_stringz(ja, FCI_IS_FILC ? "fil-c" : "native-c17"));
         (void)json_obj_setz(root, ja, "asm_kernels", json_make_bool(ja, FCI_HAS_ASM_KERNELS != 0));
         (void)json_obj_setz(root, ja, "avx2", json_make_bool(ja, caps->has_avx2));
         (void)json_obj_setz(root, ja, "sse42", json_make_bool(ja, caps->has_sse42));
@@ -1346,7 +1346,7 @@ static int cmd_doctor(int argc, char **argv) {
                ? (FCI_HAS_ASM_KERNELS
                       ? "Fil-C (memory-safe C; ASM kernels outside Fil-C — build with -DFASTCI_ASM=OFF for 100% Fil-C)"
                       : "Fil-C (100% memory-safe pure C)")
-               : "Native C11");
+               : "Native C17");
     printf("  [OK] ASM Kernels : %s (SSE2=%d SSE4.2=%d AVX2=%d NEON=%d ARM-CRC32=%d)\n",
            FCI_HAS_ASM_KERNELS ? "enabled" : "portable-c-fallback",
            caps->has_sse2 ? 1 : 0, caps->has_sse42 ? 1 : 0, caps->has_avx2 ? 1 : 0,

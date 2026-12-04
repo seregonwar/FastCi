@@ -38,10 +38,10 @@ free of bot commits).
 
 ### What is measured
 
-1. **Hardware Assembly vs Portable C11 microbenchmarks** (`fastci bench --iters 12 --json`):
-   - **BLAKE3-7R** compression rounds (`fci_asm_blake3_rounds` SSE2 / NEON / MASM64 vs C11)
-   - **CRC32C** hardware checksum (`fci_asm_crc32c_hw` 4x unrolled 32 B/iter vs C11 table)
-   - **SIMD byte scanner** (`fci_asm_find_byte` 2x unrolled 32 B/iter SSE2 / 16 B/iter ARM64 SWAR vs C11)
+1. **Hardware Assembly vs Portable C17 microbenchmarks** (`fastci bench --iters 12 --json`):
+   - **BLAKE3-7R** compression rounds (`fci_asm_blake3_rounds` SSE2 / NEON / MASM64 vs C17)
+   - **CRC32C** hardware checksum (`fci_asm_crc32c_hw` 4x unrolled 32 B/iter vs C17 table)
+   - **SIMD byte scanner** (`fci_asm_find_byte` 2x unrolled 32 B/iter SSE2 / 16 B/iter ARM64 SWAR vs C17)
    - **128-bit Mix64** action-key mixer (`fci_asm_mix64`)
    - **`sJson`** manifest parse latency (`us/manifest`)
    - **`slibz` `.slz`** LZ4 archive pack & parallel unpack throughput (`MB/s`)

@@ -11,7 +11,7 @@
 
 ## 1. What FastCi Does (and Does Not Do)
 
-FastCi is a single hardened C11 + optional Assembly binary (also compiled with Fil-C on Linux; note that Fil-C memory safety applies to the C codebase only — optional hand-written assembly kernels in `src/asm/` execute outside Fil-C and can be disabled with `-DFASTCI_ASM=OFF` for a 100% pure Fil-C binary) designed to slash CI wall-clock time and runner billing minutes (especially 2x Windows and 10x macOS runners) without forcing a migration off GitHub Actions, GitLab CI, CMake, Ninja, or Cargo.
+FastCi is a single hardened C17 + optional Assembly binary (also compiled with Fil-C on Linux; note that Fil-C memory safety applies to the C codebase only — optional hand-written assembly kernels in `src/asm/` execute outside Fil-C and can be disabled with `-DFASTCI_ASM=OFF` for a 100% pure Fil-C binary) designed to slash CI wall-clock time and runner billing minutes (especially 2x Windows and 10x macOS runners) without forcing a migration off GitHub Actions, GitLab CI, CMake, Ninja, or Cargo.
 
 Three complementary acceleration layers:
 1. **Compiler & Link Cache (`fastci wrap` / `fastci cc`)**:

@@ -157,7 +157,7 @@ def build_summary_md(result, baseline):
         m = t.get("micro", {})
         p = t.get("pipeline", {})
         label = SHORT_LABEL.get(tid, t.get("label", tid))
-        runtime = "Fil-C SaRCAsm" if m.get("filc") else ("ASM" if m.get("asm_kernels") else "C11")
+        runtime = "Fil-C SaRCAsm" if m.get("filc") else ("ASM" if m.get("asm_kernels") else "C17")
 
         crc_hw = float(m.get("crc32c_hw_mbps", 0))
         crc_c = float(m.get("crc32c_c_mbps", 1))
@@ -357,7 +357,7 @@ def render_hero_svg(result, mode):
         f'<title>FastCi Continuous Cross-Platform Benchmarks ({esc(sha)})</title>',
         f'<rect width="{W}" height="{H}" rx="12" fill="{c["bg"]}" stroke="{c["line"]}" stroke-width="1"/>',
         f'<text x="24" y="34" font-family="{FONT}" font-size="18" font-weight="700" fill="{c["fg"]}">FastCi Continuous Benchmarks</text>',
-        f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{c["muted"]}">C11 + Assembly (Fil-C SaRCAsm &amp; Native MASM64/ELF/Mach-O) · commit {esc(sha)} · {esc(date)} · GitHub-hosted runners</text>',
+        f'<text x="24" y="54" font-family="{FONT}" font-size="12" fill="{c["muted"]}">C17 + Assembly (Fil-C SaRCAsm &amp; Native MASM64/ELF/Mach-O) · commit {esc(sha)} · {esc(date)} · GitHub-hosted runners</text>',
         f'<line x1="24" y1="68" x2="{W - 24}" y2="68" stroke="{c["line"]}" stroke-width="1"/>',
     ]
 
@@ -397,7 +397,7 @@ def render_hero_svg(result, mode):
     rx, ry, rw, rh = 490, 82, 446, 334
     out.append(f'<rect x="{rx}" y="{ry}" width="{rw}" height="{rh}" rx="8" fill="{c["card"]}" stroke="{c["line"]}" stroke-width="1"/>')
     out.append(f'<text x="{rx + 16}" y="{ry + 26}" font-family="{FONT}" font-size="14" font-weight="600" fill="{c["fg"]}">Hardware ASM Kernels (MB/s, higher is faster)</text>')
-    out.append(f'<text x="{rx + 16}" y="{ry + 43}" font-family="{FONT}" font-size="11" fill="{c["muted"]}">Blue = CRC32C HW · Purple = SIMD find_byte · vs portable C11</text>')
+    out.append(f'<text x="{rx + 16}" y="{ry + 43}" font-family="{FONT}" font-size="11" fill="{c["muted"]}">Blue = CRC32C HW · Purple = SIMD find_byte · vs portable C17</text>')
 
     max_mbps = max(
         [max(float(targets[k].get("micro", {}).get("crc32c_hw_mbps", 1.0)),

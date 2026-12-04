@@ -73,7 +73,7 @@ static void detect_cpu_once(void) {
     c.compiler_name = "MSVC";
 #  endif
 #else
-    c.compiler_name = "Unknown C11";
+    c.compiler_name = "Unknown C17";
 #endif
 
 #if defined(FCI_ARCH_X86_64)
@@ -143,7 +143,7 @@ const fci_cpu_caps_t *fci_cpu_caps(void) {
 }
 
 /* ============================================================================
- * Pure-C11 Reference Kernels (bit-identical to x86_64.s / aarch64.s)
+ * Pure-C17 Reference Kernels (bit-identical to x86_64.s / aarch64.s)
  * ============================================================================ */
 
 static const uint8_t k_b3_msg_schedule[7][16] = {
