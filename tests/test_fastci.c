@@ -857,6 +857,12 @@ static void test_ccache_wrapper(void) {
     EXPECT_TRUE(!fci_file_exists(obj));
     EXPECT_EQ_U64(fci_ccache_exec(&copts, full_argv, 8U, &st2, &err), FCI_OK);
     EXPECT_EQ_U64(st2.exit_code, 0);
+    if (!st2.cache_hit) {
+        fprintf(stderr, "DIAG test_ccache_wrapper: cc=%s st1=(c=%d h=%d files=%zu key=%s r='%s') "
+                        "st2=(c=%d h=%d files=%zu key=%s r='%s')\n",
+                cc, (int)st1.cacheable, (int)st1.cache_hit, st1.headers_hashed, st1.key_hex, st1.reason,
+                (int)st2.cacheable, (int)st2.cache_hit, st2.headers_hashed, st2.key_hex, st2.reason);
+    }
     EXPECT_TRUE(st2.cache_hit);
     EXPECT_TRUE(fci_file_exists(obj));
 
@@ -11711,7 +11717,7 @@ static void test_forced_includes_import_include_next_and_macro_include(void) {
         (void)fci_remove_file(obj);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm2, &err), FCI_OK);
         EXPECT_TRUE(sm2.cacheable && sm2.cache_hit && sm2.exit_code == 0);
-        const char *im3 = "static inline int imp_v(void) { return 44; }\n";
+        const char *im3 = "#define IMP_VAL 44\n";
         EXPECT_EQ_U64(fci_write_file_atomic(imp_h, im3, strlen(im3), 0644U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm3, &err), FCI_OK);
         EXPECT_TRUE(sm3.cacheable && !sm3.cache_hit && sm3.exit_code == 0);
@@ -11775,7 +11781,7 @@ static void test_forced_includes_import_include_next_and_macro_include(void) {
         (void)fci_remove_file(obj);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm2, &err), FCI_OK);
         EXPECT_TRUE(sm2.cacheable && sm2.cache_hit && sm2.exit_code == 0);
-        const char *im3 = "static inline int imp_v(void) { return 44; }\n";
+        const char *im3 = "#define IMP_VAL 44\n";
         EXPECT_EQ_U64(fci_write_file_atomic(imp_h, im3, strlen(im3), 0644U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm3, &err), FCI_OK);
         EXPECT_TRUE(sm3.cacheable && !sm3.cache_hit && sm3.exit_code == 0);

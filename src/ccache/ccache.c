@@ -3,8 +3,16 @@
  * Copyright (c) 2026 Seregon.
  * SPDX-License-Identifier: GPL-3.0-only
  */
-#if !defined(_WIN32) && !defined(_WIN64) && !defined(_POSIX_C_SOURCE)
-#  define _POSIX_C_SOURCE 200809L
+#if !defined(_WIN32) && !defined(_WIN64)
+#  if !defined(_POSIX_C_SOURCE)
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#  if !defined(_DEFAULT_SOURCE)
+#    define _DEFAULT_SOURCE
+#  endif
+#  if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#    define _DARWIN_C_SOURCE
+#  endif
 #endif
 #include "fastci/ccache.h"
 #include "fastci/cas.h"
@@ -4577,10 +4585,10 @@ enum {
     CC_MAN_HEADER_BYTES    = 88U, /* 56B fixed header + 32B statcache sample_key */
     CC_MAN_DIR_FIXED       = 24U,
     CC_MAN_FILE_FIXED      = 96U, /* 4B plen + 44B stat meta/flags + 16B MAC + 32B digest */
-    CC_MAN_MAX_DIRS        = 128U,
-    CC_MAN_MAX_FILES       = 2048U,
-    CC_MAN_MAX_BYTES       = 2U * 1024U * 1024U,
-    CC_MAN_MAX_DIR_ENTRIES = 512U
+    CC_MAN_MAX_DIRS        = 1024U,
+    CC_MAN_MAX_FILES       = 4096U,
+    CC_MAN_MAX_BYTES       = 4U * 1024U * 1024U,
+    CC_MAN_MAX_DIR_ENTRIES = 8192U
 };
 
 static const int64_t CC_MAN_HOT_NS = 2000000000LL; /* 2s coarse-mtime guard */
@@ -4801,13 +4809,16 @@ static bool cc_dir_entry_is_build_artifact(const char *name) {
            cc_ascii_ieq(dot, ".su")      || cc_ascii_ieq(dot, ".gcno")   ||
            cc_ascii_ieq(dot, ".gcda")    || cc_ascii_ieq(dot, ".tlog")   ||
            cc_ascii_ieq(dot, ".cmd")     || cc_ascii_ieq(dot, ".order")  ||
-           cc_ascii_ieq(dot, ".mod")     || cc_ascii_ieq(dot, ".symvers");
+           cc_ascii_ieq(dot, ".mod")     || cc_ascii_ieq(dot, ".symvers")||
+           cc_ascii_ieq(dot, ".tmp");
 }
 
+#if defined(FCI_OS_WINDOWS) || defined(DT_DIR)
 static bool cc_dir_entry_is_framework(const char *name) {
     size_t len = strlen(name);
     return len > 10U && cc_ascii_ieq(name + len - 10U, ".framework");
 }
+#endif
 
 static bool cc_dir_entry_matches_skip_out(const char *name,
                                           const char *const *skip_outs,
