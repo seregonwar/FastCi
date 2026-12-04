@@ -14087,9 +14087,9 @@ static void test_arch_security_hardening_all_five(void) {
         char fifo_path[FCI_MAX_PATH];
         EXPECT_EQ_U64(fci_path_join(fifo_path, sizeof(fifo_path), root, "trap.fifo"), FCI_OK);
         if (mkfifo(fifo_path, 0600) == 0) {
-            uint8_t *fdata = NULL;
-            size_t   flen  = 0U;
-            fci_file_meta_t fmeta;
+            uint8_t   *fdata = NULL;
+            size_t     flen  = 0U;
+            fci_stat_t fmeta;
             fci_err_clear(&err);
             fci_status_t st = fci_read_file_meta(fifo_path, 4096U, &fdata, &flen, &fmeta, &err);
             EXPECT_TRUE(st != FCI_OK);

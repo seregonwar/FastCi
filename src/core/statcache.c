@@ -771,8 +771,11 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
 
     size_t   plen_sz       = strlen(file_path);
     bool     have_prev     = false;
+    bool     have_cur_key  = false;
     bool     meta_same_mt  = false;
     bool     need_sample   = (verify == FCI_STATCACHE_SAMPLE);
+    uint8_t  cur_key[FCI_BLAKE3_OUT_LEN];
+    memset(cur_key, 0, sizeof(cur_key));
     uint8_t  sample_mac[SC_MAC_LEN];
     memset(sample_mac, 0, sizeof(sample_mac));
     uint32_t sample_flags  = 0U;
@@ -784,6 +787,8 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
         uint64_t h    = fci_mix64(file_path, plen, SC_HASH_SEED);
 
         fci_mutex_lock(sc->mu);
+        memcpy(cur_key, sc->sample_key, sizeof(cur_key));
+        have_cur_key = true;
         sc_slot_t *slot = sc_find_slot(sc, file_path, plen, h);
         if (slot != NULL) {
             have_prev    = true;
@@ -816,13 +821,13 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                 uint8_t got_mac[SC_MAC_LEN];
                 memset(got_mac, 0, sizeof(got_mac));
 #if defined(FCI_OS_WINDOWS)
-                bool sampled = sc_sample_handle_mac(sample_h, sc->sample_key,
+                bool sampled = sc_sample_handle_mac(sample_h, cur_key,
                                                     file_path, plen_sz,
                                                     fst.size, fst.mtime_ns, got_mac);
                 CloseHandle(sample_h);
                 sample_h = INVALID_HANDLE_VALUE;
 #else
-                bool sampled = sc_sample_fd_mac(sample_fd, sc->sample_key,
+                bool sampled = sc_sample_fd_mac(sample_fd, cur_key,
                                                 file_path, plen_sz,
                                                 fst.size, fst.mtime_ns, got_mac);
                 (void)close(sample_fd);
@@ -864,8 +869,8 @@ do_rehash:
     {
 #if defined(FCI_OS_WINDOWS)
         if (sample_h != INVALID_HANDLE_VALUE) {
-            if (need_sample && sample_flags == 0U &&
-                sc_sample_handle_mac(sample_h, sc->sample_key,
+            if (need_sample && have_cur_key && sample_flags == 0U &&
+                sc_sample_handle_mac(sample_h, cur_key,
                                      file_path, plen_sz,
                                      fst.size, fst.mtime_ns, sample_mac)) {
                 sample_flags = SC_FLAG_HAS_MAC;
@@ -875,8 +880,8 @@ do_rehash:
         }
 #else
         if (sample_fd >= 0) {
-            if (need_sample && sample_flags == 0U &&
-                sc_sample_fd_mac(sample_fd, sc->sample_key,
+            if (need_sample && have_cur_key && sample_flags == 0U &&
+                sc_sample_fd_mac(sample_fd, cur_key,
                                  file_path, plen_sz,
                                  fst.size, fst.mtime_ns, sample_mac)) {
                 sample_flags = SC_FLAG_HAS_MAC;
@@ -899,14 +904,14 @@ do_rehash:
             fci_mutex_unlock(sc->mu);
         }
 
-        if (need_sample && sample_flags == 0U) {
-            if (sc_sample_file_mac(sc->sample_key, file_path, plen_sz,
+        if (need_sample && have_cur_key && sample_flags == 0U) {
+            if (sc_sample_file_mac(cur_key, file_path, plen_sz,
                                    nb, fst.mtime_ns, sample_mac)) {
                 sample_flags = SC_FLAG_HAS_MAC;
             }
-        } else if (sample_flags != 0U && nb != fst.size) {
+        } else if (have_cur_key && sample_flags != 0U && nb != fst.size) {
             sample_flags = 0U;
-            if (sc_sample_file_mac(sc->sample_key, file_path, plen_sz,
+            if (sc_sample_file_mac(cur_key, file_path, plen_sz,
                                    nb, fst.mtime_ns, sample_mac)) {
                 sample_flags = SC_FLAG_HAS_MAC;
             }
@@ -914,6 +919,13 @@ do_rehash:
 
         if (plen_sz > 0 && plen_sz < FCI_MAX_PATH) {
             fci_mutex_lock(sc->mu);
+            if ((sample_flags & SC_FLAG_HAS_MAC) != 0U &&
+                memcmp(cur_key, sc->sample_key, sizeof(cur_key)) != 0) {
+                /* A concurrent flush adopted a new key while we hashed; drop the
+                 * stale-key MAC so the next lookup recomputes it cleanly. */
+                sample_flags &= ~(uint32_t)SC_FLAG_HAS_MAC;
+                memset(sample_mac, 0, sizeof(sample_mac));
+            }
             uint32_t meta_flags = sample_flags |
                                   (fst.identity_exact ? SC_FLAG_EXACT_META : 0U);
             if (sc_upsert_unlocked(sc, file_path, (uint32_t)plen_sz,
@@ -989,10 +1001,12 @@ void fci_statcache_hash_buffer_ex(fci_statcache_t *sc,
     memset(sample_mac, 0, sizeof(sample_mac));
     uint32_t               sample_flags = 0U;
     fci_statcache_verify_t verify       = FCI_STATCACHE_FAST;
+    uint8_t                cur_key[FCI_BLAKE3_OUT_LEN];
     fci_digest_t           prev_dig;
     memset(&prev_dig, 0, sizeof(prev_dig));
 
     fci_mutex_lock(sc->mu);
+    memcpy(cur_key, sc->sample_key, sizeof(cur_key));
     verify = sc->default_verify;
 #if defined(FCI_OS_WINDOWS)
     if (verify == FCI_STATCACHE_FAST) {
@@ -1030,7 +1044,7 @@ void fci_statcache_hash_buffer_ex(fci_statcache_t *sc,
             fci_mutex_unlock(sc->mu);
 
             uint8_t got_mac[SC_MAC_LEN];
-            sc_sample_buf_mac(sc->sample_key, file_path, plen_sz, fst.mtime_ns,
+            sc_sample_buf_mac(cur_key, file_path, plen_sz, fst.mtime_ns,
                               data, len, got_mac);
             if (sc_mac_eq(got_mac, exp_mac)) {
                 fci_mutex_lock(sc->mu);
@@ -1071,12 +1085,17 @@ do_hash:
         }
 
         if (verify == FCI_STATCACHE_SAMPLE && sample_flags == 0U) {
-            sc_sample_buf_mac(sc->sample_key, file_path, plen_sz, fst.mtime_ns,
+            sc_sample_buf_mac(cur_key, file_path, plen_sz, fst.mtime_ns,
                               data, len, sample_mac);
             sample_flags = SC_FLAG_HAS_MAC;
         }
 
         fci_mutex_lock(sc->mu);
+        if ((sample_flags & SC_FLAG_HAS_MAC) != 0U &&
+            memcmp(cur_key, sc->sample_key, sizeof(cur_key)) != 0) {
+            sc_sample_buf_mac(sc->sample_key, file_path, plen_sz, fst.mtime_ns,
+                              data, len, sample_mac);
+        }
         uint32_t meta_flags = sample_flags |
                               (fst.identity_exact ? SC_FLAG_EXACT_META : 0U);
         if (sc_upsert_unlocked(sc, file_path, plen,
@@ -1170,6 +1189,72 @@ static void sc_file_lock_release(sc_file_lock_t fd) {
 }
 #endif
 
+/* Re-key one in-memory slot from old_key to new_key during a cold-start merge
+ * when two processes opened an empty statcache independently and generated
+ * distinct per-cache keys. Re-verifies both exact file metadata and the old
+ * keyed MAC on a single open handle before computing the new MAC; fails closed
+ * by clearing SC_FLAG_HAS_MAC if the file changed or cannot be read. */
+static void sc_rekey_slot(sc_slot_t *s,
+                          const uint8_t old_key[FCI_BLAKE3_OUT_LEN],
+                          const uint8_t new_key[FCI_BLAKE3_OUT_LEN]) {
+    if (s == NULL || s->path == NULL || (s->flags & SC_FLAG_HAS_MAC) == 0U) {
+        return;
+    }
+    if (s->size == 0U) {
+        sc_compute_sample_mac(new_key, 0U, NULL, 0U, s->sample_mac);
+        return;
+    }
+    fci_stat_t fst;
+    memset(&fst, 0, sizeof(fst));
+    uint8_t old_mac[SC_MAC_LEN];
+    uint8_t new_mac[SC_MAC_LEN];
+    bool    ok = false;
+#if defined(FCI_OS_WINDOWS)
+    char        wbuf[FCI_MAX_PATH + 16U];
+    const char *wpath = fci_path_long(s->path, wbuf, sizeof(wbuf));
+    HANDLE h = CreateFileA(wpath, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        if (sc_stat_win_handle(h, &fst) && fst.exists && !fst.is_dir &&
+            fst.size == s->size && fst.mtime_ns == s->mtime_ns &&
+            fst.ctime_ns == s->ctime_ns && fst.inode_id == s->inode_id &&
+            fst.change_id == s->change_id &&
+            sc_sample_handle_mac(h, old_key, s->path, (size_t)s->path_len,
+                                 s->size, s->mtime_ns, old_mac) &&
+            sc_mac_eq(old_mac, s->sample_mac) &&
+            sc_sample_handle_mac(h, new_key, s->path, (size_t)s->path_len,
+                                 s->size, s->mtime_ns, new_mac)) {
+            ok = true;
+        }
+        CloseHandle(h);
+    }
+#else
+    int fd = open(s->path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0) {
+        if (sc_stat_posix_fd(fd, &fst) && fst.exists && !fst.is_dir &&
+            fst.size == s->size && fst.mtime_ns == s->mtime_ns &&
+            fst.ctime_ns == s->ctime_ns && fst.inode_id == s->inode_id &&
+            fst.change_id == s->change_id &&
+            sc_sample_fd_mac(fd, old_key, s->path, (size_t)s->path_len,
+                             s->size, s->mtime_ns, old_mac) &&
+            sc_mac_eq(old_mac, s->sample_mac) &&
+            sc_sample_fd_mac(fd, new_key, s->path, (size_t)s->path_len,
+                             s->size, s->mtime_ns, new_mac)) {
+            ok = true;
+        }
+        (void)close(fd);
+    }
+#endif
+    if (ok) {
+        memcpy(s->sample_mac, new_mac, (size_t)SC_MAC_LEN);
+    } else {
+        memset(s->sample_mac, 0, (size_t)SC_MAC_LEN);
+        s->flags &= ~(uint32_t)SC_FLAG_HAS_MAC;
+    }
+}
+
 /* Best-effort merge of entries another process flushed after this instance
  * loaded. Keep our entry when both describe the same path; a later run
  * revalidates identity anyway. Without this, concurrent flushes overwrite
@@ -1198,17 +1283,33 @@ static void sc_merge_disk_entries(fci_statcache_t *sc) {
     if (disk == NULL) {
         return;
     }
+    if (disk->count == 0U) {
+        fci_statcache_close(disk);
+        return;
+    }
     bool same_key = (memcmp(disk->sample_key, sc->sample_key, FCI_BLAKE3_OUT_LEN) == 0);
+    if (!same_key) {
+        /* Adopt the already-persisted key on disk so all concurrent flushers
+         * converge onto one canonical key with zero I/O for disk entries. */
+        uint8_t old_key[FCI_BLAKE3_OUT_LEN];
+        memcpy(old_key, sc->sample_key, sizeof(old_key));
+        memcpy(sc->sample_key, disk->sample_key, FCI_BLAKE3_OUT_LEN);
+        sc->has_sample_key = true;
+        for (size_t i = 0; i < sc->cap; ++i) {
+            if (sc->slots[i].path != NULL) {
+                sc_rekey_slot(&sc->slots[i], old_key, sc->sample_key);
+            }
+        }
+    }
     for (size_t i = 0; i < disk->cap; ++i) {
         const sc_slot_t *d = &disk->slots[i];
         if (d->path == NULL) {
             continue;
         }
         if (sc_find_slot(sc, d->path, d->path_len, d->path_hash) == NULL) {
-            uint32_t mflags = same_key ? d->flags : (d->flags & ~(uint32_t)SC_FLAG_HAS_MAC);
             (void)sc_upsert_unlocked(sc, d->path, d->path_len, d->size, d->mtime_ns,
                                      d->ctime_ns, d->inode_id, d->change_id,
-                                     same_key ? d->sample_mac : NULL, mflags, &d->digest);
+                                     d->sample_mac, d->flags, &d->digest);
         }
     }
     fci_statcache_close(disk);
