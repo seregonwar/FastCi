@@ -7607,6 +7607,32 @@ static void test_globs_exclusions_and_toolchain_cmd(void) {
     EXPECT_TRUE(fci_glob_match("src/**", "src/a/b.c"));
     EXPECT_TRUE(!fci_glob_match("src/**", "src"));
     EXPECT_TRUE(fci_glob_match("objects/**.slz", "objects/ab/cd.slz"));
+    /* Parent-directory traversal segments ("..") must never match wildcards */
+    EXPECT_TRUE(!fci_glob_match("src/**/*.c", "src/../evil.c"));
+    EXPECT_TRUE(!fci_glob_match("src/**/*.c", "src/foo/../evil.c"));
+    EXPECT_TRUE(!fci_glob_match("**/*.c", "src/../evil.c"));
+    EXPECT_TRUE(!fci_glob_match("src/*/evil.c", "src/../evil.c"));
+    EXPECT_TRUE(!fci_glob_match("src/??/evil.c", "src/../evil.c"));
+    EXPECT_TRUE(!fci_glob_match("src/**", "src\\..\\evil.c"));
+    EXPECT_TRUE(!fci_glob_match("**", "../evil.c"));
+    EXPECT_TRUE(!fci_glob_match("../evil.c", "../evil.c"));
+    /* Filenames merely containing ".." as substring (not a ".." segment) still match */
+    EXPECT_TRUE(fci_glob_match("src/**/*.c", "src/foo..bar/a.c"));
+    EXPECT_TRUE(fci_glob_match("src/**/*.c", "src/..hidden/a.c"));
+    EXPECT_TRUE(fci_glob_match("src/**/*.c", "src/a../b.c"));
+    /* Trailing "**/" at segment boundary matches everything under that directory */
+    EXPECT_TRUE(fci_glob_match("src/**/", "src/a"));
+    EXPECT_TRUE(fci_glob_match("src/**/", "src/a/b.c"));
+    EXPECT_TRUE(fci_glob_match("src/**/", "src/"));
+    EXPECT_TRUE(!fci_glob_match("src/**/", "src"));
+    EXPECT_TRUE(!fci_glob_match("src/**/", "src2/a"));
+    EXPECT_TRUE(!fci_glob_match("src/**/", "src/../evil.c"));
+    EXPECT_TRUE(fci_glob_match("src\\**\\", "src/a"));
+    EXPECT_TRUE(fci_glob_match("**/", "a"));
+    EXPECT_TRUE(fci_glob_match("**/", "a/b/c"));
+    EXPECT_TRUE(fci_glob_match("**/foo/**/", "x/foo/a"));
+    EXPECT_TRUE(!fci_glob_match("**/foo/**/", "x/foo"));
+    EXPECT_TRUE(fci_glob_match("src/**/**/", "src/a"));
     /* Pathological backtracking must stay O(P*S) without false negatives or stack overflow */
     EXPECT_TRUE(!fci_glob_match("a*a*a*a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
     EXPECT_TRUE(fci_glob_match("**/*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaab"));

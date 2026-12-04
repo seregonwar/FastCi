@@ -301,8 +301,32 @@ static bool glob_is_sep(char c) {
     return c == '/' || c == '\\';
 }
 
+static bool glob_has_parent_ref(const char *s) {
+    const char *p = s;
+    while (*p != '\0') {
+        const char *seg = p;
+        size_t      len = 0U;
+        while (p[len] != '\0' && !glob_is_sep(p[len])) {
+            len++;
+        }
+        if (len == 2U && seg[0] == '.' && seg[1] == '.') {
+            return true;
+        }
+        p += len;
+        if (glob_is_sep(*p)) {
+            p++;
+        }
+    }
+    return false;
+}
+
 bool fci_glob_match(const char *pattern, const char *path) {
     if (pattern == NULL || path == NULL) return false;
+    /* Reject parent-directory traversal segments ("..") rather than lexically
+     * folding them (which could mask symlink escapes or cross root prefixes). */
+    if (glob_has_parent_ref(pattern) || glob_has_parent_ref(path)) {
+        return false;
+    }
 
     /* Fast path: match literal/'?' prefix up to the first '*' in O(1) space. */
     size_t pi = 0U;
@@ -349,6 +373,17 @@ bool fci_glob_match(const char *pattern, const char *path) {
             }
             if (at_seg_start && glob_is_sep(pattern[pi])) {
                 pi++;
+                if (pattern[pi] == '\0') {
+                    /* Trailing "**/" at a path-segment boundary matches any path
+                     * under that directory (matching trailing "**" semantics). */
+                    for (size_t j = 0U; j <= slen; ++j) {
+                        if (dp[j] != 0U) {
+                            matched = true;
+                            goto done;
+                        }
+                    }
+                    goto done;
+                }
                 /* Double-star followed by slash at a path-segment boundary matches
                  * zero or more directory segments. */
                 uint8_t active = 0U;
