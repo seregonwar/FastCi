@@ -7,6 +7,7 @@
 #endif
 
 #include "fastci/dist_http.h"
+#include "fastci/net.h"
 #include "fastci/os.h"
 
 #include <ctype.h>
@@ -14,31 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#if defined(FCI_OS_WINDOWS)
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-typedef SOCKET dh_sock_t;
-#  define DH_INVALID_SOCK INVALID_SOCKET
-#  define DH_SOCKLEN_CAST(x) ((int)(x))
-#else
-#  include <arpa/inet.h>
-#  include <fcntl.h>
-#  include <netdb.h>
-#  include <netinet/in.h>
-#  include <netinet/tcp.h>
-#  include <poll.h>
-#  include <sys/socket.h>
-#  include <sys/time.h>
-#  include <sys/types.h>
-#  include <unistd.h>
-typedef int dh_sock_t;
-#  define DH_INVALID_SOCK (-1)
-#  define DH_SOCKLEN_CAST(x) ((socklen_t)(x))
-#endif
 
 enum {
     DH_QUEUE_CAP         = 128U,
@@ -50,194 +26,6 @@ enum {
     DH_DEFAULT_TIMEOUT   = 10000U,
     DH_MAX_HEADERS       = 64U
 };
-
-/* ============================================================================
- * Portable socket helpers
- * ============================================================================ */
-
-#if defined(FCI_OS_WINDOWS)
-static INIT_ONCE g_dh_wsa_once = INIT_ONCE_STATIC_INIT;
-static BOOL CALLBACK dh_wsa_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
-    (void)once;
-    (void)param;
-    (void)ctx;
-    WSADATA wd;
-    return WSAStartup(MAKEWORD(2, 2), &wd) == 0 ? TRUE : FALSE;
-}
-static void dh_net_init(void) {
-    (void)InitOnceExecuteOnce(&g_dh_wsa_once, dh_wsa_init, NULL, NULL);
-}
-#else
-static void dh_net_init(void) {}
-#endif
-
-static void dh_sock_close(dh_sock_t s) {
-    if (s == DH_INVALID_SOCK) return;
-#if defined(FCI_OS_WINDOWS)
-    (void)closesocket(s);
-#else
-    (void)close(s);
-#endif
-}
-
-static void dh_sock_set_timeouts(dh_sock_t s, uint32_t timeout_ms) {
-    if (timeout_ms == 0U) timeout_ms = DH_DEFAULT_TIMEOUT;
-#if defined(FCI_OS_WINDOWS)
-    DWORD tv = (DWORD)timeout_ms;
-    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, (int)sizeof(tv));
-    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv, (int)sizeof(tv));
-#else
-    struct timeval tv;
-    tv.tv_sec  = (time_t)(timeout_ms / 1000U);
-    tv.tv_usec = (suseconds_t)((timeout_ms % 1000U) * 1000U);
-    (void)setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
-    (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv));
-#endif
-}
-
-static void dh_sock_set_nodelay(dh_sock_t s) {
-    int one = 1;
-    (void)setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one,
-                     DH_SOCKLEN_CAST(sizeof(one)));
-#if !defined(FCI_OS_WINDOWS) && defined(SO_NOSIGPIPE)
-    (void)setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, (const char *)&one,
-                     DH_SOCKLEN_CAST(sizeof(one)));
-#endif
-}
-
-static bool dh_send_all(dh_sock_t s, const uint8_t *buf, size_t len) {
-    size_t sent = 0U;
-    while (sent < len) {
-        size_t rem = len - sent;
-        if (rem > 1048576U) rem = 1048576U;
-#if defined(FCI_OS_WINDOWS)
-        int n = send(s, (const char *)(buf + sent), (int)rem, 0);
-        if (n <= 0) return false;
-        sent += (size_t)n;
-#else
-        int flags = 0;
-#  if defined(MSG_NOSIGNAL)
-        flags = MSG_NOSIGNAL;
-#  endif
-        ssize_t n = send(s, buf + sent, rem, flags);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (n == 0) return false;
-        sent += (size_t)n;
-#endif
-    }
-    return true;
-}
-
-static int64_t dh_recv_some(dh_sock_t s, uint8_t *buf, size_t cap) {
-    if (cap > 1048576U) cap = 1048576U;
-#if defined(FCI_OS_WINDOWS)
-    int n = recv(s, (char *)buf, (int)cap, 0);
-    return (n < 0) ? -1 : (int64_t)n;
-#else
-    for (;;) {
-        ssize_t n = recv(s, buf, cap, 0);
-        if (n < 0 && errno == EINTR) continue;
-        return (n < 0) ? -1 : (int64_t)n;
-    }
-#endif
-}
-
-static bool dh_sock_set_nonblocking(dh_sock_t s, bool enabled) {
-#if defined(FCI_OS_WINDOWS)
-    u_long mode = enabled ? 1UL : 0UL;
-    return ioctlsocket(s, (long)FIONBIO, &mode) == 0;
-#else
-    int flags = fcntl(s, F_GETFL, 0);
-    if (flags < 0) return false;
-    int next = enabled ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
-    return fcntl(s, F_SETFL, next) == 0;
-#endif
-}
-
-static bool dh_connect_timeout(dh_sock_t s, const struct sockaddr *addr,
-                               size_t addr_len, uint32_t timeout_ms) {
-    if (!dh_sock_set_nonblocking(s, true)) return false;
-    int rc = connect(s, addr, DH_SOCKLEN_CAST(addr_len));
-    if (rc != 0) {
-#if defined(FCI_OS_WINDOWS)
-        if (WSAGetLastError() != WSAEWOULDBLOCK) return false;
-        fd_set wfds;
-        fd_set efds;
-        FD_ZERO(&wfds);
-        FD_ZERO(&efds);
-        FD_SET(s, &wfds);
-        FD_SET(s, &efds);
-        struct timeval tv;
-        tv.tv_sec  = (long)((int32_t)(timeout_ms / 1000U));
-        tv.tv_usec = (long)((int32_t)((timeout_ms % 1000U) * 1000U));
-        int sr = select(0, NULL, &wfds, &efds, &tv);
-        if (sr <= 0 || FD_ISSET(s, &efds)) return false;
-        int err = 0;
-        int err_len = (int)sizeof(err);
-        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &err_len) != 0 ||
-            err != 0) {
-            return false;
-        }
-#else
-        if (errno != EINPROGRESS) return false;
-        uint64_t deadline_ns = fci_now_ns() + (uint64_t)timeout_ms * 1000000ULL;
-        int sr = 0;
-        for (;;) {
-            uint64_t now_ns = fci_now_ns();
-            if (now_ns >= deadline_ns) return false;
-            uint64_t rem_ms = (deadline_ns - now_ns + 999999ULL) / 1000000ULL;
-            int wait_ms = (rem_ms > 2147483647ULL) ? 2147483647 : (int)rem_ms;
-            struct pollfd pfd;
-            pfd.fd      = s;
-            pfd.events  = POLLOUT;
-            pfd.revents = 0;
-            sr = poll(&pfd, 1, wait_ms);
-            if (sr < 0 && errno == EINTR) continue;
-            break;
-        }
-        if (sr <= 0) return false;
-        int err = 0;
-        socklen_t err_len = (socklen_t)sizeof(err);
-        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0 || err != 0) {
-            return false;
-        }
-#endif
-    }
-    return dh_sock_set_nonblocking(s, false);
-}
-
-static dh_sock_t dh_connect_host(const char *host, const char *port,
-                                 uint32_t timeout_ms) {
-    dh_net_init();
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-
-    struct addrinfo *res = NULL;
-    if (getaddrinfo(host, port, &hints, &res) != 0 || res == NULL) {
-        return DH_INVALID_SOCK;
-    }
-
-    dh_sock_t s = DH_INVALID_SOCK;
-    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
-        dh_sock_t cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (cand == DH_INVALID_SOCK) continue;
-        dh_sock_set_timeouts(cand, timeout_ms);
-        if (dh_connect_timeout(cand, ai->ai_addr, (size_t)ai->ai_addrlen,
-                               timeout_ms)) {
-            dh_sock_set_nodelay(cand);
-            s = cand;
-            break;
-        }
-        dh_sock_close(cand);
-    }
-    freeaddrinfo(res);
-    return s;
-}
 
 /* ============================================================================
  * Strict request-head parser
@@ -532,7 +320,7 @@ typedef struct {
     void                        *user;
     fci_mutex_t                 *mu;
     fci_cond_t                  *cv;
-    dh_sock_t                    queue[DH_QUEUE_CAP];
+    fci_sock_t                   queue[DH_QUEUE_CAP];
     uint32_t                     qhead;
     uint32_t                     qtail;
     uint32_t                     qcount;
@@ -565,7 +353,7 @@ static const char *dh_reason(int status) {
     }
 }
 
-static int dh_wait_readable(dh_sock_t s, uint32_t wait_ms) {
+static int dh_wait_readable(fci_sock_t s, uint32_t wait_ms) {
 #if defined(FCI_OS_WINDOWS)
     fd_set rfds;
     FD_ZERO(&rfds);
@@ -590,7 +378,7 @@ static int dh_wait_readable(dh_sock_t s, uint32_t wait_ms) {
 /* Read bytes with strict total wall-clock deadline (defeating Slowloris trickle)
  * and early wake on server stop. Returns >0 bytes, 0 on EOF, -1 on error/stop,
  * -2 on deadline expiry. */
-static int64_t dh_recv_deadline(dh_sock_t s, uint8_t *buf, size_t cap,
+static int64_t dh_recv_deadline(fci_sock_t s, uint8_t *buf, size_t cap,
                                 uint64_t deadline_ns, fci_dist_http_ctl_t *ctl) {
     for (;;) {
         if (ctl != NULL && fci_dist_http_ctl_stopping(ctl)) {
@@ -606,11 +394,11 @@ static int64_t dh_recv_deadline(dh_sock_t s, uint8_t *buf, size_t cap,
         int r = dh_wait_readable(s, slice);
         if (r < 0) return -1;
         if (r == 0) continue;
-        return dh_recv_some(s, buf, cap);
+        return fci_sock_recv_some(s, buf, cap);
     }
 }
 
-static void dh_send_response(dh_sock_t c, const fci_dist_http_resp_t *resp) {
+static void dh_send_response(fci_sock_t c, const fci_dist_http_resp_t *resp) {
     int status = (resp->status == 0) ? 200 : resp->status;
     if (status < 200 || status > 599) status = 500;
     bool no_body = (status == 204 || status == 304);
@@ -653,9 +441,9 @@ static void dh_send_response(dh_sock_t c, const fci_dist_http_resp_t *resp) {
                      status, dh_reason(status), FCI_VERSION_STR, ctype, blen);
     }
     if (n <= 0 || (size_t)n >= sizeof(hdr)) return;
-    if (!dh_send_all(c, (const uint8_t *)hdr, (size_t)n)) return;
+    if (!fci_sock_send_all(c, (const uint8_t *)hdr, (size_t)n)) return;
     if (blen > 0U) {
-        (void)dh_send_all(c, (const uint8_t *)resp->body, blen);
+        (void)fci_sock_send_all(c, (const uint8_t *)resp->body, blen);
     }
 }
 
@@ -666,9 +454,9 @@ static void dh_server_stop(dh_server_t *srv) {
     fci_mutex_unlock(srv->mu);
 }
 
-static void dh_handle_connection(dh_server_t *srv, dh_sock_t c) {
-    dh_sock_set_timeouts(c, DH_CONN_TIMEOUT_MS);
-    dh_sock_set_nodelay(c);
+static void dh_handle_connection(dh_server_t *srv, fci_sock_t c) {
+    fci_sock_set_timeouts(c, DH_CONN_TIMEOUT_MS);
+    fci_sock_set_nodelay(c);
     uint64_t began_ns       = fci_now_ns();
     uint64_t hdr_deadline   = began_ns + (uint64_t)DH_HEADER_TIMEOUT_MS * 1000000ULL;
     uint64_t total_deadline = began_ns + (uint64_t)DH_CONN_TIMEOUT_MS * 1000000ULL;
@@ -803,17 +591,17 @@ static void dh_worker_main(void *arg) {
             fci_mutex_unlock(srv->mu);
             break;
         }
-        dh_sock_t c = srv->queue[srv->qhead];
+        fci_sock_t c = srv->queue[srv->qhead];
         srv->qhead = (srv->qhead + 1U) % DH_QUEUE_CAP;
         srv->qcount--;
         fci_mutex_unlock(srv->mu);
 
         dh_handle_connection(srv, c);
-        dh_sock_close(c);
+        fci_sock_close(c);
     }
 }
 
-static bool dh_queue_push(dh_server_t *srv, dh_sock_t c) {
+static bool dh_queue_push(dh_server_t *srv, fci_sock_t c) {
     bool ok = false;
     fci_mutex_lock(srv->mu);
     if (srv->qcount < DH_QUEUE_CAP && !srv->stopping) {
@@ -854,7 +642,7 @@ fci_status_t fci_dist_http_serve(const fci_dist_http_opts_t *opts,
     uint32_t workers = (opts->workers == 0U) ? DH_DEFAULT_WORKERS : opts->workers;
     if (workers > DH_MAX_WORKERS) workers = DH_MAX_WORKERS;
 
-    dh_net_init();
+    fci_net_init_once();
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family   = AF_UNSPEC;
@@ -869,24 +657,24 @@ fci_status_t fci_dist_http_serve(const fci_dist_http_opts_t *opts,
         return fci_err_set(err, FCI_ERR_IO, "dist http: cannot resolve bind host");
     }
 
-    dh_sock_t listen_sock = DH_INVALID_SOCK;
+    fci_sock_t listen_sock = FCI_INVALID_SOCK;
     for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
-        dh_sock_t cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (cand == DH_INVALID_SOCK) continue;
+        fci_sock_t cand = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (cand == FCI_INVALID_SOCK) continue;
 #if !defined(FCI_OS_WINDOWS)
         int reuse = 1;
         (void)setsockopt(cand, SOL_SOCKET, SO_REUSEADDR, &reuse,
                          (socklen_t)sizeof(reuse));
 #endif
-        if (bind(cand, ai->ai_addr, DH_SOCKLEN_CAST(ai->ai_addrlen)) == 0 &&
+        if (bind(cand, ai->ai_addr, FCI_SOCKLEN_CAST(ai->ai_addrlen)) == 0 &&
             listen(cand, 128) == 0) {
             listen_sock = cand;
             break;
         }
-        dh_sock_close(cand);
+        fci_sock_close(cand);
     }
     freeaddrinfo(res);
-    if (listen_sock == DH_INVALID_SOCK) {
+    if (listen_sock == FCI_INVALID_SOCK) {
         return fci_err_set(err, FCI_ERR_IO, "dist http: cannot bind/listen");
     }
 
@@ -914,7 +702,7 @@ fci_status_t fci_dist_http_serve(const fci_dist_http_opts_t *opts,
     srv.mu       = fci_mutex_create();
     srv.cv       = fci_cond_create();
     if (srv.mu == NULL || srv.cv == NULL) {
-        dh_sock_close(listen_sock);
+        fci_sock_close(listen_sock);
         dh_server_destroy(&srv);
         return fci_err_set(err, FCI_ERR_NOMEM, "dist http: OOM server state");
     }
@@ -928,7 +716,7 @@ fci_status_t fci_dist_http_serve(const fci_dist_http_opts_t *opts,
         started++;
     }
     if (started == 0U) {
-        dh_sock_close(listen_sock);
+        fci_sock_close(listen_sock);
         dh_server_destroy(&srv);
         return fci_err_set(err, FCI_ERR_SPAWN, "dist http: cannot start workers");
     }
@@ -970,12 +758,12 @@ fci_status_t fci_dist_http_serve(const fci_dist_http_opts_t *opts,
         }
         if (sr == 0) continue;
 
-        dh_sock_t c = accept(listen_sock, NULL, NULL);
-        if (c == DH_INVALID_SOCK) continue;
-        dh_sock_set_timeouts(c, DH_CONN_TIMEOUT_MS);
-        dh_sock_set_nodelay(c);
+        fci_sock_t c = accept(listen_sock, NULL, NULL);
+        if (c == FCI_INVALID_SOCK) continue;
+        fci_sock_set_timeouts(c, DH_CONN_TIMEOUT_MS);
+        fci_sock_set_nodelay(c);
         if (!dh_queue_push(&srv, c)) {
-            dh_sock_close(c);
+            fci_sock_close(c);
         }
     }
 
@@ -985,14 +773,14 @@ fci_status_t fci_dist_http_serve(const fci_dist_http_opts_t *opts,
     }
     fci_mutex_lock(srv.mu);
     while (srv.qcount > 0U) {
-        dh_sock_t c = srv.queue[srv.qhead];
+        fci_sock_t c = srv.queue[srv.qhead];
         srv.qhead = (srv.qhead + 1U) % DH_QUEUE_CAP;
         srv.qcount--;
-        dh_sock_close(c);
+        fci_sock_close(c);
     }
     fci_mutex_unlock(srv.mu);
 
-    dh_sock_close(listen_sock);
+    fci_sock_close(listen_sock);
     dh_server_destroy(&srv);
     return FCI_OK;
 }
@@ -1213,8 +1001,8 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
     uint64_t began_ns    = fci_now_ns();
     uint64_t deadline_ns = (uint64_t)client->timeout_ms * 1000000ULL;
 
-    dh_sock_t s = dh_connect_host(client->host, client->port, client->timeout_ms);
-    if (s == DH_INVALID_SOCK) {
+    fci_sock_t s = fci_sock_connect_host(client->host, client->port, client->timeout_ms);
+    if (s == FCI_INVALID_SOCK) {
         return fci_err_set(err, FCI_ERR_IO, "dist http: connect failed");
     }
 
@@ -1247,12 +1035,12 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
                       (client->token[0] != '\0') ? "\r\n" : "",
                       cl_hdr);
     if (n <= 0 || (size_t)n >= sizeof(hdrs)) {
-        dh_sock_close(s);
+        fci_sock_close(s);
         return fci_err_set(err, FCI_ERR_INVAL, "dist http: request header too long");
     }
-    if (!dh_send_all(s, (const uint8_t *)hdrs, (size_t)n) ||
-        (body_len > 0U && !dh_send_all(s, (const uint8_t *)body, body_len))) {
-        dh_sock_close(s);
+    if (!fci_sock_send_all(s, (const uint8_t *)hdrs, (size_t)n) ||
+        (body_len > 0U && !fci_sock_send_all(s, (const uint8_t *)body, body_len))) {
+        fci_sock_close(s);
         return fci_err_set(err, FCI_ERR_IO, "dist http: send failed");
     }
 
@@ -1261,10 +1049,10 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
     size_t  hdr_end = 0U;
     while (hdr_end == 0U && hlen < sizeof(hdr)) {
         if (fci_now_ns() - began_ns > deadline_ns) {
-            dh_sock_close(s);
+            fci_sock_close(s);
             return fci_err_set(err, FCI_ERR_TIMEOUT, "dist http: response timeout");
         }
-        int64_t rn = dh_recv_some(s, hdr + hlen, sizeof(hdr) - hlen);
+        int64_t rn = fci_sock_recv_some(s, hdr + hlen, sizeof(hdr) - hlen);
         if (rn <= 0) break;
         hlen += (size_t)rn;
         for (size_t i = 0U; i + 4U <= hlen; ++i) {
@@ -1276,26 +1064,26 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
         }
     }
     if (hdr_end == 0U) {
-        dh_sock_close(s);
+        fci_sock_close(s);
         return fci_err_set(err, FCI_ERR_IO, "dist http: incomplete response header");
     }
     int     status = 0;
     int64_t cl     = -1;
     if (!dh_client_parse_head(hdr, hdr_end, &status, &cl)) {
-        dh_sock_close(s);
+        fci_sock_close(s);
         return fci_err_set(err, FCI_ERR_IO, "dist http: malformed response header");
     }
     if (cl > (int64_t)FCI_DIST_HTTP_RESP_CAP) {
-        dh_sock_close(s);
+        fci_sock_close(s);
         return fci_err_set(err, FCI_ERR_LIMIT, "dist http: response too large");
     }
     size_t extra = hlen - hdr_end;
     if (cl >= 0 && (uint64_t)extra > (uint64_t)cl) {
-        dh_sock_close(s);
+        fci_sock_close(s);
         return fci_err_set(err, FCI_ERR_IO, "dist http: response smuggling");
     }
     if (status == 204 || status == 304) {
-        dh_sock_close(s);
+        fci_sock_close(s);
         if (cl > 0 || extra > 0U) {
             return fci_err_set(err, FCI_ERR_IO, "dist http: unexpected body on 204/304");
         }
@@ -1309,7 +1097,7 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
         out_len = (size_t)cl;
         out_body = (char *)malloc(out_len + 1U);
         if (out_body == NULL) {
-            dh_sock_close(s);
+            fci_sock_close(s);
             return fci_err_set(err, FCI_ERR_NOMEM, "dist http: OOM response");
         }
         if (extra > 0U) memcpy(out_body, hdr + hdr_end, extra);
@@ -1317,13 +1105,13 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
         while (got < out_len) {
             if (fci_now_ns() - began_ns > deadline_ns) {
                 free(out_body);
-                dh_sock_close(s);
+                fci_sock_close(s);
                 return fci_err_set(err, FCI_ERR_TIMEOUT, "dist http: response timeout");
             }
-            int64_t rn = dh_recv_some(s, (uint8_t *)out_body + got, out_len - got);
+            int64_t rn = fci_sock_recv_some(s, (uint8_t *)out_body + got, out_len - got);
             if (rn <= 0) {
                 free(out_body);
-                dh_sock_close(s);
+                fci_sock_close(s);
                 return fci_err_set(err, FCI_ERR_IO, "dist http: truncated response");
             }
             got += (size_t)rn;
@@ -1331,13 +1119,13 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
         out_body[out_len] = '\0';
     } else {
         if (extra > (size_t)FCI_DIST_HTTP_RESP_CAP) {
-            dh_sock_close(s);
+            fci_sock_close(s);
             return fci_err_set(err, FCI_ERR_LIMIT, "dist http: response too large");
         }
         size_t cap = (extra > 4096U) ? extra : 4096U;
         out_body = (char *)malloc(cap + 1U);
         if (out_body == NULL) {
-            dh_sock_close(s);
+            fci_sock_close(s);
             return fci_err_set(err, FCI_ERR_NOMEM, "dist http: OOM response");
         }
         if (extra > 0U) {
@@ -1347,13 +1135,13 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
         for (;;) {
             if (fci_now_ns() - began_ns > deadline_ns) {
                 free(out_body);
-                dh_sock_close(s);
+                fci_sock_close(s);
                 return fci_err_set(err, FCI_ERR_TIMEOUT, "dist http: response timeout");
             }
             if (out_len == cap) {
                 if (cap >= (size_t)FCI_DIST_HTTP_RESP_CAP) {
                     free(out_body);
-                    dh_sock_close(s);
+                    fci_sock_close(s);
                     return fci_err_set(err, FCI_ERR_LIMIT, "dist http: response too large");
                 }
                 size_t ncap = cap * 2U;
@@ -1361,16 +1149,16 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
                 char *nb = (char *)realloc(out_body, ncap + 1U);
                 if (nb == NULL) {
                     free(out_body);
-                    dh_sock_close(s);
+                    fci_sock_close(s);
                     return fci_err_set(err, FCI_ERR_NOMEM, "dist http: OOM response");
                 }
                 out_body = nb;
                 cap      = ncap;
             }
-            int64_t rn = dh_recv_some(s, (uint8_t *)out_body + out_len, cap - out_len);
+            int64_t rn = fci_sock_recv_some(s, (uint8_t *)out_body + out_len, cap - out_len);
             if (rn < 0) {
                 free(out_body);
-                dh_sock_close(s);
+                fci_sock_close(s);
                 return fci_err_set(err, FCI_ERR_IO, "dist http: response read failed");
             }
             if (rn == 0) break;
@@ -1379,7 +1167,7 @@ fci_status_t fci_dist_http_client_call(const fci_dist_http_client_t *client,
         out_body[out_len] = '\0';
     }
 
-    dh_sock_close(s);
+    fci_sock_close(s);
     *status_out  = status;
     *body_out    = out_body;
     *body_len_out = out_len;

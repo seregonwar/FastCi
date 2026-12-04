@@ -69,15 +69,6 @@ typedef struct {
     uint32_t                      poll_ms;
 } dw_ctx_t;
 
-static bool dw_is_hex64(const char *s) {
-    if (s == NULL || strlen(s) != 64U) return false;
-    for (size_t i = 0U; i < 64U; ++i) {
-        char c = s[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return true;
-}
-
 static bool dw_id_ok(const char *s) {
     if (s == NULL) return false;
     size_t n = strlen(s);
@@ -1807,7 +1798,7 @@ static bool dw_parse_job(const char *body, size_t len, dw_job_t *job) {
               (uint64_t)timeout <= FCI_DIST_MAX_JOB_TTL_MS &&
               dw_str_field(root, "input_key", job->input_key, sizeof(job->input_key)) &&
               dw_str_field(root, "lang", job->lang, sizeof(job->lang)) &&
-              dw_is_hex64(job->input_key) && dw_lang_ok(job->lang);
+              fci_is_hex64(job->input_key) && dw_lang_ok(job->lang);
     if (ok && json_obj_get(root, "input_mode", &v) == JSON_OK) {
         ok = dw_str_field(root, "input_mode", job->input_mode, sizeof(job->input_mode));
     }
@@ -2836,7 +2827,7 @@ fci_status_t fci_dist_worker_run(const fci_dist_worker_opts_t *opts, fci_err_t *
         opts->compiler_id == NULL || opts->work_root == NULL || opts->ctl == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "dist worker: missing required option");
     }
-    if (!dw_id_ok(opts->worker_id) || !dw_is_hex64(opts->compiler_id)) {
+    if (!dw_id_ok(opts->worker_id) || !fci_is_hex64(opts->compiler_id)) {
         return fci_err_set(err, FCI_ERR_INVAL, "dist worker: invalid id/compiler_id");
     }
     if (opts->target_triple != NULL && opts->target_triple[0] != '\0' &&
@@ -2844,7 +2835,7 @@ fci_status_t fci_dist_worker_run(const fci_dist_worker_opts_t *opts, fci_err_t *
         return fci_err_set(err, FCI_ERR_INVAL, "dist worker: invalid target_triple");
     }
     if (opts->sysroot_hash != NULL && opts->sysroot_hash[0] != '\0' &&
-        !dw_is_hex64(opts->sysroot_hash)) {
+        !fci_is_hex64(opts->sysroot_hash)) {
         return fci_err_set(err, FCI_ERR_INVAL, "dist worker: invalid sysroot_hash");
     }
     size_t work_len = strlen(opts->work_root);

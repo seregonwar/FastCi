@@ -96,7 +96,29 @@ if(FASTCI_ASM)
       set(FASTCI_ASM_SOURCES src/asm/x86_64.s)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
       if(APPLE)
-        set(FASTCI_ASM_SOURCES src/asm/aarch64_darwin.s)
+        set(FCI_DARWIN_ASM "${CMAKE_CURRENT_BINARY_DIR}/aarch64_darwin.s")
+        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/aarch64.s" FCI_A64_SRC)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/asm/aarch64.s")
+        # Translate single-source ELF/SaRCAsm AArch64 kernels into Apple Mach-O syntax.
+        string(REGEX REPLACE "(^|\n)\\.arch[^\r\n]*\r?\n" "\\1" FCI_A64_SRC "${FCI_A64_SRC}")
+        string(REGEX REPLACE "(^|\n)\\.type[^\r\n]*\r?\n" "\\1" FCI_A64_SRC "${FCI_A64_SRC}")
+        string(REGEX REPLACE "(^|\n)\\.size[^\r\n]*\r?\n" "\\1" FCI_A64_SRC "${FCI_A64_SRC}")
+        string(REGEX REPLACE "(^|\n)\\.section[^\r\n]*\\.note\\.GNU-stack[^\r\n]*\r?\n?" "\\1" FCI_A64_SRC "${FCI_A64_SRC}")
+        string(REGEX REPLACE "(^|\n)\\.globl[ \t]+(fci_asm_[A-Za-z0-9_]+)" "\\1.globl _\\2" FCI_A64_SRC "${FCI_A64_SRC}")
+        string(REGEX REPLACE "(^|\n)(fci_asm_[A-Za-z0-9_]+):[^\r\n]*" "\\1_\\2:" FCI_A64_SRC "${FCI_A64_SRC}")
+        string(REGEX REPLACE "\\.L([A-Za-z0-9_]+)" "L\\1" FCI_A64_SRC "${FCI_A64_SRC}")
+        set(FCI_DARWIN_WRITE TRUE)
+        if(EXISTS "${FCI_DARWIN_ASM}")
+          file(READ "${FCI_DARWIN_ASM}" FCI_DARWIN_PREV)
+          if(FCI_DARWIN_PREV STREQUAL FCI_A64_SRC)
+            set(FCI_DARWIN_WRITE FALSE)
+          endif()
+        endif()
+        if(FCI_DARWIN_WRITE)
+          file(WRITE "${FCI_DARWIN_ASM}" "${FCI_A64_SRC}")
+        endif()
+        set(FASTCI_ASM_SOURCES "${FCI_DARWIN_ASM}")
       elseif(NOT WIN32)
         set(FASTCI_ASM_SOURCES src/asm/aarch64.s)
       endif()
@@ -105,7 +127,7 @@ if(FASTCI_ASM)
     if(FASTCI_ASM_SOURCES)
       enable_language(ASM)
       message(STATUS "FastCi: Enabling Assembly kernel file: ${FASTCI_ASM_SOURCES}")
-      # On ARM64, enable CRC32 ISA extension when assembling aarch64.s / aarch64_darwin.s
+      # On ARM64, enable CRC32 ISA extension when assembling aarch64.s on Linux
       if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
         if(NOT FASTCI_IS_FILC AND NOT APPLE)
           set_source_files_properties(${FASTCI_ASM_SOURCES} PROPERTIES COMPILE_OPTIONS "-march=armv8-a+crc")
@@ -121,6 +143,7 @@ endif()
 set(FASTCI_LIB_SOURCES
   src/core/arena.c
   src/core/hash.c
+  src/core/net.c
   src/core/os.c
   src/core/statcache.c
   src/pipeline/manifest.c

@@ -776,3 +776,32 @@ bool fci_digest_eq(const fci_digest_t *a, const fci_digest_t *b) {
     }
     return diff == 0;
 }
+
+bool fci_is_hex64(const char *s) {
+    if (s == NULL) {
+        return false;
+    }
+    for (size_t i = 0U; i < FCI_BLAKE3_HEX_LEN; ++i) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return s[FCI_BLAKE3_HEX_LEN] == '\0';
+}
+
+bool fci_ct_str_eq(const char *a, const char *b) {
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    size_t  la   = strlen(a);
+    size_t  lb   = strlen(b);
+    size_t  n    = (la > lb) ? la : lb;
+    uint8_t diff = (uint8_t)(la != lb);
+    for (size_t i = 0U; i < n; ++i) {
+        uint8_t ca = (i < la) ? (uint8_t)a[i] : 0U;
+        uint8_t cb = (i < lb) ? (uint8_t)b[i] : 0U;
+        diff |= (uint8_t)(ca ^ cb);
+    }
+    return diff == 0U;
+}

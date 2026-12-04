@@ -36,15 +36,6 @@ enum {
     DC_DEFAULT_HTTP_MS = 5000U
 };
 
-static bool dc_is_hex64(const char *s) {
-    if (s == NULL || strlen(s) != 64U) return false;
-    for (size_t i = 0U; i < 64U; ++i) {
-        char c = s[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return true;
-}
-
 static bool dc_starts(const char *s, const char *pfx) {
     if (s == NULL || pfx == NULL) return false;
     while (*pfx != '\0') {
@@ -1073,7 +1064,7 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_IO, "dist client: compiler identity failed");
     }
-    if (!dc_is_hex64(caps.compiler_id)) {
+    if (!fci_is_hex64(caps.compiler_id)) {
         free(fwd_storage);
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_INVAL, "dist client: invalid compiler_id");
@@ -1237,7 +1228,7 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
             fci_sleep_ms(25U);
         }
     }
-    if (!done || !dc_is_hex64(object_key)) {
+    if (!done || !fci_is_hex64(object_key)) {
         fci_remote_cas_close(remote);
         return fci_err_set(err, FCI_ERR_IO, "dist client: invalid result");
     }
@@ -1280,7 +1271,7 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
     free(obj_data);
 
     /* Optionally retrieve remote compiler diagnostics (stderr warnings) on success. */
-    if (stderr_key[0] != '\0' && dc_is_hex64(stderr_key) &&
+    if (stderr_key[0] != '\0' && fci_is_hex64(stderr_key) &&
         req->stderr_out != NULL && req->stderr_len_out != NULL) {
         fci_digest_t err_dig;
         if (fci_digest_from_hex(stderr_key, &err_dig)) {

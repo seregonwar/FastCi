@@ -57,6 +57,8 @@ void fci_blake3_update_bytes(fci_blake3_t *self, const void *data, size_t len);
 void fci_digest_to_hex(const fci_digest_t *d, char out_hex[FCI_BLAKE3_HEX_LEN + 1]);
 bool fci_digest_from_hex(const char *hex, fci_digest_t *out);
 bool fci_digest_eq(const fci_digest_t *a, const fci_digest_t *b);
+bool fci_is_hex64(const char *s);
+bool fci_ct_str_eq(const char *a, const char *b);
 
 /* Dispatched CRC32C (Castagnoli) - standard reflected init/final handled internally */
 uint32_t fci_crc32c(const void *data, size_t len);

@@ -5,6 +5,7 @@
 #include "fastci/dist_service.h"
 #include "fastci/dist_archive.h"
 #include "fastci/dist_sched.h"
+#include "fastci/hash.h"
 #include "fastci/os.h"
 
 #include "json_pal.h"
@@ -56,34 +57,12 @@ static int64_t svc_now_ms(void) {
     return (int64_t)(fci_now_ns() / 1000000ULL);
 }
 
-static bool svc_is_hex64(const char *s) {
-    if (s == NULL || strlen(s) != 64U) return false;
-    for (size_t i = 0U; i < 64U; ++i) {
-        char c = s[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return true;
-}
-
-static bool svc_ct_eq(const char *a, const char *b) {
-    size_t la = strlen(a);
-    size_t lb = strlen(b);
-    size_t n  = (la > lb) ? la : lb;
-    size_t d  = la ^ lb;
-    for (size_t i = 0U; i < n; ++i) {
-        unsigned char ca = (i < la) ? (unsigned char)a[i] : 0U;
-        unsigned char cb = (i < lb) ? (unsigned char)b[i] : 0U;
-        d |= (size_t)(ca ^ cb);
-    }
-    return d == 0U;
-}
-
 static bool svc_auth(const svc_ctx_t *ctx, const fci_dist_http_req_t *req) {
     if (ctx->token[0] == '\0') return false;
     char expected[FCI_DIST_HTTP_AUTH_CAP + 8U];
     int  n = snprintf(expected, sizeof(expected), "Bearer %s", ctx->token);
     if (n <= 0 || (size_t)n >= sizeof(expected)) return false;
-    return svc_ct_eq(req->authorization, expected);
+    return fci_ct_str_eq(req->authorization, expected);
 }
 
 static void svc_json(fci_dist_http_resp_t *resp, int status, JsonArena *ja,
@@ -255,12 +234,12 @@ static bool svc_caps_from_json(const JsonValue *root, fci_dist_caps_t *caps) {
     if (json_obj_get(root, "sysroot_hash", &opt) == JSON_OK) {
         if (!svc_get_str(root, "sysroot_hash", caps->sysroot_hash,
                          sizeof(caps->sysroot_hash), true) ||
-            (caps->sysroot_hash[0] != '\0' && !svc_is_hex64(caps->sysroot_hash))) {
+            (caps->sysroot_hash[0] != '\0' && !fci_is_hex64(caps->sysroot_hash))) {
             return false;
         }
     }
     return svc_platform_ok(caps->os) && svc_platform_ok(caps->arch) &&
-           svc_is_hex64(caps->compiler_id);
+           fci_is_hex64(caps->compiler_id);
 }
 
 static bool svc_parse_wait_ms_val(const char *val, uint32_t *out) {
@@ -493,7 +472,7 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
         ok = false;
     }
 
-    if (!ok || !svc_is_hex64(request_key) || !svc_is_hex64(input_key) ||
+    if (!ok || !fci_is_hex64(request_key) || !fci_is_hex64(input_key) ||
         !svc_lang_ok(lang) ||
         timeout_ms < 1 || timeout_ms > (int64_t)FCI_DIST_MAX_JOB_TTL_MS) {
         free(arg_storage);
@@ -507,7 +486,7 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     char computed[FCI_DIST_KEY_CAP];
     fci_dist_request_key_v3(&caps, lang, input_mode, entry_path, input_key,
                             args, argc, computed);
-    if (computed[0] == '\0' || !svc_ct_eq(computed, request_key)) {
+    if (computed[0] == '\0' || !fci_ct_str_eq(computed, request_key)) {
         free(arg_storage);
         json_arena_destroy(ja);
         svc_error(resp, 400, "request key mismatch");
@@ -692,7 +671,7 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
             char stderr_key[FCI_DIST_KEY_CAP];
             stderr_key[0] = '\0';
             if (!svc_get_str(root, "object_key", object_key, sizeof(object_key), false) ||
-                !svc_is_hex64(object_key)) {
+                !fci_is_hex64(object_key)) {
                 json_arena_destroy(ja);
                 svc_error(resp, 400, "invalid result fields");
                 return;
@@ -700,7 +679,7 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
             JsonValue *errk_v = NULL;
             if (json_obj_get(root, "stderr_key", &errk_v) == JSON_OK) {
                 if (!svc_get_str(root, "stderr_key", stderr_key, sizeof(stderr_key), true) ||
-                    (stderr_key[0] != '\0' && !svc_is_hex64(stderr_key))) {
+                    (stderr_key[0] != '\0' && !fci_is_hex64(stderr_key))) {
                     json_arena_destroy(ja);
                     svc_error(resp, 400, "invalid stderr_key field");
                     return;

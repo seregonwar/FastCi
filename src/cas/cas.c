@@ -27,33 +27,6 @@ static uint64_t cas_next_seq(void) {
 static unsigned long cas_pid(void) {
     return (unsigned long)GetCurrentProcessId();
 }
-static void cas_touch_mtime(const char *path) {
-    if (path == NULL || path[0] == '\0') return;
-    char lbuf[FCI_MAX_PATH + 8U];
-    const char *p = fci_path_long(path, lbuf, sizeof(lbuf));
-    /* Throttle LRU touch: skip writing mtime if the blob was touched < 60s ago. */
-    WIN32_FILE_ATTRIBUTE_DATA fad;
-    FILETIME                  now_ft;
-    GetSystemTimeAsFileTime(&now_ft);
-    if (GetFileAttributesExA(p, GetFileExInfoStandard, &fad)) {
-        ULARGE_INTEGER mt, now_u;
-        mt.LowPart     = fad.ftLastWriteTime.dwLowDateTime;
-        mt.HighPart    = fad.ftLastWriteTime.dwHighDateTime;
-        now_u.LowPart  = now_ft.dwLowDateTime;
-        now_u.HighPart = now_ft.dwHighDateTime;
-        if (now_u.QuadPart >= mt.QuadPart &&
-            (now_u.QuadPart - mt.QuadPart) < 600000000ULL) {
-            return;
-        }
-    }
-    HANDLE h = CreateFileA(p, FILE_WRITE_ATTRIBUTES,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h != INVALID_HANDLE_VALUE) {
-        (void)SetFileTime(h, NULL, NULL, &now_ft);
-        CloseHandle(h);
-    }
-}
 #else
 #  include <dirent.h>
 #  include <sys/stat.h>
@@ -67,19 +40,61 @@ static uint64_t cas_next_seq(void) {
 static unsigned long cas_pid(void) {
     return (unsigned long)getpid();
 }
-static void cas_touch_mtime(const char *path) {
+#endif
+
+static void cas_touch_mtime_known(const char *path, int64_t known_mtime_ns) {
     if (path == NULL || path[0] == '\0') return;
-    /* Throttle LRU touch: avoid dirtying inode metadata on hot cache hits (< 60s old). */
-    struct stat st;
-    if (stat(path, &st) == 0) {
-        time_t now = time(NULL);
-        if (now >= st.st_mtime && (now - st.st_mtime) < 60) {
+    if (known_mtime_ns > 0) {
+        int64_t now_ns = fci_wall_time_ms() * 1000000LL;
+        if (now_ns >= known_mtime_ns && (now_ns - known_mtime_ns) < 60000000000LL) {
             return;
         }
     }
+#if defined(FCI_OS_WINDOWS)
+    char lbuf[FCI_MAX_PATH + 8U];
+    const char *p = fci_path_long(path, lbuf, sizeof(lbuf));
+    FILETIME now_ft;
+    GetSystemTimeAsFileTime(&now_ft);
+    if (known_mtime_ns <= 0) {
+        /* Throttle LRU touch: skip writing mtime if the blob was touched < 60s ago. */
+        WIN32_FILE_ATTRIBUTE_DATA fad;
+        if (GetFileAttributesExA(p, GetFileExInfoStandard, &fad)) {
+            ULARGE_INTEGER mt, now_u;
+            mt.LowPart     = fad.ftLastWriteTime.dwLowDateTime;
+            mt.HighPart    = fad.ftLastWriteTime.dwHighDateTime;
+            now_u.LowPart  = now_ft.dwLowDateTime;
+            now_u.HighPart = now_ft.dwHighDateTime;
+            if (now_u.QuadPart >= mt.QuadPart &&
+                (now_u.QuadPart - mt.QuadPart) < 600000000ULL) {
+                return;
+            }
+        }
+    }
+    HANDLE h = CreateFileA(p, FILE_WRITE_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        (void)SetFileTime(h, NULL, NULL, &now_ft);
+        CloseHandle(h);
+    }
+#else
+    if (known_mtime_ns <= 0) {
+        /* Throttle LRU touch: avoid dirtying inode metadata on hot cache hits (< 60s old). */
+        struct stat st;
+        if (stat(path, &st) == 0) {
+            time_t now = time(NULL);
+            if (now >= st.st_mtime && (now - st.st_mtime) < 60) {
+                return;
+            }
+        }
+    }
     (void)utime(path, NULL);
-}
 #endif
+}
+
+static void cas_touch_mtime(const char *path) {
+    cas_touch_mtime_known(path, 0);
+}
 
 /* ---- Compact Base64 encoder/decoder for lossless binary stdout/stderr inside sJson ---- */
 
@@ -295,10 +310,19 @@ fci_status_t fci_cas_open(fci_cas_t *cas, const char *root_dir, uint32_t threads
     }
     cas->codec = SLZ_CODEC_LZ4;
 
+    /* Fast path: `tmp` is created last during initialization, so when it already
+     * exists on a warm cache we avoid 3 extra mkdir_p/stat calls per invocation. */
+    char tmp_sub[FCI_MAX_PATH];
+    fci_status_t st = fci_path_join(tmp_sub, sizeof(tmp_sub), cas->root_dir, "tmp");
+    if (st != FCI_OK) return st;
+    if (fci_is_dir(tmp_sub)) {
+        return FCI_OK;
+    }
+
     static const char *const k_dirs[] = {"objects", "meta", "blobs", "tmp"};
     for (size_t i = 0; i < 4U; ++i) {
         char sub[FCI_MAX_PATH];
-        fci_status_t st = fci_path_join(sub, sizeof(sub), cas->root_dir, k_dirs[i]);
+        st = fci_path_join(sub, sizeof(sub), cas->root_dir, k_dirs[i]);
         if (st != FCI_OK) return st;
         st = fci_mkdir_p(sub, err);
         if (st != FCI_OK) return st;
@@ -569,14 +593,11 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
         return st;
     }
 
-    if (!fci_file_exists(meta_path)) {
-        out->hit = false;
-        return FCI_OK;
-    }
-
-    uint8_t *mdata = NULL;
-    size_t   mlen  = 0;
-    if (fci_read_file(meta_path, 4U * 1024U * 1024U, &mdata, &mlen, NULL) != FCI_OK) {
+    uint8_t   *mdata = NULL;
+    size_t     mlen  = 0;
+    fci_stat_t mstat;
+    memset(&mstat, 0, sizeof(mstat));
+    if (fci_read_file_meta(meta_path, 4U * 1024U * 1024U, &mdata, &mlen, &mstat, NULL) != FCI_OK) {
         out->hit = false;
         return FCI_OK;
     }
@@ -701,7 +722,7 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
     }
 
     /* Refresh mtime on cache hit so GC evicts by LRU rather than creation time */
-    cas_touch_mtime(meta_path);
+    cas_touch_mtime_known(meta_path, mstat.mtime_ns);
     if (has_arch) {
         cas_touch_mtime(obj_path);
     }
@@ -821,11 +842,13 @@ fci_status_t fci_cas_read_blob(const fci_cas_t *cas, const fci_digest_t *key,
     if (st != FCI_OK) {
         return st;
     }
-    fci_err_t rerr;
+    fci_err_t  rerr;
+    fci_stat_t bmeta;
     fci_err_clear(&rerr);
-    st = fci_read_file(bpath, max_bytes, out_data, out_len, &rerr);
+    memset(&bmeta, 0, sizeof(bmeta));
+    st = fci_read_file_meta(bpath, max_bytes, out_data, out_len, &bmeta, &rerr);
     if (st == FCI_OK) {
-        cas_touch_mtime(bpath);
+        cas_touch_mtime_known(bpath, bmeta.mtime_ns);
         *hit_out = true;
         return FCI_OK;
     }

@@ -70,6 +70,11 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
 /* Appends `data` with one OS write in append mode, so concurrent processes appending
  * short records (< 4 KiB) never interleave or overwrite each other. Creates the file. */
 fci_status_t fci_append_file(const char *path, const void *data, size_t len, fci_err_t *err);
+/* Same as fci_append_file, but checks the file size via the already-open handle and
+ * resets the file if its current size is >= `max_bytes` (when max_bytes > 0).
+ * Eliminates a separate stat() path lookup on every append. */
+fci_status_t fci_append_file_bounded(const char *path, const void *data, size_t len,
+                                     uint64_t max_bytes, fci_err_t *err);
 /* True when this process's stderr is an interactive terminal (console or pty). */
 bool fci_stderr_is_tty(void);
 fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err);

@@ -5359,34 +5359,43 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     bool        wants_dep     = false;
     bool        show_includes = false;
 
-    const char **iquote_dirs     = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    enum { CC_STACK_ARGS = 64U };
+    const char  *stack_argbuf[7U * CC_STACK_ARGS];
+    const char **heap_argbuf = NULL;
+    const char **arg_base    = stack_argbuf;
+    size_t       arg_stride  = (size_t)CC_STACK_ARGS;
+    if (parse_argc + 1U > (size_t)CC_STACK_ARGS) {
+        if (parse_argc >= (SIZE_MAX / 7U) - 1U) {
+            rsp_vec_free(&rsp_expanded);
+            return fci_err_set(err, FCI_ERR_NOMEM, "too many compiler arguments");
+        }
+        arg_stride  = parse_argc + 1U;
+        heap_argbuf = (const char **)calloc(7U * arg_stride, sizeof(const char *));
+        if (heap_argbuf == NULL) {
+            rsp_vec_free(&rsp_expanded);
+            return fci_err_set(err, FCI_ERR_NOMEM, "OOM parsing compiler arguments");
+        }
+        arg_base = heap_argbuf;
+    }
+
+    const char **iquote_dirs     = arg_base + 0U * arg_stride;
     size_t       iquote_count    = 0;
-    const char **i_dirs          = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    const char **i_dirs          = arg_base + 1U * arg_stride;
     size_t       i_count         = 0;
-    const char **isystem_dirs    = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    const char **isystem_dirs    = arg_base + 2U * arg_stride;
     size_t       isystem_count   = 0;
-    const char **idirafter_dirs  = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    const char **idirafter_dirs  = arg_base + 3U * arg_stride;
     size_t       idirafter_count = 0;
-    const char **ext_i_dirs      = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    const char **ext_i_dirs      = arg_base + 4U * arg_stride;
     size_t       ext_i_count     = 0;
-    const char **forced_incs     = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    const char **forced_incs     = arg_base + 5U * arg_stride;
     size_t       forced_count    = 0;
-    const char **norm_flags      = (const char **)calloc(parse_argc + 1U, sizeof(const char *));
+    const char **norm_flags      = arg_base + 6U * arg_stride;
     size_t       flag_count      = 0;
 
-    if (iquote_dirs == NULL || i_dirs == NULL || isystem_dirs == NULL ||
-        idirafter_dirs == NULL || ext_i_dirs == NULL || forced_incs == NULL ||
-        norm_flags == NULL) {
-        free(iquote_dirs);
-        free(i_dirs);
-        free(isystem_dirs);
-        free(idirafter_dirs);
-        free(ext_i_dirs);
-        free(forced_incs);
-        free(norm_flags);
-        rsp_vec_free(&rsp_expanded);
-        return fci_err_set(err, FCI_ERR_NOMEM, "OOM parsing compiler arguments");
-    }
+    cc_dir_vec_t     scan_dirs;
+    memset(&scan_dirs, 0, sizeof(scan_dirs));
+    fci_statcache_t *sc = NULL;
 
     size_t arg_start = 1U;
     if (strcmp(tname, "zig") == 0 && parse_argc >= 2U &&
@@ -5701,13 +5710,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         fci_status_t link_rc = FCI_OK;
         if (try_exec_link(opts, argv, argc, parse_argv, parse_argc, tname, is_msvc,
                           t_total, &st_local, &link_rc, err)) {
-            free(iquote_dirs);
-            free(i_dirs);
-            free(isystem_dirs);
-            free(idirafter_dirs);
-            free(ext_i_dirs);
-            free(forced_incs);
-            free(norm_flags);
+            free(heap_argbuf);
             rsp_vec_free(&rsp_expanded);
             if (stats_out != NULL) {
                 *stats_out = st_local;
@@ -5759,18 +5762,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     }
 
     if (bail) {
-        free(iquote_dirs);
-        free(i_dirs);
-        free(isystem_dirs);
-        free(idirafter_dirs);
-        free(ext_i_dirs);
-        free(forced_incs);
-        free(norm_flags);
-        rsp_vec_free(&rsp_expanded);
-        fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
-        st_local.total_ns = fci_now_ns() - t_total;
-        if (stats_out != NULL) *stats_out = st_local;
-        return st;
+        goto bail_direct;
     }
 
     const char *cdir = resolve_cache_dir(opts);
@@ -5779,18 +5771,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     fci_err_clear(&cerr);
     if (fci_cas_open(&cas, cdir, 1U, &cerr) != FCI_OK) {
         (void)snprintf(st_local.reason, sizeof(st_local.reason), "cache unavailable: %s", cerr.msg);
-        free(iquote_dirs);
-        free(i_dirs);
-        free(isystem_dirs);
-        free(idirafter_dirs);
-        free(ext_i_dirs);
-        free(forced_incs);
-        free(norm_flags);
-        rsp_vec_free(&rsp_expanded);
-        fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
-        st_local.total_ns = fci_now_ns() - t_total;
-        if (stats_out != NULL) *stats_out = st_local;
-        return st;
+        goto bail_direct;
     }
 
     /* Resolve the compiler executable path and stat ONCE for implicit incdirs,
@@ -5802,8 +5783,6 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
      *   GCC/Clang: -I -> CPATH -> -isystem -> lang C*_INCLUDE_PATH -> compiler
      *              defaults -> -idirafter
      *   MSVC:      /I -> INCLUDE (unless /X) -> /external:I -> EXTERNAL_INCLUDE (unless /X) */
-    cc_dir_vec_t scan_dirs;
-    memset(&scan_dirs, 0, sizeof(scan_dirs));
     bool dirs_ok = true;
     for (size_t i = 0; i < i_count && dirs_ok; ++i) {
         dirs_ok = cc_dir_vec_push_ref(&scan_dirs, i_dirs[i]);
@@ -5861,19 +5840,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
 
     if (!dirs_ok) {
         (void)snprintf(st_local.reason, sizeof(st_local.reason), "include path list too large");
-        cc_dir_vec_free(&scan_dirs);
-        free(iquote_dirs);
-        free(i_dirs);
-        free(isystem_dirs);
-        free(idirafter_dirs);
-        free(ext_i_dirs);
-        free(forced_incs);
-        free(norm_flags);
-        rsp_vec_free(&rsp_expanded);
-        fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
-        st_local.total_ns = fci_now_ns() - t_total;
-        if (stats_out != NULL) *stats_out = st_local;
-        return st;
+        goto bail_direct;
     }
 
     uint64_t t_scan = fci_now_ns();
@@ -5882,8 +5849,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         cwd[0] = '\0';
     }
 
-    char             scpath[FCI_MAX_PATH];
-    fci_statcache_t *sc          = NULL;
+    char                   scpath[FCI_MAX_PATH];
     fci_statcache_verify_t vmode = resolve_verify_mode(opts);
     if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
         sc = fci_statcache_open(scpath);
@@ -5947,26 +5913,9 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         st_local.headers_hashed = dres.files_scanned;
 
         if (dst != FCI_OK) {
-            if (sc != NULL) {
-                (void)fci_statcache_flush(sc, NULL);
-                fci_statcache_close(sc);
-            }
             (void)snprintf(st_local.reason, sizeof(st_local.reason), "dependency scan: %s", cerr.msg);
             fci_dep_scan_result_free(&dres);
-            cc_dir_vec_free(&scan_dirs);
-            free(iquote_dirs);
-            free(i_dirs);
-            free(isystem_dirs);
-            free(idirafter_dirs);
-            free(ext_i_dirs);
-            free(forced_incs);
-            free(norm_flags);
-            rsp_vec_free(&rsp_expanded);
-            st_local.cacheable = false;
-            fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
-            st_local.total_ns = fci_now_ns() - t_total;
-            if (stats_out != NULL) *stats_out = st_local;
-            return st;
+            goto bail_direct;
         }
 
         const char *bail_reason = NULL;
@@ -5983,54 +5932,15 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
              * compiler outputs consumed by later sources; compile directly until
              * they are captured/restored with the object. */
             bail_reason = "MSVC #import side outputs";
-        }
-        if (bail_reason != NULL) {
-            if (sc != NULL) {
-                (void)fci_statcache_flush(sc, NULL);
-                fci_statcache_close(sc);
-            }
-            fci_dep_scan_result_free(&dres);
-            cc_dir_vec_free(&scan_dirs);
-            free(iquote_dirs);
-            free(i_dirs);
-            free(isystem_dirs);
-            free(idirafter_dirs);
-            free(ext_i_dirs);
-            free(forced_incs);
-            free(norm_flags);
-            rsp_vec_free(&rsp_expanded);
-            st_local.cacheable = false;
-            (void)snprintf(st_local.reason, sizeof(st_local.reason), "%s", bail_reason);
-            fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
-            st_local.total_ns = fci_now_ns() - t_total;
-            if (stats_out != NULL) *stats_out = st_local;
-            return st;
-        }
-
-        if (dres.has_time_macros) {
+        } else if (dres.has_time_macros) {
             /* __DATE__/__TIME__ in any included header changes the object on every
              * compile, so a content-keyed object cache cannot reuse it. */
-            if (sc != NULL) {
-                (void)fci_statcache_flush(sc, NULL);
-                fci_statcache_close(sc);
-            }
+            bail_reason = "source or included header uses __DATE__/__TIME__";
+        }
+        if (bail_reason != NULL) {
             fci_dep_scan_result_free(&dres);
-            cc_dir_vec_free(&scan_dirs);
-            free(iquote_dirs);
-            free(i_dirs);
-            free(isystem_dirs);
-            free(idirafter_dirs);
-            free(ext_i_dirs);
-            free(forced_incs);
-            free(norm_flags);
-            rsp_vec_free(&rsp_expanded);
-            st_local.cacheable = false;
-            (void)snprintf(st_local.reason, sizeof(st_local.reason),
-                           "source or included header uses __DATE__/__TIME__");
-            fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
-            st_local.total_ns = fci_now_ns() - t_total;
-            if (stats_out != NULL) *stats_out = st_local;
-            return st;
+            (void)snprintf(st_local.reason, sizeof(st_local.reason), "%s", bail_reason);
+            goto bail_direct;
         }
 
         /* A computed include whose macro is defined nowhere (no -D, no #define in any scanned file)
@@ -6043,6 +5953,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             if (sc != NULL) {
                 (void)fci_statcache_flush(sc, NULL);
                 fci_statcache_close(sc);
+                sc = NULL;
             }
             const char *pp_env = fci_getenv("FASTCI_PP_CACHE");
             bool pp_enabled = (pp_env != NULL &&
@@ -6058,13 +5969,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             if (pp_ok) {
                 fci_dep_scan_result_free(&dres);
                 cc_dir_vec_free(&scan_dirs);
-                free(iquote_dirs);
-                free(i_dirs);
-                free(isystem_dirs);
-                free(idirafter_dirs);
-                free(ext_i_dirs);
-                free(forced_incs);
-                free(norm_flags);
+                free(heap_argbuf);
                 rsp_vec_free(&rsp_expanded);
                 if (stats_out != NULL) *stats_out = st_local;
                 return pp_rc;
@@ -6074,20 +5979,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                            pp_enabled ? "computed #include, preprocessing failed"
                                       : "computed #include (FASTCI_PP_CACHE=1 caches it)");
             fci_dep_scan_result_free(&dres);
-            cc_dir_vec_free(&scan_dirs);
-            free(iquote_dirs);
-            free(i_dirs);
-            free(isystem_dirs);
-            free(idirafter_dirs);
-            free(ext_i_dirs);
-            free(forced_incs);
-            free(norm_flags);
-            rsp_vec_free(&rsp_expanded);
-            st_local.cacheable = false;
-            fci_status_t st = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
-            st_local.total_ns = fci_now_ns() - t_total;
-            if (stats_out != NULL) *stats_out = st_local;
-            return st;
+            goto bail_direct;
         }
 
         if (have_man_path && !dres.has_computed_include) {
@@ -6173,13 +6065,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     fci_blake3_final(&h, &obj_key);
 
     cc_dir_vec_free(&scan_dirs);
-    free(iquote_dirs);
-    free(i_dirs);
-    free(isystem_dirs);
-    free(idirafter_dirs);
-    free(ext_i_dirs);
-    free(forced_incs);
-    free(norm_flags);
+    free(heap_argbuf);
 
     const char *cc_outs[3];
     size_t      cc_out_count = 0;
@@ -6198,6 +6084,22 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     rsp_vec_free(&rsp_expanded);
     if (stats_out != NULL) *stats_out = st_local;
     return st;
+
+bail_direct:
+    if (sc != NULL) {
+        (void)fci_statcache_flush(sc, NULL);
+        fci_statcache_close(sc);
+    }
+    cc_dir_vec_free(&scan_dirs);
+    free(heap_argbuf);
+    rsp_vec_free(&rsp_expanded);
+    st_local.cacheable = false;
+    {
+        fci_status_t dst_rc = run_direct(argv, argc, &st_local.exit_code, &st_local.exec_ns, err);
+        st_local.total_ns = fci_now_ns() - t_total;
+        if (stats_out != NULL) *stats_out = st_local;
+        return dst_rc;
+    }
 }
 
 /* ---- Statistics (`fastci stats`) ----
@@ -6255,14 +6157,10 @@ static void stats_record(const fci_ccache_opts_t *opts, const fci_ccache_stats_t
     }
     /* Never let the append-only log grow past the cap: the summary reads at
      * most stats_max_bytes() from the start, so older entries would also hide
-     * every new call. Resetting loses diagnostics, never build correctness. */
-    fci_stat_t sst;
-    if (fci_stat(path, &sst) == FCI_OK && sst.exists && sst.size >= stats_max_bytes()) {
-        (void)fci_remove_file(path);
-    }
+     * every new call. Checking size on the open handle avoids an extra stat(). */
     fci_err_t e;
     fci_err_clear(&e);
-    (void)fci_append_file(path, line, (size_t)n, &e); /* statistics never fail a build */
+    (void)fci_append_file_bounded(path, line, (size_t)n, stats_max_bytes(), &e); /* statistics never fail a build */
 }
 
 fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,

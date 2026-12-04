@@ -160,7 +160,7 @@ Built under `-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion` (MSVC `/W4 
 | **Linux `x86_64` (Fil-C)** | **Fil-C** (`InvisiCaps + FUGC`, `FUGC_VERIFY=1`) | SaRCAsm ELF x86_64 (SSE2 / SSE4.2) | `1x` |
 | **Linux `aarch64` (Fil-C)** | **Fil-C** (`InvisiCaps + FUGC`, `FUGC_VERIFY=1`) | SaRCAsm ELF ARM64 (NEON / ARMv8 CRC32) | `1x` |
 | **Linux `x86_64` / `aarch64`** | GCC / Clang (`-O3`, ASan/UBSan in CI) | Native ELF x86_64 & ARM64 | `1x` |
-| **macOS `arm64`** | Apple Clang | Native Mach-O ARM64 (`src/asm/aarch64_darwin.s`) | `10x` |
+| **macOS `arm64`** | Apple Clang | Native Mach-O ARM64 (generated from `src/asm/aarch64.s`) | `10x` |
 | **Windows `x86_64`** | MSVC + **MASM64 (`ml64.exe`)** | Native Win64 SEH `PROC FRAME` (`src/asm/x86_64_win64.asm`) | `2x` |
 
 **Hardware kernels**: 7-round **BLAKE3** SIMD (`SSE2`/`NEON`), 4x unrolled hardware **CRC32C** (`32 B/iter`), 2x unrolled SIMD/SWAR **`find_byte`**, and 128-bit **`mix64`**.

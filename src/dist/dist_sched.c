@@ -14,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static bool dist_is_hex64(const char *s);
 static bool dist_triple_ok(const char *s);
 static bool dist_caps_valid(const fci_dist_caps_t *c);
 static bool dist_lang_ok(const char *lang);
@@ -30,7 +29,7 @@ void fci_dist_request_key(const fci_dist_caps_t *caps, const char *lang,
     if (out == NULL) return;
     out[0] = '\0';
     if (caps == NULL || lang == NULL || input_key == NULL ||
-        !dist_caps_valid(caps) || !dist_is_hex64(input_key) ||
+        !dist_caps_valid(caps) || !fci_is_hex64(input_key) ||
         !dist_lang_ok(lang) ||
         argc > (size_t)FCI_DIST_MAX_ARGS ||
         (argc > 0U && args == NULL)) {
@@ -78,7 +77,7 @@ void fci_dist_request_key_v3(const fci_dist_caps_t *caps, const char *lang,
     const char *mode  = (input_mode != NULL && input_mode[0] != '\0') ? input_mode : "preproc";
     const char *entry = (entry_path != NULL) ? entry_path : "";
     if (caps == NULL || lang == NULL || input_key == NULL ||
-        !dist_caps_valid(caps) || !dist_is_hex64(input_key) ||
+        !dist_caps_valid(caps) || !fci_is_hex64(input_key) ||
         !dist_lang_ok(lang) || !dist_input_mode_ok(lang, mode, entry) ||
         argc > (size_t)FCI_DIST_MAX_ARGS ||
         (argc > 0U && args == NULL)) {
@@ -185,16 +184,6 @@ struct fci_dist_sched {
     dist_job_t       *jobs;
 };
 
-static bool dist_is_hex64(const char *s) {
-    if (s == NULL) return false;
-    if (strlen(s) != 64U) return false;
-    for (size_t i = 0U; i < 64U; ++i) {
-        char c = s[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return true;
-}
-
 static bool dist_str_ok(const char *s, size_t cap) {
     if (s == NULL || s[0] == '\0') return false;
     size_t n = strlen(s);
@@ -218,9 +207,9 @@ static bool dist_triple_ok(const char *s) {
 static bool dist_caps_valid(const fci_dist_caps_t *c) {
     return c != NULL && dist_str_ok(c->os, sizeof(c->os)) &&
            dist_str_ok(c->arch, sizeof(c->arch)) &&
-           dist_is_hex64(c->compiler_id) &&
+           fci_is_hex64(c->compiler_id) &&
            dist_triple_ok(c->target_triple) &&
-           (c->sysroot_hash[0] == '\0' || dist_is_hex64(c->sysroot_hash));
+           (c->sysroot_hash[0] == '\0' || fci_is_hex64(c->sysroot_hash));
 }
 
 static bool dist_caps_equal(const fci_dist_caps_t *a, const fci_dist_caps_t *b) {
@@ -493,7 +482,7 @@ fci_dist_rc_t fci_dist_sched_submit_v2(fci_dist_sched_t *s,
     uint32_t packed_len = 0U;
     if (s == NULL || !dist_caps_valid(caps) || !dist_lang_ok(lang) ||
         !dist_input_mode_ok(lang, mode, entry) ||
-        !dist_is_hex64(request_key) || !dist_is_hex64(input_key) ||
+        !fci_is_hex64(request_key) || !fci_is_hex64(input_key) ||
         timeout_ms == 0U || timeout_ms > FCI_DIST_MAX_JOB_TTL_MS ||
         now_ms < 0 || now_ms > INT64_MAX - (int64_t)timeout_ms ||
         !dist_pack_args(args, argc, &packed, &packed_len)) {
@@ -724,8 +713,8 @@ fci_dist_rc_t fci_dist_sched_complete_ex(fci_dist_sched_t *s, const char *worker
                                          const char *stderr_key, int exit_code,
                                          int64_t now_ms) {
     if (s == NULL || worker_id == NULL || worker_id[0] == '\0' ||
-        !dist_is_hex64(object_key) ||
-        (stderr_key != NULL && stderr_key[0] != '\0' && !dist_is_hex64(stderr_key))) {
+        !fci_is_hex64(object_key) ||
+        (stderr_key != NULL && stderr_key[0] != '\0' && !fci_is_hex64(stderr_key))) {
         return FCI_DIST_INVAL;
     }
     fci_mutex_lock(s->mu);
@@ -1229,7 +1218,7 @@ fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
         if (opt_ok && json_obj_get(jo, "stderr_key", &opt_v) == JSON_OK) {
             opt_ok = dist_jget_str(jo, "stderr_key", tmp.stderr_key,
                                    sizeof(tmp.stderr_key), true) &&
-                     (tmp.stderr_key[0] == '\0' || dist_is_hex64(tmp.stderr_key));
+                     (tmp.stderr_key[0] == '\0' || fci_is_hex64(tmp.stderr_key));
         }
 
         bool ok = opt_ok &&
@@ -1243,13 +1232,13 @@ fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
                   dist_caps_valid(&tmp.caps) &&
                   dist_jget_str(jo, "request_key", tmp.request_key,
                                 sizeof(tmp.request_key), false) &&
-                  dist_is_hex64(tmp.request_key) &&
+                  fci_is_hex64(tmp.request_key) &&
                   dist_jget_str(jo, "input_key", tmp.input_key,
                                 sizeof(tmp.input_key), false) &&
-                  dist_is_hex64(tmp.input_key) &&
+                  fci_is_hex64(tmp.input_key) &&
                   dist_jget_str(jo, "object_key", tmp.object_key,
                                 sizeof(tmp.object_key), true) &&
-                  (tmp.object_key[0] == '\0' || dist_is_hex64(tmp.object_key)) &&
+                  (tmp.object_key[0] == '\0' || fci_is_hex64(tmp.object_key)) &&
                   (jst != FCI_DIST_JOB_DONE || tmp.object_key[0] != '\0') &&
                   dist_jget_str(jo, "lang", tmp.lang, sizeof(tmp.lang), false) &&
                   dist_lang_ok(tmp.lang) &&
