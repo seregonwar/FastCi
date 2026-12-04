@@ -4847,6 +4847,90 @@ static bool cc_dir_entry_matches_skip_out(const char *name,
     return false;
 }
 
+/* Scan a local search directory for GCC implicit precompiled headers (*.gch).
+ * GCC omits both the header and its .gch from -MD/-MMD depfiles when a .gch
+ * replaces a leaf header, so we track regular .gch files in deps and bail on
+ * multi-variant .gch directories. */
+static bool cc_collect_dir_gch_files(const char *dir,
+                                     fci_str_list_t *deps,
+                                     const char **bail_reason_out) {
+    if (dir == NULL || dir[0] == '\0' || deps == NULL) {
+        return true;
+    }
+    bool ok = true;
+#if defined(FCI_OS_WINDOWS)
+    char pattern[FCI_MAX_PATH + 16U];
+    char wbuf[FCI_MAX_PATH + 16U];
+    const char *wdir = fci_path_long(dir, wbuf, sizeof(wbuf));
+    int pn = snprintf(pattern, sizeof(pattern), "%s\\*.gch", wdir);
+    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) {
+        return true;
+    }
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return true;
+    }
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
+            continue;
+        }
+        char full[FCI_MAX_PATH];
+        if (fci_path_join(full, sizeof(full), dir, fd.cFileName) != FCI_OK) {
+            continue;
+        }
+        char norm[FCI_MAX_PATH];
+        if (!cc_norm_abs_path(NULL, full, norm, sizeof(norm))) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
+            if (bail_reason_out != NULL) {
+                *bail_reason_out = "implicit .gch directory";
+            }
+            break;
+        } else if (!cc_str_list_push_unique(deps, norm)) {
+            ok = false;
+            break;
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR *dp = opendir(dir);
+    if (dp == NULL) {
+        return true;
+    }
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL && ok &&
+           (bail_reason_out == NULL || *bail_reason_out == NULL)) {
+        size_t nlen = strlen(de->d_name);
+        if (nlen <= 4U || !cc_ascii_ieq(de->d_name + nlen - 4U, ".gch")) {
+            continue;
+        }
+        char full[FCI_MAX_PATH];
+        if (fci_path_join(full, sizeof(full), dir, de->d_name) != FCI_OK) {
+            continue;
+        }
+        char norm[FCI_MAX_PATH];
+        if (!cc_norm_abs_path(NULL, full, norm, sizeof(norm))) {
+            continue;
+        }
+        fci_stat_t gst;
+        memset(&gst, 0, sizeof(gst));
+        if (fci_stat(norm, &gst) == FCI_OK && gst.exists) {
+            if (gst.is_dir) {
+                if (bail_reason_out != NULL) {
+                    *bail_reason_out = "implicit .gch directory";
+                }
+            } else if (!cc_str_list_push_unique(deps, norm)) {
+                ok = false;
+            }
+        }
+    }
+    (void)closedir(dp);
+#endif
+    return ok;
+}
+
 static bool cc_dir_name_hash(const char *dir,
                              const char *const *skip_outs,
                              size_t skip_out_count,
@@ -6553,18 +6637,11 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         if (strcmp(a, "-c") == 0 || (is_msvc && strcmp(a, "/c") == 0)) {
             compile_only             = true;
             norm_flags[flag_count++] = a;
-        } else if (!is_msvc && (strcmp(a, "-x") == 0 ||
-                                (strncmp(a, "-x", 2U) == 0 && a[2] != '\0'))) {
-            const char *xl = NULL;
-            if (strcmp(a, "-x") == 0) {
-                if (i + 1U >= parse_argc) { bail = true; break; }
-                xl = parse_argv[++i];
-                norm_flags[flag_count++] = a;
-                norm_flags[flag_count++] = xl;
-            } else {
-                xl = a + 2;
-                norm_flags[flag_count++] = a;
-            }
+        } else if (!is_msvc && strcmp(a, "-x") == 0) {
+            if (i + 1U >= parse_argc) { bail = true; break; }
+            const char *xl = parse_argv[++i];
+            norm_flags[flag_count++] = a;
+            norm_flags[flag_count++] = xl;
             if (strcmp(xl, "c") == 0 || strcmp(xl, "objective-c") == 0 ||
                 strcmp(xl, "c++") == 0 || strcmp(xl, "objective-c++") == 0) {
                 x_lang_override = FCI_LANG_C;
@@ -6583,7 +6660,8 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             }
             norm_flags[flag_count++] = wp_mmd ? "-MMD" : "-MD";
         } else if (strcmp(a, "-E") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "-MM") == 0 ||
-                   strcmp(a, "-S") == 0 || strcmp(a, "-") == 0 ||
+                   strcmp(a, "-S") == 0 ||
+                   (strncmp(a, "-x", 2U) == 0 && a[2] != '\0') || strcmp(a, "-") == 0 ||
                    strcmp(a, "-fsyntax-only") == 0 ||
                    (is_msvc && (cc_ascii_ieq(a, "/Zs") || cc_ascii_ieq(a, "-Zs"))) ||
                    strcmp(a, "-I-") == 0 ||
@@ -7556,9 +7634,24 @@ path_c_compiler_exact:;
     }
 
     /* GCC/Clang can implicitly consume <header>.gch alongside a resolved header
-     * without emitting the .gch path in -MD/-MMD depfiles. Track existing .gch
-     * files as first-class dependencies (or bail on multi-variant .gch/ dirs). */
+     * without emitting the header or its .gch in -MD/-MMD depfiles. Track any
+     * .gch in the source/local include dirs or alongside emitted deps (and bail
+     * on multi-variant .gch/ directories). */
     if (deps_ok && !is_msvc) {
+        char gch_dir[FCI_MAX_PATH];
+        if (cc_norm_parent_dir(cwd, src_file, gch_dir, sizeof(gch_dir))) {
+            deps_ok = cc_collect_dir_gch_files(gch_dir, &deps, &bail_reason);
+        }
+        for (size_t i = 0U; i < iquote_count && deps_ok && bail_reason == NULL; ++i) {
+            if (cc_norm_abs_path(cwd, iquote_dirs[i], gch_dir, sizeof(gch_dir))) {
+                deps_ok = cc_collect_dir_gch_files(gch_dir, &deps, &bail_reason);
+            }
+        }
+        for (size_t i = 0U; i < i_count && deps_ok && bail_reason == NULL; ++i) {
+            if (cc_norm_abs_path(cwd, i_dirs[i], gch_dir, sizeof(gch_dir))) {
+                deps_ok = cc_collect_dir_gch_files(gch_dir, &deps, &bail_reason);
+            }
+        }
         size_t orig_dep_count = deps.count;
         for (size_t i = 0U; i < orig_dep_count && deps_ok && bail_reason == NULL; ++i) {
             const char *hp = deps.paths[i];
@@ -7566,7 +7659,8 @@ path_c_compiler_exact:;
                 continue;
             }
             size_t hlen = strlen(hp);
-            if (hlen + 5U >= FCI_MAX_PATH) {
+            if (hlen + 5U >= FCI_MAX_PATH ||
+                (hlen > 4U && cc_ascii_ieq(hp + hlen - 4U, ".gch"))) {
                 continue;
             }
             char gch_path[FCI_MAX_PATH];
