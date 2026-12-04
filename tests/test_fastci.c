@@ -1261,7 +1261,9 @@ static void test_compiler_parity(void) {
     EXPECT_EQ_U64(sum.calls, 0U);
 
     /* 5. Computed includes (Lua's `#if defined(LUA_USER_H) / #include LUA_USER_H`):
-     *    cached while the macro is defined nowhere; uncached once -D or a #define sets it. */
+     *    compiler-exact dependency discovery hashes the header that actually
+     *    took effect for the inert, -D and #define variants, so all three are
+     *    cached safely (including extra.h in the key) instead of bailing. */
     char lib_h[FCI_MAX_PATH], extra_h[FCI_MAX_PATH], user_c[FCI_MAX_PATH], def_c[FCI_MAX_PATH];
     char o_user[FCI_MAX_PATH], o_def[FCI_MAX_PATH];
     EXPECT_EQ_U64(fci_path_join(lib_h, sizeof(lib_h), root, "lib.h"), FCI_OK);
@@ -1294,9 +1296,9 @@ static void test_compiler_parity(void) {
         parity_free(&c1);
     }
     EXPECT_EQ_U64(fci_ccache_summary(cache, &sum, NULL), FCI_OK);
-    EXPECT_EQ_U64(sum.misses, 1U);       /* inert include: first run */
-    EXPECT_EQ_U64(sum.hits, 1U);         /* ... second run */
-    EXPECT_EQ_U64(sum.uncacheable, 4U);  /* -D and #define variants, twice each */
+    EXPECT_EQ_U64(sum.misses, 3U);       /* inert, -D and #define variants: first run each */
+    EXPECT_EQ_U64(sum.hits, 3U);         /* ... second run each */
+    EXPECT_EQ_U64(sum.uncacheable, 0U);  /* compiler-exact depfiles cover all three */
 
     (void)fci_remove_tree(root, NULL);
 #endif
