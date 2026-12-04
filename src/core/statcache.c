@@ -150,7 +150,7 @@ static void sc_compute_sample_mac_aligned(const uint8_t sample_key[FCI_BLAKE3_OU
                                           uint64_t file_size,
                                           uint8_t *buf_with_room, size_t sample_len,
                                           uint8_t mac_out[SC_MAC_LEN]) {
-    static const char k_tag[13] = "fci-sc-mac-v1";
+    static const char k_tag[] = "fci-sc-mac-v1";
     memcpy(buf_with_room + sample_len, k_tag, 13U);
     fci_store_le64(buf_with_room + sample_len + 13U, file_size);
     fci_digest_t d;
