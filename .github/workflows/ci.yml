@@ -330,7 +330,9 @@ jobs:
         shell: pwsh
         run: |
           try {
-            Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE" -ErrorAction SilentlyContinue
+            Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE","$env:RUNNER_TEMP","$env:TEMP" -ErrorAction SilentlyContinue
+            Add-MpPreference -ExclusionProcess "cl.exe","link.exe","ml64.exe","rustc.exe","fastci.exe","fastci_tests.exe","fastci_mutations.exe" -ErrorAction SilentlyContinue
+            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
           } catch {}
 
       - name: Configure & Build (MSVC Release + MASM64)
