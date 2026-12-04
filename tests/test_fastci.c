@@ -8761,6 +8761,68 @@ static void test_ccache_msvc_show_includes_localized(void) {
 #endif
 }
 
+/* ccache 4.14.1/4.14.4 and the Clang/ICC file-input fixes: options that read
+ * unmodeled files or smuggle driver flags must compile directly, never cache. */
+static void test_ccache_unmodeled_file_flags_not_cached(void) {
+#if defined(FASTCI_FAKE_CC)
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], fake_cl[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_unmodeled_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    EXPECT_EQ_U64(fci_path_join(fake_cl, sizeof(fake_cl), root, "cl.exe"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(fake_cl, sizeof(fake_cl), root, "cl"), FCI_OK);
+#endif
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_copy_file(FASTCI_FAKE_CC, fake_cl, &err), FCI_OK);
+    const char *body = "int fci_unmodeled(void) { return 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, body, strlen(body), 0644U, &err), FCI_OK);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st;
+    const char *gcc_flags[] = {
+        "-frandomize-layout-seed-file=seed.txt",
+        "-ivfsoverlay=overlay.yaml",
+        "-fcs-profile-generate"
+    };
+    for (size_t i = 0U; i < sizeof(gcc_flags) / sizeof(gcc_flags[0]); ++i) {
+        const char *argv[6] = {FASTCI_FAKE_CC, gcc_flags[i], "-c", src, "-o", obj};
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)st.exit_code, 0U);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+        EXPECT_TRUE(strstr(st.reason, gcc_flags[i]) != NULL);
+    }
+
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *msvc_flags[] = {
+        "/clang:-fno-integrated-cc1",
+        "/dynamicdeopt"
+    };
+    for (size_t i = 0U; i < sizeof(msvc_flags) / sizeof(msvc_flags[0]); ++i) {
+        const char *argv[6] = {fake_cl, "/nologo", "/c", src, fo, msvc_flags[i]};
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)st.exit_code, 0U);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+        EXPECT_TRUE(strstr(st.reason, msvc_flags[i]) != NULL);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* Locale/diagnostic environment is part of the key because cached stderr and
  * MSVC /showIncludes are replayed. Changing LANG must miss, restoring it must
  * hit the original entry. */
@@ -15358,6 +15420,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_deployment_target_env_cache_key);
     RUN_TEST(test_ccache_header_map_not_cached);
     RUN_TEST(test_ccache_msvc_show_includes_localized);
+    RUN_TEST(test_ccache_unmodeled_file_flags_not_cached);
 #if defined(_MSC_VER)
     RUN_TEST(test_ccache_msvc_includer_dir_header_change);
 #else

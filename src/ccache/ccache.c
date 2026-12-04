@@ -76,6 +76,7 @@ static bool cc_flag_reads_unmodeled_file(const char *a) {
         "-fsanitize-coverage-allowlist", "-fsanitize-coverage-ignorelist",
         "-fxray-attr-list", "-fxray-always-instrument", "-fxray-never-instrument",
         "-fthinlto-index", "-fembed-bitcode", "-fembed-bitcode-marker",
+        "-frandomize-layout-seed-file", "-ivfsoverlay",
         "--config"
     };
     static const char *const k_prefix[] = {
@@ -86,7 +87,8 @@ static bool cc_flag_reads_unmodeled_file(const char *a) {
         "-fsanitize-blacklist=", "-fsanitize-ignorelist=",
         "-fsanitize-coverage-allowlist=", "-fsanitize-coverage-ignorelist=",
         "-fxray-attr-list=", "-fxray-always-instrument=", "-fxray-never-instrument=",
-        "-fthinlto-index=", "-fembed-bitcode=", "--config="
+        "-fthinlto-index=", "-fembed-bitcode=", "-frandomize-layout-seed-file=",
+        "-ivfsoverlay=", "--config="
     };
     for (size_t i = 0U; i < sizeof(k_exact) / sizeof(k_exact[0]); ++i) {
         if (strcmp(a, k_exact[i]) == 0) return true;
@@ -241,13 +243,15 @@ static bool cc_xclang_reads_file(const char *flag, const char *next) {
     static const char *const k_exact[] = {
         "-load", "-plugin", "-add-plugin", "-include", "-imacros",
         "-include-pch", "-include-pth", "-emit-pch", "-emit-module",
-        "-emit-interface-stubs", "-internal-isystem", "-internal-externc-isystem"
+        "-emit-interface-stubs", "-internal-isystem", "-internal-externc-isystem",
+        "-ivfsoverlay", "-frandomize-layout-seed-file"
     };
     static const char *const k_prefix[] = {
         "-fmodule-", "-fmodules-", "-fprofile-instr-use=",
         "-fprofile-sample-use=", "-fprofile-instrument-use-path=",
         "-fprebuilt-module-path=", "-dependency-file=", "-fplugin=",
-        "-fpass-plugin=", "-fthinlto-index=", "-specs="
+        "-fpass-plugin=", "-fthinlto-index=", "-specs=",
+        "-ivfsoverlay=", "-frandomize-layout-seed-file="
     };
     for (size_t i = 0U; i < sizeof(k_exact) / sizeof(k_exact[0]); ++i) {
         if (strcmp(next, k_exact[i]) == 0) return true;
@@ -6803,7 +6807,11 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                                 strcmp(a, "/Zi") == 0 || strcmp(a, "/ZI") == 0 ||
                                 strcmp(a, "-Zi") == 0 || strcmp(a, "-ZI") == 0 ||
                                 strncmp(a, "/Yu", 3U) == 0 || strncmp(a, "-Yu", 3U) == 0 ||
-                                strncmp(a, "/Yc", 3U) == 0 || strncmp(a, "-Yc", 3U) == 0))) {
+                                strncmp(a, "/Yc", 3U) == 0 || strncmp(a, "-Yc", 3U) == 0 ||
+                                cc_ascii_istarts(a, "/clang:") ||
+                                cc_ascii_istarts(a, "-clang:") ||
+                                cc_ascii_istarts(a, "/dynamicdeopt") ||
+                                cc_ascii_istarts(a, "-dynamicdeopt")))) {
             bail = true;
         } else if (strcmp(a, "-gsplit-dwarf") == 0 ||
                    strncmp(a, "-gsplit-dwarf=", 14U) == 0 ||
@@ -6819,6 +6827,8 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                    strcmp(a, "--coverage") == 0 ||
                    strcmp(a, "-fprofile-generate") == 0 ||
                    strncmp(a, "-fprofile-generate=", 19U) == 0 ||
+                   strcmp(a, "-fcs-profile-generate") == 0 ||
+                   strncmp(a, "-fcs-profile-generate=", 23U) == 0 ||
                    strcmp(a, "-fprofile-instr-generate") == 0 ||
                    strncmp(a, "-fprofile-instr-generate=", 25U) == 0 ||
                    strcmp(a, "-fcoverage-mapping") == 0 ||
