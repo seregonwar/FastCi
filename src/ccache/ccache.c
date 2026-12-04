@@ -4816,9 +4816,10 @@ static bool cc_dir_entry_is_build_artifact(const char *name) {
 }
 
 #if defined(FCI_OS_WINDOWS) || defined(DT_DIR)
-static bool cc_dir_entry_is_framework(const char *name) {
+static bool cc_dir_entry_is_watched_dir(const char *name) {
     size_t len = strlen(name);
-    return len > 10U && cc_ascii_ieq(name + len - 10U, ".framework");
+    return (len > 10U && cc_ascii_ieq(name + len - 10U, ".framework")) ||
+           (len > 4U  && cc_ascii_ieq(name + len - 4U,  ".gch"));
 }
 #endif
 
@@ -4876,7 +4877,7 @@ static bool cc_dir_name_hash(const char *dir,
         }
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U &&
             (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0U &&
-            !cc_dir_entry_is_framework(fd.cFileName)) {
+            !cc_dir_entry_is_watched_dir(fd.cFileName)) {
             continue;
         }
         count++;
@@ -4900,7 +4901,7 @@ static bool cc_dir_name_hash(const char *dir,
             continue;
         }
 #if defined(DT_DIR)
-        if (de->d_type == DT_DIR && !cc_dir_entry_is_framework(de->d_name)) {
+        if (de->d_type == DT_DIR && !cc_dir_entry_is_watched_dir(de->d_name)) {
             continue;
         }
 #endif
@@ -5317,28 +5318,48 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
         }
 
         if (!fast_hit) {
-            uint8_t   *fbuf = NULL;
-            size_t     flen = 0U;
-            fci_stat_t fmeta;
-            memset(&fmeta, 0, sizeof(fmeta));
-            if (fci_read_file_meta(abs_p, 64U * 1024U * 1024U,
-                                   &fbuf, &flen, &fmeta, NULL) != FCI_OK) {
-                ok = false;
-                break;
-            }
-            bool f_time = false, f_asminc = false, f_import = false;
-            fci_dep_check_c_safety(fbuf, flen, &f_time, &f_asminc, &f_import);
-            sflags = CC_SAFE_SCANNED |
-                     (f_time   ? CC_SAFE_TIME   : 0U) |
-                     (f_asminc ? CC_SAFE_ASMINC : 0U) |
-                     (f_import ? CC_SAFE_IMPORT : 0U);
-            if (sc != NULL) {
-                (void)fci_statcache_hash_buffer_ex(sc, abs_p, fbuf, flen, &fmeta, &fdig, NULL);
-                fci_statcache_set_user_flags(sc, abs_p, sflags);
+            size_t alen   = strlen(abs_p);
+            bool   is_pch = (alen > 4U &&
+                             (cc_ascii_ieq(abs_p + alen - 4U, ".gch") ||
+                              cc_ascii_ieq(abs_p + alen - 4U, ".pch")));
+            if (is_pch) {
+                sflags = CC_SAFE_SCANNED;
+                if (sc != NULL) {
+                    if (fci_statcache_hash_file(sc, abs_p, &fdig, NULL, NULL, NULL) != FCI_OK) {
+                        ok = false;
+                        break;
+                    }
+                    fci_statcache_set_user_flags(sc, abs_p, sflags);
+                } else {
+                    if (fci_blake3_file(abs_p, &fdig, NULL, NULL) != FCI_OK) {
+                        ok = false;
+                        break;
+                    }
+                }
             } else {
-                fci_blake3(fbuf, flen, &fdig);
+                uint8_t   *fbuf = NULL;
+                size_t     flen = 0U;
+                fci_stat_t fmeta;
+                memset(&fmeta, 0, sizeof(fmeta));
+                if (fci_read_file_meta(abs_p, 64U * 1024U * 1024U,
+                                       &fbuf, &flen, &fmeta, NULL) != FCI_OK) {
+                    ok = false;
+                    break;
+                }
+                bool f_time = false, f_asminc = false, f_import = false;
+                fci_dep_check_c_safety(fbuf, flen, &f_time, &f_asminc, &f_import);
+                sflags = CC_SAFE_SCANNED |
+                         (f_time   ? CC_SAFE_TIME   : 0U) |
+                         (f_asminc ? CC_SAFE_ASMINC : 0U) |
+                         (f_import ? CC_SAFE_IMPORT : 0U);
+                if (sc != NULL) {
+                    (void)fci_statcache_hash_buffer_ex(sc, abs_p, fbuf, flen, &fmeta, &fdig, NULL);
+                    fci_statcache_set_user_flags(sc, abs_p, sflags);
+                } else {
+                    fci_blake3(fbuf, flen, &fdig);
+                }
+                free(fbuf);
             }
-            free(fbuf);
         }
 
         if (bail_reason == NULL) {
@@ -6523,6 +6544,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     }
 
     const char *bail_arg = NULL; /* the argument that made the call uncacheable */
+    fci_lang_t  x_lang_override = FCI_LANG_AUTO;
     for (size_t i = arg_start; i < parse_argc && !bail; ++i) {
         const char *a      = parse_argv[i];
         const char *wp_dep = NULL;
@@ -6531,6 +6553,29 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         if (strcmp(a, "-c") == 0 || (is_msvc && strcmp(a, "/c") == 0)) {
             compile_only             = true;
             norm_flags[flag_count++] = a;
+        } else if (!is_msvc && (strcmp(a, "-x") == 0 ||
+                                (strncmp(a, "-x", 2U) == 0 && a[2] != '\0'))) {
+            const char *xl = NULL;
+            if (strcmp(a, "-x") == 0) {
+                if (i + 1U >= parse_argc) { bail = true; break; }
+                xl = parse_argv[++i];
+                norm_flags[flag_count++] = a;
+                norm_flags[flag_count++] = xl;
+            } else {
+                xl = a + 2;
+                norm_flags[flag_count++] = a;
+            }
+            if (strcmp(xl, "c") == 0 || strcmp(xl, "objective-c") == 0) {
+                x_lang_override = FCI_LANG_C;
+            } else if (strcmp(xl, "c++") == 0 || strcmp(xl, "objective-c++") == 0) {
+                x_lang_override = FCI_LANG_CPP;
+            } else if (strcmp(xl, "assembler-with-cpp") == 0) {
+                x_lang_override = FCI_LANG_ASM;
+            } else if (strcmp(xl, "none") == 0) {
+                x_lang_override = FCI_LANG_AUTO;
+            } else {
+                bail = true;
+            }
         } else if (!is_msvc && cc_parse_wp_depfile(a, &wp_dep, &wp_mmd)) {
             wants_dep                = true;
             dep_file                 = wp_dep;
@@ -6539,8 +6584,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             }
             norm_flags[flag_count++] = wp_mmd ? "-MMD" : "-MD";
         } else if (strcmp(a, "-E") == 0 || strcmp(a, "-M") == 0 || strcmp(a, "-MM") == 0 ||
-                   strcmp(a, "-S") == 0 || strcmp(a, "-x") == 0 ||
-                   (strncmp(a, "-x", 2U) == 0 && a[2] != '\0') || strcmp(a, "-") == 0 ||
+                   strcmp(a, "-S") == 0 || strcmp(a, "-") == 0 ||
                    strcmp(a, "-fsyntax-only") == 0 ||
                    (is_msvc && (cc_ascii_ieq(a, "/Zs") || cc_ascii_ieq(a, "-Zs"))) ||
                    strcmp(a, "-I-") == 0 ||
@@ -6988,7 +7032,9 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
 
     fci_statcache_verify_t vmode = resolve_verify_mode(opts);
 
-    fci_lang_t src_lang = fci_lang_detect_ext(src_file);
+    fci_lang_t src_lang = (x_lang_override != FCI_LANG_AUTO)
+                              ? x_lang_override
+                              : fci_lang_detect_ext(src_file);
     if (src_lang == FCI_LANG_AUTO) {
         src_lang = FCI_LANG_C;
     }
@@ -7500,16 +7546,46 @@ path_c_compiler_exact:;
         }
     }
 
+    const char *bail_reason = NULL;
+    char norm_src[FCI_MAX_PATH];
+    norm_src[0] = '\0';
     if (deps_ok) {
-        char norm_src[FCI_MAX_PATH];
         if (!cc_norm_abs_path(cwd, src_file, norm_src, sizeof(norm_src)) ||
             !cc_str_list_push_unique(&deps, norm_src)) {
             deps_ok = false;
         }
     }
 
-    const char *bail_reason = NULL;
-    if (deps_ok) {
+    /* GCC/Clang can implicitly consume <header>.gch alongside a resolved header
+     * without emitting the .gch path in -MD/-MMD depfiles. Track existing .gch
+     * files as first-class dependencies (or bail on multi-variant .gch/ dirs). */
+    if (deps_ok && !is_msvc) {
+        size_t orig_dep_count = deps.count;
+        for (size_t i = 0U; i < orig_dep_count && deps_ok && bail_reason == NULL; ++i) {
+            const char *hp = deps.paths[i];
+            if (hp == NULL || hp[0] == '\0' || strcmp(hp, norm_src) == 0) {
+                continue;
+            }
+            size_t hlen = strlen(hp);
+            if (hlen + 5U >= FCI_MAX_PATH) {
+                continue;
+            }
+            char gch_path[FCI_MAX_PATH];
+            memcpy(gch_path, hp, hlen);
+            memcpy(gch_path + hlen, ".gch", 5U);
+            fci_stat_t gst;
+            memset(&gst, 0, sizeof(gst));
+            if (fci_stat(gch_path, &gst) == FCI_OK && gst.exists) {
+                if (gst.is_dir) {
+                    bail_reason = "implicit .gch directory";
+                } else if (!cc_str_list_push_unique(&deps, gch_path)) {
+                    deps_ok = false;
+                }
+            }
+        }
+    }
+
+    if (deps_ok && bail_reason == NULL) {
         deps_ok = cc_hash_dep_files_and_check_safety(&deps, cwd, is_msvc, sc,
                                                      &combined_dep_digest, &bail_reason);
     }

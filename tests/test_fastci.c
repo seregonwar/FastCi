@@ -10269,12 +10269,18 @@ static void test_dep_scan_incbin_variants(void) {
         EXPECT_TRUE(r.has_asm_file_directive);
         fci_dep_scan_result_free(&r);
     }
-    /* Plain asm and ordinary strings stay cacheable. */
-    test_write_rel(root, "a.c", "void f(void){ __asm__ volatile(\"nop\"); }\n"
-                                "const char *s = \".inc\";\n");
+    /* Plain asm, ordinary strings, and C comments mentioning .include/.incbin
+     * or __DATE__/__TIME__ (such as Linux arch/x86/include/asm/nospec-branch.h)
+     * must stay cacheable. */
+    test_write_rel(root, "a.c",
+                   "/* from C via asm(\".include <asm/nospec-branch.h>\") */\n"
+                   "// .incbin \"fake.bin\" and __DATE__ __TIME__\n"
+                   "void f(void){ __asm__ volatile(\"nop\"); }\n"
+                   "const char *s = \".inc\";\n");
     fci_dep_scan_result_t r;
     test_dep_scan_one(root, "a.c", &r);
     EXPECT_TRUE(!r.has_asm_file_directive);
+    EXPECT_TRUE(!r.has_time_macros);
     fci_dep_scan_result_free(&r);
     (void)fci_remove_tree(root, NULL);
 }
