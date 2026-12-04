@@ -9,6 +9,9 @@ source trees and identical build directories, verifying:
   - Warm rebuild wall-clock time & speedup vs baseline
   - Bit-for-bit SHA-256 parity of EVERY generated .o object file AND final
     linked binary/archive against the uncached baseline (both cold and warm).
+
+With --repeats N every tool is measured N times, in an order that rotates
+from one run to the next, and the median is reported.
 """
 
 from __future__ import annotations
@@ -391,13 +394,29 @@ def build_curl(
     return elapsed, ["src/curl"]
 
 
+# Kernel configuration: "tiny" is tinyconfig plus the core subsystems listed in
+# prepare_linux_config (about 870 objects); "defconfig" is the x86_64 defconfig
+# (several thousand objects, a much longer run).
+LINUX_CONFIG = "tiny"
+
+LINUX_CONFIG_LABELS = {
+    "tiny": "tinyconfig + core subsystems",
+    "defconfig": "x86_64 defconfig",
+}
+
+
+def project_variant(project_key: str) -> str:
+    return LINUX_CONFIG_LABELS[LINUX_CONFIG] if project_key == "linux" else ""
+
+
 def prepare_linux_config(src_dir: Path, config_out: Path, env: dict[str, str]) -> None:
-    """Generate a reproducible Linux kernel .config (64-bit tinyconfig + core subsystems)."""
+    """Generate a reproducible Linux kernel .config (see LINUX_CONFIG)."""
     if config_out.is_file():
         return
     tmp_build = config_out.parent / "_kcfg_tmp"
     reset_dir(tmp_build)
-    run_cmd(["make", f"O={tmp_build}", "ARCH=x86_64", "tinyconfig"], cwd=src_dir, env=env)
+    base_target = "defconfig" if LINUX_CONFIG == "defconfig" else "tinyconfig"
+    run_cmd(["make", f"O={tmp_build}", "ARCH=x86_64", base_target], cwd=src_dir, env=env)
     cfg_script = src_dir / "scripts" / "config"
     enable_opts = [
         "64BIT",
@@ -425,8 +444,9 @@ def prepare_linux_config(src_dir: Path, config_out: Path, env: dict[str, str]) -
         "SMP",
     ]
     cmd = [str(cfg_script), "--file", str(tmp_build / ".config")]
-    for opt in enable_opts:
-        cmd.extend(["--enable", opt])
+    if LINUX_CONFIG == "tiny":
+        for opt in enable_opts:
+            cmd.extend(["--enable", opt])
     # Ensure reproducible builds without random build-id/stack-validation host tool drift
     for opt in ("DEBUG_INFO", "DEBUG_INFO_BTF", "STACK_VALIDATION", "GCC_PLUGINS", "RANDOMIZE_BASE", "IKCONFIG"):
         cmd.extend(["--disable", opt])
@@ -443,7 +463,7 @@ def build_linux(
     env: dict[str, str],
     jobs: int,
 ) -> tuple[float, list[str]]:
-    cfg_cache = build_dir.parent / "linux_repro.config"
+    cfg_cache = build_dir.parent / f"linux_repro_{LINUX_CONFIG}.config"
     prepare_linux_config(src_dir, cfg_cache, base_repro_env())
 
     reset_dir(build_dir)
@@ -483,6 +503,24 @@ BUILDERS = {
 }
 
 
+def _median(values: list[float]) -> float:
+    s = sorted(values)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    mid = n // 2
+    return s[mid] if n % 2 == 1 else (s[mid - 1] + s[mid]) / 2.0
+
+
+def _parity_all(parities: list[dict[str, Any]]) -> dict[str, Any]:
+    """Worst of several parity results: exact only if every run was exact."""
+    worst = min(parities, key=lambda p: (p["bit_for_bit_exact"], p["objects_matched"]))
+    out = dict(worst)
+    out["runs"] = len(parities)
+    out["runs_exact"] = sum(1 for p in parities if p["bit_for_bit_exact"])
+    return out
+
+
 def benchmark_project(
     project_key: str,
     fastci_bin: Path,
@@ -490,7 +528,16 @@ def benchmark_project(
     dl_dir: Path,
     jobs: int,
     tools: list[str],
+    repeats: int = 1,
 ) -> dict[str, Any]:
+    """Runs every tool `repeats` times and reports the median.
+
+    Each repetition builds the baseline once and, for each cache, a cold build
+    from an empty cache followed by a warm build into a fresh build directory.
+    The order of the tools rotates from one repetition to the next, so no tool
+    always runs first (cold page cache) or last. Parity is checked on every run
+    against the first baseline build.
+    """
     info = PROJECTS[project_key]
     proj_dir = work_dir / project_key
     src_root = work_dir / "sources"
@@ -505,91 +552,141 @@ def benchmark_project(
     result: dict[str, Any] = {
         "project": project_key,
         "name": info["name"],
+        "variant": project_variant(project_key),
         "jobs": jobs,
+        "repeats": repeats,
+        "orders": [],
         "tools": {},
     }
 
-    # 1. Baseline (uncached gcc)
-    log(f"[{project_key}] Running baseline (uncached gcc, -j{jobs}) ...")
-    base_env, base_cc = prepare_tool_env("baseline", caches_dir / "baseline", fastci_bin)
-    base_s, final_bins = builder(src_dir, build_dir, base_cc, base_env, jobs)
-    base_snap = snapshot_artifacts(build_dir, final_bins)
-    tu_count = len(base_snap["objects"])
-    log(
-        f"[{project_key}] baseline: {base_s:.2f}s | {tu_count} .o files | "
-        f"binaries: {list(base_snap['binaries'].keys())}"
-    )
-    result["tu_count"] = tu_count
+    active: list[str] = []
+    for tool in tools:
+        if tool == "baseline" or tool_available(tool, fastci_bin):
+            active.append(tool)
+        else:
+            log(f"[{project_key}] Skipping {tool} (not installed)")
+            result["tools"][tool] = {"status": "unavailable"}
+
+    base_snap: dict[str, Any] | None = None
+    final_bins: list[str] = []
+    runs: dict[str, dict[str, Any]] = {
+        t: {"cold": [], "warm": [], "cold_par": [], "warm_par": [], "error": None, "stats": ""}
+        for t in active
+    }
+
+    for rep in range(repeats):
+        k = rep % len(active)
+        order = active[k:] + active[:k]
+        if base_snap is None and "baseline" in order:
+            # The reference snapshot must exist before any cache is compared.
+            order.remove("baseline")
+            order.insert(0, "baseline")
+        result["orders"].append(order)
+        log(f"[{project_key}] run {rep + 1}/{repeats}, order: {', '.join(order)}")
+        for tool in order:
+            r = runs[tool]
+            if r["error"] is not None:
+                continue
+            if tool == "baseline":
+                log(f"[{project_key}] Running baseline (uncached gcc, -j{jobs}) ...")
+                base_env, base_cc = prepare_tool_env("baseline", caches_dir / "baseline", fastci_bin)
+                base_s, bins = builder(src_dir, build_dir, base_cc, base_env, jobs)
+                snap = snapshot_artifacts(build_dir, bins)
+                if base_snap is None:
+                    base_snap = snap
+                    final_bins = bins
+                    log(
+                        f"[{project_key}] baseline: {base_s:.2f}s | {len(snap['objects'])} .o files | "
+                        f"binaries: {list(snap['binaries'].keys())}"
+                    )
+                else:
+                    # The uncached build itself must be reproducible, or parity means nothing.
+                    r["cold_par"].append(compare_parity(base_snap, snap))
+                    log(f"[{project_key}] baseline: {base_s:.2f}s")
+                r["cold"].append(base_s)
+                continue
+
+            assert base_snap is not None
+            cdir = caches_dir / tool
+            reset_dir(cdir)
+            env, cc_cmd = prepare_tool_env(tool, cdir, fastci_bin)
+            if tool == "sccache":
+                reset_sccache_daemon(env)
+            try:
+                log(f"[{project_key}] Running {tool} COLD ...")
+                cold_s, _ = builder(src_dir, build_dir, cc_cmd, env, jobs)
+                cold_par = compare_parity(base_snap, snapshot_artifacts(build_dir, final_bins))
+                log(f"[{project_key}] Running {tool} WARM ...")
+                warm_s, _ = builder(src_dir, build_dir, cc_cmd, env, jobs)
+                warm_par = compare_parity(base_snap, snapshot_artifacts(build_dir, final_bins))
+                r["stats"] = collect_tool_stats(tool, env, fastci_bin)
+                r["cold"].append(cold_s)
+                r["warm"].append(warm_s)
+                r["cold_par"].append(cold_par)
+                r["warm_par"].append(warm_par)
+                log(
+                    f"[{project_key}] {tool}: cold={cold_s:.2f}s, warm={warm_s:.2f}s, "
+                    f"parity cold={cold_par['objects_matched']}/{cold_par['objects_total']} "
+                    f"(exact={cold_par['bit_for_bit_exact']}), "
+                    f"warm={warm_par['objects_matched']}/{warm_par['objects_total']} "
+                    f"(exact={warm_par['bit_for_bit_exact']})"
+                )
+            except Exception as exc:
+                log(f"[{project_key}] {tool} FAILED: {exc}")
+                r["error"] = str(exc)[-1200:]
+            finally:
+                if tool == "sccache":
+                    sc = shutil.which("sccache")
+                    if sc:
+                        subprocess.run([sc, "--stop-server"], env=env,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    assert base_snap is not None
+    base_runs = runs["baseline"]["cold"]
+    base_s = _median(base_runs)
+    result["tu_count"] = len(base_snap["objects"])
     result["binaries"] = list(base_snap["binaries"].keys())
     result["baseline_s"] = round(base_s, 3)
-    result["tools"]["baseline"] = {
+    base_entry: dict[str, Any] = {
         "status": "ok",
         "cold_s": round(base_s, 3),
         "warm_s": round(base_s, 3),
+        "cold_runs": [round(x, 3) for x in base_runs],
         "cold_overhead_pct": 0.0,
         "warm_speedup": 1.0,
-        "tu_count": tu_count,
+        "tu_count": result["tu_count"],
     }
+    if runs["baseline"]["cold_par"]:
+        base_entry["reproducible"] = _parity_all(runs["baseline"]["cold_par"])
+    result["tools"]["baseline"] = base_entry
 
-    # 2. Cached tools: ccache, sccache, fastci
-    for tool in tools:
+    for tool in active:
         if tool == "baseline":
             continue
-        if not tool_available(tool, fastci_bin):
-            log(f"[{project_key}] Skipping {tool} (not installed)")
-            result["tools"][tool] = {"status": "unavailable"}
+        r = runs[tool]
+        if r["error"] is not None or not r["cold"]:
+            result["tools"][tool] = {"status": "error", "error": r["error"] or "no run"}
             continue
-
-        cdir = caches_dir / tool
-        reset_dir(cdir)
-        env, cc_cmd = prepare_tool_env(tool, cdir, fastci_bin)
-        if tool == "sccache":
-            reset_sccache_daemon(env)
-
-        try:
-            log(f"[{project_key}] Running {tool} COLD ...")
-            cold_s, _ = builder(src_dir, build_dir, cc_cmd, env, jobs)
-            cold_snap = snapshot_artifacts(build_dir, final_bins)
-            cold_parity = compare_parity(base_snap, cold_snap)
-
-            log(f"[{project_key}] Running {tool} WARM ...")
-            warm_s, _ = builder(src_dir, build_dir, cc_cmd, env, jobs)
-            warm_snap = snapshot_artifacts(build_dir, final_bins)
-            warm_parity = compare_parity(base_snap, warm_snap)
-
-            stats_txt = collect_tool_stats(tool, env, fastci_bin)
-            cold_overhead_pct = ((cold_s - base_s) / base_s) * 100.0 if base_s > 0 else 0.0
-            warm_speedup = (base_s / warm_s) if warm_s > 0 else 0.0
-
-            log(
-                f"[{project_key}] {tool}: cold={cold_s:.2f}s ({cold_overhead_pct:+.1f}%), "
-                f"warm={warm_s:.2f}s ({warm_speedup:.1f}x), "
-                f"parity cold={cold_parity['objects_matched']}/{cold_parity['objects_total']} "
-                f"(exact={cold_parity['bit_for_bit_exact']}), "
-                f"warm={warm_parity['objects_matched']}/{warm_parity['objects_total']} "
-                f"(exact={warm_parity['bit_for_bit_exact']})"
-            )
-            result["tools"][tool] = {
-                "status": "ok",
-                "cold_s": round(cold_s, 3),
-                "warm_s": round(warm_s, 3),
-                "cold_overhead_pct": round(cold_overhead_pct, 2),
-                "warm_speedup": round(warm_speedup, 2),
-                "cold_parity": cold_parity,
-                "warm_parity": warm_parity,
-                "stats": stats_txt,
-            }
-        except Exception as exc:
-            log(f"[{project_key}] {tool} FAILED: {exc}")
-            result["tools"][tool] = {
-                "status": "error",
-                "error": str(exc)[-1200:],
-            }
-        finally:
-            if tool == "sccache":
-                sc = shutil.which("sccache")
-                if sc:
-                    subprocess.run([sc, "--stop-server"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cold_s = _median(r["cold"])
+        warm_s = _median(r["warm"])
+        cold_overhead_pct = ((cold_s - base_s) / base_s) * 100.0 if base_s > 0 else 0.0
+        warm_speedup = (base_s / warm_s) if warm_s > 0 else 0.0
+        result["tools"][tool] = {
+            "status": "ok",
+            "cold_s": round(cold_s, 3),
+            "warm_s": round(warm_s, 3),
+            "cold_runs": [round(x, 3) for x in r["cold"]],
+            "warm_runs": [round(x, 3) for x in r["warm"]],
+            "cold_overhead_pct": round(cold_overhead_pct, 2),
+            "warm_speedup": round(warm_speedup, 2),
+            "cold_parity": _parity_all(r["cold_par"]),
+            "warm_parity": _parity_all(r["warm_par"]),
+            "stats": r["stats"],
+        }
+        log(
+            f"[{project_key}] {tool}: median of {len(r['cold'])}: cold={cold_s:.2f}s "
+            f"({cold_overhead_pct:+.1f}%), warm={warm_s:.2f}s ({warm_speedup:.1f}x)"
+        )
 
     return result
 
@@ -604,23 +701,31 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"ccache: `{report['host']['ccache']}` | sccache: `{report['host']['sccache']}`"
     )
     lines.append("")
+    reps = sorted({int(p.get("repeats", 1)) for p in report["projects"]})
+    if reps and reps != [1]:
+        lines.append(
+            f"Times are the median of {'/'.join(str(x) for x in reps)} runs per tool; the order of the "
+            "tools rotates from one run to the next. Parity must hold on every run."
+        )
+        lines.append("")
     lines.append(
         "| Project | TUs (`.o`) | Tool | Cold (s) | Cold vs Baseline | Warm (s) | Warm Speedup | Bit-for-Bit Parity (Cold / Warm) |"
     )
     lines.append("|---|---:|---|---:|---:|---:|---:|---|")
     for proj in report["projects"]:
         tu = proj.get("tu_count", 0)
+        pname = proj["name"] + (f" ({proj['variant']})" if proj.get("variant") else "")
         for tool_name in ("baseline", "fastci", "ccache", "sccache"):
             tdata = proj["tools"].get(tool_name)
             if not tdata:
                 continue
             status = tdata.get("status")
             if status != "ok":
-                lines.append(f"| {proj['name']} | {tu} | `{tool_name}` | — | — | — | — | `{status}` |")
+                lines.append(f"| {pname} | {tu} | `{tool_name}` | — | — | — | — | `{status}` |")
                 continue
             if tool_name == "baseline":
                 lines.append(
-                    f"| **{proj['name']}** | {tu} | `baseline (gcc)` | {tdata['cold_s']:.2f}s | ref | — | 1.0x | reference SHA-256 |"
+                    f"| **{pname}** | {tu} | `baseline (gcc)` | {tdata['cold_s']:.2f}s | ref | — | 1.0x | reference SHA-256 |"
                 )
             else:
                 cp = tdata["cold_parity"]
@@ -629,7 +734,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 w_tag = "EXACT" if wp["bit_for_bit_exact"] else f"{wp['objects_matched']}/{wp['objects_total']}"
                 bold = "**" if tool_name == "fastci" else ""
                 lines.append(
-                    f"| {proj['name']} | {tu} | {bold}`{tool_name}`{bold} | "
+                    f"| {pname} | {tu} | {bold}`{tool_name}`{bold} | "
                     f"{bold}{tdata['cold_s']:.2f}s{bold} | {tdata['cold_overhead_pct']:+.1f}% | "
                     f"{bold}{tdata['warm_s']:.2f}s{bold} | {bold}{tdata['warm_speedup']:.1f}x{bold} | "
                     f"{c_tag} / {w_tag} |"
@@ -656,7 +761,15 @@ def main() -> int:
     ap.add_argument("--out", required=True, help="Output JSON report path")
     ap.add_argument("--markdown-out", default="", help="Optional Markdown summary output path")
     ap.add_argument("--merge", nargs="*", help="Merge multiple per-project JSON reports into --out")
+    ap.add_argument("--repeats", type=int, default=1,
+                    help="Runs per tool; the median is reported and the tool order rotates")
+    ap.add_argument("--linux-config", choices=sorted(LINUX_CONFIG_LABELS), default="tiny",
+                    help="Kernel configuration for the linux project")
     args = ap.parse_args()
+    if args.repeats < 1:
+        ap.error("--repeats must be at least 1")
+    global LINUX_CONFIG
+    LINUX_CONFIG = args.linux_config
 
     if args.merge:
         merged_projects: list[dict[str, Any]] = []
@@ -696,7 +809,7 @@ def main() -> int:
     results: list[dict[str, Any]] = []
     parity_failed = False
     for p in projects:
-        res = benchmark_project(p, fastci_bin, work_dir, dl_dir, args.jobs, tools)
+        res = benchmark_project(p, fastci_bin, work_dir, dl_dir, args.jobs, tools, args.repeats)
         results.append(res)
         fci = res["tools"].get("fastci", {})
         if fci.get("status") != "ok":

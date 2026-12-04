@@ -4,11 +4,23 @@
 # Real-world C build benchmark suite: Linux kernel 6.12.6, SQLite 3.47.2,
 # zstd 1.5.6, and curl 8.11.1. Measures cold/warm wall-clock times and verifies
 # bit-for-bit SHA-256 parity of every .o file and final binary against baseline
-# gcc, ccache, and sccache.
+# gcc, ccache, and sccache. Each tool runs several times in a rotating order and
+# the median is published.
 name: real-world-bench
 
 on:
   workflow_dispatch:
+    inputs:
+      repeats:
+        description: 'Runs per tool (the median is reported)'
+        required: false
+        default: '3'
+      linux_config:
+        description: 'Kernel configuration: tiny (tinyconfig + core subsystems) or defconfig (x86_64 defconfig, several hours)'
+        required: false
+        default: 'tiny'
+        type: choice
+        options: [tiny, defconfig]
   push:
     branches: [main]
     paths:
@@ -29,7 +41,7 @@ jobs:
   bench-project:
     name: Real-World (${{ matrix.label }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 300
     permissions:
       contents: read
     strategy:
@@ -88,10 +100,15 @@ jobs:
           cmake --build build-rw -j "$(nproc)"
 
       - name: Run ${{ matrix.label }} benchmark & SHA-256 parity check
+        env:
+          BENCH_REPEATS: ${{ inputs.repeats || '3' }}
+          BENCH_LINUX_CONFIG: ${{ inputs.linux_config || 'tiny' }}
         run: |
           set -euo pipefail
           python3 .github/bench/real_world.py \
             --project "${{ matrix.project }}" \
+            --repeats "$BENCH_REPEATS" \
+            --linux-config "$BENCH_LINUX_CONFIG" \
             --fastci ./build-rw/fastci \
             --work "$RUNNER_TEMP/rw-work" \
             --downloads /tmp/fastci-real-world-dl \

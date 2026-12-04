@@ -4819,6 +4819,25 @@ static bool cc_dir_entry_is_build_artifact(const char *name) {
            cc_ascii_ieq(dot, ".tmp");
 }
 
+/* binutils (ar, ranlib, objcopy, strip) writes a new archive or object as a
+ * mkstemp file named "st" + 6 random characters next to the target, then
+ * renames it. With a library built into an include directory (CMake puts
+ * libfoo.a next to a generated config.h), a compile that lists the directory
+ * at that moment would see a new name and drop its manifest. The caller also
+ * checks for the mode mkstemp gives (0600) where the platform has one. */
+static bool cc_dir_entry_is_binutils_temp(const char *name) {
+    if (name == NULL || strlen(name) != 8U || name[0] != 's' || name[1] != 't') {
+        return false;
+    }
+    for (size_t i = 2U; i < 8U; ++i) {
+        const char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 #if defined(FCI_OS_WINDOWS) || defined(DT_DIR)
 static bool cc_dir_entry_is_watched_dir(const char *name) {
     size_t len = strlen(name);
@@ -4879,6 +4898,10 @@ static bool cc_dir_name_hash(const char *dir,
             cc_dir_entry_matches_skip_out(fd.cFileName, skip_outs, skip_out_count)) {
             continue;
         }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U &&
+            cc_dir_entry_is_binutils_temp(fd.cFileName)) {
+            continue; /* MinGW binutils temp file (no POSIX mode to check here) */
+        }
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U &&
             (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0U &&
             !cc_dir_entry_is_watched_dir(fd.cFileName)) {
@@ -4927,6 +4950,10 @@ static bool cc_dir_name_hash(const char *dir,
                         (est.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0) {
                         continue;
                     }
+                    if (S_ISREG(est.st_mode) && (est.st_mode & 0777) == 0600 &&
+                        cc_dir_entry_is_binutils_temp(de->d_name)) {
+                        continue;
+                    }
                 }
             }
         }
@@ -4960,9 +4987,10 @@ static bool cc_dep_manifest_path(const char *cdir, const fci_digest_t *key,
 #define CC_SAFE_ASMINC     (1U << 18)
 #define CC_SAFE_IMPORT     (1U << 19)
 #define CC_SAFE_EXISTPROBE (1U << 20) /* __has_include / __has_embed */
-/* Bit 16 marked records scanned before CC_SAFE_EXISTPROBE existed; those are
- * rescanned once instead of trusted. */
-#define CC_SAFE_SCANNED    (1U << 21)
+/* Bits 16 and 21 marked records scanned by older detection (before
+ * CC_SAFE_EXISTPROBE, and before it covered aliases such as
+ * __glibc_has_include); those are rescanned once instead of trusted. */
+#define CC_SAFE_SCANNED    (1U << 22)
 
 static bool cc_str_list_push_unique(fci_str_list_t *list, const char *s) {
     if (list == NULL || s == NULL || s[0] == '\0') {
@@ -5516,69 +5544,207 @@ static bool cc_is_ident_char(uint8_t c) {
            (c >= '0' && c <= '9') || c == '_' || c >= 0x80U;
 }
 
-static bool cc_existence_probe_token(const uint8_t *w, size_t wl) {
-    return (wl == 13U && memcmp(w, "__has_include", 13U) == 0) ||
-           (wl == 18U && memcmp(w, "__has_include_next", 18U) == 0) ||
-           (wl == 11U && memcmp(w, "__has_embed", 11U) == 0);
-}
-
-static bool cc_buffer_has_existence_probe(const uint8_t *buf, size_t len) {
-    for (size_t i = 0U; i + 6U <= len; ++i) {
-        if (buf[i] != '_' || memcmp(buf + i, "__has_", 6U) != 0 ||
-            (i > 0U && cc_is_ident_char(buf[i - 1U]))) {
-            continue;
-        }
-        size_t j = i;
-        while (j < len && cc_is_ident_char(buf[j])) ++j;
-        if (cc_existence_probe_token(buf + i, j - i)) return true;
-        i = j;
+static bool cc_mem_contains(const uint8_t *p, size_t n, const char *needle) {
+    const size_t nl = strlen(needle);
+    for (size_t i = 0U; i + nl <= n; ++i) {
+        if (p[i] == (uint8_t)needle[0] && memcmp(p + i, needle, nl) == 0) return true;
     }
     return false;
 }
 
-/* Collects the operands of __has_include / __has_include_next / __has_embed as
- * "q:<name>" or "a:<name>". Returns false for a use it cannot read (a macro
- * operand, an alias such as `#define HI __has_include`, a line splice): the
- * names it would probe are then unknown. A bare use as the operand of
- * `defined` or `#ifdef` probes nothing and is skipped. */
+/* An identifier that probes for a file: the builtins themselves, or a name that
+ * contains them, such as glibc's `__glibc_has_include` alias. */
+static bool cc_ident_is_existence_probe(const uint8_t *w, size_t wl) {
+    return cc_mem_contains(w, wl, "has_include") || cc_mem_contains(w, wl, "has_embed");
+}
+
+static bool cc_buffer_has_existence_probe(const uint8_t *buf, size_t len) {
+    return cc_mem_contains(buf, len, "has_include") || cc_mem_contains(buf, len, "has_embed");
+}
+
+static bool cc_word_eq(const uint8_t *w, size_t wl, const char *s) {
+    const size_t sl = strlen(s);
+    return wl == sl && memcmp(w, s, sl) == 0;
+}
+
+/* Collects the operands of file-existence probes (__has_include,
+ * __has_include_next, __has_embed, and macros whose names contain them, such as
+ * glibc's __glibc_has_include) as "q:<name>" or "a:<name>". Comments and string
+ * literals are skipped. Returns false for a use it cannot read: a macro
+ * operand, a wrapper or alias whose name does not say it probes (its uses
+ * would go unseen), a wrapper that does not pass its own parameter straight
+ * through, or an operand followed by more tokens. A bare use as the operand of
+ * `defined`, `#ifdef`, `#ifndef`, `#elifdef`, `#elifndef` or `#undef` probes
+ * nothing. */
 static bool cc_collect_existence_probes(const uint8_t *buf, size_t len, fci_str_list_t *names) {
-    for (size_t i = 0U; i + 6U <= len; ++i) {
-        if (buf[i] != '_' || memcmp(buf + i, "__has_", 6U) != 0 ||
-            (i > 0U && cc_is_ident_char(buf[i - 1U]))) {
+    enum { DIR_NONE, DIR_DEFINE, DIR_NAMEONLY, DIR_OTHER } dir = DIR_NONE;
+    bool          line_start   = true;
+    const uint8_t *def_name    = NULL;
+    size_t        def_name_len = 0U;
+    bool          def_fn       = false;
+    const uint8_t *def_params  = NULL; /* "(a, b)" span of a function-like define */
+    size_t        def_params_len = 0U;
+    size_t i = 0U;
+    while (i < len) {
+        const uint8_t c = buf[i];
+        if (c == '\n') {
+            size_t b = i;
+            if (b > 0U && buf[b - 1U] == '\r') --b;
+            if (!(b > 0U && buf[b - 1U] == '\\')) {
+                dir = DIR_NONE;
+                def_name = NULL;
+                def_name_len = 0U;
+                def_fn = false;
+                def_params = NULL;
+                def_params_len = 0U;
+                line_start = true;
+            }
+            ++i;
             continue;
         }
-        size_t j = i;
-        while (j < len && cc_is_ident_char(buf[j])) ++j;
-        if (!cc_existence_probe_token(buf + i, j - i)) {
-            i = j;
+        if (c == '/' && i + 1U < len && buf[i + 1U] == '/') {
+            while (i < len && buf[i] != '\n') ++i;
             continue;
         }
-        size_t k = j;
+        if (c == '/' && i + 1U < len && buf[i + 1U] == '*') {
+            i += 2U;
+            while (i + 1U < len && !(buf[i] == '*' && buf[i + 1U] == '/')) ++i;
+            i = (i + 2U <= len) ? i + 2U : len;
+            continue;
+        }
+        if (line_start) {
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') {
+                ++i;
+                continue;
+            }
+            line_start = false;
+            if (c == '#') {
+                size_t j = i + 1U;
+                while (j < len && (buf[j] == ' ' || buf[j] == '\t')) ++j;
+                size_t ws = j;
+                while (j < len && cc_is_ident_char(buf[j])) ++j;
+                const uint8_t *w  = buf + ws;
+                const size_t   wl = j - ws;
+                if (cc_word_eq(w, wl, "define")) {
+                    while (j < len && (buf[j] == ' ' || buf[j] == '\t')) ++j;
+                    size_t ns = j;
+                    while (j < len && cc_is_ident_char(buf[j])) ++j;
+                    def_name     = buf + ns;
+                    def_name_len = j - ns;
+                    dir          = DIR_DEFINE;
+                    if (j < len && buf[j] == '(') {
+                        def_fn = true;
+                        size_t ps = j;
+                        while (j < len && buf[j] != ')' && buf[j] != '\n') ++j;
+                        if (j >= len || buf[j] != ')') return false;
+                        ++j;
+                        def_params     = buf + ps;
+                        def_params_len = j - ps;
+                    }
+                } else if (cc_word_eq(w, wl, "ifdef") || cc_word_eq(w, wl, "ifndef") ||
+                           cc_word_eq(w, wl, "elifdef") || cc_word_eq(w, wl, "elifndef") ||
+                           cc_word_eq(w, wl, "undef")) {
+                    dir = DIR_NAMEONLY;
+                } else {
+                    dir = DIR_OTHER;
+                }
+                i = j;
+                continue;
+            }
+        }
+        if (c == '"' || c == '\'') {
+            const size_t ls = i;
+            ++i;
+            while (i < len && buf[i] != c && buf[i] != '\n') {
+                if (buf[i] == '\\' && i + 1U < len) ++i;
+                ++i;
+            }
+            if (i < len && buf[i] == c) ++i;
+            /* A probe inside what looks like a literal (a digit separator or an
+             * apostrophe in a header name can open one) is not skipped blindly. */
+            if (cc_buffer_has_existence_probe(buf + ls, i - ls)) return false;
+            continue;
+        }
+        if (!cc_is_ident_char(c)) {
+            ++i;
+            continue;
+        }
+        const size_t s0 = i;
+        while (i < len && cc_is_ident_char(buf[i])) ++i;
+        if (c >= '0' && c <= '9') continue; /* pp-number */
+        const uint8_t *w  = buf + s0;
+        const size_t   wl = i - s0;
+        if (!cc_ident_is_existence_probe(w, wl)) continue;
+        if (dir == DIR_NAMEONLY) continue;
+
+        size_t k = i;
         while (k < len && (buf[k] == ' ' || buf[k] == '\t')) ++k;
-        if (k < len && buf[k] == '(') {
-            ++k;
-            while (k < len && (buf[k] == ' ' || buf[k] == '\t')) ++k;
-            if (k >= len || (buf[k] != '"' && buf[k] != '<')) return false;
-            const uint8_t close = (buf[k] == '"') ? '"' : '>';
-            const char    kind  = (buf[k] == '"') ? 'q' : 'a';
-            size_t m = k + 1U;
-            while (m < len && buf[m] != close && buf[m] != '\n' && buf[m] != '\r') ++m;
-            if (m >= len || buf[m] != close) return false;
-            const size_t nlen = m - (k + 1U);
-            if (nlen == 0U || nlen + 3U > FCI_MAX_PATH ||
-                memchr(buf + k + 1U, '\0', nlen) != NULL) {
+        const bool call = (k < len && buf[k] == '(');
+
+        if (dir == DIR_DEFINE) {
+            /* In a #define body. The macro is itself a probe whose uses must be
+             * readable, so its name has to say so. */
+            if (def_name == NULL || !cc_ident_is_existence_probe(def_name, def_name_len)) {
                 return false;
             }
+            if (!call) {
+                if (def_fn) return false; /* function-like macro hiding the operand */
+                continue;                 /* object-like alias: its uses are read */
+            }
+            /* Wrapper: the operand must be one of its own parameters. */
+            size_t a = k + 1U;
+            while (a < len && (buf[a] == ' ' || buf[a] == '\t')) ++a;
+            size_t pe = a;
+            while (pe < len && cc_is_ident_char(buf[pe])) ++pe;
+            size_t z = pe;
+            while (z < len && (buf[z] == ' ' || buf[z] == '\t')) ++z;
+            if (pe == a || z >= len || buf[z] != ')' || def_params == NULL) return false;
+            bool is_param = false;
+            for (size_t q = 0U; q + (pe - a) <= def_params_len; ++q) {
+                if (memcmp(def_params + q, buf + a, pe - a) == 0 &&
+                    (q == 0U || !cc_is_ident_char(def_params[q - 1U])) &&
+                    (q + (pe - a) >= def_params_len ||
+                     !cc_is_ident_char(def_params[q + (pe - a)]))) {
+                    is_param = true;
+                    break;
+                }
+            }
+            if (!is_param) return false;
+            i = z + 1U;
+            continue;
+        }
+
+        if (call) {
+            size_t a = k + 1U;
+            while (a < len && (buf[a] == ' ' || buf[a] == '\t')) ++a;
+            if (a >= len || (buf[a] != '"' && buf[a] != '<')) return false;
+            const uint8_t close = (buf[a] == '"') ? (uint8_t)'"' : (uint8_t)'>';
+            const char    kind  = (buf[a] == '"') ? 'q' : 'a';
+            size_t m = a + 1U;
+            while (m < len && buf[m] != close && buf[m] != '\n' && buf[m] != '\r') ++m;
+            if (m >= len || buf[m] != close) return false;
+            const size_t nlen = m - (a + 1U);
+            if (nlen == 0U || nlen + 3U > FCI_MAX_PATH ||
+                memchr(buf + a + 1U, '\0', nlen) != NULL) {
+                return false;
+            }
+            size_t z = m + 1U;
+            while (z < len && (buf[z] == ' ' || buf[z] == '\t')) ++z;
+            /* __has_embed takes parameters after the resource name. */
+            const bool embed = cc_mem_contains(w, wl, "has_embed");
+            if (!embed && (z >= len || buf[z] != ')')) return false;
             char item[FCI_MAX_PATH];
             item[0] = kind;
             item[1] = ':';
-            memcpy(item + 2, buf + k + 1U, nlen);
+            memcpy(item + 2, buf + a + 1U, nlen);
             item[nlen + 2U] = '\0';
             if (!cc_str_list_push_unique(names, item)) return false;
-            i = m;
+            i = m + 1U;
             continue;
         }
-        size_t b = i;
+
+        /* Not a call: only `defined NAME` / `defined(NAME)` reads nothing. */
+        size_t b = s0;
         while (b > 0U && (buf[b - 1U] == ' ' || buf[b - 1U] == '\t')) --b;
         if (b > 0U && buf[b - 1U] == '(') {
             --b;
@@ -5586,15 +5752,7 @@ static bool cc_collect_existence_probes(const uint8_t *buf, size_t len, fci_str_
         }
         size_t a = b;
         while (a > 0U && cc_is_ident_char(buf[a - 1U])) --a;
-        const size_t wl = b - a;
-        const bool operand =
-            (wl == 7U && memcmp(buf + a, "defined", 7U) == 0) ||
-            (wl == 5U && memcmp(buf + a, "ifdef", 5U) == 0) ||
-            (wl == 6U && memcmp(buf + a, "ifndef", 6U) == 0) ||
-            (wl == 7U && memcmp(buf + a, "elifdef", 7U) == 0) ||
-            (wl == 8U && memcmp(buf + a, "elifndef", 8U) == 0);
-        if (!operand) return false;
-        i = j;
+        if (!cc_word_eq(buf + a, b - a, "defined")) return false;
     }
     return true;
 }
