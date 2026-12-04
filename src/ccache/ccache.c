@@ -7730,9 +7730,29 @@ path_c_compiler_exact:;
         inject_gcc_dep = false;
     }
 
+    /* clang-cl's /showIncludes omits files read by #embed, while its GCC-style
+     * depfile lists them: request both and merge. Caller /clang:-M* options would
+     * fight over -MF, so such compiles stay uncached (see deps_ok below). */
+    const bool is_clang_cl       = (strcmp(tname, "clang-cl") == 0);
+    bool       user_clang_depopt = false;
+    for (size_t i = 1U; is_clang_cl && i < parse_argc; ++i) {
+        if (cc_ascii_istarts(parse_argv[i], "/clang:-M") ||
+            cc_ascii_istarts(parse_argv[i], "-clang:-M")) {
+            user_clang_depopt = true;
+        }
+    }
+    bool inject_clangcl_dep = is_clang_cl && !user_clang_depopt &&
+                              cc_make_tmp_dep_path(cdir, tmp_dep, sizeof(tmp_dep));
+    char clangcl_mf[FCI_MAX_PATH + 16U];
+    if (inject_clangcl_dep) {
+        int mn = snprintf(clangcl_mf, sizeof(clangcl_mf), "/clang:-MF%s", tmp_dep);
+        inject_clangcl_dep = (mn > 0 && (size_t)mn < sizeof(clangcl_mf));
+    }
+
     size_t       extra_args = (want_colors ? 1U : 0U) +
                               (inject_gcc_dep ? 3U : 0U) +
-                              (inject_msvc_inc ? 1U : 0U);
+                              (inject_msvc_inc ? 1U : 0U) +
+                              (inject_clangcl_dep ? 2U : 0U);
     const char **exec_argv  = NULL;
     size_t       exec_argc  = argc;
     if (extra_args > 0U) {
@@ -7760,14 +7780,19 @@ path_c_compiler_exact:;
             if (inject_msvc_inc) {
                 exec_argv[w++] = "/showIncludes";
             }
+            if (inject_clangcl_dep) {
+                exec_argv[w++] = "/clang:-MD";
+                exec_argv[w++] = clangcl_mf;
+            }
             for (size_t i = ins; i < argc; ++i) {
                 exec_argv[w++] = argv[i];
             }
             exec_argv[w] = NULL;
             exec_argc    = w;
         } else {
-            inject_gcc_dep  = false;
-            inject_msvc_inc = false;
+            inject_gcc_dep     = false;
+            inject_msvc_inc    = false;
+            inject_clangcl_dep = false;
         }
     }
 
@@ -7801,6 +7826,23 @@ path_c_compiler_exact:;
                                               cwd, inject_msvc_inc, &deps,
                                               &clean_stdout, &clean_stdout_len);
         if (!deps_ok) deps_stage = "showIncludes";
+        if (deps_ok && is_clang_cl) {
+            /* Merge the depfile (adds #embed files); without it the list may be short. */
+            deps_ok    = false;
+            deps_stage = "clang-cl depfile";
+            if (inject_clangcl_dep && cst == FCI_OK && cres.exit_code == 0) {
+                uint8_t *dbuf = NULL;
+                size_t   dlen = 0U;
+                if (fci_read_file(tmp_dep, 16U * 1024U * 1024U, &dbuf, &dlen, NULL) == FCI_OK &&
+                    dbuf != NULL) {
+                    deps_ok = cc_parse_make_depfile(dbuf, dlen, cwd, &deps);
+                    free(dbuf);
+                }
+            }
+        }
+        if (tmp_dep[0] != '\0') {
+            (void)fci_remove_file(tmp_dep);
+        }
         const char *out_s = inject_msvc_inc ? clean_stdout : cres.stdout_buf;
         size_t      out_n = inject_msvc_inc ? clean_stdout_len : cres.stdout_len;
         if (out_s != NULL && out_n > 0U) {

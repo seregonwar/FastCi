@@ -10580,6 +10580,60 @@ static void test_ccache_msvc_includer_dir_header_change(void) {
     EXPECT_TRUE(st.cache_hit);
     (void)fci_remove_tree(root, NULL);
 }
+
+/* clang-cl's /showIncludes does not list #embed files: a changed blob (same size)
+ * must still be a miss. Skipped when clang-cl is not on PATH. */
+static void test_ccache_clang_cl_embed_change(void) {
+    const char *probe[2] = {"clang-cl", "--version"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv             = probe;
+    pspec.argc             = 2U;
+    pspec.timeout_ms       = 30000U;
+    pspec.max_output_bytes = 65536U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    bool have = fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0;
+    fci_proc_result_free(&pres);
+    if (!have) {
+        printf("  [SKIP] clang-cl not found\n");
+        return;
+    }
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_ccembed_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "e.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "e.obj"), FCI_OK);
+    test_write_rel(root, "e.c", "const char fci_blob[] = {\n#embed \"blob.bin\"\n};\n");
+    test_write_rel(root, "blob.bin", "abc");
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st;
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[7] = {"clang-cl", "/nologo", "/Brepro", "-Wno-c23-extensions", "/c", src, fo};
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0U);
+    EXPECT_TRUE(st.cacheable && !st.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+
+    test_write_rel(root, "blob.bin", "xyz");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st, &err), FCI_OK);
+    EXPECT_TRUE(!st.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 7U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+    (void)fci_remove_tree(root, NULL);
+}
 #else
 /* -frecord-gcc-switches stores -o in the object: x.o built into a.dir and b.dir
  * must not share a cache entry. Without the flag they still do. */
@@ -15533,6 +15587,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ccache_input_modified_during_compile_not_cached);
 #if defined(_MSC_VER)
     RUN_TEST(test_ccache_msvc_includer_dir_header_change);
+    RUN_TEST(test_ccache_clang_cl_embed_change);
 #else
     RUN_TEST(test_ccache_record_command_line_output_key);
 #endif
