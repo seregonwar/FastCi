@@ -7620,7 +7620,7 @@ static void test_globs_exclusions_and_toolchain_cmd(void) {
     EXPECT_TRUE(fci_glob_match("src/**/*.c", "src/foo..bar/a.c"));
     EXPECT_TRUE(fci_glob_match("src/**/*.c", "src/..hidden/a.c"));
     EXPECT_TRUE(fci_glob_match("src/**/*.c", "src/a../b.c"));
-    /* Trailing "**/" at segment boundary matches everything under that directory */
+    /* Trailing double-star slash at segment boundary matches everything under that directory */
     EXPECT_TRUE(fci_glob_match("src/**/", "src/a"));
     EXPECT_TRUE(fci_glob_match("src/**/", "src/a/b.c"));
     EXPECT_TRUE(fci_glob_match("src/**/", "src/"));
