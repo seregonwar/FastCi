@@ -10634,6 +10634,71 @@ static void test_ccache_clang_cl_embed_change(void) {
     EXPECT_TRUE(st.cache_hit);
     (void)fci_remove_tree(root, NULL);
 }
+#endif
+
+/* A file added next to the source invalidates the direct-mode manifest. When it
+ * does not change the compile, the preprocess-only probe must still give a hit;
+ * when it does (a __has_include target appears) it must be a miss, and going back
+ * to the earlier tree must hit again. */
+static void test_ccache_dir_change_probe_reuse(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], opt[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_probe_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "p.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(opt, sizeof(opt), root, "opt.h"), FCI_OK);
+    test_write_rel(root, "p.c",
+                   "#include \"a.h\"\n"
+                   "#if defined(__has_include)\n#if __has_include(\"opt.h\")\n#include \"opt.h\"\n#endif\n#endif\n"
+                   "#ifndef OPT\n#define OPT 0\n#endif\n"
+                   "int fci_probe(void) { return A + OPT; }\n");
+    test_write_rel(root, "a.h", "#define A 1\n");
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st;
+#if defined(_MSC_VER)
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "p.obj"), FCI_OK);
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[6] = {FASTCI_TEST_CC, "/nologo", "/std:clatest", "/c", src, fo};
+    size_t argc = 6U;
+#else
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "p.o"), FCI_OK);
+    const char *argv[6] = {FASTCI_TEST_CC, "-O1", "-c", src, "-o", obj};
+    size_t argc = 6U;
+#endif
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0U);
+    EXPECT_TRUE(st.cacheable && !st.cache_hit);
+
+    /* Unrelated header added in a watched directory: same object, must hit. */
+    test_write_rel(root, "unrelated.h", "#define U 1\n");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+
+    /* __has_include target created: the object changes, must miss. */
+    test_write_rel(root, "opt.h", "#define OPT 40\n");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_TRUE(!st.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+
+    /* Back to the first tree: the earlier object is reused. */
+    EXPECT_EQ_U64(fci_remove_file(opt), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cache_hit);
+    (void)fci_remove_tree(root, NULL);
+}
+
+#if defined(_MSC_VER)
 #else
 /* -frecord-gcc-switches stores -o in the object: x.o built into a.dir and b.dir
  * must not share a cache entry. Without the flag they still do. */
@@ -15591,6 +15656,7 @@ int main(int argc, char **argv) {
 #else
     RUN_TEST(test_ccache_record_command_line_output_key);
 #endif
+    RUN_TEST(test_ccache_dir_change_probe_reuse);
     RUN_TEST(test_msvc_cl_env_not_cached);
     RUN_TEST(test_rust_cargo_env_not_stale);
     RUN_TEST(test_rust_cache_cross_process_gc);

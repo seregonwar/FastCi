@@ -6559,6 +6559,175 @@ static void cc_store_cold_outputs(fci_cas_t *cas, fci_remote_cas_t *rc,
 
 /* Try to satisfy a compile strictly from Local or Remote CAS without invoking the
  * compiler. Returns true on a complete verified hit (and restores outputs + stdio). */
+/* Turn the compiler-reported dependency list into the set the object key hashes:
+ * add the source and implicit PCH inputs and, for GCC/Clang, the .gch files the
+ * compiler may consume without listing them (bail on multi-variant .gch/ dirs).
+ * Shared by the compile path and the preprocess-only probe so both give the
+ * same key for the same inputs. */
+static bool cc_complete_dep_list(fci_str_list_t *deps, const char *cwd, const char *src_file,
+                                 bool is_msvc,
+                                 const char *const *iquote_dirs, size_t iquote_count,
+                                 const char *const *i_dirs, size_t i_count,
+                                 const char **bail_reason, const char **stage) {
+    char norm_src[FCI_MAX_PATH];
+    norm_src[0] = '\0';
+    if (!cc_norm_abs_path(cwd, src_file, norm_src, sizeof(norm_src)) ||
+        !cc_str_list_push_unique(deps, norm_src) ||
+        !cc_add_implicit_pch_files(deps, cwd)) {
+        *stage = "source/PCH path";
+        return false;
+    }
+    if (is_msvc) {
+        return true;
+    }
+    bool deps_ok = true;
+    char gch_dir[FCI_MAX_PATH];
+    if (cc_norm_parent_dir(cwd, src_file, gch_dir, sizeof(gch_dir))) {
+        deps_ok = cc_collect_dir_gch_files(gch_dir, deps, bail_reason);
+    }
+    for (size_t i = 0U; i < iquote_count && deps_ok && *bail_reason == NULL; ++i) {
+        if (cc_norm_abs_path(cwd, iquote_dirs[i], gch_dir, sizeof(gch_dir))) {
+            deps_ok = cc_collect_dir_gch_files(gch_dir, deps, bail_reason);
+        }
+    }
+    for (size_t i = 0U; i < i_count && deps_ok && *bail_reason == NULL; ++i) {
+        if (cc_norm_abs_path(cwd, i_dirs[i], gch_dir, sizeof(gch_dir))) {
+            deps_ok = cc_collect_dir_gch_files(gch_dir, deps, bail_reason);
+        }
+    }
+    size_t orig_dep_count = deps->count;
+    for (size_t i = 0U; i < orig_dep_count && deps_ok && *bail_reason == NULL; ++i) {
+        const char *hp = deps->paths[i];
+        if (hp == NULL || hp[0] == '\0' || strcmp(hp, norm_src) == 0) {
+            continue;
+        }
+        size_t hlen = strlen(hp);
+        if (hlen + 5U >= FCI_MAX_PATH ||
+            (hlen > 4U && cc_ascii_ieq(hp + hlen - 4U, ".gch"))) {
+            continue;
+        }
+        char gch_path[FCI_MAX_PATH];
+        memcpy(gch_path, hp, hlen);
+        memcpy(gch_path + hlen, ".gch", 5U);
+        fci_stat_t gst;
+        memset(&gst, 0, sizeof(gst));
+        if (fci_stat(gch_path, &gst) == FCI_OK && gst.exists) {
+            if (gst.is_dir) {
+                *bail_reason = "implicit .gch directory";
+            } else if (!cc_str_list_push_unique(deps, gch_path)) {
+                deps_ok = false;
+            }
+        }
+    }
+    return deps_ok;
+}
+
+/* MSVC-style preprocess-only probe: cl / clang-cl with /P into a temp file,
+ * /showIncludes on stdout, and for clang-cl a /clang:-MD depfile (which also
+ * lists #embed inputs). Output options are dropped so nothing the build owns
+ * is written. */
+static bool cc_run_msvc_pp_probe(const char *const *parse_argv, size_t parse_argc,
+                                 bool is_clang_cl, const char *cdir, const char *cwd,
+                                 fci_str_list_t *deps_out) {
+    char tmp_i[FCI_MAX_PATH], tmp_d[FCI_MAX_PATH];
+    if (!cc_make_tmp_dep_path(cdir, tmp_i, sizeof(tmp_i)) ||
+        (is_clang_cl && !cc_make_tmp_dep_path(cdir, tmp_d, sizeof(tmp_d)))) {
+        return false;
+    }
+    char fi[FCI_MAX_PATH + 8U], mf[FCI_MAX_PATH + 16U];
+    int  n1 = snprintf(fi, sizeof(fi), "/Fi%s", tmp_i);
+    int  n2 = is_clang_cl ? snprintf(mf, sizeof(mf), "/clang:-MF%s", tmp_d) : 1;
+    if (n1 <= 0 || (size_t)n1 >= sizeof(fi) || n2 <= 0 || (size_t)n2 >= sizeof(mf)) {
+        return false;
+    }
+    const char **p_argv = (const char **)calloc(parse_argc + 6U, sizeof(const char *));
+    if (p_argv == NULL) {
+        return false;
+    }
+    size_t pc = 0U;
+    p_argv[pc++] = parse_argv[0];
+    size_t ins = SIZE_MAX;
+    for (size_t i = 1U; i < parse_argc; ++i) {
+        const char *a = parse_argv[i];
+        if (strcmp(a, "--") == 0 && ins == SIZE_MAX) {
+            ins = pc;
+            p_argv[pc++] = a;
+            continue;
+        }
+        if (cc_ascii_ieq(a, "/c") || cc_ascii_ieq(a, "-c") ||
+            cc_ascii_ieq(a, "/showIncludes") || cc_ascii_ieq(a, "-showIncludes") ||
+            cc_ascii_istarts(a, "/Fo") || cc_ascii_istarts(a, "-Fo") ||
+            cc_ascii_istarts(a, "/Fi") || cc_ascii_istarts(a, "-Fi") ||
+            cc_ascii_istarts(a, "/Fd") || cc_ascii_istarts(a, "-Fd") ||
+            cc_ascii_istarts(a, "/Fa") || cc_ascii_istarts(a, "-Fa") ||
+            cc_ascii_istarts(a, "/sourceDependencies") ||
+            cc_ascii_istarts(a, "-sourceDependencies")) {
+            continue;
+        }
+        p_argv[pc++] = a;
+    }
+    const char *extra[5];
+    size_t      en = 0U;
+    extra[en++] = "/P";
+    extra[en++] = fi;
+    extra[en++] = "/showIncludes";
+    if (is_clang_cl) {
+        extra[en++] = "/clang:-MD";
+        extra[en++] = mf;
+    }
+    if (ins == SIZE_MAX) {
+        ins = pc;
+    } else {
+        memmove(p_argv + ins + en, p_argv + ins, (pc - ins) * sizeof(const char *));
+    }
+    for (size_t k = 0U; k < en; ++k) {
+        p_argv[ins + k] = extra[k];
+    }
+    pc += en;
+    p_argv[pc] = NULL;
+
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv             = p_argv;
+    pspec.argc             = pc;
+    pspec.timeout_ms       = 120000U;
+    pspec.max_output_bytes = 16U * 1024U * 1024U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    bool ok = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK &&
+               !pres.timed_out && pres.exit_code == 0 && !pres.output_truncated);
+    free(p_argv);
+    if (ok) {
+        /* With /P, cl writes the /showIncludes notes to stderr (stdout during a
+         * compile); clang-cl may use either. Parse both streams: a missed note
+         * would shorten the dependency list and could match an older entry. */
+        char  *clean     = NULL;
+        size_t clean_len = 0U;
+        ok = cc_parse_msvc_show_includes(pres.stdout_buf, pres.stdout_len, cwd, true,
+                                         deps_out, &clean, &clean_len);
+        free(clean);
+        clean = NULL;
+        if (ok) {
+            ok = cc_parse_msvc_show_includes(pres.stderr_buf, pres.stderr_len, cwd, true,
+                                             deps_out, &clean, &clean_len);
+            free(clean);
+        }
+    }
+    fci_proc_result_free(&pres);
+    if (ok && is_clang_cl) {
+        uint8_t *dbuf = NULL;
+        size_t   dlen = 0U;
+        ok = (fci_read_file(tmp_d, 16U * 1024U * 1024U, &dbuf, &dlen, NULL) == FCI_OK &&
+              dbuf != NULL && cc_parse_make_depfile(dbuf, dlen, cwd, deps_out));
+        free(dbuf);
+    }
+    (void)fci_remove_file(tmp_i);
+    if (is_clang_cl) {
+        (void)fci_remove_file(tmp_d);
+    }
+    return ok;
+}
+
 static bool cc_try_cache_hit_only(const fci_ccache_opts_t *opts,
                                   const char *const *argv, size_t argc,
                                   const char *src_file,
@@ -7716,6 +7885,72 @@ path_c_compiler_exact:;
         }
     }
 
+    /* Path A3: the local manifest exists but a watched directory changed (a header
+     * was added, moved or deleted near the include path). The object for the new
+     * state may well be cached already (the change did not affect this source, or
+     * the tree went back to an earlier state). Ask the compiler for the exact
+     * dependency list with a preprocess-only run, build the same key the compile
+     * path would, and serve a hit without compiling. On a miss, compile below.
+     * Skipped for -MMD (its list deliberately omits system headers, so the key
+     * would never match) and when no manifest existed (a true first build). */
+    if (have_man_path && !user_has_mmd && fci_file_exists(man_path)) {
+        char probe_tmp[FCI_MAX_PATH];
+        fci_str_list_t pdeps;
+        memset(&pdeps, 0, sizeof(pdeps));
+        const uint64_t t_probe_start =
+            (uint64_t)fci_wall_time_ms() * 1000000ULL + 1000000ULL;
+        bool probe_ok = is_msvc
+            ? cc_run_msvc_pp_probe(parse_argv, parse_argc,
+                                   strcmp(tname, "clang-cl") == 0, cdir, cwd, &pdeps)
+            : (cc_make_tmp_dep_path(cdir, probe_tmp, sizeof(probe_tmp)) &&
+               cc_run_m_probe(parse_argv, parse_argc, probe_tmp, cwd, &pdeps));
+        const char  *probe_bail  = NULL;
+        const char  *probe_stage = NULL;
+        fci_digest_t probe_comb;
+        if (probe_ok) {
+            probe_ok = cc_complete_dep_list(&pdeps, cwd, src_file, is_msvc,
+                                            iquote_dirs, iquote_count, i_dirs, i_count,
+                                            &probe_bail, &probe_stage) &&
+                       probe_bail == NULL &&
+                       cc_hash_dep_files_and_check_safety(&pdeps, cwd, is_msvc, sc,
+                                                          t_probe_start,
+                                                          &probe_comb, &probe_bail) &&
+                       probe_bail == NULL;
+        }
+        if (probe_ok) {
+            fci_blake3_t ph = prefix_h;
+            fci_blake3_update(&ph, probe_comb.bytes, 32U);
+            fci_digest_t probe_obj_key;
+            fci_blake3_final(&ph, &probe_obj_key);
+            st_local.scan_ns        = fci_now_ns() - t_scan;
+            st_local.headers_hashed = pdeps.count;
+            if (cc_try_cache_hit_only(opts, argv, argc, src_file,
+                                      cc_outs, cc_out_count,
+                                      show_includes, true, &probe_obj_key,
+                                      &cas, rc, t_total, &st_local)) {
+                (void)cc_dep_manifest_save_files(
+                    man_path, cwd, src_file, obj_file, dep_file,
+                    iquote_dirs, iquote_count,
+                    scan_dirs.items, scan_dirs.count,
+                    &pdeps, &probe_comb,
+                    cc_outs, cc_out_count, sc);
+                fci_str_list_free(&pdeps);
+                fci_remote_cas_close(rc);
+                if (sc != NULL) {
+                    (void)fci_statcache_flush(sc, NULL);
+                    fci_statcache_close(sc);
+                    sc = NULL;
+                }
+                cc_dir_vec_free(&scan_dirs);
+                free(heap_argbuf);
+                rsp_vec_free(&rsp_expanded);
+                if (stats_out != NULL) *stats_out = st_local;
+                return FCI_OK;
+            }
+        }
+        fci_str_list_free(&pdeps);
+    }
+
     /* Cold compile: execute the real compiler ONCE with compiler-exact dep emission. */
     const bool cc_colors   = !is_msvc;
     const int  color_mode  = cc_colors ? diagnostics_color_mode(argv, argc) : COLOR_UNSET;
@@ -7929,60 +8164,10 @@ path_c_compiler_exact:;
     }
 
     const char *bail_reason = NULL;
-    char norm_src[FCI_MAX_PATH];
-    norm_src[0] = '\0';
     if (deps_ok) {
-        if (!cc_norm_abs_path(cwd, src_file, norm_src, sizeof(norm_src)) ||
-            !cc_str_list_push_unique(&deps, norm_src) ||
-            !cc_add_implicit_pch_files(&deps, cwd)) {
-            deps_ok = false;
-            deps_stage = "source/PCH path";
-        }
-    }
-
-    /* GCC/Clang can implicitly consume <header>.gch alongside a resolved header
-     * without emitting the header or its .gch in -MD/-MMD depfiles. Track any
-     * .gch in the source/local include dirs or alongside emitted deps (and bail
-     * on multi-variant .gch/ directories). */
-    if (deps_ok && !is_msvc) {
-        char gch_dir[FCI_MAX_PATH];
-        if (cc_norm_parent_dir(cwd, src_file, gch_dir, sizeof(gch_dir))) {
-            deps_ok = cc_collect_dir_gch_files(gch_dir, &deps, &bail_reason);
-        }
-        for (size_t i = 0U; i < iquote_count && deps_ok && bail_reason == NULL; ++i) {
-            if (cc_norm_abs_path(cwd, iquote_dirs[i], gch_dir, sizeof(gch_dir))) {
-                deps_ok = cc_collect_dir_gch_files(gch_dir, &deps, &bail_reason);
-            }
-        }
-        for (size_t i = 0U; i < i_count && deps_ok && bail_reason == NULL; ++i) {
-            if (cc_norm_abs_path(cwd, i_dirs[i], gch_dir, sizeof(gch_dir))) {
-                deps_ok = cc_collect_dir_gch_files(gch_dir, &deps, &bail_reason);
-            }
-        }
-        size_t orig_dep_count = deps.count;
-        for (size_t i = 0U; i < orig_dep_count && deps_ok && bail_reason == NULL; ++i) {
-            const char *hp = deps.paths[i];
-            if (hp == NULL || hp[0] == '\0' || strcmp(hp, norm_src) == 0) {
-                continue;
-            }
-            size_t hlen = strlen(hp);
-            if (hlen + 5U >= FCI_MAX_PATH ||
-                (hlen > 4U && cc_ascii_ieq(hp + hlen - 4U, ".gch"))) {
-                continue;
-            }
-            char gch_path[FCI_MAX_PATH];
-            memcpy(gch_path, hp, hlen);
-            memcpy(gch_path + hlen, ".gch", 5U);
-            fci_stat_t gst;
-            memset(&gst, 0, sizeof(gst));
-            if (fci_stat(gch_path, &gst) == FCI_OK && gst.exists) {
-                if (gst.is_dir) {
-                    bail_reason = "implicit .gch directory";
-                } else if (!cc_str_list_push_unique(&deps, gch_path)) {
-                    deps_ok = false;
-                }
-            }
-        }
+        deps_ok = cc_complete_dep_list(&deps, cwd, src_file, is_msvc,
+                                       iquote_dirs, iquote_count, i_dirs, i_count,
+                                       &bail_reason, &deps_stage);
     }
 
     if (deps_ok && bail_reason == NULL) {
