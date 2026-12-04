@@ -77,6 +77,7 @@ static bool cc_flag_reads_unmodeled_file(const char *a) {
         "-fsanitize-coverage-allowlist", "-fsanitize-coverage-ignorelist",
         "-fxray-attr-list", "-fxray-always-instrument", "-fxray-never-instrument",
         "-fthinlto-index", "-fembed-bitcode", "-fembed-bitcode-marker",
+        "-frandomize-layout-seed-file", "-ivfsoverlay",
         "--config"
     };
     static const char *const k_prefix[] = {
@@ -87,7 +88,8 @@ static bool cc_flag_reads_unmodeled_file(const char *a) {
         "-fsanitize-blacklist=", "-fsanitize-ignorelist=",
         "-fsanitize-coverage-allowlist=", "-fsanitize-coverage-ignorelist=",
         "-fxray-attr-list=", "-fxray-always-instrument=", "-fxray-never-instrument=",
-        "-fthinlto-index=", "-fembed-bitcode=", "--config="
+        "-fthinlto-index=", "-fembed-bitcode=", "-frandomize-layout-seed-file=",
+        "-ivfsoverlay=", "--config="
     };
     for (size_t i = 0U; i < sizeof(k_exact) / sizeof(k_exact[0]); ++i) {
         if (strcmp(a, k_exact[i]) == 0) return true;
@@ -243,13 +245,15 @@ static bool cc_xclang_reads_file(const char *flag, const char *next) {
     static const char *const k_exact[] = {
         "-load", "-plugin", "-add-plugin", "-include", "-imacros",
         "-include-pch", "-include-pth", "-emit-pch", "-emit-module",
-        "-emit-interface-stubs", "-internal-isystem", "-internal-externc-isystem"
+        "-emit-interface-stubs", "-internal-isystem", "-internal-externc-isystem",
+        "-ivfsoverlay", "-frandomize-layout-seed-file"
     };
     static const char *const k_prefix[] = {
         "-fmodule-", "-fmodules-", "-fprofile-instr-use=",
         "-fprofile-sample-use=", "-fprofile-instrument-use-path=",
         "-fprebuilt-module-path=", "-dependency-file=", "-fplugin=",
-        "-fpass-plugin=", "-fthinlto-index=", "-specs="
+        "-fpass-plugin=", "-fthinlto-index=", "-specs=",
+        "-ivfsoverlay=", "-frandomize-layout-seed-file="
     };
     for (size_t i = 0U; i < sizeof(k_exact) / sizeof(k_exact[0]); ++i) {
         if (strcmp(next, k_exact[i]) == 0) return true;
@@ -5242,15 +5246,116 @@ static bool cc_parse_make_depfile(const uint8_t *data, size_t len,
     return true;
 }
 
+/* Locate the include path in one /showIncludes line. The prefix is localized by
+ * cl.exe (VSLANG) and configurable like ccache's msvc_dep_prefix, so after the
+ * configured prefix fall back to the first absolute path token or, for relative
+ * paths, the last "<text>: <existing file>" tail. */
+static bool cc_msvc_show_include_path(const char *line, size_t len, const char *cwd,
+                                      const char *prefix, size_t *path_start,
+                                      size_t *path_len) {
+    size_t p = 0U;
+    while (p < len && (line[p] == ' ' || line[p] == '\t')) {
+        ++p;
+    }
+    size_t plen = (prefix != NULL) ? strlen(prefix) : 0U;
+    if (plen > 0U && len - p >= plen) {
+#if defined(FCI_OS_WINDOWS)
+        bool eq = true;
+        for (size_t i = 0U; i < plen; ++i) {
+            if (tolower((unsigned char)line[p + i]) !=
+                tolower((unsigned char)prefix[i])) {
+                eq = false;
+                break;
+            }
+        }
+#else
+        bool eq = memcmp(line + p, prefix, plen) == 0;
+#endif
+        if (eq) {
+            size_t q = p + plen;
+            while (q < len && (line[q] == ' ' || line[q] == '\t')) {
+                ++q;
+            }
+            if (q < len) {
+                size_t e = len;
+                while (e > q && (line[e - 1U] == '\r' || line[e - 1U] == '\n' ||
+                                 line[e - 1U] == ' ' || line[e - 1U] == '\t')) {
+                    --e;
+                }
+                if (e > q) {
+                    *path_start = q;
+                    *path_len   = e - q;
+                    return true;
+                }
+            }
+        }
+    }
+
+    for (size_t i = p; i < len; ++i) {
+        bool boundary  = (i == 0U || line[i - 1U] == ' ' || line[i - 1U] == '\t' ||
+                          line[i - 1U] == ':');
+        bool abs_drive = (boundary && i + 2U < len &&
+                          isalpha((unsigned char)line[i]) &&
+                          line[i + 1U] == ':' &&
+                          (line[i + 2U] == '\\' || line[i + 2U] == '/'));
+        bool abs_posix = (boundary && line[i] == '/' && i + 1U < len &&
+                          line[i + 1U] != '/');
+        if (abs_drive || abs_posix) {
+            size_t e = len;
+            while (e > i && (line[e - 1U] == '\r' || line[e - 1U] == '\n' ||
+                             line[e - 1U] == ' ' || line[e - 1U] == '\t')) {
+                --e;
+            }
+            *path_start = i;
+            *path_len   = e - i;
+            return *path_len > 0U;
+        }
+    }
+
+    char pbuf[FCI_MAX_PATH];
+    char norm[FCI_MAX_PATH];
+    /* Localized text may put words between the ':' and a relative path, e.g.
+     * "Nota: file incluso  inc2\sub/v.h". Try each whitespace-delimited suffix
+     * on a line that contains a ':' and accept the first one naming a file. */
+    if (memchr(line, ':', len) != NULL) {
+        for (size_t i = p; i < len; ++i) {
+            bool boundary = (i == 0U || line[i - 1U] == ' ' || line[i - 1U] == '\t');
+            if (!boundary) {
+                continue;
+            }
+            size_t e = len;
+            while (e > i && (line[e - 1U] == '\r' || line[e - 1U] == '\n' ||
+                             line[e - 1U] == ' ' || line[e - 1U] == '\t')) {
+                --e;
+            }
+            size_t n = e - i;
+            if (n == 0U || n >= sizeof(pbuf)) {
+                continue;
+            }
+            memcpy(pbuf, line + i, n);
+            pbuf[n] = '\0';
+            if (cc_norm_abs_path(cwd, pbuf, norm, sizeof(norm)) &&
+                fci_is_regular_file(norm)) {
+                *path_start = i;
+                *path_len   = n;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* Parse MSVC cl.exe `/showIncludes` stdout stream. When `strip_lines` is true
- * (FastCi injected `/showIncludes` itself), all `Note: including file:` lines
- * are stripped from `*filtered_out` so user-visible stdout stays identical. */
+ * (FastCi injected `/showIncludes` itself), every include line is stripped from
+ * `*filtered_out` so user-visible stdout stays identical. */
 static bool cc_parse_msvc_show_includes(const char *stdout_buf, size_t stdout_len,
                                         const char *cwd, bool strip_lines,
                                         fci_str_list_t *deps_out,
                                         char **filtered_out, size_t *filtered_len_out) {
-    static const char k_prefix[] = "Note: including file:";
-    const size_t      k_plen     = sizeof(k_prefix) - 1U;
+    const char *prefix = fci_getenv("FASTCI_MSVC_DEP_PREFIX");
+    if (prefix == NULL || prefix[0] == '\0') {
+        prefix = "Note: including file:";
+    }
     if (filtered_out != NULL) *filtered_out = NULL;
     if (filtered_len_out != NULL) *filtered_len_out = 0U;
     if (deps_out == NULL) {
@@ -5276,32 +5381,23 @@ static bool cc_parse_msvc_show_includes(const char *stdout_buf, size_t stdout_le
         size_t lend = (pos < stdout_len) ? (pos + 1U) : pos;
         pos         = lend;
 
-        size_t line_n = lend - lstart;
-        bool   is_inc = (line_n >= k_plen &&
-                         memcmp(stdout_buf + lstart, k_prefix, k_plen) == 0);
-        if (is_inc) {
-            size_t p = lstart + k_plen;
-            while (p < lend && (stdout_buf[p] == ' ' || stdout_buf[p] == '\t')) {
-                ++p;
+        size_t line_n     = lend - lstart;
+        size_t path_start = 0U;
+        size_t path_len   = 0U;
+        bool   is_inc     = cc_msvc_show_include_path(stdout_buf + lstart, line_n,
+                                                      cwd, prefix,
+                                                      &path_start, &path_len);
+        if (is_inc && path_len < sizeof(pbuf)) {
+            memcpy(pbuf, stdout_buf + lstart + path_start, path_len);
+            pbuf[path_len] = '\0';
+            if (!cc_norm_abs_path(cwd, pbuf, norm, sizeof(norm)) ||
+                !cc_str_list_push_unique(deps_out, norm)) {
+                free(fbuf);
+                return false;
             }
-            size_t e = lend;
-            while (e > p && (stdout_buf[e - 1U] == '\n' || stdout_buf[e - 1U] == '\r' ||
-                             stdout_buf[e - 1U] == ' ' || stdout_buf[e - 1U] == '\t')) {
-                --e;
-            }
-            size_t n = e - p;
-            if (n > 0U && n < sizeof(pbuf)) {
-                memcpy(pbuf, stdout_buf + p, n);
-                pbuf[n] = '\0';
-                if (!cc_norm_abs_path(cwd, pbuf, norm, sizeof(norm)) ||
-                    !cc_str_list_push_unique(deps_out, norm)) {
-                    free(fbuf);
-                    return false;
-                }
-            }
-            if (strip_lines) {
-                continue;
-            }
+        }
+        if (strip_lines && is_inc) {
+            continue;
         }
         if (strip_lines && fbuf != NULL) {
             memcpy(fbuf + flen, stdout_buf + lstart, line_n);
@@ -5328,13 +5424,87 @@ static int cc_cmp_dep_sort_item(const void *a, const void *b) {
     return strcmp(da->abs_path, db->abs_path);
 }
 
+/* GCC silently consumes <header>.gch for any dependency (or the main source)
+ * without naming it in -MD output. If it is missing from the key, swapping the
+ * PCH while keeping the header bytes returns a stale object (ccache 3.4.2,
+ * 4.2 and 4.14.3). Add file and directory forms explicitly. */
+static bool cc_add_implicit_pch_files(fci_str_list_t *deps, const char *cwd) {
+    if (deps == NULL) {
+        return false;
+    }
+    const size_t base_count = deps->count;
+    for (size_t i = 0U; i < base_count; ++i) {
+        const char *dep = deps->paths[i];
+        if (dep == NULL || dep[0] == '\0') {
+            continue;
+        }
+        char cand[FCI_MAX_PATH];
+        int  n = snprintf(cand, sizeof(cand), "%s.gch", dep);
+        if (n <= 0 || (size_t)n >= sizeof(cand)) {
+            return false;
+        }
+        fci_stat_t st;
+        memset(&st, 0, sizeof(st));
+        if (fci_stat(cand, &st) != FCI_OK || !st.exists) {
+            continue;
+        }
+        if (!st.is_dir) {
+            if (!cc_str_list_push_unique(deps, cand)) {
+                return false;
+            }
+            continue;
+        }
+        fci_str_list_t files;
+        memset(&files, 0, sizeof(files));
+        fci_err_t err;
+        fci_err_clear(&err);
+        if (fci_walk_files(cand, false, &files, &err) != FCI_OK) {
+            fci_str_list_free(&files);
+            return false;
+        }
+        bool ok = true;
+        for (size_t k = 0U; k < files.count && ok; ++k) {
+            char full[FCI_MAX_PATH];
+            if (fci_path_join(full, sizeof(full), cand, files.paths[k]) != FCI_OK ||
+                strstr(full, "..") != NULL ||
+                !cc_str_list_push_unique(deps, full)) {
+                ok = false;
+            }
+        }
+        fci_str_list_free(&files);
+        if (!ok) {
+            return false;
+        }
+        (void)cwd;
+        if (deps->count > 8192U) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Hash every compiler-reported dependency file in exact `fastci-deps-v2` wire
  * order (matching fci_dep_scan_ex bit-for-bit) and verify per-file safety bits
  * (__DATE__/__TIME__, inline-asm file reads, MSVC #import) cached in statcache. */
+static bool cc_dep_is_precompiled(const char *path) {
+    if (path == NULL) {
+        return false;
+    }
+    size_t len = strlen(path);
+    if (len >= 4U && cc_ascii_ieq(path + len - 4U, ".gch")) {
+        return true;
+    }
+    if (len >= 4U && cc_ascii_ieq(path + len - 4U, ".pch")) {
+        return true;
+    }
+    return strstr(path, ".gch/") != NULL;
+}
+
 static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
                                                const char *cwd,
                                                bool is_msvc,
                                                fci_statcache_t *sc,
+                                               uint64_t compile_start_ns,
                                                fci_digest_t *combined_out,
                                                const char **bail_reason_out) {
     if (bail_reason_out != NULL) *bail_reason_out = NULL;
@@ -5375,11 +5545,12 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
         if (i > 0U && strcmp(items[i].abs_path, items[i - 1U].abs_path) == 0) {
             continue;
         }
-        const char  *abs_p  = items[i].abs_path;
+        const char  *abs_p = items[i].abs_path;
         if (abs_p == NULL || abs_p[0] == '\0' || strstr(abs_p, "..") != NULL) {
             ok = false;
             break;
         }
+        const bool is_pch = cc_dep_is_precompiled(abs_p);
         fci_digest_t fdig;
         uint32_t     sflags = 0U;
         bool         fast_hit = false;
@@ -5394,56 +5565,58 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
                     fci_statcache_record_t post_rec;
                     if (fci_statcache_get_record(sc, abs_p, &post_rec) &&
                         (post_rec.flags & CC_SAFE_SCANNED) != 0U) {
-                        sflags   = post_rec.flags;
+                        sflags   = is_pch ? CC_SAFE_SCANNED : post_rec.flags;
                         fast_hit = true;
+                        if (bail_reason == NULL && compile_start_ns != 0U &&
+                            ((post_rec.mtime_ns > 0 &&
+                              (uint64_t)post_rec.mtime_ns >= compile_start_ns) ||
+                             (post_rec.ctime_ns > 0 &&
+                              (uint64_t)post_rec.ctime_ns >= compile_start_ns))) {
+                            bail_reason = "input modified during compile";
+                        }
                     }
                 }
             }
         }
 
         if (!fast_hit) {
-            size_t alen   = strlen(abs_p);
-            bool   is_pch = (alen > 4U &&
-                             (cc_ascii_ieq(abs_p + alen - 4U, ".gch") ||
-                              cc_ascii_ieq(abs_p + alen - 4U, ".pch")));
-            if (is_pch) {
-                sflags = CC_SAFE_SCANNED;
-                if (sc != NULL) {
-                    if (fci_statcache_hash_file(sc, abs_p, &fdig, NULL, NULL, NULL) != FCI_OK) {
-                        ok = false;
-                        break;
-                    }
-                    fci_statcache_set_user_flags(sc, abs_p, sflags);
-                } else {
-                    if (fci_blake3_file(abs_p, &fdig, NULL, NULL) != FCI_OK) {
-                        ok = false;
-                        break;
-                    }
+            uint8_t   *fbuf = NULL;
+            size_t     flen = 0U;
+            fci_stat_t fmeta;
+            memset(&fmeta, 0, sizeof(fmeta));
+            if (fci_read_file_meta(abs_p, 64U * 1024U * 1024U,
+                                   &fbuf, &flen, &fmeta, NULL) != FCI_OK) {
+                const char *dbg = fci_getenv("FASTCI_CC_DEBUG");
+                if (dbg != NULL && dbg[0] != '\0') {
+                    fprintf(stderr, "[fastci cc] cannot hash dependency '%s'\n", abs_p);
                 }
-            } else {
-                uint8_t   *fbuf = NULL;
-                size_t     flen = 0U;
-                fci_stat_t fmeta;
-                memset(&fmeta, 0, sizeof(fmeta));
-                if (fci_read_file_meta(abs_p, 64U * 1024U * 1024U,
-                                       &fbuf, &flen, &fmeta, NULL) != FCI_OK) {
-                    ok = false;
-                    break;
-                }
-                bool f_time = false, f_asminc = false, f_import = false;
-                fci_dep_check_c_safety(fbuf, flen, &f_time, &f_asminc, &f_import);
-                sflags = CC_SAFE_SCANNED |
-                         (f_time   ? CC_SAFE_TIME   : 0U) |
-                         (f_asminc ? CC_SAFE_ASMINC : 0U) |
-                         (f_import ? CC_SAFE_IMPORT : 0U);
-                if (sc != NULL) {
-                    (void)fci_statcache_hash_buffer_ex(sc, abs_p, fbuf, flen, &fmeta, &fdig, NULL);
-                    fci_statcache_set_user_flags(sc, abs_p, sflags);
-                } else {
-                    fci_blake3(fbuf, flen, &fdig);
-                }
-                free(fbuf);
+                ok = false;
+                break;
             }
+            if (bail_reason == NULL && compile_start_ns != 0U &&
+                ((fmeta.mtime_ns > 0 &&
+                  (uint64_t)fmeta.mtime_ns >= compile_start_ns) ||
+                 (fmeta.ctime_ns > 0 &&
+                  (uint64_t)fmeta.ctime_ns >= compile_start_ns))) {
+                bail_reason = "input modified during compile";
+            }
+            bool f_time = false, f_asminc = false, f_import = false;
+            if (!is_pch) {
+                /* A PCH is a compiler binary; scanning it as C text produces
+                 * false __DATE__/inline-asm hits. Its bytes are still hashed. */
+                fci_dep_check_c_safety(fbuf, flen, &f_time, &f_asminc, &f_import);
+            }
+            sflags = CC_SAFE_SCANNED |
+                     (f_time   ? CC_SAFE_TIME   : 0U) |
+                     (f_asminc ? CC_SAFE_ASMINC : 0U) |
+                     (f_import ? CC_SAFE_IMPORT : 0U);
+            if (sc != NULL) {
+                (void)fci_statcache_hash_buffer_ex(sc, abs_p, fbuf, flen, &fmeta, &fdig, NULL);
+                fci_statcache_set_user_flags(sc, abs_p, sflags);
+            } else {
+                fci_blake3(fbuf, flen, &fdig);
+            }
+            free(fbuf);
         }
 
         if (bail_reason == NULL) {
@@ -5568,6 +5741,77 @@ static bool cc_run_m_probe(const char *const *parse_argv, size_t parse_argc,
     }
     (void)fci_remove_file(tmp_dep);
     return ok;
+}
+
+/* Is there any <header>.gch directly in this search directory? A cheap
+ * directory scan decides whether a compiler-exact -M probe is needed: when a
+ * PCH is consumed, -MD intentionally omits the header it replaces. */
+static bool cc_dir_has_gch(const char *dir) {
+    if (dir == NULL || dir[0] == '\0' || !fci_is_dir(dir)) {
+        return false;
+    }
+#if defined(FCI_OS_WINDOWS)
+    char        wbuf[FCI_MAX_PATH + 16U];
+    const char *wdir = fci_path_long(dir, wbuf, sizeof(wbuf));
+    char        pattern[FCI_MAX_PATH + 16U];
+    int n = snprintf(pattern, sizeof(pattern), "%s\\*.gch", wdir);
+    if (n <= 0 || (size_t)n >= sizeof(pattern)) {
+        return false;
+    }
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    bool found = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U;
+    FindClose(h);
+    return found;
+#else
+    DIR *dp = opendir(dir);
+    if (dp == NULL) {
+        return false;
+    }
+    bool          found = false;
+    struct dirent *de;
+    while (!found && (de = readdir(dp)) != NULL) {
+        size_t len = strlen(de->d_name);
+        if (len > 4U && cc_ascii_ieq(de->d_name + len - 4U, ".gch")) {
+            found = true;
+        }
+    }
+    (void)closedir(dp);
+    return found;
+#endif
+}
+
+static bool cc_gch_present_near(const char *cwd, const char *src_file,
+                                const char *const *scan_dirs, size_t scan_count,
+                                const char *const *iquote_dirs, size_t iquote_count,
+                                const char *const *forced_incs, size_t forced_count) {
+    char dir[FCI_MAX_PATH];
+    if (cc_norm_parent_dir(cwd, src_file, dir, sizeof(dir)) && cc_dir_has_gch(dir)) {
+        return true;
+    }
+    if (cwd != NULL && cc_dir_has_gch(cwd)) {
+        return true;
+    }
+    for (size_t i = 0U; i < scan_count; ++i) {
+        if (cc_dir_has_gch(scan_dirs[i])) {
+            return true;
+        }
+    }
+    for (size_t i = 0U; i < iquote_count; ++i) {
+        if (cc_dir_has_gch(iquote_dirs[i])) {
+            return true;
+        }
+    }
+    for (size_t i = 0U; i < forced_count; ++i) {
+        if (cc_norm_parent_dir(cwd, forced_incs[i], dir, sizeof(dir)) &&
+            cc_dir_has_gch(dir)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void cc_derive_manifest_remote_keys(const fci_digest_t *man_key,
@@ -6177,7 +6421,7 @@ static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
     }
 
     const char *bail_reason = NULL;
-    if (!cc_hash_dep_files_and_check_safety(files_out, cwd, is_msvc, sc,
+    if (!cc_hash_dep_files_and_check_safety(files_out, cwd, is_msvc, sc, 0U,
                                             combined_out, &bail_reason) ||
         bail_reason != NULL) {
         fci_str_list_free(files_out);
@@ -6644,6 +6888,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             norm_flags[flag_count++] = xl;
             if (strcmp(xl, "c") == 0 || strcmp(xl, "objective-c") == 0 ||
                 strcmp(xl, "c++") == 0 || strcmp(xl, "objective-c++") == 0) {
+                /* One scanner covers C, C++, Objective-C and Objective-C++. */
                 x_lang_override = FCI_LANG_C;
             } else if (strcmp(xl, "assembler-with-cpp") == 0) {
                 x_lang_override = FCI_LANG_ASM;
@@ -6685,7 +6930,11 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                                 strcmp(a, "/Zi") == 0 || strcmp(a, "/ZI") == 0 ||
                                 strcmp(a, "-Zi") == 0 || strcmp(a, "-ZI") == 0 ||
                                 strncmp(a, "/Yu", 3U) == 0 || strncmp(a, "-Yu", 3U) == 0 ||
-                                strncmp(a, "/Yc", 3U) == 0 || strncmp(a, "-Yc", 3U) == 0))) {
+                                strncmp(a, "/Yc", 3U) == 0 || strncmp(a, "-Yc", 3U) == 0 ||
+                                cc_ascii_istarts(a, "/clang:") ||
+                                cc_ascii_istarts(a, "-clang:") ||
+                                cc_ascii_istarts(a, "/dynamicdeopt") ||
+                                cc_ascii_istarts(a, "-dynamicdeopt")))) {
             bail = true;
         } else if (strcmp(a, "-gsplit-dwarf") == 0 ||
                    strncmp(a, "-gsplit-dwarf=", 14U) == 0 ||
@@ -6701,6 +6950,8 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                    strcmp(a, "--coverage") == 0 ||
                    strcmp(a, "-fprofile-generate") == 0 ||
                    strncmp(a, "-fprofile-generate=", 19U) == 0 ||
+                   strcmp(a, "-fcs-profile-generate") == 0 ||
+                   strncmp(a, "-fcs-profile-generate=", 23U) == 0 ||
                    strcmp(a, "-fprofile-instr-generate") == 0 ||
                    strncmp(a, "-fprofile-instr-generate=", 25U) == 0 ||
                    strcmp(a, "-fcoverage-mapping") == 0 ||
@@ -7377,7 +7628,7 @@ path_c_compiler_exact:;
     if (stale_files.count > 0U) {
         fci_digest_t stale_comb;
         const char  *stale_bail = NULL;
-        if (cc_hash_dep_files_and_check_safety(&stale_files, cwd, is_msvc, sc,
+        if (cc_hash_dep_files_and_check_safety(&stale_files, cwd, is_msvc, sc, 0U,
                                                &stale_comb, &stale_bail) &&
             stale_bail == NULL) {
             fci_blake3_t sh = prefix_h;
@@ -7527,6 +7778,11 @@ path_c_compiler_exact:;
     cspec.inherit_stdio = false;
     fci_proc_result_t cres;
     memset(&cres, 0, sizeof(cres));
+    /* Round the wall clock up to the next millisecond: fci_wall_time_ms is
+     * floored, and a file created earlier in the same millisecond must not be
+     * mistaken for a mid-compile write. */
+    const uint64_t t_compile_start =
+        (uint64_t)fci_wall_time_ms() * 1000000ULL + 1000000ULL;
     fci_status_t cst = fci_proc_run(&cspec, &cres, err);
     free(exec_argv);
 
@@ -7538,11 +7794,13 @@ path_c_compiler_exact:;
     char  *clean_stdout     = NULL;
     size_t clean_stdout_len = 0U;
     bool   deps_ok          = true;
+    const char *deps_stage  = "dependency file";
 
     if (is_msvc) {
         deps_ok = cc_parse_msvc_show_includes(cres.stdout_buf, cres.stdout_len,
                                               cwd, inject_msvc_inc, &deps,
                                               &clean_stdout, &clean_stdout_len);
+        if (!deps_ok) deps_stage = "showIncludes";
         const char *out_s = inject_msvc_inc ? clean_stdout : cres.stdout_buf;
         size_t      out_n = inject_msvc_inc ? clean_stdout_len : cres.stdout_len;
         if (out_s != NULL && out_n > 0U) {
@@ -7598,11 +7856,15 @@ path_c_compiler_exact:;
                 free(dbuf);
             }
         }
+        if (!deps_ok) deps_stage = "depfile parse";
         if (tmp_dep[0] != '\0') {
             (void)fci_remove_file(tmp_dep);
         }
+        bool need_m_probe = cc_gch_present_near(cwd, src_file,
+                                                scan_dirs.items, scan_dirs.count,
+                                                iquote_dirs, iquote_count,
+                                                forced_incs, forced_count);
         if (deps_ok && user_has_mmd) {
-            bool need_m_probe = false;
             for (size_t i = 0U; i < isystem_count && !need_m_probe; ++i) {
                 if (!cc_dir_is_compiler_owned(isystem_dirs[i])) {
                     need_m_probe = true;
@@ -7613,12 +7875,13 @@ path_c_compiler_exact:;
                     need_m_probe = true;
                 }
             }
-            if (need_m_probe) {
-                char probe_dep[FCI_MAX_PATH];
-                if (!cc_make_tmp_dep_path(cdir, probe_dep, sizeof(probe_dep)) ||
-                    !cc_run_m_probe(parse_argv, parse_argc, probe_dep, cwd, &deps)) {
-                    deps_ok = false;
-                }
+        }
+        if (deps_ok && need_m_probe) {
+            char probe_dep[FCI_MAX_PATH];
+            if (!cc_make_tmp_dep_path(cdir, probe_dep, sizeof(probe_dep)) ||
+                !cc_run_m_probe(parse_argv, parse_argc, probe_dep, cwd, &deps)) {
+                deps_ok = false;
+                deps_stage = "M probe";
             }
         }
     }
@@ -7628,8 +7891,10 @@ path_c_compiler_exact:;
     norm_src[0] = '\0';
     if (deps_ok) {
         if (!cc_norm_abs_path(cwd, src_file, norm_src, sizeof(norm_src)) ||
-            !cc_str_list_push_unique(&deps, norm_src)) {
+            !cc_str_list_push_unique(&deps, norm_src) ||
+            !cc_add_implicit_pch_files(&deps, cwd)) {
             deps_ok = false;
+            deps_stage = "source/PCH path";
         }
     }
 
@@ -7680,7 +7945,9 @@ path_c_compiler_exact:;
 
     if (deps_ok && bail_reason == NULL) {
         deps_ok = cc_hash_dep_files_and_check_safety(&deps, cwd, is_msvc, sc,
+                                                     t_compile_start,
                                                      &combined_dep_digest, &bail_reason);
+        if (!deps_ok) deps_stage = "dependency hash";
     }
     st_local.scan_ns        = fci_now_ns() - t_post;
     st_local.headers_hashed = deps.count;
@@ -7688,7 +7955,7 @@ path_c_compiler_exact:;
     if (!deps_ok) {
         st_local.cacheable = false;
         (void)snprintf(st_local.reason, sizeof(st_local.reason),
-                       "compiler dependency list unavailable");
+                       "compiler dependency list unavailable (%s)", deps_stage);
     } else if (bail_reason != NULL) {
         st_local.cacheable = false;
         (void)snprintf(st_local.reason, sizeof(st_local.reason), "%s", bail_reason);

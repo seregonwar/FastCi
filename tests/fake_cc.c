@@ -256,6 +256,14 @@ int main(int argc, char **argv) {
     }
     if (fail) return 3;
     if (in == NULL || out == NULL) return 2;
+
+    const char *shown = getenv("FASTCI_FAKE_INCLUDE_PATH");
+    if (shown != NULL && shown[0] != '\0' &&
+        getenv("FASTCI_FAKE_SHOW_INCLUDES") != NULL) {
+        /* Deliberately non-English prefix: /showIncludes is localized. */
+        (void)fprintf(stdout, "Nota: file incluso  %s\n", shown);
+        (void)fflush(stdout);
+    }
     char  *data = NULL;
     size_t len  = 0U;
     if (!read_all(in, &data, &len)) return 4;

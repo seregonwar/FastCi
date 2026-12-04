@@ -1255,7 +1255,9 @@ static void test_compiler_parity(void) {
     EXPECT_EQ_U64(sum.calls, 0U);
 
     /* 5. Computed includes (Lua's `#if defined(LUA_USER_H) / #include LUA_USER_H`):
-     *    cached while the macro is defined nowhere; uncached once -D or a #define sets it. */
+     *    compiler-exact dependency discovery hashes the header that actually
+     *    took effect for the inert, -D and #define variants, so all three are
+     *    cached safely (including extra.h in the key) instead of bailing. */
     char lib_h[FCI_MAX_PATH], extra_h[FCI_MAX_PATH], user_c[FCI_MAX_PATH], def_c[FCI_MAX_PATH];
     char o_user[FCI_MAX_PATH], o_def[FCI_MAX_PATH];
     EXPECT_EQ_U64(fci_path_join(lib_h, sizeof(lib_h), root, "lib.h"), FCI_OK);
@@ -8705,6 +8707,221 @@ static void test_env_restore_all(test_env_slot_t *slots, size_t n) {
     }
 }
 
+/* ccache 4.14.4: MSVC /showIncludes is localized (VSLANG), so matching only
+ * "Note: including file:" silently drops every header from the key and returns
+ * a stale object after a header change. The parser must recognize the path
+ * independently of the localized text and strip injected lines from stdout. */
+static void test_ccache_msvc_show_includes_localized(void) {
+#if defined(FASTCI_FAKE_CC)
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char fake_cl[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH], extra[FCI_MAX_PATH];
+    char extra_rel[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvcloc_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    EXPECT_EQ_U64(fci_path_join(fake_cl, sizeof(fake_cl), root, "cl.exe"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(fake_cl, sizeof(fake_cl), root, "cl"), FCI_OK);
+#endif
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(extra, sizeof(extra), root, "localized.h"), FCI_OK);
+    (void)snprintf(extra_rel, sizeof(extra_rel), "%s/localized.h", rel);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_copy_file(FASTCI_FAKE_CC, fake_cl, &err), FCI_OK);
+
+    const char *body = "int fci_localized(void) { return 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, body, strlen(body), 0644U, &err), FCI_OK);
+    const char *localized_body = "#define LOCALIZED 1\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(extra, localized_body,
+                                        strlen(localized_body), 0644U, &err), FCI_OK);
+
+    test_env_slot_t saved[3];
+    saved[0].name = "FASTCI_FAKE_SHOW_INCLUDES";
+    saved[1].name = "FASTCI_FAKE_INCLUDE_PATH";
+    saved[2].name = "FASTCI_MSVC_DEP_PREFIX";
+    test_env_save_all(saved, 3U);
+    test_env_set_var("FASTCI_FAKE_SHOW_INCLUDES", "1");
+    /* Relative path after localized words: exercises the token fallback. */
+    test_env_set_var("FASTCI_FAKE_INCLUDE_PATH", extra_rel);
+    test_env_set_var("FASTCI_MSVC_DEP_PREFIX", "Prefisso localizzato: file incluso:");
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[5] = {fake_cl, "/nologo", "/c", src, fo};
+
+    fci_ccache_stats_t s1, s2, s3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &s1, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)s1.exit_code, 0U);
+    EXPECT_TRUE(s1.cacheable && !s1.cache_hit);
+
+    const char *changed = "#define LOCALIZED 2\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(extra, changed, strlen(changed), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &s2, &err), FCI_OK);
+    EXPECT_TRUE(!s2.cache_hit);
+
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &s3, &err), FCI_OK);
+    EXPECT_TRUE(s3.cache_hit);
+
+    test_env_restore_all(saved, 3U);
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ccache 4.14.1/4.14.4 and the Clang/ICC file-input fixes: options that read
+ * unmodeled files or smuggle driver flags must compile directly, never cache. */
+static void test_ccache_unmodeled_file_flags_not_cached(void) {
+#if defined(FASTCI_FAKE_CC)
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], fake_cl[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_unmodeled_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    EXPECT_EQ_U64(fci_path_join(fake_cl, sizeof(fake_cl), root, "cl.exe"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(fake_cl, sizeof(fake_cl), root, "cl"), FCI_OK);
+#endif
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_copy_file(FASTCI_FAKE_CC, fake_cl, &err), FCI_OK);
+    const char *body = "int fci_unmodeled(void) { return 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, body, strlen(body), 0644U, &err), FCI_OK);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st;
+    const char *gcc_flags[] = {
+        "-frandomize-layout-seed-file=seed.txt",
+        "-ivfsoverlay=overlay.yaml",
+        "-fcs-profile-generate",
+        "-fsanitize-blacklist=blacklist.txt",
+        "-fplugin=plugin.so",
+        "-fpass-plugin=plugin.so",
+        "-specs=specs.txt",
+        "-fprofile-use=profdir",
+        "-fprofile-arcs",
+        "-fprofile-generate"
+    };
+    for (size_t i = 0U; i < sizeof(gcc_flags) / sizeof(gcc_flags[0]); ++i) {
+        const char *argv[6] = {FASTCI_FAKE_CC, gcc_flags[i], "-c", src, "-o", obj};
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)st.exit_code, 0U);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+        EXPECT_TRUE(strstr(st.reason, gcc_flags[i]) != NULL);
+    }
+
+    /* ccache 3.2.7: a missing value for a value-taking option must not shift
+     * the arguments used for the key. */
+    const char *missing_argv[6] = {FASTCI_FAKE_CC, "-c", src, "-o", obj, "-I"};
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, missing_argv, 6U, &st, &err), FCI_OK);
+    EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(strstr(st.reason, "-I") != NULL);
+
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *msvc_flags[] = {
+        "/clang:-fno-integrated-cc1",
+        "/dynamicdeopt",
+        "/FA",
+        "/Faout.asm",
+        "/Ycprecomp.h",
+        "/Yuprecomp.h",
+        "/sourceDependencies out.json",
+        "/analyze",
+        "/doc"
+    };
+    for (size_t i = 0U; i < sizeof(msvc_flags) / sizeof(msvc_flags[0]); ++i) {
+        const char *argv[6] = {fake_cl, "/nologo", "/c", src, fo, msvc_flags[i]};
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)st.exit_code, 0U);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+        EXPECT_TRUE(strstr(st.reason, msvc_flags[i]) != NULL);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ccache 4.2: a dependency modified while the compiler is running must not be
+ * stored under its new bytes, because the object may have used the old ones.
+ * A future mtime is a deterministic stand-in for the same race. */
+static void test_ccache_input_modified_during_compile_not_cached(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], hdr[FCI_MAX_PATH], obj[FCI_MAX_PATH], fo[FCI_MAX_PATH + 8U];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_toonew_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), root, "h.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+    const char *htext = "#define FCI_TOO_NEW 1\n";
+    const char *stext = "#include \"h.h\"\nint fci_too_new(void) { return FCI_TOO_NEW; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, htext, strlen(htext), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, stext, strlen(stext), 0644U, &err), FCI_OK);
+
+    fci_stat_t hs;
+    EXPECT_EQ_U64(fci_stat(hdr, &hs), FCI_OK);
+    int64_t future_ns = (fci_wall_time_ms() + 3600LL * 1000LL) * 1000000LL;
+    uint8_t same = 0U;
+    {
+        uint8_t *hb = NULL;
+        size_t   hl = 0U;
+        EXPECT_EQ_U64(fci_read_file(hdr, 1024U, &hb, &hl, &err), FCI_OK);
+        EXPECT_TRUE(hb != NULL && hl > 0U);
+        same = hb[0];
+        free(hb);
+    }
+    EXPECT_TRUE(test_overwrite_preserve_mtime(hdr, 0U, same, future_ns));
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st1, st2;
+    (void)fo;
+#if defined(_MSC_VER)
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    int fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[5] = {FASTCI_TEST_CC, "/nologo", "/c", src, fo};
+#else
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    const char *argv[5] = {FASTCI_TEST_CC, "-c", src, "-o", obj};
+#endif
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)st1.exit_code, 0U);
+    EXPECT_TRUE(!st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(strstr(st1.reason, "modified during compile") != NULL);
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st2, &err), FCI_OK);
+    EXPECT_TRUE(!st2.cache_hit);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* Locale/diagnostic environment is part of the key because cached stderr and
  * MSVC /showIncludes are replayed. Changing LANG must miss, restoring it must
  * hit the original entry. */
@@ -12859,7 +13076,8 @@ static void test_ccache_audit_regressions(void) {
         copts.cache_dir = cdir;
         fci_ccache_stats_t st;
 
-        /* Joined -xc MUST bypass cache rather than colliding with C++ mode */
+        /* Joined -xc MUST bypass cache rather than colliding with C++ mode;
+         * only the separate `-x c` spelling is modeled. */
         const char *argv_xc[6] = {FASTCI_TEST_CC, "-xc", "-c", src, "-o", obj};
         EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_xc, 6U, &st, &err), FCI_OK);
         EXPECT_EQ_U64((uint64_t)st.exit_code, 0U);
@@ -15310,6 +15528,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_clang_config_env_not_cached);
     RUN_TEST(test_deployment_target_env_cache_key);
     RUN_TEST(test_ccache_header_map_not_cached);
+    RUN_TEST(test_ccache_msvc_show_includes_localized);
+    RUN_TEST(test_ccache_unmodeled_file_flags_not_cached);
+    RUN_TEST(test_ccache_input_modified_during_compile_not_cached);
 #if defined(_MSC_VER)
     RUN_TEST(test_ccache_msvc_includer_dir_header_change);
 #else

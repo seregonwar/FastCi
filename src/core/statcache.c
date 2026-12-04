@@ -815,12 +815,51 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                             fst.identity_exact;
 
             if (verify == FCI_STATCACHE_FAST && exact_ok) {
-                *out = slot->digest;
-                sc->hits++;
-                fci_mutex_unlock(sc->mu);
-                if (bytes_out != NULL) *bytes_out = fst.size;
-                if (hit_out != NULL)   *hit_out   = true;
-                return FCI_OK;
+                /* ctime is only as fine-grained as the filesystem clock. A file
+                 * written twice within the same tick can keep identical
+                 * size/mtime/ctime; ccache handles this by refusing its fast
+                 * path for freshly created headers (the same race). For recent
+                 * files, verify the stored head/mid/tail MAC before trusting
+                 * metadata alone; older files keep the zero-I/O fast path. */
+                int64_t now_ns  = fci_wall_time_ms() * 1000000LL;
+                int64_t newest  = (fst.mtime_ns > fst.ctime_ns) ? fst.mtime_ns : fst.ctime_ns;
+                bool    recent  = (newest <= 0 || newest > now_ns ||
+                                   (now_ns - newest) < 2000000000LL);
+                if (!recent) {
+                    *out = slot->digest;
+                    sc->hits++;
+                    fci_mutex_unlock(sc->mu);
+                    if (bytes_out != NULL) *bytes_out = fst.size;
+                    if (hit_out != NULL)   *hit_out   = true;
+                    return FCI_OK;
+                }
+                if ((slot->flags & SC_FLAG_HAS_MAC) != 0U) {
+                    uint8_t      exp_mac[SC_MAC_LEN];
+                    fci_digest_t cand = slot->digest;
+                    memcpy(exp_mac, slot->sample_mac, sizeof(exp_mac));
+                    fci_mutex_unlock(sc->mu);
+
+                    uint8_t got_mac[SC_MAC_LEN];
+                    memset(got_mac, 0, sizeof(got_mac));
+                    bool sampled = sc_sample_file_mac(cur_key, file_path, plen_sz,
+                                                       fst.size, fst.mtime_ns, got_mac);
+                    if (sampled && sc_mac_eq(got_mac, exp_mac)) {
+                        fci_mutex_lock(sc->mu);
+                        sc->hits++;
+                        sc->verified_hits++;
+                        fci_mutex_unlock(sc->mu);
+                        *out = cand;
+                        if (bytes_out != NULL) *bytes_out = fst.size;
+                        if (hit_out != NULL)   *hit_out   = true;
+                        return FCI_OK;
+                    }
+                    if (sampled) {
+                        fci_mutex_lock(sc->mu);
+                        sc->tamper_detected++;
+                        fci_mutex_unlock(sc->mu);
+                    }
+                    fci_mutex_lock(sc->mu);
+                }
             }
             if (verify == FCI_STATCACHE_SAMPLE && meta_ok &&
                 (slot->flags & SC_FLAG_HAS_MAC) != 0U) {
