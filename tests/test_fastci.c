@@ -10211,7 +10211,7 @@ static void test_dep_scan_digraph_trigraph_directives(void) {
     EXPECT_TRUE(test_res_has_suffix(&r, "e.bin"));
     fci_dep_scan_result_free(&r);
 
-    test_write_rel(root, "tri.c", "??=include \"t.h\"\nint x;\n");
+    test_write_rel(root, "tri.c", "?\?=include \"t.h\"\nint x;\n");
     test_dep_scan_one(root, "tri.c", &r);
     EXPECT_TRUE(test_res_has_suffix(&r, "t.h"));
     fci_dep_scan_result_free(&r);
@@ -10223,8 +10223,8 @@ static void test_dep_scan_digraph_trigraph_directives(void) {
     EXPECT_TRUE(r.computed_macro_defined);
     fci_dep_scan_result_free(&r);
 
-    /* "??/" trigraph line splice: not modeled, the include must be treated as opaque. */
-    test_write_rel(root, "spl.c", "#inc??/\nlude \"d.h\"\n");
+    /* "?\?/" trigraph line splice: not modeled, the include must be treated as opaque. */
+    test_write_rel(root, "spl.c", "#inc?\?/\nlude \"d.h\"\n");
     test_dep_scan_one(root, "spl.c", &r);
     EXPECT_TRUE(r.has_computed_include && r.computed_opaque);
     fci_dep_scan_result_free(&r);
@@ -14940,7 +14940,22 @@ static void test_compiler_exact_deps_kbuild_and_cow(void) {
 
 #if !defined(FCI_OS_WINDOWS)
     /* 3. Linux Kbuild -Wp,-MMD,<depfile> + non-compiler -isystem invalidation */
-    const char *cc = test_pick_c_compiler();
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') {
+        cc = "cc";
+    }
+    {
+        const char *probe_argv[2] = {cc, "--version"};
+        fci_proc_spec_t pspec;
+        memset(&pspec, 0, sizeof(pspec));
+        pspec.argv = probe_argv;
+        pspec.argc = 2U;
+        fci_proc_result_t pres;
+        if (fci_proc_run(&pspec, &pres, NULL) != FCI_OK || pres.exit_code != 0) {
+            cc = NULL;
+        }
+        fci_proc_result_free(&pres);
+    }
     if (cc != NULL) {
         char cdir[FCI_MAX_PATH], isys[FCI_MAX_PATH], sys_h[FCI_MAX_PATH];
         char src_c[FCI_MAX_PATH], obj[FCI_MAX_PATH], depf[FCI_MAX_PATH];

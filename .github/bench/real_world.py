@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -105,6 +106,9 @@ def snapshot_artifacts(build_dir: Path, final_binaries: list[str]) -> dict[str, 
             # Skip Kbuild hostprogs / scripts helper objects if any
             if rel.startswith("scripts/") or "/scripts/" in rel:
                 continue
+            # Normalize zstd's CC-hashed build subdir (lib/obj/conf_<md5>/) so
+            # identical .o files are compared 1:1 across baseline/fastci/ccache/sccache.
+            rel = re.sub(r"(^|/)conf_[0-9a-f]+/", r"\1conf/", rel)
             objs[rel] = sha256_file(p)
 
     bins: dict[str, str] = {}
@@ -243,7 +247,7 @@ def collect_tool_stats(tool: str, env: dict[str, str], fastci_bin: Path) -> str:
         if tool == "sccache":
             return run_cmd(["sccache", "--show-stats"], env=env, check=False).stdout.strip()
         if tool == "fastci":
-            return run_cmd([str(fastci_bin), "cache-stats"], env=env, check=False).stdout.strip()
+            return run_cmd([str(fastci_bin), "stats"], env=env, check=False).stdout.strip()
     except Exception:
         pass
     return ""

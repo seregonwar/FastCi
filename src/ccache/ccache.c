@@ -4781,21 +4781,62 @@ static bool cc_dir_entry_is_build_artifact(const char *name) {
     if (name == NULL || name[0] == '\0') {
         return false;
     }
-    if (strstr(name, ".tmp.") != NULL || strstr(name, ".lnk.") != NULL) {
+    if (strstr(name, ".tmp.") != NULL || strstr(name, ".lnk.") != NULL ||
+        strncmp(name, ".tmp_", 5U) == 0) {
         return true;
     }
     const char *dot = strrchr(name, '.');
     if (dot == NULL) {
         return false;
     }
-    return cc_ascii_ieq(dot, ".o")    || cc_ascii_ieq(dot, ".obj") ||
-           cc_ascii_ieq(dot, ".d")    || cc_ascii_ieq(dot, ".pdb") ||
-           cc_ascii_ieq(dot, ".idb")  || cc_ascii_ieq(dot, ".ilk") ||
-           cc_ascii_ieq(dot, ".su")   || cc_ascii_ieq(dot, ".gcno") ||
-           cc_ascii_ieq(dot, ".gcda") || cc_ascii_ieq(dot, ".tlog");
+    return cc_ascii_ieq(dot, ".o")       || cc_ascii_ieq(dot, ".obj")    ||
+           cc_ascii_ieq(dot, ".lo")      || cc_ascii_ieq(dot, ".la")     ||
+           cc_ascii_ieq(dot, ".a")       || cc_ascii_ieq(dot, ".lib")    ||
+           cc_ascii_ieq(dot, ".so")      || cc_ascii_ieq(dot, ".dll")    ||
+           cc_ascii_ieq(dot, ".dylib")   || cc_ascii_ieq(dot, ".exe")    ||
+           cc_ascii_ieq(dot, ".exp")     || cc_ascii_ieq(dot, ".d")      ||
+           cc_ascii_ieq(dot, ".Tpo")     || cc_ascii_ieq(dot, ".Po")     ||
+           cc_ascii_ieq(dot, ".mj")      || cc_ascii_ieq(dot, ".pdb")    ||
+           cc_ascii_ieq(dot, ".idb")     || cc_ascii_ieq(dot, ".ilk")    ||
+           cc_ascii_ieq(dot, ".su")      || cc_ascii_ieq(dot, ".gcno")   ||
+           cc_ascii_ieq(dot, ".gcda")    || cc_ascii_ieq(dot, ".tlog")   ||
+           cc_ascii_ieq(dot, ".cmd")     || cc_ascii_ieq(dot, ".order")  ||
+           cc_ascii_ieq(dot, ".mod")     || cc_ascii_ieq(dot, ".symvers");
 }
 
-static bool cc_dir_name_hash(const char *dir, uint64_t *hash_out) {
+static bool cc_dir_entry_is_framework(const char *name) {
+    size_t len = strlen(name);
+    return len > 10U && cc_ascii_ieq(name + len - 10U, ".framework");
+}
+
+static bool cc_dir_entry_matches_skip_out(const char *name,
+                                          const char *const *skip_outs,
+                                          size_t skip_out_count) {
+    if (skip_outs == NULL || skip_out_count == 0U) {
+        return false;
+    }
+    for (size_t i = 0U; i < skip_out_count; ++i) {
+        const char *p = skip_outs[i];
+        if (p == NULL || p[0] == '\0') {
+            continue;
+        }
+        const char *bn = strrchr(p, '/');
+        const char *bs = strrchr(p, '\\');
+        const char *base = (bn != NULL && (bs == NULL || bn > bs)) ? (bn + 1)
+                         : ((bs != NULL) ? (bs + 1) : p);
+#if defined(FCI_OS_WINDOWS)
+        if (cc_ascii_ieq(name, base)) return true;
+#else
+        if (strcmp(name, base) == 0) return true;
+#endif
+    }
+    return false;
+}
+
+static bool cc_dir_name_hash(const char *dir,
+                             const char *const *skip_outs,
+                             size_t skip_out_count,
+                             uint64_t *hash_out) {
     if (dir == NULL || dir[0] == '\0' || hash_out == NULL) {
         return false;
     }
@@ -4816,7 +4857,13 @@ static bool cc_dir_name_hash(const char *dir, uint64_t *hash_out) {
     }
     do {
         if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0 ||
-            cc_dir_entry_is_build_artifact(fd.cFileName)) {
+            cc_dir_entry_is_build_artifact(fd.cFileName) ||
+            cc_dir_entry_matches_skip_out(fd.cFileName, skip_outs, skip_out_count)) {
+            continue;
+        }
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U &&
+            (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0U &&
+            !cc_dir_entry_is_framework(fd.cFileName)) {
             continue;
         }
         count++;
@@ -4835,9 +4882,15 @@ static bool cc_dir_name_hash(const char *dir, uint64_t *hash_out) {
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
-            cc_dir_entry_is_build_artifact(de->d_name)) {
+            cc_dir_entry_is_build_artifact(de->d_name) ||
+            cc_dir_entry_matches_skip_out(de->d_name, skip_outs, skip_out_count)) {
             continue;
         }
+#if defined(DT_DIR)
+        if (de->d_type == DT_DIR && !cc_dir_entry_is_framework(de->d_name)) {
+            continue;
+        }
+#endif
         count++;
         if (count > (uint64_t)CC_MAN_MAX_DIR_ENTRIES) {
             (void)closedir(dp);
@@ -5433,8 +5486,11 @@ static void cc_dep_manifest_key(const fci_digest_t *prefix_digest,
 
 static bool cc_dep_manifest_try_hit(const char *man_path,
                                     fci_statcache_verify_t verify_mode,
+                                    const char *const *skip_outs,
+                                    size_t skip_out_count,
                                     fci_digest_t *combined_out,
-                                    size_t *files_out) {
+                                    size_t *files_out,
+                                    fci_str_list_t *stale_files_out) {
     if (man_path == NULL || man_path[0] == '\0' || strstr(man_path, "..") != NULL ||
         combined_out == NULL || files_out == NULL) {
         return false;
@@ -5524,12 +5580,16 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
                 return false;
             }
             uint64_t cur_nh = 0U;
-            if (!cc_dir_name_hash(pbuf, &cur_nh) || cur_nh != rec_nh) {
+            if (!cc_dir_name_hash(pbuf, skip_outs, skip_out_count, &cur_nh) ||
+                cur_nh != rec_nh) {
                 free(data);
                 return false;
             }
         }
     }
+
+    const size_t files_start_off = off;
+    bool         all_verified    = true;
 
     for (uint32_t i = 0U; i < file_count; ++i) {
         if (off + (size_t)CC_MAN_FILE_FIXED > len) {
@@ -5555,16 +5615,44 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
         memcpy(pbuf, data + off, (size_t)plen);
         pbuf[plen] = '\0';
         off += (size_t)plen;
-        bool verified = false;
-        if (strstr(pbuf, "..") == NULL) {
-            verified = fci_statcache_verify_record(pbuf, sample_key, verify_mode, &rec);
-        }
-        if (!verified) {
-            free(data);
-            return false;
+        if (all_verified) {
+            bool verified = false;
+            if (strstr(pbuf, "..") == NULL) {
+                verified = fci_statcache_verify_record(pbuf, sample_key, verify_mode, &rec);
+            }
+            if (!verified) {
+                if (stale_files_out == NULL) {
+                    free(data);
+                    return false;
+                }
+                all_verified = false;
+            }
         }
     }
     if (off != len) {
+        free(data);
+        return false;
+    }
+
+    if (!all_verified) {
+        /* Tier 2 fallback: all watched dirs passed (no shadow headers), but 1+
+         * files changed mtime/inode (e.g. git checkout, cmake reconfigure,
+         * copytree). Return the exact file list for content-verified CAS lookup. */
+        if (stale_files_out != NULL) {
+            size_t soff = files_start_off;
+            for (uint32_t i = 0U; i < file_count; ++i) {
+                uint32_t plen = fci_load_le32(data + soff + 0U);
+                soff += (size_t)CC_MAN_FILE_FIXED;
+                memcpy(pbuf, data + soff, (size_t)plen);
+                pbuf[plen] = '\0';
+                soff += (size_t)plen;
+                if (strstr(pbuf, "..") != NULL ||
+                    !cc_str_list_push_unique(stale_files_out, pbuf)) {
+                    fci_str_list_free(stale_files_out);
+                    break;
+                }
+            }
+        }
         free(data);
         return false;
     }
@@ -5599,7 +5687,7 @@ static bool cc_dep_manifest_save_files(const char *man_path,
                                        const char *const *scan_dirs, size_t scan_count,
                                        const fci_str_list_t *resolved_files,
                                        const fci_digest_t *combined_digest,
-                                       bool force_dir_nh,
+                                       const char *const *skip_outs, size_t skip_out_count,
                                        fci_statcache_t *sc) {
     if (man_path == NULL || man_path[0] == '\0' || resolved_files == NULL ||
         combined_digest == NULL || sc == NULL) {
@@ -5725,16 +5813,15 @@ static bool cc_dep_manifest_save_files(const char *man_path,
             dmeta[i].mtime_ns = dst.mtime_ns;
             bool is_hot = (dst.mtime_ns > now_wall_ns) ||
                           ((now_wall_ns - dst.mtime_ns) < CC_MAN_HOT_NS);
-            bool is_output_dir = (has_src_dir && cc_dir_eq(dp, src_dir)) ||
-                                 (has_obj_dir && cc_dir_eq(dp, obj_dir)) ||
-                                 (has_dep_dir && cc_dir_eq(dp, dep_dir));
-            if (is_hot || is_output_dir || force_dir_nh) {
-                if (cc_dir_name_hash(dp, &dmeta[i].nh)) {
-                    dmeta[i].has_nh = (uint8_t)(0x01U | (is_hot ? 0x02U : 0x00U));
-                } else if (is_hot) {
-                    ok = false;
-                    break;
-                }
+            (void)has_obj_dir;
+            (void)has_dep_dir;
+            (void)obj_dir;
+            (void)dep_dir;
+            if (cc_dir_name_hash(dp, skip_outs, skip_out_count, &dmeta[i].nh)) {
+                dmeta[i].has_nh = (uint8_t)(0x01U | (is_hot ? 0x02U : 0x00U));
+            } else if (is_hot) {
+                ok = false;
+                break;
             }
         }
         total_bytes += (size_t)CC_MAN_DIR_FIXED + plen;
@@ -5848,6 +5935,8 @@ static bool cc_dep_manifest_save_files(const char *man_path,
  * locally via statcache + BLAKE3-256, and check per-file safety bits. */
 static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
                                            const char *cwd, bool is_msvc,
+                                           const char *const *skip_outs,
+                                           size_t skip_out_count,
                                            fci_statcache_t *sc,
                                            fci_digest_t *combined_out,
                                            fci_str_list_t *files_out) {
@@ -5910,7 +5999,8 @@ static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
         }
         if ((rec_has_nh & 0x01U) != 0U) {
             uint64_t cur_nh = 0U;
-            if (!cc_dir_name_hash(norm, &cur_nh) || cur_nh != rec_nh) {
+            if (!cc_dir_name_hash(norm, skip_outs, skip_out_count, &cur_nh) ||
+                cur_nh != rec_nh) {
                 return false;
             }
         }
@@ -6962,14 +7052,19 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
 
     fci_digest_t combined_dep_digest;
     memset(&combined_dep_digest, 0, sizeof(combined_dep_digest));
-    size_t man_files    = 0U;
-    bool   manifest_hit = have_man_path &&
-                          strstr(man_path, "..") == NULL &&
-                          cc_dep_manifest_try_hit(man_path, vmode,
-                                                  &combined_dep_digest, &man_files);
+    size_t         man_files = 0U;
+    fci_str_list_t stale_files;
+    memset(&stale_files, 0, sizeof(stale_files));
+    bool manifest_hit = have_man_path &&
+                        strstr(man_path, "..") == NULL &&
+                        cc_dep_manifest_try_hit(man_path, vmode,
+                                                cc_outs, cc_out_count,
+                                                &combined_dep_digest, &man_files,
+                                                &stale_files);
 
     /* Path A: Local dependency manifest hit (<0.5 ms warm path). */
     if (manifest_hit) {
+        fci_str_list_free(&stale_files);
         st_local.scan_ns        = fci_now_ns() - t_scan;
         st_local.headers_hashed = man_files;
         st_local.cacheable      = true;
@@ -6995,6 +7090,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     bool dist_enabled = (cc_out_count == 1U && !show_includes &&
                          cc_dist_is_configured(opts, parse_argv[0]));
     if (src_lang == FCI_LANG_ASM || dist_enabled) {
+        fci_str_list_free(&stale_files);
         char scpath[FCI_MAX_PATH];
         if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
             sc = fci_statcache_open(scpath);
@@ -7064,7 +7160,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                 iquote_dirs, iquote_count,
                 scan_dirs.items, scan_dirs.count,
                 &dres.resolved_files, &dres.combined_digest,
-                rc_man != NULL, sc);
+                cc_outs, cc_out_count, sc);
             if (rc_man != NULL && man_saved) {
                 cc_remote_push_manifest(rc_man, &cas, &man_key, man_path);
             }
@@ -7112,6 +7208,53 @@ path_c_compiler_exact:;
             }
         }
     }
+
+    /* Path A2 (Tier 2 local manifest content fallback): all watched dirs had no
+     * shadow headers, only file metadata (mtime/inode) changed (e.g. git checkout,
+     * cmake reconfigure, clean copytree). Re-hash listed files via BLAKE3-256 and
+     * check local/remote CAS with zero compiler spawns. */
+    if (stale_files.count > 0U) {
+        fci_digest_t stale_comb;
+        const char  *stale_bail = NULL;
+        if (cc_hash_dep_files_and_check_safety(&stale_files, cwd, is_msvc, sc,
+                                               &stale_comb, &stale_bail) &&
+            stale_bail == NULL) {
+            fci_blake3_t sh = prefix_h;
+            fci_blake3_update(&sh, stale_comb.bytes, 32U);
+            fci_digest_t stale_obj_key;
+            fci_blake3_final(&sh, &stale_obj_key);
+
+            st_local.scan_ns        = fci_now_ns() - t_scan;
+            st_local.headers_hashed = stale_files.count;
+            if (cc_try_cache_hit_only(opts, argv, argc, src_file,
+                                      cc_outs, cc_out_count,
+                                      show_includes, true, &stale_obj_key,
+                                      &cas, rc, t_total, &st_local)) {
+                if (have_man_path) {
+                    (void)cc_dep_manifest_save_files(
+                        man_path, cwd, src_file, obj_file, dep_file,
+                        iquote_dirs, iquote_count,
+                        scan_dirs.items, scan_dirs.count,
+                        &stale_files, &stale_comb,
+                        cc_outs, cc_out_count, sc);
+                }
+                fci_str_list_free(&stale_files);
+                fci_remote_cas_close(rc);
+                if (sc != NULL) {
+                    (void)fci_statcache_flush(sc, NULL);
+                    fci_statcache_close(sc);
+                    sc = NULL;
+                }
+                cc_dir_vec_free(&scan_dirs);
+                free(heap_argbuf);
+                rsp_vec_free(&rsp_expanded);
+                if (stats_out != NULL) *stats_out = st_local;
+                return FCI_OK;
+            }
+        }
+        fci_str_list_free(&stale_files);
+    }
+
     if (rc != NULL) {
         uint8_t *rem_man     = NULL;
         size_t   rem_man_len = 0U;
@@ -7120,6 +7263,7 @@ path_c_compiler_exact:;
             memset(&rem_files, 0, sizeof(rem_files));
             fci_digest_t rem_comb;
             if (cc_dep_manifest_try_remote_hit(rem_man, rem_man_len, cwd, is_msvc,
+                                               cc_outs, cc_out_count,
                                                sc, &rem_comb, &rem_files)) {
                 fci_blake3_t rh = prefix_h;
                 fci_blake3_update(&rh, rem_comb.bytes, 32U);
@@ -7137,7 +7281,8 @@ path_c_compiler_exact:;
                             man_path, cwd, src_file, obj_file, dep_file,
                             iquote_dirs, iquote_count,
                             scan_dirs.items, scan_dirs.count,
-                            &rem_files, &rem_comb, false, sc);
+                            &rem_files, &rem_comb,
+                            cc_outs, cc_out_count, sc);
                     }
                     fci_str_list_free(&rem_files);
                     free(rem_man);
@@ -7362,7 +7507,7 @@ path_c_compiler_exact:;
                 iquote_dirs, iquote_count,
                 scan_dirs.items, scan_dirs.count,
                 &deps, &combined_dep_digest,
-                rc != NULL, sc);
+                cc_outs, cc_out_count, sc);
             if (rc != NULL && man_saved) {
                 cc_remote_push_manifest(rc, &cas, &man_key, man_path);
             }
