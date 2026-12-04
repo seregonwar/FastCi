@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Manifest Reference (fastci.json) — FastCi Dev Docs</title>
+  <title>Manifest Reference (fastci.json) — FastCi Docs</title>
   <meta name="description" content="Complete authoritative reference for fastci.json verified against src/pipeline/manifest.c and include/fastci/types.h, with JSON Schema, matrix expansion, and glob rules." />
+  <link rel="canonical" href="https://fastci.dev/docs/manifest-reference.html" />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
   <link rel="stylesheet" href="../assets/style.css" />
   <script src="../assets/app.js"></script>
@@ -17,10 +18,10 @@
         <a class="brand" href="../index.html">
           <img src="../assets/logo.svg" alt="FastCi logo" width="24" height="24" />
           <span>FastCi</span>
-          <span class="brand-sub">dev docs</span>
+          <span class="brand-sub">docs</span>
         </a>
         <nav class="nav-links" aria-label="Primary">
-          <a href="./index.html">Guides</a>
+          <a href="./index.html">Docs</a>
           <a href="./performance-playbook.html">Playbook</a>
           <a class="active" href="./manifest-reference.html">Manifest</a>
           <a href="./compiler-and-remote-cache.html">Cache &amp; Dist</a>
@@ -61,7 +62,9 @@
 
     <main class="docs-main">
       <nav class="breadcrumb" aria-label="Breadcrumb">
-        <a href="../index.html">FastCi Docs</a>
+        <a href="../index.html">FastCi</a>
+        <span>/</span>
+        <a href="./index.html">Docs</a>
         <span>/</span>
         <span>Manifest Reference</span>
       </nav>
@@ -78,7 +81,7 @@
 
       <div class="callout tip">
         <div class="callout-title">IDE Autocomplete &amp; Validation</div>
-        <p>Add <code>"$schema": "https://seregonwar.github.io/FastCi/schema/fastci.schema.json"</code> at the top of <code>fastci.json</code> for instant hover docs and schema checks in VS Code, JetBrains, and CI.</p>
+        <p>Add <code>"$schema": "https://fastci.dev/schema/fastci.schema.json"</code> at the top of <code>fastci.json</code> for instant hover docs and schema checks in VS Code, JetBrains, and CI.</p>
       </div>
 
       <h2 id="top-level">Top-Level Properties</h2>
@@ -162,7 +165,7 @@
 
       <h2 id="full-example">Complete Polyglot Example</h2>
 <pre data-label="fastci.json"><code>{
-  "$schema": "https://seregonwar.github.io/FastCi/schema/fastci.schema.json",
+  "$schema": "https://fastci.dev/schema/fastci.schema.json",
   "name": "acme-platform",
   "version": "1",
   "verify_inputs": "sample",
@@ -227,8 +230,9 @@
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>FastCi Dev Docs · v0.3.0 (pre-v1.0.0)</span>
+      <span>FastCi Docs · fastci.dev · v0.3.0 (pre-v1.0.0)</span>
       <div class="footer-links">
+        <a href="../index.html">Home</a>
         <a href="../index.html">Home</a>
         <a href="../llms.txt">llms.txt</a>
         <a href="../llms-full.txt">llms-full.txt</a>

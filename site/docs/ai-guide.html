@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AI &amp; Coding Agent Guide — FastCi Dev Docs</title>
+  <title>AI &amp; Coding Agent Guide — FastCi Docs</title>
   <meta name="description" content="Machine-readable FastCi specs, strict fastci.json invariants, common LLM anti-patterns to avoid, verification loops, and prompt templates for AI coding agents." />
+  <link rel="canonical" href="https://fastci.dev/docs/ai-guide.html" />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
   <link rel="stylesheet" href="../assets/style.css" />
   <script src="../assets/app.js"></script>
@@ -17,10 +18,10 @@
         <a class="brand" href="../index.html">
           <img src="../assets/logo.svg" alt="FastCi logo" width="24" height="24" />
           <span>FastCi</span>
-          <span class="brand-sub">dev docs</span>
+          <span class="brand-sub">docs</span>
         </a>
         <nav class="nav-links" aria-label="Primary">
-          <a href="./index.html">Guides</a>
+          <a href="./index.html">Docs</a>
           <a href="./performance-playbook.html">Playbook</a>
           <a href="./manifest-reference.html">Manifest</a>
           <a href="./compiler-and-remote-cache.html">Cache &amp; Dist</a>
@@ -61,7 +62,9 @@
 
     <main class="docs-main">
       <nav class="breadcrumb" aria-label="Breadcrumb">
-        <a href="../index.html">FastCi Docs</a>
+        <a href="../index.html">FastCi</a>
+        <span>/</span>
+        <a href="./index.html">Docs</a>
         <span>/</span>
         <span>AI &amp; Coding Agent Guide</span>
       </nav>
@@ -107,7 +110,7 @@
       <h2 id="invariants">2. Hard Invariants for Generated Pipelines</h2>
       <p>Every AI-generated <code>fastci.json</code> or GitHub Actions workflow MUST obey these rules:</p>
       <ol>
-        <li><strong>Always attach <code>"$schema"</code>:</strong> <code>"https://seregonwar.github.io/FastCi/schema/fastci.schema.json"</code>.</li>
+        <li><strong>Always attach <code>"$schema"</code>:</strong> <code>"https://fastci.dev/schema/fastci.schema.json"</code>.</li>
         <li><strong>Prefer <code>cmd</code> over <code>shell</code>:</strong> Direct argv execution avoids shell startup overhead and Windows quoting errors.</li>
         <li><strong>Never omit <code>outputs</code> on cached build jobs:</strong> A job with <code>cache: true</code> and empty <code>outputs</code> caches only the exit status, not build artifacts.</li>
         <li><strong>Put build-shaping files in <code>critical_inputs</code>:</strong> Lockfiles, <code>CMakeLists.txt</code>, <code>Cargo.toml</code>, and compiler scripts belong in <code>critical_inputs</code>, and set <code>"verify_inputs": "sample"</code> at top level.</li>
@@ -155,7 +158,7 @@ fastci doctor --json
 fastci cache stats --json</code></pre>
 
       <h2 id="prompt-template">5. Copy-Paste Prompt for Optimizing Any Repo</h2>
-<pre data-label="Prompt Template"><code>Read https://seregonwar.github.io/FastCi/llms-full.txt and https://seregonwar.github.io/FastCi/schema/fastci.schema.json.
+<pre data-label="Prompt Template"><code>Read https://fastci.dev/llms-full.txt and https://fastci.dev/schema/fastci.schema.json.
 Analyze this repository's build system and existing CI workflows, then:
 1. Create or optimize `fastci.json` with `"$schema"`, `"verify_inputs": "sample"`, direct-spawn `"cmd"` arrays, `"toolchain_cmd"`, `"critical_inputs"`, `"scan_deps"`, realistic critical-path `"weight"`, and `"cpu_slots"` / `"mem_mb"` limits.
 2. Update `.github/workflows/ci.yml` to use `seregonwar/FastCi@v0.3.0`, Ninja + `/Z7` on Windows, and read-only remote cache on untrusted pull requests.
@@ -185,8 +188,9 @@ Analyze this repository's build system and existing CI workflows, then:
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>FastCi Dev Docs · v0.3.0 (pre-v1.0.0)</span>
+      <span>FastCi Docs · fastci.dev · v0.3.0 (pre-v1.0.0)</span>
       <div class="footer-links">
+        <a href="../index.html">Home</a>
         <a href="../index.html">Home</a>
         <a href="../llms.txt">llms.txt</a>
         <a href="../llms-full.txt">llms-full.txt</a>

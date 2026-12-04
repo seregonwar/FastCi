@@ -9,18 +9,18 @@ FastCi accelerates existing CI systems (GitHub Actions, GitLab CI, local builds)
 
 ## Documentation
 
-- [Landing Page](https://seregonwar.github.io/FastCi/): Overview, verified benchmarks, quick start snippets, architecture highlights.
-- [Getting Started & Architecture](https://seregonwar.github.io/FastCi/docs/index.html): Installation, GitHub Actions 1-step setup, choosing compiler cache vs DAG vs Remote CAS.
-- [High-Performance CI Playbook](https://seregonwar.github.io/FastCi/docs/performance-playbook.html): Concrete optimization guide for human engineers — DAG concurrency, direct-spawn `cmd`, cache soundness, Windows 2x and macOS 10x cost reduction, Chrome trace profiling.
-- [Manifest Reference (fastci.json)](https://seregonwar.github.io/FastCi/docs/manifest-reference.html): Complete verified schema, variable expansion, glob semantics (`*`, `?`, `**`, `!exclude`), matrix expansion, and multi-language recipes.
-- [Compiler Cache, Remote CAS & Distributed Compilation](https://seregonwar.github.io/FastCi/docs/compiler-and-remote-cache.html): Direct-mode include manifests, `FASTCI_PP_CACHE=1`, HTTP/1.1 Keep-Alive CAS, PR read-only isolation, `FCIA` distributed archives, `bwrap`/`rlimit`/Job Objects sandboxing.
-- [AI & Coding Agent Authoring Guide](https://seregonwar.github.io/FastCi/docs/ai-guide.html): Hard invariants, anti-patterns, mandatory validation loop, and copy-paste prompts for LLM-assisted CI authoring.
-- [CLI & Environment Variables Reference](https://seregonwar.github.io/FastCi/docs/cli-reference.html): All 18 subcommands, flags, exit codes, and `FASTCI_*` environment variables.
+- [Landing Page](https://fastci.dev/): Product overview, verified benchmarks, security architecture, quick start snippets.
+- [Getting Started & Architecture](https://fastci.dev/docs/index.html): Installation, GitHub Actions 1-step setup, choosing compiler cache vs DAG vs Remote CAS.
+- [High-Performance CI Playbook](https://fastci.dev/docs/performance-playbook.html): Concrete optimization guide for human engineers — DAG concurrency, direct-spawn `cmd`, cache soundness, Windows 2x and macOS 10x cost reduction, Chrome trace profiling.
+- [Manifest Reference (fastci.json)](https://fastci.dev/docs/manifest-reference.html): Complete verified schema, variable expansion, glob semantics (`*`, `?`, `**`, `!exclude`), matrix expansion, and multi-language recipes.
+- [Compiler Cache, Remote CAS & Distributed Compilation](https://fastci.dev/docs/compiler-and-remote-cache.html): Direct-mode include manifests, `FASTCI_PP_CACHE=1`, HTTP/1.1 Keep-Alive CAS, PR read-only isolation, `FCIA` distributed archives, `bwrap`/`rlimit`/Job Objects sandboxing.
+- [AI & Coding Agent Authoring Guide](https://fastci.dev/docs/ai-guide.html): Hard invariants, anti-patterns, mandatory validation loop, and copy-paste prompts for LLM-assisted CI authoring.
+- [CLI & Environment Variables Reference](https://fastci.dev/docs/cli-reference.html): All 18 subcommands, flags, exit codes, and `FASTCI_*` environment variables.
 
 ## Machine-Readable Resources
 
-- [Full Single-File Reference (llms-full.txt)](https://seregonwar.github.io/FastCi/llms-full.txt): Complete, self-contained technical documentation optimized for single-fetch LLM context ingestion.
-- [JSON Schema (fastci.schema.json)](https://seregonwar.github.io/FastCi/schema/fastci.schema.json): Strict Draft 2020-12 JSON Schema for `fastci.json` verified against `src/pipeline/manifest.c`.
+- [Full Single-File Reference (llms-full.txt)](https://fastci.dev/llms-full.txt): Complete, self-contained technical documentation optimized for single-fetch LLM context ingestion.
+- [JSON Schema (fastci.schema.json)](https://fastci.dev/schema/fastci.schema.json): Strict Draft 2020-12 JSON Schema for `fastci.json` verified against `src/pipeline/manifest.c`.
 
 ## Core Invariants for Writing FastCi Pipelines
 

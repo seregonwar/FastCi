@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://seregonwar.github.io/FastCi/"><img alt="Docs" src="https://img.shields.io/badge/docs-GitHub%20Pages-FF805D"></a>
+  <a href="https://fastci.dev/"><img alt="Website & Docs" src="https://img.shields.io/badge/fastci.dev-docs-FF805D"></a>
   <a href="https://github.com/seregonwar/FastCi/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/seregonwar/FastCi/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/seregonwar/FastCi/actions/workflows/bench.yml"><img alt="Benchmarks" src="https://github.com/seregonwar/FastCi/actions/workflows/bench.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/seregonwar/FastCi/releases"><img alt="Release" src="https://img.shields.io/github/v/release/seregonwar/FastCi?include_prereleases&color=d9532f"></a>
@@ -323,11 +323,11 @@ Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds 
 
 ## Documentation
 
-**Full Web Documentation & Landing Page:** [seregonwar.github.io/FastCi](https://seregonwar.github.io/FastCi/) · **AI / LLM Specs:** [`llms.txt`](https://seregonwar.github.io/FastCi/llms.txt) · [`llms-full.txt`](https://seregonwar.github.io/FastCi/llms-full.txt) · [`fastci.schema.json`](https://seregonwar.github.io/FastCi/schema/fastci.schema.json)
+**Website & Documentation:** [fastci.dev](https://fastci.dev/) · **Docs Hub:** [fastci.dev/docs](https://fastci.dev/docs/) · **AI / LLM Specs:** [`llms.txt`](https://fastci.dev/llms.txt) · [`llms-full.txt`](https://fastci.dev/llms-full.txt) · [`fastci.schema.json`](https://fastci.dev/schema/fastci.schema.json)
 
 | Guide | Topics Covered |
 | --- | --- |
-| [FastCi Web Docs & Playbook](https://seregonwar.github.io/FastCi/docs/performance-playbook.html) | High-performance CI playbook, DAG design, Windows 2&times;/macOS 10&times; cost reduction, and AI authoring guide |
+| [FastCi Web Docs & Playbook](https://fastci.dev/docs/performance-playbook.html) | High-performance CI playbook, DAG design, Windows 2&times;/macOS 10&times; cost reduction, and AI authoring guide |
 | [`docs/github-actions.md`](docs/github-actions.md) | `seregonwar/FastCi@v0.3.0` Action inputs/outputs and CMake, Cargo, Gradle & DAG recipes |
 | [`docs/remote-cache.md`](docs/remote-cache.md) | `fastci remote-serve`, Keep-Alive HTTP/1.1, Caddy/Nginx TLS setup, metrics & PR isolation |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Continuous benchmark methodology, comparative build results & local reproduction |

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://seregonwar.github.io/FastCi/schema/fastci.schema.json",
+  "$id": "https://fastci.dev/schema/fastci.schema.json",
   "title": "FastCi Pipeline Manifest (fastci.json)",
   "description": "Strict schema for FastCi v0.3.0 DAG pipeline manifests. Verified against src/pipeline/manifest.c and include/fastci/types.h.",
   "type": "object",

@@ -2,8 +2,8 @@
 
 > Single-file, authoritative documentation for writing high-performance, cache-sound CI/CD pipelines with FastCi.
 > Repository: https://github.com/seregonwar/FastCi
-> Web Docs: https://seregonwar.github.io/FastCi/
-> JSON Schema: https://seregonwar.github.io/FastCi/schema/fastci.schema.json
+> Web Docs: https://fastci.dev/docs/
+> JSON Schema: https://fastci.dev/schema/fastci.schema.json
 > License: GPL-3.0-only OR LicenseRef-FastCi-Commercial
 > Status: Early-stage (pre-v1.0.0) — benchmark and validate in staging before production rollouts.
 
@@ -100,7 +100,7 @@ Verified against `src/pipeline/manifest.c` and `include/fastci/types.h`.
 ### Top-Level Keys
 | Key | Type | Default | Limits / Notes |
 |---|---|---|---|
-| `$schema` | string | — | Optional (`https://seregonwar.github.io/FastCi/schema/fastci.schema.json`) |
+| `$schema` | string | — | Optional (`https://fastci.dev/schema/fastci.schema.json`) |
 | `name` | string | filename | Pipeline display name |
 | `version` | string | `"1"` | Pipeline version label |
 | `cache_dir` | string | `.fastci-cache` | Local CAS & statcache path; overridden by `--cache-dir` or `FASTCI_CACHE_DIR` |

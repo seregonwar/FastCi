@@ -21,8 +21,8 @@
 
   /* 2. Search Index */
   var SEARCH_INDEX = [
-    { title: "FastCi Dev Docs (Home)", path: "index.html", section: "Overview", tags: "fastci docs overview quickstart ai toolkit cli benchmarks" },
-    { title: "Getting Started & Architecture", path: "docs/index.html", section: "Guide", tags: "install github actions cmake ninja cargo rustc_wrapper init doctor quick start" },
+    { title: "FastCi — Overview & Benchmarks", path: "index.html", section: "Home", tags: "fastci landing overview quickstart benchmarks security fil-c ai toolkit cli license" },
+    { title: "Documentation Hub & Getting Started", path: "docs/index.html", section: "Docs", tags: "docs hub install github actions cmake ninja cargo rustc_wrapper init doctor quick start" },
     { title: "High-Performance CI Playbook", path: "docs/performance-playbook.html", section: "Playbook", tags: "dag critical path weight cpu_slots mem_mb cmd vs shell windows 2x macos 10x cost ntfs usn z7 zi chrome trace perfetto profiling" },
     { title: "Manifest Reference (fastci.json)", path: "docs/manifest-reference.html", section: "Reference", tags: "manifest json schema jobs inputs critical_inputs outputs scan_deps include_dirs lang matrix toolchain_cmd verify_inputs glob exclusions" },
     { title: "Compiler Cache, Remote CAS & Distributed", path: "docs/compiler-and-remote-cache.html", section: "Scale", tags: "fastci wrap cc direct mode FASTCI_PP_CACHE link cache remote-serve http keep-alive read-only pull request dist-serve dist-worker fcia bwrap sandbox rlimit" },
