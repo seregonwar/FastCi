@@ -8863,6 +8863,7 @@ static void test_ccache_input_modified_during_compile_not_cached(void) {
     memset(&copts, 0, sizeof(copts));
     copts.cache_dir = cache;
     fci_ccache_stats_t st1, st2;
+    (void)fo;
 #if defined(_MSC_VER)
     EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
     int fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);

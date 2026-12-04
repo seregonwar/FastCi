@@ -5210,10 +5210,14 @@ static bool cc_msvc_show_include_path(const char *line, size_t len, const char *
     }
 
     for (size_t i = p; i < len; ++i) {
-        bool abs_drive = (i + 2U < len && isalpha((unsigned char)line[i]) &&
+        bool boundary  = (i == 0U || line[i - 1U] == ' ' || line[i - 1U] == '\t' ||
+                          line[i - 1U] == ':');
+        bool abs_drive = (boundary && i + 2U < len &&
+                          isalpha((unsigned char)line[i]) &&
                           line[i + 1U] == ':' &&
                           (line[i + 2U] == '\\' || line[i + 2U] == '/'));
-        bool abs_posix = (line[i] == '/' && i + 1U < len && line[i + 1U] != '/');
+        bool abs_posix = (boundary && line[i] == '/' && i + 1U < len &&
+                          line[i + 1U] != '/');
         if (abs_drive || abs_posix) {
             size_t e = len;
             while (e > i && (line[e - 1U] == '\r' || line[e - 1U] == '\n' ||
@@ -5228,32 +5232,29 @@ static bool cc_msvc_show_include_path(const char *line, size_t len, const char *
 
     char pbuf[FCI_MAX_PATH];
     char norm[FCI_MAX_PATH];
-    size_t colon = len;
-    while (colon > p) {
-        --colon;
-        if (line[colon] != ':') {
-            continue;
-        }
-        if (colon + 1U < len &&
-            (line[colon + 1U] == '/' || line[colon + 1U] == '\\')) {
-            continue; /* drive prefix inside an absolute path */
-        }
-        size_t q = colon + 1U;
-        while (q < len && (line[q] == ' ' || line[q] == '\t')) {
-            ++q;
-        }
-        size_t e = len;
-        while (e > q && (line[e - 1U] == '\r' || line[e - 1U] == '\n' ||
-                         line[e - 1U] == ' ' || line[e - 1U] == '\t')) {
-            --e;
-        }
-        size_t n = e - q;
-        if (n > 0U && n < sizeof(pbuf)) {
-            memcpy(pbuf, line + q, n);
+    /* Localized text may put words between the ':' and a relative path, e.g.
+     * "Nota: file incluso  inc2\sub/v.h". Try each whitespace-delimited suffix
+     * on a line that contains a ':' and accept the first one naming a file. */
+    if (memchr(line, ':', len) != NULL) {
+        for (size_t i = p; i < len; ++i) {
+            bool boundary = (i == 0U || line[i - 1U] == ' ' || line[i - 1U] == '\t');
+            if (!boundary) {
+                continue;
+            }
+            size_t e = len;
+            while (e > i && (line[e - 1U] == '\r' || line[e - 1U] == '\n' ||
+                             line[e - 1U] == ' ' || line[e - 1U] == '\t')) {
+                --e;
+            }
+            size_t n = e - i;
+            if (n == 0U || n >= sizeof(pbuf)) {
+                continue;
+            }
+            memcpy(pbuf, line + i, n);
             pbuf[n] = '\0';
             if (cc_norm_abs_path(cwd, pbuf, norm, sizeof(norm)) &&
                 fci_is_regular_file(norm)) {
-                *path_start = q;
+                *path_start = i;
                 *path_len   = n;
                 return true;
             }
@@ -5499,6 +5500,10 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
             memset(&fmeta, 0, sizeof(fmeta));
             if (fci_read_file_meta(abs_p, 64U * 1024U * 1024U,
                                    &fbuf, &flen, &fmeta, NULL) != FCI_OK) {
+                const char *dbg = fci_getenv("FASTCI_CC_DEBUG");
+                if (dbg != NULL && dbg[0] != '\0') {
+                    fprintf(stderr, "[fastci cc] cannot hash dependency '%s'\n", abs_p);
+                }
                 ok = false;
                 break;
             }
@@ -7681,11 +7686,13 @@ path_c_compiler_exact:;
     char  *clean_stdout     = NULL;
     size_t clean_stdout_len = 0U;
     bool   deps_ok          = true;
+    const char *deps_stage  = "dependency file";
 
     if (is_msvc) {
         deps_ok = cc_parse_msvc_show_includes(cres.stdout_buf, cres.stdout_len,
                                               cwd, inject_msvc_inc, &deps,
                                               &clean_stdout, &clean_stdout_len);
+        if (!deps_ok) deps_stage = "showIncludes";
         const char *out_s = inject_msvc_inc ? clean_stdout : cres.stdout_buf;
         size_t      out_n = inject_msvc_inc ? clean_stdout_len : cres.stdout_len;
         if (out_s != NULL && out_n > 0U) {
@@ -7741,6 +7748,7 @@ path_c_compiler_exact:;
                 free(dbuf);
             }
         }
+        if (!deps_ok) deps_stage = "depfile parse";
         if (tmp_dep[0] != '\0') {
             (void)fci_remove_file(tmp_dep);
         }
@@ -7765,6 +7773,7 @@ path_c_compiler_exact:;
             if (!cc_make_tmp_dep_path(cdir, probe_dep, sizeof(probe_dep)) ||
                 !cc_run_m_probe(parse_argv, parse_argc, probe_dep, cwd, &deps)) {
                 deps_ok = false;
+                deps_stage = "M probe";
             }
         }
     }
@@ -7775,6 +7784,7 @@ path_c_compiler_exact:;
             !cc_str_list_push_unique(&deps, norm_src) ||
             !cc_add_implicit_pch_files(&deps, cwd)) {
             deps_ok = false;
+            deps_stage = "source/PCH path";
         }
     }
 
@@ -7783,6 +7793,7 @@ path_c_compiler_exact:;
         deps_ok = cc_hash_dep_files_and_check_safety(&deps, cwd, is_msvc, sc,
                                                      t_compile_start,
                                                      &combined_dep_digest, &bail_reason);
+        if (!deps_ok) deps_stage = "dependency hash";
     }
     st_local.scan_ns        = fci_now_ns() - t_post;
     st_local.headers_hashed = deps.count;
@@ -7790,7 +7801,7 @@ path_c_compiler_exact:;
     if (!deps_ok) {
         st_local.cacheable = false;
         (void)snprintf(st_local.reason, sizeof(st_local.reason),
-                       "compiler dependency list unavailable");
+                       "compiler dependency list unavailable (%s)", deps_stage);
     } else if (bail_reason != NULL) {
         st_local.cacheable = false;
         (void)snprintf(st_local.reason, sizeof(st_local.reason), "%s", bail_reason);
