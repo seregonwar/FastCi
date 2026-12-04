@@ -830,19 +830,47 @@ int32_t fci_pipeline_find_job(const fci_pipeline_t *p, const char *id) {
     return -1;
 }
 
+static uint64_t manifest_hash_id(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        h ^= (uint64_t)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 static fci_status_t resolve_and_analyze_dag(fci_pipeline_t *p, fci_err_t *err) {
     size_t n = p->job_count;
     if (n == 0) {
         return fci_err_set(err, FCI_ERR_PARSE, "pipeline contains no jobs");
     }
 
-    /* Check duplicate job IDs */
-    for (size_t i = 0; i < n; ++i) {
-        for (size_t j = i + 1U; j < n; ++j) {
-            if (strcmp(p->jobs[i].id, p->jobs[j].id) == 0) {
-                return fci_err_set(err, FCI_ERR_PARSE, "duplicate job id '%s'", p->jobs[i].id);
-            }
+    /* Build O(N) open-addressed hash table (id -> job index + 1; 0 == empty)
+     * for duplicate detection and O(1) needs[] resolution. */
+    size_t ht_cap = 16U;
+    while (ht_cap < n * 2U) {
+        if (ht_cap > SIZE_MAX / 2U) {
+            return fci_err_set(err, FCI_ERR_NOMEM, "pipeline job table overflow");
         }
+        ht_cap <<= 1U;
+    }
+    size_t    ht_mask = ht_cap - 1U;
+    uint32_t *ht      = (uint32_t *)calloc(ht_cap, sizeof(uint32_t));
+    if (ht == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM during DAG job index build");
+    }
+    for (size_t i = 0; i < n; ++i) {
+        const char *id   = p->jobs[i].id;
+        size_t      slot = (size_t)(manifest_hash_id(id) & (uint64_t)ht_mask);
+        while (ht[slot] != 0U) {
+            size_t existing = (size_t)(ht[slot] - 1U);
+            if (strcmp(p->jobs[existing].id, id) == 0) {
+                free(ht);
+                return fci_err_set(err, FCI_ERR_PARSE, "duplicate job id '%s'", id);
+            }
+            slot = (slot + 1U) & ht_mask;
+        }
+        ht[slot] = (uint32_t)(i + 1U);
     }
 
     uint32_t *indeg      = (uint32_t *)calloc(n, sizeof(uint32_t));
@@ -851,13 +879,14 @@ static fci_status_t resolve_and_analyze_dag(fci_pipeline_t *p, fci_err_t *err) {
     p->topo_order        = (uint32_t *)fci_arena_calloc(&p->arena, n, sizeof(uint32_t));
 
     if (indeg == NULL || out_counts == NULL || queue == NULL || p->topo_order == NULL) {
+        free(ht);
         free(indeg);
         free(out_counts);
         free(queue);
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM during DAG analysis");
     }
 
-    /* Resolve needs[] -> dep_indices[] */
+    /* Resolve needs[] -> dep_indices[] via O(1) hash lookup */
     for (size_t i = 0; i < n; ++i) {
         fci_job_t *job = &p->jobs[i];
         if (job->needs_count == 0) {
@@ -866,6 +895,7 @@ static fci_status_t resolve_and_analyze_dag(fci_pipeline_t *p, fci_err_t *err) {
         job->dep_indices = (uint32_t *)fci_arena_calloc(&p->arena, job->needs_count,
                                                         sizeof(uint32_t));
         if (job->dep_indices == NULL) {
+            free(ht);
             free(indeg);
             free(out_counts);
             free(queue);
@@ -873,8 +903,19 @@ static fci_status_t resolve_and_analyze_dag(fci_pipeline_t *p, fci_err_t *err) {
         }
         size_t unique_deps = 0;
         for (size_t d = 0; d < job->needs_count; ++d) {
-            int32_t dep_idx = fci_pipeline_find_job(p, job->needs[d]);
+            const char *need = job->needs[d];
+            int32_t     dep_idx = -1;
+            size_t      slot    = (size_t)(manifest_hash_id(need) & (uint64_t)ht_mask);
+            while (ht[slot] != 0U) {
+                size_t cand = (size_t)(ht[slot] - 1U);
+                if (strcmp(p->jobs[cand].id, need) == 0) {
+                    dep_idx = (int32_t)cand;
+                    break;
+                }
+                slot = (slot + 1U) & ht_mask;
+            }
             if (dep_idx < 0) {
+                free(ht);
                 free(indeg);
                 free(out_counts);
                 free(queue);
@@ -883,6 +924,7 @@ static fci_status_t resolve_and_analyze_dag(fci_pipeline_t *p, fci_err_t *err) {
                                    job->id, job->needs[d]);
             }
             if ((size_t)dep_idx == i) {
+                free(ht);
                 free(indeg);
                 free(out_counts);
                 free(queue);
@@ -904,6 +946,7 @@ static fci_status_t resolve_and_analyze_dag(fci_pipeline_t *p, fci_err_t *err) {
         }
         job->dep_count = unique_deps;
     }
+    free(ht);
 
     /* Build reverse adjacency list (u -> children depending on u) for O(V+E) Kahn + critical path */
     uint32_t **children = (uint32_t **)calloc(n, sizeof(uint32_t *));

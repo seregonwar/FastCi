@@ -1054,6 +1054,96 @@ static void test_audit_regressions_128_http(void) {
     stop_service(&f);
 }
 
+typedef struct {
+    fci_dist_http_client_t client;
+    job_strings_t          job;
+    uint64_t               job_id;
+    bool                   do_complete;
+    int                    status;
+} lp_trigger_arg_t;
+
+static void lp_trigger_thread(void *arg) {
+    lp_trigger_arg_t *a = (lp_trigger_arg_t *)arg;
+    fci_sleep_ms(35U);
+    if (!a->do_complete) {
+        a->status = submit_job(&a->client, &a->job, 30000U, &a->job_id);
+    } else {
+        a->status = result_job(&a->client, a->job_id, "w1", &a->job);
+    }
+}
+
+static void test_dist_long_poll_and_query_validation(void) {
+    svc_fixture_t f;
+    EXPECT_TRUE(start_service(&f, 30000U, 50U));
+    if (f.thread == NULL) return;
+
+    fci_dist_http_client_t c;
+    EXPECT_TRUE(make_client(&f, "test-token-0123456789", &c));
+    EXPECT_STATUS(register_worker(&c, "w1", 2U), 200);
+
+    /* Query parameter validation: malformed wait_ms / unknown params -> 400 */
+    char *resp = NULL;
+    EXPECT_STATUS(call_http(&c, "GET", "/dist/jobs/next?worker_id=w1&wait_ms=abc", NULL, &resp), 400);
+    free(resp);
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "GET", "/dist/jobs/next?worker_id=w1&extra=1", NULL, &resp), 400);
+    free(resp);
+
+    /* 1. Long-poll /dist/jobs/next wakes promptly when a job is submitted */
+    lp_trigger_arg_t sub;
+    memset(&sub, 0, sizeof(sub));
+    EXPECT_TRUE(make_client(&f, "test-token-0123456789", &sub.client));
+    fill_job_strings(&sub.job, 777U);
+    sub.do_complete = false;
+    fci_thread_t *th1 = fci_thread_create(lp_trigger_thread, &sub);
+    EXPECT_TRUE(th1 != NULL);
+
+    uint64_t t0 = fci_now_ns();
+    resp = NULL;
+    int st_next = call_http(&c, "GET", "/dist/jobs/next?worker_id=w1&wait_ms=500", NULL, &resp);
+    uint64_t next_ms = (fci_now_ns() - t0) / 1000000ULL;
+    if (th1 != NULL) fci_thread_join(th1);
+    EXPECT_STATUS(sub.status, 200);
+    EXPECT_STATUS(st_next, 200);
+    EXPECT_TRUE(sub.job_id != 0U && json_view_id(resp) == sub.job_id);
+    EXPECT_TRUE(next_ms < 450ULL);
+    free(resp);
+
+    /* Invalid query on /dist/jobs/<id> -> 400 */
+    char bad_get[96];
+    (void)snprintf(bad_get, sizeof(bad_get), "/dist/jobs/%llu?foo=bar",
+                   (unsigned long long)sub.job_id);
+    resp = NULL;
+    EXPECT_STATUS(call_http(&c, "GET", bad_get, NULL, &resp), 400);
+    free(resp);
+
+    /* 2. Long-poll /dist/jobs/<id>?wait_ms=500 wakes promptly on completion */
+    lp_trigger_arg_t fin;
+    memset(&fin, 0, sizeof(fin));
+    EXPECT_TRUE(make_client(&f, "test-token-0123456789", &fin.client));
+    fin.job         = sub.job;
+    fin.job_id      = sub.job_id;
+    fin.do_complete = true;
+    fci_thread_t *th2 = fci_thread_create(lp_trigger_thread, &fin);
+    EXPECT_TRUE(th2 != NULL);
+
+    char lp_get[96];
+    (void)snprintf(lp_get, sizeof(lp_get), "/dist/jobs/%llu?wait_ms=500",
+                   (unsigned long long)sub.job_id);
+    uint64_t t1 = fci_now_ns();
+    resp = NULL;
+    int st_get = call_http(&c, "GET", lp_get, NULL, &resp);
+    uint64_t get_ms = (fci_now_ns() - t1) / 1000000ULL;
+    if (th2 != NULL) fci_thread_join(th2);
+    EXPECT_STATUS(fin.status, 200);
+    EXPECT_STATUS(st_get, 200);
+    EXPECT_TRUE(json_has(resp, "\"state\":\"done\""));
+    EXPECT_TRUE(get_ms < 450ULL);
+    free(resp);
+
+    stop_service(&f);
+}
+
 int main(void) {
     test_parse_head();
 
@@ -1075,6 +1165,7 @@ int main(void) {
 
     test_phase3_stats_metrics_quotas_and_persistence();
     test_audit_regressions_128_http();
+    test_dist_long_poll_and_query_validation();
 
     if (g_failures != 0) {
         fprintf(stderr, "dist http tests: %d failure(s)\n", g_failures);

@@ -49,29 +49,40 @@ typedef int fci_sock_t;
 #endif
 
 enum {
-    RC_MAX_META_BYTES = 16U * 1024U * 1024U,
-    RC_MAX_BODY_BYTES = 256U * 1024U * 1024U,
-    RC_HDR_BUF_MAX    = 16384U,
-    RC_IO_CHUNK       = 65536U,
-    RC_DEFAULT_TO_MS  = 10000U,
-    RC_SRV_QUEUE_CAP  = 128U,
-    RC_SRV_MAX_WORKERS = 64U
+    RC_MAX_META_BYTES  = 16U * 1024U * 1024U,
+    RC_MAX_BODY_BYTES  = 256U * 1024U * 1024U,
+    RC_HDR_BUF_MAX     = 16384U,
+    RC_IO_CHUNK        = 65536U,
+    RC_DEFAULT_TO_MS   = 10000U,
+    RC_SRV_QUEUE_CAP   = 128U,
+    RC_SRV_MAX_WORKERS = 64U,
+    RC_KA_POOL_MAX     = 16U
 };
 
+#define RC_DNS_TTL_NS (60ULL * 1000000000ULL)
+
 struct fci_remote_cas {
-    fci_remote_scheme_t scheme;
-    char                raw_url[FCI_MAX_PATH];
-    char                file_root[FCI_MAX_PATH];
-    char                host[256];
-    char                port_str[16];
-    char                prefix[512];
-    char                bearer_token[512];
-    uint32_t            timeout_ms;
-    bool                read_only;
-    fci_remote_cas_stats_t stats;
-    fci_mutex_t        *mu;
-    fci_mutex_t        *net_mu;
-    fci_sock_t          ka_sock;
+    fci_remote_scheme_t     scheme;
+    char                    raw_url[FCI_MAX_PATH];
+    char                    file_root[FCI_MAX_PATH];
+    char                    host[256];
+    char                    port_str[16];
+    char                    prefix[512];
+    char                    bearer_token[512];
+    uint32_t                timeout_ms;
+    bool                    read_only;
+    fci_remote_cas_stats_t  stats;
+    fci_mutex_t            *mu;
+    fci_mutex_t            *net_mu;
+    fci_sock_t              ka_pool[RC_KA_POOL_MAX];
+    size_t                  ka_count;
+    bool                    dns_valid;
+    int                     dns_family;
+    int                     dns_socktype;
+    int                     dns_protocol;
+    size_t                  dns_addrlen;
+    struct sockaddr_storage dns_addr;
+    uint64_t                dns_expires_ns;
 };
 
 /* ============================================================================
@@ -276,7 +287,24 @@ static bool sock_connect_timed(fci_sock_t cand, const struct sockaddr *addr,
 #endif
 }
 
-static fci_sock_t sock_connect_host(const char *host, const char *port, uint32_t timeout_ms) {
+static fci_sock_t sock_connect_addr(int family, int socktype, int protocol,
+                                    const struct sockaddr *addr, size_t addrlen,
+                                    uint32_t timeout_ms) {
+    uint32_t eff_to = (timeout_ms > 0U) ? timeout_ms : RC_DEFAULT_TO_MS;
+    fci_sock_t cand = socket(family, socktype, protocol);
+    if (cand == FCI_INVALID_SOCK) return FCI_INVALID_SOCK;
+    sock_set_timeouts(cand, eff_to);
+    sock_set_nodelay(cand);
+    if (sock_connect_timed(cand, addr, addrlen, eff_to)) {
+        return cand;
+    }
+    sock_close(cand);
+    return FCI_INVALID_SOCK;
+}
+
+static fci_sock_t sock_connect_host_ex(const char *host, const char *port, uint32_t timeout_ms,
+                                       struct sockaddr_storage *addr_out, size_t *addrlen_out,
+                                       int *family_out, int *socktype_out, int *protocol_out) {
     net_init_once();
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -303,11 +331,73 @@ static fci_sock_t sock_connect_host(const char *host, const char *port, uint32_t
         sock_set_nodelay(cand);
         if (sock_connect_timed(cand, ai->ai_addr, (size_t)ai->ai_addrlen, step_ms)) {
             s = cand;
+            if (addr_out != NULL && addrlen_out != NULL &&
+                (size_t)ai->ai_addrlen <= sizeof(*addr_out)) {
+                memset(addr_out, 0, sizeof(*addr_out));
+                memcpy(addr_out, ai->ai_addr, (size_t)ai->ai_addrlen);
+                *addrlen_out = (size_t)ai->ai_addrlen;
+                if (family_out != NULL)   *family_out   = ai->ai_family;
+                if (socktype_out != NULL) *socktype_out = ai->ai_socktype;
+                if (protocol_out != NULL) *protocol_out = ai->ai_protocol;
+            }
             break;
         }
         sock_close(cand);
     }
     freeaddrinfo(res);
+    return s;
+}
+
+static fci_sock_t sock_connect_rc(fci_remote_cas_t *rc) {
+    net_init_once();
+    struct sockaddr_storage cached;
+    size_t cached_len = 0U;
+    int    fam = 0, stype = 0, proto = 0;
+    bool   have_cached = false;
+
+    uint64_t now = fci_now_ns();
+    fci_mutex_lock(rc->net_mu);
+    if (rc->dns_valid && now < rc->dns_expires_ns &&
+        rc->dns_addrlen > 0U && rc->dns_addrlen <= sizeof(cached)) {
+        cached      = rc->dns_addr;
+        cached_len  = rc->dns_addrlen;
+        fam         = rc->dns_family;
+        stype       = rc->dns_socktype;
+        proto       = rc->dns_protocol;
+        have_cached = true;
+    }
+    fci_mutex_unlock(rc->net_mu);
+
+    if (have_cached) {
+        fci_sock_t s = sock_connect_addr(fam, stype, proto,
+                                         (const struct sockaddr *)&cached, cached_len,
+                                         rc->timeout_ms);
+        if (s != FCI_INVALID_SOCK) {
+            return s;
+        }
+        /* Cached endpoint failed: invalidate and re-resolve via getaddrinfo. */
+        fci_mutex_lock(rc->net_mu);
+        rc->dns_valid = false;
+        fci_mutex_unlock(rc->net_mu);
+    }
+
+    struct sockaddr_storage resolved;
+    size_t resolved_len = 0U;
+    int    rfam = 0, rstype = 0, rproto = 0;
+    fci_sock_t s = sock_connect_host_ex(rc->host, rc->port_str, rc->timeout_ms,
+                                        &resolved, &resolved_len,
+                                        &rfam, &rstype, &rproto);
+    if (s != FCI_INVALID_SOCK && resolved_len > 0U) {
+        fci_mutex_lock(rc->net_mu);
+        rc->dns_addr       = resolved;
+        rc->dns_addrlen    = resolved_len;
+        rc->dns_family     = rfam;
+        rc->dns_socktype   = rstype;
+        rc->dns_protocol   = rproto;
+        rc->dns_expires_ns = fci_now_ns() + RC_DNS_TTL_NS;
+        rc->dns_valid      = true;
+        fci_mutex_unlock(rc->net_mu);
+    }
     return s;
 }
 
@@ -526,9 +616,12 @@ fci_remote_cas_t *fci_remote_cas_open(const fci_remote_cas_opts_t *opts, fci_err
         (void)fci_err_set(err, FCI_ERR_NOMEM, "OOM creating remote CAS handle");
         return NULL;
     }
-    rc->mu      = fci_mutex_create();
-    rc->net_mu  = fci_mutex_create();
-    rc->ka_sock = FCI_INVALID_SOCK;
+    rc->mu       = fci_mutex_create();
+    rc->net_mu   = fci_mutex_create();
+    rc->ka_count = 0U;
+    for (size_t i = 0U; i < RC_KA_POOL_MAX; ++i) {
+        rc->ka_pool[i] = FCI_INVALID_SOCK;
+    }
     if (rc->mu == NULL || rc->net_mu == NULL) {
         fci_mutex_destroy(rc->mu);
         fci_mutex_destroy(rc->net_mu);
@@ -580,10 +673,13 @@ fci_remote_cas_t *fci_remote_cas_open(const fci_remote_cas_opts_t *opts, fci_err
 
 void fci_remote_cas_close(fci_remote_cas_t *rc) {
     if (rc == NULL) return;
-    if (rc->ka_sock != FCI_INVALID_SOCK) {
-        sock_close(rc->ka_sock);
-        rc->ka_sock = FCI_INVALID_SOCK;
+    for (size_t i = 0U; i < rc->ka_count; ++i) {
+        if (rc->ka_pool[i] != FCI_INVALID_SOCK) {
+            sock_close(rc->ka_pool[i]);
+            rc->ka_pool[i] = FCI_INVALID_SOCK;
+        }
     }
+    rc->ka_count = 0U;
     fci_mutex_destroy(rc->net_mu);
     fci_mutex_destroy(rc->mu);
     free(rc);
@@ -648,24 +744,24 @@ static fci_sock_t sock_checkout_http(fci_remote_cas_t *rc, bool *reused_out) {
     if (reused_out != NULL) *reused_out = false;
     fci_sock_t s = FCI_INVALID_SOCK;
     fci_mutex_lock(rc->net_mu);
-    if (rc->ka_sock != FCI_INVALID_SOCK) {
-        s           = rc->ka_sock;
-        rc->ka_sock = FCI_INVALID_SOCK;
+    if (rc->ka_count > 0U) {
+        s = rc->ka_pool[--rc->ka_count];
+        rc->ka_pool[rc->ka_count] = FCI_INVALID_SOCK;
         if (reused_out != NULL) *reused_out = true;
     }
     fci_mutex_unlock(rc->net_mu);
     if (s != FCI_INVALID_SOCK) {
         return s;
     }
-    return sock_connect_host(rc->host, rc->port_str, rc->timeout_ms);
+    return sock_connect_rc(rc);
 }
 
 static void sock_return_http(fci_remote_cas_t *rc, fci_sock_t s) {
     if (s == FCI_INVALID_SOCK) return;
     fci_mutex_lock(rc->net_mu);
-    if (rc->ka_sock == FCI_INVALID_SOCK) {
-        rc->ka_sock = s;
-        s           = FCI_INVALID_SOCK;
+    if (rc->ka_count < RC_KA_POOL_MAX) {
+        rc->ka_pool[rc->ka_count++] = s;
+        s = FCI_INVALID_SOCK;
     }
     fci_mutex_unlock(rc->net_mu);
     if (s != FCI_INVALID_SOCK) {
@@ -821,7 +917,7 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
         bool       reused = false;
         fci_sock_t s      = (attempt == 0)
                             ? sock_checkout_http(rc, &reused)
-                            : sock_connect_host(rc->host, rc->port_str, rc->timeout_ms);
+                            : sock_connect_rc(rc);
         if (s == FCI_INVALID_SOCK) {
             return false;
         }
@@ -999,7 +1095,7 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
         bool       reused = false;
         fci_sock_t s      = (attempt == 0)
                             ? sock_checkout_http(rc, &reused)
-                            : sock_connect_host(rc->host, rc->port_str, rc->timeout_ms);
+                            : sock_connect_rc(rc);
         if (s == FCI_INVALID_SOCK) {
             (void)fclose(fp);
             return false;
@@ -1105,13 +1201,6 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
     char cfg_path[FCI_MAX_PATH + 128U];
     cfg_path[0] = '\0';
     if (rc->bearer_token[0] != '\0') {
-        uint64_t cseq = rc_next_seq();
-        int pn = snprintf(cfg_path, sizeof(cfg_path), "%s/rc_cfg_%lu_%llu_%llu.txt",
-                          tmp_dir, rc_pid(), (unsigned long long)fci_now_ns(),
-                          (unsigned long long)cseq);
-        if (pn <= 0 || (size_t)pn >= sizeof(cfg_path)) {
-            return false;
-        }
         char   cfg_body[1152];
         size_t pos = 0U;
         const char *pfx = "header = \"Authorization: Bearer ";
@@ -1136,7 +1225,16 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
         cfg_body[pos++] = '"';
         cfg_body[pos++] = '\n';
         cfg_body[pos]   = '\0';
+
+        uint64_t cseq = rc_next_seq();
+        int pn = snprintf(cfg_path, sizeof(cfg_path), "%s/rc_cfg_%lu_%llu_%llu.txt",
+                          tmp_dir, rc_pid(), (unsigned long long)fci_now_ns(),
+                          (unsigned long long)cseq);
+        if (pn <= 0 || (size_t)pn >= sizeof(cfg_path)) {
+            return false;
+        }
         if (fci_write_file_atomic(cfg_path, cfg_body, pos, 0600U, NULL) != FCI_OK) {
+            (void)fci_remove_file(cfg_path);
             return false;
         }
     }
@@ -2202,7 +2300,7 @@ fci_status_t fci_remote_cas_ping(fci_remote_cas_t *rc, uint64_t *rtt_ns_out,
     }
 
     if (rc->scheme == FCI_REMOTE_HTTP) {
-        fci_sock_t s = sock_connect_host(rc->host, rc->port_str, rc->timeout_ms);
+        fci_sock_t s = sock_connect_rc(rc);
         if (s == FCI_INVALID_SOCK) {
             if (detail != NULL && detail_cap > 0) {
                 (void)snprintf(detail, detail_cap, "connect failed (%s:%s)", rc->host, rc->port_str);
@@ -2849,7 +2947,7 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
 
     for (;;) {
         uint32_t wait_budget_ms = (req_idx == 0U) ? 15000U
-                                                  : ((opts->max_requests > 0U) ? 1500U : 10000U);
+                                                  : ((opts->max_requests > 0U) ? 1500U : 2500U);
         sock_set_timeouts(c, wait_budget_ms);
 
         /* Poll before blocking on an idle keep-alive socket so shutdown is immediate */
@@ -3218,12 +3316,32 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 continue;
             }
 
-            /* Hash and send the same open file; no re-open between metadata
-             * and body. */
-            uint64_t fsize = 0U;
+            /* Immutable content-addressed /blobs/<hex> objects were verified
+             * against BLAKE3(body) == route_hex on PUT and are re-verified by
+             * the client on download: read file size from the open descriptor
+             * without hashing the entire file a second time on disk. */
+            uint64_t fsize   = 0U;
             char     fhex[65];
-            fhex[0] = '\0';
-            if (!http_stream_hash(fp, &fsize, fhex)) {
+            fhex[0]          = '\0';
+            bool     got_meta = false;
+            if (strcmp(route_kind, "blobs") == 0) {
+#if defined(FCI_OS_WINDOWS)
+                __int64 flen = _filelengthi64(_fileno(fp));
+                if (flen >= 0) {
+                    fsize = (uint64_t)flen;
+                    memcpy(fhex, route_hex, 65U);
+                    got_meta = true;
+                }
+#else
+                struct stat fd_st;
+                if (fstat(fileno(fp), &fd_st) == 0 && fd_st.st_size >= 0) {
+                    fsize = (uint64_t)fd_st.st_size;
+                    memcpy(fhex, route_hex, 65U);
+                    got_meta = true;
+                }
+#endif
+            }
+            if (!got_meta && !http_stream_hash(fp, &fsize, fhex)) {
                 (void)fclose(fp);
                 srv_count_error(ctx);
                 srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"read failed\"}",

@@ -2574,14 +2574,21 @@ static void dw_worker_main(void *arg) {
             fci_sleep_ms(ctx->poll_ms);
             continue;
         }
-        char path[128];
-        (void)snprintf(path, sizeof(path), "/dist/jobs/next?worker_id=%s",
-                       ctx->worker_id);
+        uint32_t wait_ms = (ctx->poll_ms > 500U) ? 500U : ctx->poll_ms;
+        char path[160];
+        if (wait_ms > 0U) {
+            (void)snprintf(path, sizeof(path), "/dist/jobs/next?worker_id=%s&wait_ms=%u",
+                           ctx->worker_id, (unsigned)wait_ms);
+        } else {
+            (void)snprintf(path, sizeof(path), "/dist/jobs/next?worker_id=%s",
+                           ctx->worker_id);
+        }
         fci_err_t err;
         fci_err_clear(&err);
-        char  *body = NULL;
-        size_t blen = 0U;
-        int    status = 0;
+        char    *body   = NULL;
+        size_t   blen   = 0U;
+        int      status = 0;
+        uint64_t req_t0 = fci_now_ns();
         fci_status_t st = fci_dist_http_client_call(&ctx->sched, "GET", path, NULL,
                                                     0U, &status, &body, &blen, &err);
         if (st != FCI_OK) {
@@ -2591,7 +2598,10 @@ static void dw_worker_main(void *arg) {
         }
         if (status == 204) {
             free(body);
-            fci_sleep_ms(ctx->poll_ms);
+            uint64_t elapsed_ms = (fci_now_ns() - req_t0) / 1000000ULL;
+            if (elapsed_ms < (uint64_t)ctx->poll_ms) {
+                fci_sleep_ms((uint32_t)((uint64_t)ctx->poll_ms - elapsed_ms));
+            }
             continue;
         }
         if (status == 404) {

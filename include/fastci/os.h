@@ -174,6 +174,7 @@ void          fci_mutex_unlock(fci_mutex_t *m);
 fci_cond_t   *fci_cond_create(void);
 void          fci_cond_destroy(fci_cond_t *c);
 void          fci_cond_wait(fci_cond_t *c, fci_mutex_t *m);
+bool          fci_cond_timedwait(fci_cond_t *c, fci_mutex_t *m, uint32_t timeout_ms);
 void          fci_cond_signal(fci_cond_t *c);
 void          fci_cond_broadcast(fci_cond_t *c);
 

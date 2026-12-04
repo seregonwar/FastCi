@@ -2430,6 +2430,9 @@ fci_cond_t *fci_cond_create(void) {
 }
 void fci_cond_destroy(fci_cond_t *c)              { free(c); }
 void fci_cond_wait(fci_cond_t *c, fci_mutex_t *m) { SleepConditionVariableCS(&c->cv, &m->cs, INFINITE); }
+bool fci_cond_timedwait(fci_cond_t *c, fci_mutex_t *m, uint32_t timeout_ms) {
+    return SleepConditionVariableCS(&c->cv, &m->cs, (DWORD)timeout_ms) != 0;
+}
 void fci_cond_signal(fci_cond_t *c)               { WakeConditionVariable(&c->cv); }
 void fci_cond_broadcast(fci_cond_t *c)            { WakeAllConditionVariable(&c->cv); }
 
@@ -2502,6 +2505,17 @@ void fci_cond_destroy(fci_cond_t *c) {
     }
 }
 void fci_cond_wait(fci_cond_t *c, fci_mutex_t *m) { (void)pthread_cond_wait(&c->cv, &m->mu); }
+bool fci_cond_timedwait(fci_cond_t *c, fci_mutex_t *m, uint32_t timeout_ms) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return false;
+    }
+    uint64_t nsec = (uint64_t)ts.tv_nsec + (uint64_t)(timeout_ms % 1000U) * 1000000ULL;
+    ts.tv_sec  += (time_t)(timeout_ms / 1000U) + (time_t)(nsec / 1000000000ULL);
+    ts.tv_nsec  = (long)(nsec % 1000000000ULL);
+    int rc = pthread_cond_timedwait(&c->cv, &m->mu, &ts);
+    return rc == 0;
+}
 void fci_cond_signal(fci_cond_t *c)               { (void)pthread_cond_signal(&c->cv); }
 void fci_cond_broadcast(fci_cond_t *c)            { (void)pthread_cond_broadcast(&c->cv); }
 

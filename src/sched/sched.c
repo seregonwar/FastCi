@@ -610,15 +610,29 @@ typedef struct {
     uint32_t     worker_id;
 } worker_arg_t;
 
+/* Insert ready job keeping ctx->ready[] sorted by critical_path_weight descending */
+static void ready_push_sorted(sched_ctx_t *ctx, uint32_t idx) {
+    uint32_t w   = ctx->pipeline->jobs[idx].critical_path_weight;
+    size_t   pos = ctx->ready_count;
+    while (pos > 0U &&
+           ctx->pipeline->jobs[ctx->ready[pos - 1U]].critical_path_weight < w) {
+        ctx->ready[pos] = ctx->ready[pos - 1U];
+        pos--;
+    }
+    ctx->ready[pos] = idx;
+    ctx->ready_count++;
+}
+
 /* Pick highest critical-path-weight ready job that fits CPU/RAM budgets */
 static bool pick_next_job(sched_ctx_t *ctx, uint32_t *job_idx_out) {
     if (ctx->ready_count == 0 || ctx->abort_pipeline) {
         return false;
     }
 
-    size_t   best_pos    = SIZE_MAX;
-    uint32_t best_weight = 0;
+    size_t best_pos = SIZE_MAX;
 
+    /* ready[] is sorted descending by critical_path_weight, so the first job
+     * that fits CPU/RAM budgets is guaranteed to have maximum weight. */
     for (size_t i = 0; i < ctx->ready_count; ++i) {
         uint32_t         idx = ctx->ready[i];
         const fci_job_t *j   = &ctx->pipeline->jobs[idx];
@@ -628,10 +642,8 @@ static bool pick_next_job(sched_ctx_t *ctx, uint32_t *job_idx_out) {
 
         /* Deadlock prevention: if no jobs are currently running, admit regardless of cap */
         if ((fits_cpu && fits_ram) || ctx->running_count == 0) {
-            if (best_pos == SIZE_MAX || j->critical_path_weight > best_weight) {
-                best_pos    = i;
-                best_weight = j->critical_path_weight;
-            }
+            best_pos = i;
+            break;
         }
     }
 
@@ -640,8 +652,11 @@ static bool pick_next_job(sched_ctx_t *ctx, uint32_t *job_idx_out) {
     }
 
     uint32_t picked = ctx->ready[best_pos];
-    /* Swap-remove from ready array */
-    ctx->ready[best_pos] = ctx->ready[ctx->ready_count - 1U];
+    /* Preserve descending weight order on removal */
+    if (best_pos + 1U < ctx->ready_count) {
+        memmove(&ctx->ready[best_pos], &ctx->ready[best_pos + 1U],
+                (ctx->ready_count - best_pos - 1U) * sizeof(uint32_t));
+    }
     ctx->ready_count--;
 
     const fci_job_t *j = &ctx->pipeline->jobs[picked];
@@ -1063,7 +1078,7 @@ static void worker_thread_fn(void *arg) {
                     continue;
                 }
                 if (ctx->rem_deps[child] > 0 && --ctx->rem_deps[child] == 0) {
-                    ctx->ready[ctx->ready_count++] = child;
+                    ready_push_sorted(ctx, child);
                 }
             }
         }
@@ -1289,7 +1304,7 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
             ctx.children[u][cpos[u]++] = (uint32_t)v;
         }
         if (ctx.rem_deps[v] == 0) {
-            ctx.ready[ctx.ready_count++] = (uint32_t)v;
+            ready_push_sorted(&ctx, (uint32_t)v);
         }
     }
     free(cpos);

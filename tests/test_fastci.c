@@ -13756,6 +13756,187 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+typedef struct {
+    fci_mutex_t *mu;
+    fci_cond_t  *cv;
+    bool         ready;
+} cond_wake_arg_t;
+
+static void cond_wake_thread(void *arg) {
+    cond_wake_arg_t *a = (cond_wake_arg_t *)arg;
+    fci_sleep_ms(20U);
+    fci_mutex_lock(a->mu);
+    a->ready = true;
+    fci_cond_signal(a->cv);
+    fci_mutex_unlock(a->mu);
+}
+
+static void test_perf_bottlenecks_dag_cond_and_remote_pool(void) {
+    /* 1. Portable fci_cond_timedwait timeout + early wakeup */
+    fci_mutex_t *mu = fci_mutex_create();
+    fci_cond_t  *cv = fci_cond_create();
+    EXPECT_TRUE(mu != NULL && cv != NULL);
+    if (mu != NULL && cv != NULL) {
+        fci_mutex_lock(mu);
+        bool woken = fci_cond_timedwait(cv, mu, 25U);
+        fci_mutex_unlock(mu);
+        EXPECT_TRUE(!woken);
+
+        cond_wake_arg_t wa = {mu, cv, false};
+        fci_thread_t *th = fci_thread_create(cond_wake_thread, &wa);
+        EXPECT_TRUE(th != NULL);
+        if (th != NULL) {
+            uint64_t t0 = fci_now_ns();
+            fci_mutex_lock(mu);
+            while (!wa.ready) {
+                (void)fci_cond_timedwait(cv, mu, 1000U);
+            }
+            bool got_ready = wa.ready;
+            fci_mutex_unlock(mu);
+            fci_thread_join(th);
+            uint64_t elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+            EXPECT_TRUE(got_ready);
+            EXPECT_TRUE(elapsed_ms < 800ULL);
+        }
+    }
+    fci_cond_destroy(cv);
+    fci_mutex_destroy(mu);
+
+    /* 2. O(N) hash-set manifest DAG resolution (128 jobs + duplicate/unknown checks) */
+    {
+        size_t cap = 65536U;
+        char  *buf = (char *)malloc(cap);
+        EXPECT_TRUE(buf != NULL);
+        if (buf != NULL) {
+            size_t pos = 0U;
+            pos += (size_t)snprintf(buf + pos, cap - pos,
+                                    "{\"name\":\"dag128\",\"jobs\":[");
+            for (unsigned i = 0U; i < 128U; ++i) {
+                if (i == 0U) {
+                    pos += (size_t)snprintf(buf + pos, cap - pos,
+                                            "{\"id\":\"j%u\",\"cmd\":[\"true\"]}", i);
+                } else {
+                    pos += (size_t)snprintf(buf + pos, cap - pos,
+                                            ",{\"id\":\"j%u\",\"needs\":[\"j%u\"],\"cmd\":[\"true\"]}",
+                                            i, i - 1U);
+                }
+            }
+            pos += (size_t)snprintf(buf + pos, cap - pos, "]}");
+
+            fci_pipeline_t p;
+            fci_err_t      err;
+            fci_err_clear(&err);
+            EXPECT_EQ_U64(fci_manifest_parse_mem(buf, pos, ".", &p, &err), FCI_OK);
+            EXPECT_EQ_U64(p.job_count, 128U);
+            EXPECT_TRUE(p.topo_order != NULL);
+            if (p.job_count == 128U && p.topo_order != NULL) {
+                EXPECT_EQ_U64(p.topo_order[0], 0U);
+                EXPECT_EQ_U64(p.topo_order[127], 127U);
+            }
+            fci_pipeline_free(&p);
+
+            const char *dup_json =
+                "{\"name\":\"dup\",\"jobs\":["
+                "{\"id\":\"a\",\"cmd\":[\"true\"]},"
+                "{\"id\":\"a\",\"cmd\":[\"true\"]}]}";
+            fci_err_clear(&err);
+            EXPECT_EQ_U64(fci_manifest_parse_mem(dup_json, strlen(dup_json), ".", &p, &err),
+                          FCI_ERR_PARSE);
+
+            const char *unk_json =
+                "{\"name\":\"unk\",\"jobs\":["
+                "{\"id\":\"a\",\"needs\":[\"missing\"],\"cmd\":[\"true\"]}]}";
+            fci_err_clear(&err);
+            EXPECT_EQ_U64(fci_manifest_parse_mem(unk_json, strlen(unk_json), ".", &p, &err),
+                          FCI_ERR_PARSE);
+            free(buf);
+        }
+    }
+
+    /* 3. Remote CAS fast /blobs/<hex> GET (no double disk read) + keep-alive pool */
+    {
+        char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH], cas_a_dir[FCI_MAX_PATH], cas_b_dir[FCI_MAX_PATH];
+        (void)snprintf(root, sizeof(root), ".fastci_t_rpool_%llu", (unsigned long long)fci_now_ns());
+        EXPECT_EQ_U64(fci_path_join(srv_dir,   sizeof(srv_dir),   root, "srv"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cas_a_dir, sizeof(cas_a_dir), root, "cas_a"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cas_b_dir, sizeof(cas_b_dir), root, "cas_b"), FCI_OK);
+
+        fci_err_t err;
+        fci_err_clear(&err);
+        fci_cas_t cas_a, cas_b;
+        EXPECT_EQ_U64(fci_cas_open(&cas_a, cas_a_dir, 1U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_cas_open(&cas_b, cas_b_dir, 1U, &err), FCI_OK);
+
+        volatile uint16_t bound_port = 0;
+        test_srv_arg_t    srv_arg;
+        memset(&srv_arg, 0, sizeof(srv_arg));
+        srv_arg.opts.bind_host       = "127.0.0.1";
+        srv_arg.opts.port            = 0;
+        srv_arg.opts.storage_dir     = srv_dir;
+        srv_arg.opts.workers         = 4U;
+        srv_arg.opts.max_requests    = 12U; /* 6 PUTs + 6 GETs */
+        srv_arg.opts.quiet           = true;
+        srv_arg.opts.bound_port_out  = &bound_port;
+
+#if defined(FCI_OS_WINDOWS)
+        uintptr_t th = _beginthreadex(NULL, 0, test_srv_thread, &srv_arg, 0, NULL);
+        EXPECT_TRUE(th != 0);
+#else
+        pthread_t th;
+        EXPECT_EQ_U64((uint64_t)pthread_create(&th, NULL, test_srv_thread, &srv_arg), 0U);
+#endif
+        for (int w = 0; w < 200 && bound_port == 0; ++w) test_sleep_ms(10U);
+        EXPECT_TRUE(bound_port != 0);
+
+        char url[128];
+        (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)bound_port);
+        fci_remote_cas_opts_t ropts;
+        memset(&ropts, 0, sizeof(ropts));
+        ropts.url        = url;
+        ropts.timeout_ms = 5000U;
+        fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+        EXPECT_TRUE(rc != NULL);
+
+        fci_digest_t digs[6];
+        char         payloads[6][64];
+        for (int i = 0; i < 6; ++i) {
+            int n = snprintf(payloads[i], sizeof(payloads[i]),
+                             "fastci-blob-fastpath-payload-%d-abcdef0123456789", i);
+            EXPECT_TRUE(n > 0);
+            fci_blake3(payloads[i], (size_t)n, &digs[i]);
+            EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_a, &digs[i], payloads[i], (size_t)n, &err), FCI_OK);
+            EXPECT_EQ_U64(fci_remote_cas_push_blob_checked(rc, &cas_a, &digs[i]), FCI_OK);
+        }
+        for (int i = 0; i < 6; ++i) {
+            bool hit = false;
+            EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas_b, &digs[i], &hit), FCI_OK);
+            EXPECT_TRUE(hit);
+            uint8_t *got = NULL;
+            size_t   glen = 0U;
+            bool     lhit = false;
+            EXPECT_EQ_U64(fci_cas_read_blob(&cas_b, &digs[i], 4096U, &got, &glen, &lhit, &err), FCI_OK);
+            EXPECT_TRUE(lhit && glen == strlen(payloads[i]) &&
+                        memcmp(got, payloads[i], glen) == 0);
+            free(got);
+        }
+
+        fci_remote_cas_stats_t st;
+        fci_remote_cas_stats(rc, &st);
+        EXPECT_EQ_U64(st.errors, 0U);
+        EXPECT_EQ_U64(st.hits, 6U);
+        fci_remote_cas_close(rc);
+
+#if defined(FCI_OS_WINDOWS)
+        (void)WaitForSingleObject((HANDLE)th, 5000U);
+        CloseHandle((HANDLE)th);
+#else
+        (void)pthread_join(th, NULL);
+#endif
+        EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+        (void)fci_remove_tree(root, NULL);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -14066,6 +14247,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_blob_integrity_immutability_and_keepalive);
     RUN_TEST(test_audit_regressions_128_core);
     RUN_TEST(test_perf_hotpath_manifest_statcache_and_simd);
+    RUN_TEST(test_perf_bottlenecks_dag_cond_and_remote_pool);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

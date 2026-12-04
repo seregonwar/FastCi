@@ -20,14 +20,37 @@ enum {
     SVC_MAX_SLOTS      = 64U,
     SVC_MAX_REASON     = 128U,
     SVC_DEFAULT_REAPER = 250U,
-    SVC_DEFAULT_SAVE   = 2000U
+    SVC_DEFAULT_SAVE   = 2000U,
+    SVC_MAX_WAIT_MS    = 500U,
+    SVC_HTTP_WORKERS   = 32U
 };
 
 typedef struct {
     const fci_dist_service_opts_t *opts;
     fci_dist_sched_t              *sched;
     char                           token[FCI_DIST_HTTP_AUTH_CAP];
+    fci_mutex_t                   *notify_mu;
+    fci_cond_t                    *work_cv;
+    fci_cond_t                    *done_cv;
+    uint64_t                       work_seq;
+    uint64_t                       done_seq;
 } svc_ctx_t;
+
+static void svc_notify_work(svc_ctx_t *ctx) {
+    if (ctx->notify_mu == NULL || ctx->work_cv == NULL) return;
+    fci_mutex_lock(ctx->notify_mu);
+    ctx->work_seq++;
+    fci_cond_broadcast(ctx->work_cv);
+    fci_mutex_unlock(ctx->notify_mu);
+}
+
+static void svc_notify_done(svc_ctx_t *ctx) {
+    if (ctx->notify_mu == NULL || ctx->done_cv == NULL) return;
+    fci_mutex_lock(ctx->notify_mu);
+    ctx->done_seq++;
+    fci_cond_broadcast(ctx->done_cv);
+    fci_mutex_unlock(ctx->notify_mu);
+}
 
 static int64_t svc_now_ms(void) {
     return (int64_t)(fci_now_ns() / 1000000ULL);
@@ -240,16 +263,55 @@ static bool svc_caps_from_json(const JsonValue *root, fci_dist_caps_t *caps) {
            svc_is_hex64(caps->compiler_id);
 }
 
-static bool svc_query_worker_id(const char *query, char out[FCI_DIST_WORKER_ID_CAP]) {
-    static const char prefix[] = "worker_id=";
+static bool svc_parse_wait_ms_val(const char *val, uint32_t *out) {
+    if (val == NULL || val[0] == '\0' || out == NULL) return false;
+    uint64_t v = 0U;
+    for (size_t i = 0U; val[i] != '\0'; ++i) {
+        char c = val[i];
+        if (c < '0' || c > '9') return false;
+        v = v * 10U + (uint64_t)(c - '0');
+        if (v > 60000U) return false;
+    }
+    *out = (v > (uint64_t)SVC_MAX_WAIT_MS) ? (uint32_t)SVC_MAX_WAIT_MS : (uint32_t)v;
+    return true;
+}
+
+static bool svc_query_next(const char *query, char out[FCI_DIST_WORKER_ID_CAP],
+                           uint32_t *wait_ms_out) {
+    static const char prefix[]  = "worker_id=";
+    static const char wait_pfx[] = "wait_ms=";
+    if (wait_ms_out != NULL) *wait_ms_out = 0U;
     if (query == NULL || strncmp(query, prefix, sizeof(prefix) - 1U) != 0) return false;
     const char *value = query + sizeof(prefix) - 1U;
-    if (value[0] == '\0' || strchr(value, '&') != NULL || strchr(value, '%') != NULL) {
+    if (value[0] == '\0' || strchr(value, '%') != NULL) {
         return false;
     }
-    if (strlen(value) >= (size_t)FCI_DIST_WORKER_ID_CAP) return false;
-    (void)snprintf(out, FCI_DIST_WORKER_ID_CAP, "%s", value);
-    return svc_worker_id_ok(out);
+    const char *amp = strchr(value, '&');
+    size_t      vlen = (amp != NULL) ? (size_t)(amp - value) : strlen(value);
+    if (vlen == 0U || vlen >= (size_t)FCI_DIST_WORKER_ID_CAP) return false;
+    memcpy(out, value, vlen);
+    out[vlen] = '\0';
+    if (!svc_worker_id_ok(out)) return false;
+
+    if (amp != NULL) {
+        const char *rest = amp + 1U;
+        if (strncmp(rest, wait_pfx, sizeof(wait_pfx) - 1U) != 0) return false;
+        uint32_t w = 0U;
+        if (!svc_parse_wait_ms_val(rest + sizeof(wait_pfx) - 1U, &w)) return false;
+        if (wait_ms_out != NULL) *wait_ms_out = w;
+    }
+    return true;
+}
+
+static bool svc_query_wait_ms(const char *query, uint32_t *wait_ms_out) {
+    static const char wait_pfx[] = "wait_ms=";
+    if (wait_ms_out != NULL) *wait_ms_out = 0U;
+    if (query == NULL || query[0] == '\0') return true;
+    if (strncmp(query, wait_pfx, sizeof(wait_pfx) - 1U) != 0) return false;
+    uint32_t w = 0U;
+    if (!svc_parse_wait_ms_val(query + sizeof(wait_pfx) - 1U, &w)) return false;
+    if (wait_ms_out != NULL) *wait_ms_out = w;
+    return true;
 }
 
 static const char *svc_state_name(fci_dist_job_state_t state) {
@@ -461,6 +523,7 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
                                                 svc_now_ms(), &job_id);
     free(arg_storage);
     if (rc == FCI_DIST_OK) {
+        svc_notify_work(ctx);
         JsonValue *out = json_make_object(ja);
         if (out != NULL &&
             json_obj_setz(out, ja, "job_id", json_make_int(ja, (int64_t)job_id)) != JSON_OK) {
@@ -479,14 +542,50 @@ static void svc_handle_submit(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
 
 static void svc_handle_next(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
                             fci_dist_http_resp_t *resp) {
-    char worker_id[FCI_DIST_WORKER_ID_CAP];
-    if (!svc_query_worker_id(req->query, worker_id)) {
+    char     worker_id[FCI_DIST_WORKER_ID_CAP];
+    uint32_t wait_ms = 0U;
+    if (!svc_query_next(req->query, worker_id, &wait_ms)) {
         svc_error(resp, 400, "invalid worker_id query");
         return;
     }
+
+    uint64_t            deadline_ns = (wait_ms > 0U)
+                                      ? (fci_now_ns() + (uint64_t)wait_ms * 1000000ULL)
+                                      : 0ULL;
     fci_dist_job_view_t view;
-    fci_dist_rc_t rc = fci_dist_sched_next_job(ctx->sched, worker_id,
-                                               svc_now_ms(), &view);
+    fci_dist_rc_t       rc = FCI_DIST_NO_JOB;
+
+    for (;;) {
+        uint64_t seq = 0ULL;
+        if (wait_ms > 0U && ctx->notify_mu != NULL) {
+            fci_mutex_lock(ctx->notify_mu);
+            seq = ctx->work_seq;
+            fci_mutex_unlock(ctx->notify_mu);
+        }
+
+        rc = fci_dist_sched_next_job(ctx->sched, worker_id, svc_now_ms(), &view);
+        if (rc != FCI_DIST_NO_JOB || wait_ms == 0U || ctx->notify_mu == NULL) {
+            break;
+        }
+        if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) {
+            break;
+        }
+        uint64_t now_ns = fci_now_ns();
+        if (now_ns >= deadline_ns) {
+            break;
+        }
+        uint64_t rem_ms = (deadline_ns - now_ns + 999999ULL) / 1000000ULL;
+        if (rem_ms == 0ULL) break;
+        if (rem_ms > (uint64_t)SVC_MAX_WAIT_MS) rem_ms = (uint64_t)SVC_MAX_WAIT_MS;
+
+        fci_mutex_lock(ctx->notify_mu);
+        if (ctx->work_seq == seq &&
+            !(ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl))) {
+            (void)fci_cond_timedwait(ctx->work_cv, ctx->notify_mu, (uint32_t)rem_ms);
+        }
+        fci_mutex_unlock(ctx->notify_mu);
+    }
+
     if (rc == FCI_DIST_OK) {
         JsonArena *ja = json_arena_create(NULL, 4096U);
         if (ja == NULL) {
@@ -615,6 +714,7 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     json_arena_destroy(ja);
 
     if (rc == FCI_DIST_OK) {
+        svc_notify_done(ctx);
         svc_ok(resp);
     } else if (rc == FCI_DIST_NOT_FOUND) {
         svc_error(resp, 404, "job not found");
@@ -629,14 +729,58 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
     }
 }
 
-static void svc_handle_get(svc_ctx_t *ctx, uint64_t job_id,
-                           fci_dist_http_resp_t *resp) {
-    fci_dist_job_view_t view;
-    fci_dist_rc_t rc = fci_dist_sched_get(ctx->sched, job_id, svc_now_ms(), &view);
-    if (rc != FCI_DIST_OK) {
-        svc_error(resp, 404, "job not found");
+static void svc_handle_get(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
+                           uint64_t job_id, fci_dist_http_resp_t *resp) {
+    uint32_t wait_ms = 0U;
+    if (!svc_query_wait_ms(req->query, &wait_ms)) {
+        svc_error(resp, 400, "invalid query");
         return;
     }
+
+    uint64_t            deadline_ns = (wait_ms > 0U)
+                                      ? (fci_now_ns() + (uint64_t)wait_ms * 1000000ULL)
+                                      : 0ULL;
+    fci_dist_job_view_t view;
+    fci_dist_rc_t       rc = FCI_DIST_NOT_FOUND;
+
+    for (;;) {
+        uint64_t seq = 0ULL;
+        if (wait_ms > 0U && ctx->notify_mu != NULL) {
+            fci_mutex_lock(ctx->notify_mu);
+            seq = ctx->done_seq;
+            fci_mutex_unlock(ctx->notify_mu);
+        }
+
+        rc = fci_dist_sched_get(ctx->sched, job_id, svc_now_ms(), &view);
+        if (rc != FCI_DIST_OK) {
+            svc_error(resp, 404, "job not found");
+            return;
+        }
+        bool terminal = (view.state == FCI_DIST_JOB_DONE ||
+                         view.state == FCI_DIST_JOB_FAILED ||
+                         view.state == FCI_DIST_JOB_EXPIRED);
+        if (terminal || wait_ms == 0U || ctx->notify_mu == NULL) {
+            break;
+        }
+        if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) {
+            break;
+        }
+        uint64_t now_ns = fci_now_ns();
+        if (now_ns >= deadline_ns) {
+            break;
+        }
+        uint64_t rem_ms = (deadline_ns - now_ns + 999999ULL) / 1000000ULL;
+        if (rem_ms == 0ULL) break;
+        if (rem_ms > (uint64_t)SVC_MAX_WAIT_MS) rem_ms = (uint64_t)SVC_MAX_WAIT_MS;
+
+        fci_mutex_lock(ctx->notify_mu);
+        if (ctx->done_seq == seq &&
+            !(ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl))) {
+            (void)fci_cond_timedwait(ctx->done_cv, ctx->notify_mu, (uint32_t)rem_ms);
+        }
+        fci_mutex_unlock(ctx->notify_mu);
+    }
+
     JsonArena *ja = json_arena_create(NULL, 4096U);
     if (ja == NULL) {
         svc_error(resp, 500, "out of memory");
@@ -985,7 +1129,7 @@ static void svc_handler(const fci_dist_http_req_t *req, fci_dist_http_resp_t *re
                 svc_method_not_allowed(resp, "GET");
                 return;
             }
-            svc_handle_get(ctx, id, resp);
+            svc_handle_get(ctx, req, id, resp);
             return;
         }
         if (strcmp(tail, "/result") == 0) {
@@ -1015,19 +1159,35 @@ static void svc_reaper_main(void *arg) {
     int64_t  last_save_ms   = svc_now_ms();
 
     for (;;) {
-        if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) break;
+        if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) {
+            svc_notify_work(ctx);
+            svc_notify_done(ctx);
+            break;
+        }
         uint32_t rem = interval;
         while (rem > 0U) {
             if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) {
+                svc_notify_work(ctx);
+                svc_notify_done(ctx);
                 return;
             }
             uint32_t step = (rem > 25U) ? 25U : rem;
             fci_sleep_ms(step);
             rem -= step;
         }
-        if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) break;
-        int64_t now = svc_now_ms();
-        (void)fci_dist_sched_reap(ctx->sched, now, NULL, NULL);
+        if (ctx->opts->ctl != NULL && fci_dist_http_ctl_stopping(ctx->opts->ctl)) {
+            svc_notify_work(ctx);
+            svc_notify_done(ctx);
+            break;
+        }
+        int64_t  now         = svc_now_ms();
+        uint32_t jobs_exp    = 0U;
+        uint32_t workers_exp = 0U;
+        (void)fci_dist_sched_reap(ctx->sched, now, &jobs_exp, &workers_exp);
+        if (jobs_exp > 0U || workers_exp > 0U) {
+            svc_notify_work(ctx);
+            svc_notify_done(ctx);
+        }
         if (has_state && now >= last_save_ms &&
             (uint64_t)(now - last_save_ms) >= (uint64_t)save_iv) {
             uint64_t cur_ver = fci_dist_sched_state_version(ctx->sched);
@@ -1099,8 +1259,23 @@ fci_status_t fci_dist_service_serve(const fci_dist_service_opts_t *opts,
     effective.ctl = ctl;
     ctx.opts      = &effective;
 
+    ctx.notify_mu = fci_mutex_create();
+    ctx.work_cv   = fci_cond_create();
+    ctx.done_cv   = fci_cond_create();
+    if (ctx.notify_mu == NULL || ctx.work_cv == NULL || ctx.done_cv == NULL) {
+        fci_cond_destroy(ctx.done_cv);
+        fci_cond_destroy(ctx.work_cv);
+        fci_mutex_destroy(ctx.notify_mu);
+        fci_dist_sched_destroy(ctx.sched);
+        if (owned_ctl != NULL) fci_dist_http_ctl_destroy(owned_ctl);
+        return fci_err_set(err, FCI_ERR_NOMEM, "dist service: OOM notifier");
+    }
+
     fci_thread_t *reaper = fci_thread_create(svc_reaper_main, &ctx);
     if (reaper == NULL) {
+        fci_cond_destroy(ctx.done_cv);
+        fci_cond_destroy(ctx.work_cv);
+        fci_mutex_destroy(ctx.notify_mu);
         fci_dist_sched_destroy(ctx.sched);
         if (owned_ctl != NULL) fci_dist_http_ctl_destroy(owned_ctl);
         return fci_err_set(err, FCI_ERR_SPAWN, "dist service: cannot start reaper");
@@ -1111,14 +1286,19 @@ fci_status_t fci_dist_service_serve(const fci_dist_service_opts_t *opts,
     hopts.bind_host      = opts->bind_host;
     hopts.port           = opts->port;
     hopts.max_body_bytes = (size_t)SVC_MAX_BODY_BYTES;
-    hopts.workers        = 8U;
+    hopts.workers        = SVC_HTTP_WORKERS;
     hopts.ctl            = ctl;
     hopts.quiet          = opts->quiet;
 
     st = fci_dist_http_serve(&hopts, svc_handler, &ctx, err);
 
     fci_dist_http_ctl_stop(ctl);
+    svc_notify_work(&ctx);
+    svc_notify_done(&ctx);
     fci_thread_join(reaper);
+    fci_cond_destroy(ctx.done_cv);
+    fci_cond_destroy(ctx.work_cv);
+    fci_mutex_destroy(ctx.notify_mu);
     if (opts->state_file != NULL && opts->state_file[0] != '\0') {
         (void)fci_dist_sched_save(ctx.sched, opts->state_file, svc_now_ms(), NULL);
     }

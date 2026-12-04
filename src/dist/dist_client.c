@@ -1186,15 +1186,25 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
     stderr_key[0] = '\0';
     bool     done = false;
     for (;;) {
-        if (fci_now_ns() - start_ns >= budget_ns) {
+        uint64_t now_ns = fci_now_ns();
+        if (now_ns - start_ns >= budget_ns) {
             fci_remote_cas_close(remote);
             return fci_err_set(err, FCI_ERR_TIMEOUT, "dist client: result timeout");
         }
-        char path[64];
-        (void)snprintf(path, sizeof(path), "/dist/jobs/%llu",
-                       (unsigned long long)job_id);
+        uint64_t rem_ns  = budget_ns - (now_ns - start_ns);
+        uint32_t wait_ms = (rem_ns >= 250000000ULL) ? 250U : (uint32_t)(rem_ns / 1000000ULL);
+        char path[96];
+        if (wait_ms > 0U) {
+            (void)snprintf(path, sizeof(path), "/dist/jobs/%llu?wait_ms=%u",
+                           (unsigned long long)job_id, (unsigned)wait_ms);
+        } else {
+            (void)snprintf(path, sizeof(path), "/dist/jobs/%llu",
+                           (unsigned long long)job_id);
+        }
         resp = NULL;
-        if (dc_http_call(&sched, "GET", path, NULL, &status, &resp)) {
+        uint64_t req_t0 = fci_now_ns();
+        bool call_ok = dc_http_call(&sched, "GET", path, NULL, &status, &resp);
+        if (call_ok) {
             if (status == 404 || status == 401 || status == 403) {
                 free(resp);
                 fci_remote_cas_close(remote);
@@ -1219,7 +1229,13 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
             }
         }
         free(resp);
-        fci_sleep_ms(25U);
+        /* If the server held the long-poll request, loop immediately; otherwise
+         * back off briefly to avoid busy-spinning on transient errors or
+         * non-long-polling servers. */
+        uint64_t elapsed_ms = (fci_now_ns() - req_t0) / 1000000ULL;
+        if (!call_ok || elapsed_ms < 15ULL) {
+            fci_sleep_ms(25U);
+        }
     }
     if (!done || !dc_is_hex64(object_key)) {
         fci_remote_cas_close(remote);

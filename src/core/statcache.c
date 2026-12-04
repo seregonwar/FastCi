@@ -1178,8 +1178,21 @@ fci_status_t fci_statcache_flush(fci_statcache_t *sc, fci_err_t *err) {
         sc->dirty = true;
         fci_mutex_unlock(sc->mu);
     } else {
+        fci_stat_t after;
+        memset(&after, 0, sizeof(after));
+        bool have_after = (fci_stat_exact(sc->file_path, &after) == FCI_OK &&
+                           after.exists && !after.is_dir);
         fci_mutex_lock(sc->mu);
-        sc->loaded_checked = false;
+        if (have_after) {
+            sc->loaded_checked  = true;
+            sc->loaded_exists   = true;
+            sc->loaded_size     = after.size;
+            sc->loaded_mtime_ns = after.mtime_ns;
+            sc->loaded_ctime_ns = after.ctime_ns;
+            sc->loaded_inode_id = after.inode_id;
+        } else {
+            sc->loaded_checked = false;
+        }
         fci_mutex_unlock(sc->mu);
     }
     sc_file_lock_release(file_lock);

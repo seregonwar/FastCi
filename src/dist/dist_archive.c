@@ -282,6 +282,19 @@ fci_status_t fci_dist_archive_pack(const fci_dist_archive_entry_t *entries,
     return FCI_OK;
 }
 
+typedef struct {
+    char     canon_path[FCI_DIST_ARCHIVE_PATH_MAX];
+    char     full_path[FCI_MAX_PATH];
+    size_t   path_len;
+    uint64_t size;
+} pack_file_item_t;
+
+static int cmp_pack_file_item(const void *a, const void *b) {
+    const pack_file_item_t *ia = (const pack_file_item_t *)a;
+    const pack_file_item_t *ib = (const pack_file_item_t *)b;
+    return strcmp(ia->canon_path, ib->canon_path);
+}
+
 fci_status_t fci_dist_archive_pack_files(const char *root_dir,
                                          const char *const *rel_paths,
                                          size_t count,
@@ -300,67 +313,131 @@ fci_status_t fci_dist_archive_pack_files(const char *root_dir,
                       ? max_total_bytes
                       : FCI_DIST_ARCHIVE_MAX_BYTES;
 
-    fci_dist_archive_entry_t *entries =
-        (fci_dist_archive_entry_t *)calloc(count, sizeof(fci_dist_archive_entry_t));
-    uint8_t **owned_data = (uint8_t **)calloc(count, sizeof(uint8_t *));
-    char (*canon_paths)[FCI_DIST_ARCHIVE_PATH_MAX] =
-        (char (*)[FCI_DIST_ARCHIVE_PATH_MAX])calloc(count, FCI_DIST_ARCHIVE_PATH_MAX);
-    if (entries == NULL || owned_data == NULL || canon_paths == NULL) {
-        free(entries);
-        free(owned_data);
-        free(canon_paths);
+    pack_file_item_t *items =
+        (pack_file_item_t *)calloc(count, sizeof(pack_file_item_t));
+    if (items == NULL) {
         return fci_err_set(err, FCI_ERR_NOMEM, "archive pack_files: out of memory");
     }
 
-    fci_status_t st = FCI_OK;
-    uint64_t total_read = 0U;
+    uint64_t payload_total = 0U;
+    uint64_t wire_total    = FCIA_HEADER_LEN;
     for (size_t i = 0U; i < count; ++i) {
-        if (!fci_dist_archive_canonical_path(rel_paths[i], canon_paths[i],
-                                             FCI_DIST_ARCHIVE_PATH_MAX)) {
-            st = fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: unsafe path");
-            break;
+        if (!fci_dist_archive_canonical_path(rel_paths[i], items[i].canon_path,
+                                             sizeof(items[i].canon_path))) {
+            free(items);
+            return fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: unsafe path");
         }
-        char full[FCI_MAX_PATH];
-        st = fci_path_join(full, sizeof(full), root_dir, canon_paths[i]);
-        if (st != FCI_OK || strstr(full, "..") != NULL) {
-            st = fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: invalid path");
-            break;
+        fci_status_t st = fci_path_join(items[i].full_path, sizeof(items[i].full_path),
+                                        root_dir, items[i].canon_path);
+        if (st != FCI_OK || strstr(items[i].full_path, "..") != NULL) {
+            free(items);
+            return fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: invalid path");
         }
         fci_stat_t fst;
-        if (fci_stat(full, &fst) != FCI_OK || !fst.exists || fst.is_dir || fst.is_symlink) {
-            st = fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: non-regular input file");
-            break;
+        if (fci_stat(items[i].full_path, &fst) != FCI_OK ||
+            !fst.exists || fst.is_dir || fst.is_symlink) {
+            free(items);
+            return fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: non-regular input file");
         }
-        uint64_t rem = budget - total_read;
-        if (fst.size > rem) {
-            st = fci_err_set(err, FCI_ERR_LIMIT, "archive pack_files: exceeds byte limit");
-            break;
+        if (fst.size > budget || payload_total > budget - fst.size) {
+            free(items);
+            return fci_err_set(err, FCI_ERR_LIMIT, "archive pack_files: exceeds byte limit");
         }
-        size_t flen = 0U;
-        if (fst.size == 0U) {
-            owned_data[i] = NULL;
-            flen          = 0U;
-        } else {
-            st = fci_read_file(full, (size_t)rem, &owned_data[i], &flen, err);
-            if (st != FCI_OK) break;
+        items[i].path_len = strlen(items[i].canon_path);
+        items[i].size     = fst.size;
+        payload_total    += fst.size;
+
+        uint64_t add = (uint64_t)FCIA_ENTRY_HDR + (uint64_t)items[i].path_len + fst.size;
+        if (wire_total > UINT64_MAX - add) {
+            free(items);
+            return fci_err_set(err, FCI_ERR_LIMIT, "archive pack_files: size overflow");
         }
-        total_read += (uint64_t)flen;
-        entries[i].rel_path = canon_paths[i];
-        entries[i].data     = owned_data[i];
-        entries[i].len      = flen;
+        wire_total += add;
     }
 
-    if (st == FCI_OK) {
-        st = fci_dist_archive_pack(entries, count, budget, out_buf, out_len, err);
-    }
+    qsort(items, count, sizeof(pack_file_item_t), cmp_pack_file_item);
 
+    char (*low_paths)[FCI_DIST_ARCHIVE_PATH_MAX] =
+        (char (*)[FCI_DIST_ARCHIVE_PATH_MAX])calloc(count, FCI_DIST_ARCHIVE_PATH_MAX);
+    if (low_paths == NULL) {
+        free(items);
+        return fci_err_set(err, FCI_ERR_NOMEM, "archive pack_files: out of memory");
+    }
     for (size_t i = 0U; i < count; ++i) {
-        free(owned_data[i]);
+        if (i > 0U && strcmp(items[i - 1U].canon_path, items[i].canon_path) == 0) {
+            free(low_paths);
+            free(items);
+            return fci_err_set(err, FCI_ERR_INVAL, "archive pack: duplicate path");
+        }
+        archive_ascii_lower(items[i].canon_path, low_paths[i]);
     }
-    free(entries);
-    free(owned_data);
-    free(canon_paths);
-    return st;
+    if (!archive_paths_conflict_free(low_paths, count)) {
+        free(low_paths);
+        free(items);
+        return fci_err_set(err, FCI_ERR_INVAL,
+                           "archive pack: case-insensitive or file/dir path collision");
+    }
+    free(low_paths);
+
+    if (wire_total > (uint64_t)SIZE_MAX) {
+        free(items);
+        return fci_err_set(err, FCI_ERR_LIMIT, "archive pack: exceeds addressable size");
+    }
+
+    /* Single allocation: stream every file directly into its wire slot without
+     * intermediate per-file heap buffers or a second memcpy pass. */
+    uint8_t *buf = (uint8_t *)malloc((size_t)wire_total);
+    if (buf == NULL) {
+        free(items);
+        return fci_err_set(err, FCI_ERR_NOMEM, "archive pack_files: out of memory");
+    }
+
+    buf[0] = 'F';
+    buf[1] = 'C';
+    buf[2] = 'I';
+    buf[3] = 'A';
+    put_u32_le(buf + 4U, FCIA_VERSION);
+    put_u32_le(buf + 8U, (uint32_t)count);
+    put_u32_le(buf + 12U, 0U);
+
+    size_t pos = FCIA_HEADER_LEN;
+    for (size_t i = 0U; i < count; ++i) {
+        put_u16_le(buf + pos, (uint16_t)items[i].path_len);
+        put_u16_le(buf + pos + 2U, 0U);
+        put_u64_le(buf + pos + 4U, items[i].size);
+        pos += FCIA_ENTRY_HDR;
+        memcpy(buf + pos, items[i].canon_path, items[i].path_len);
+        pos += items[i].path_len;
+
+        if (items[i].size > 0U) {
+            char lbuf[FCI_MAX_PATH + 8U];
+            const char *open_path = fci_path_long(items[i].full_path, lbuf, sizeof(lbuf));
+            FILE *fp = fopen(open_path, "rb");
+            if (fp == NULL) {
+                free(buf);
+                free(items);
+                return fci_err_set(err, FCI_ERR_IO, "archive pack_files: cannot open input file");
+            }
+            size_t want = (size_t)items[i].size;
+            size_t got  = fread(buf + pos, 1U, want, fp);
+            uint8_t extra = 0U;
+            bool has_more = (got == want && fread(&extra, 1U, 1U, fp) != 0U);
+            bool io_err   = (ferror(fp) != 0);
+            (void)fclose(fp);
+            if (got != want || has_more || io_err) {
+                free(buf);
+                free(items);
+                return fci_err_set(err, FCI_ERR_IO,
+                                   "archive pack_files: input file size changed or read failed");
+            }
+            pos += want;
+        }
+    }
+
+    free(items);
+    *out_buf = buf;
+    *out_len = pos;
+    return FCI_OK;
 }
 
 static fci_status_t ensure_safe_parent_dirs(const char *dest_dir, const char *canon_rel,
