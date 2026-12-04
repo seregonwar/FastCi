@@ -4771,6 +4771,24 @@ static bool cc_dir_is_strict_prefix(const char *prefix, const char *path, const 
     return true;
 }
 
+static bool cc_dir_entry_is_build_artifact(const char *name) {
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    if (strstr(name, ".tmp.") != NULL || strstr(name, ".lnk.") != NULL) {
+        return true;
+    }
+    const char *dot = strrchr(name, '.');
+    if (dot == NULL) {
+        return false;
+    }
+    return cc_ascii_ieq(dot, ".o")    || cc_ascii_ieq(dot, ".obj") ||
+           cc_ascii_ieq(dot, ".d")    || cc_ascii_ieq(dot, ".pdb") ||
+           cc_ascii_ieq(dot, ".idb")  || cc_ascii_ieq(dot, ".ilk") ||
+           cc_ascii_ieq(dot, ".su")   || cc_ascii_ieq(dot, ".gcno") ||
+           cc_ascii_ieq(dot, ".gcda") || cc_ascii_ieq(dot, ".tlog");
+}
+
 static bool cc_dir_name_hash(const char *dir, uint64_t *hash_out) {
     if (dir == NULL || dir[0] == '\0' || hash_out == NULL) {
         return false;
@@ -4791,7 +4809,8 @@ static bool cc_dir_name_hash(const char *dir, uint64_t *hash_out) {
         return false;
     }
     do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0 ||
+            cc_dir_entry_is_build_artifact(fd.cFileName)) {
             continue;
         }
         count++;
@@ -4809,7 +4828,8 @@ static bool cc_dir_name_hash(const char *dir, uint64_t *hash_out) {
     }
     struct dirent *de;
     while ((de = readdir(dp)) != NULL) {
-        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0 ||
+            cc_dir_entry_is_build_artifact(de->d_name)) {
             continue;
         }
         count++;
@@ -4952,14 +4972,17 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
             }
             continue;
         }
-        if (!dst.exists || !dst.is_dir || dst.mtime_ns == 0 || dst.mtime_ns != rec_mtime) {
+        if (!dst.exists || !dst.is_dir || dst.mtime_ns == 0) {
             free(data);
             return false;
         }
-        bool is_hot = (dst.mtime_ns > now_wall_ns) ||
-                      ((now_wall_ns - dst.mtime_ns) < CC_MAN_HOT_NS);
-        if (rec_has_nh != 0U || is_hot) {
-            if (rec_has_nh == 0U) {
+        bool mtime_changed = (dst.mtime_ns != rec_mtime);
+        bool was_hot       = (rec_has_nh & 0x02U) != 0U;
+        bool has_nh        = (rec_has_nh & 0x01U) != 0U;
+        bool is_hot        = (dst.mtime_ns > now_wall_ns) ||
+                             ((now_wall_ns - dst.mtime_ns) < CC_MAN_HOT_NS);
+        if (mtime_changed || was_hot || is_hot) {
+            if (!has_nh) {
                 free(data);
                 return false;
             }
@@ -5154,12 +5177,11 @@ static void cc_dep_manifest_save(const char *man_path,
             dmeta[i].mtime_ns = dst.mtime_ns;
             bool is_hot = (dst.mtime_ns > now_wall_ns) ||
                           ((now_wall_ns - dst.mtime_ns) < CC_MAN_HOT_NS);
-            if (is_hot) {
-                if (!cc_dir_name_hash(dp, &dmeta[i].nh)) {
-                    ok = false;
-                    break;
-                }
-                dmeta[i].has_nh = 1U;
+            if (cc_dir_name_hash(dp, &dmeta[i].nh)) {
+                dmeta[i].has_nh = (uint8_t)(0x01U | (is_hot ? 0x02U : 0x00U));
+            } else if (is_hot) {
+                ok = false;
+                break;
             }
         }
         total_bytes += (size_t)CC_MAN_DIR_FIXED + plen;
@@ -5167,6 +5189,14 @@ static void cc_dep_manifest_save(const char *man_path,
 
     for (size_t i = 0U; i < dres->resolved_files.count && ok; ++i) {
         const char *fp = dres->resolved_files.paths[i];
+        const char *bn = strrchr(fp, '/');
+        const char *bs = strrchr(fp, '\\');
+        const char *base_name = (bn != NULL && (bs == NULL || bn > bs)) ? (bn + 1)
+                                : ((bs != NULL) ? (bs + 1) : fp);
+        if (cc_dir_entry_is_build_artifact(base_name)) {
+            ok = false;
+            break;
+        }
         char        abs_fp[FCI_MAX_PATH];
         const char *key_p = NULL;
         if (cc_norm_abs_path(cwd, fp, abs_fp, sizeof(abs_fp)) &&
