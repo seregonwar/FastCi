@@ -14,6 +14,10 @@ When in doubt: run the compiler/linker directly and add a test that proves the c
 
 A compile may only be cached when all of the following are true:
 
+- Cold C/C++ compiles use **compiler-exact dependencies**: the compiler is run once with `-MD -MF <tmp>` (GCC/Clang) or `/showIncludes` (cl/clang-cl), and the resulting file list is hashed. The hand-written scanner is only used for assembler/MASM paths where the assembler does not emit a depfile. A missing, unparseable or truncated dependency list makes the call uncacheable (`compiler dependency list unavailable`), never a blind cache entry. The imported compiler-exact baseline is commit `bd2a956`.
+- The compiler-observed list is also the Phase 1 safety net: the parser has no separate "expected" list that can silently disagree with the compiler. Every hit path (`manifest` or content fallback) verifies the watched directories and the exact records before restoring an object. If any compiler input has `mtime`/`ctime` at or after the compile start, the result is **not stored** (`input modified during compile`), covering the ccache 4.2 read/hash race.
+- GCC implicit PCHs (`<header>.gch`, file or directory) are not named by `-MD` when consumed. FastCi detects `.gch` files in the active search directories, runs a preprocessor-only `-M` probe to recover the covered headers, and hashes the PCH bytes too. PCHs are binary inputs: they are hashed but never safety-scanned as C text. Test: `test_implicit_gch_not_stale`.
+- MSVC `/showIncludes` is localized by `VSLANG`; the parser accepts the configured `FASTCI_MSVC_DEP_PREFIX` and falls back to the last existing path token on a line, then strips injected include lines from user stdout. Tests: `test_ccache_msvc_show_includes_localized`, `test_ccache_msvc_includer_dir_header_change`.
 - The input source, every included header, forced includes, `#embed`/`include_str!` files and computed includes are hashed by content.
 - Every flag that affects code generation is in the key, in normalized form. Unknown flags that read files or invoke plugins (`-specs`, `-Xclang`, `-Wp,`, `-Wa,`, `-wrapper`, `@file`, `-B`, PGO, modules, `CL`, `DEPENDENCIES_OUTPUT`, ...) either force a direct compile or have their inputs hashed.
 - The compiler identity includes the driver file and the resolved default tools (`cc1`, `cc1plus`, `as`, `ld`, `collect2`, `lto1`, `liblto_plugin`). Updating binutils in place without touching the driver must change the key.
@@ -27,6 +31,79 @@ A compile may only be cached when all of the following are true:
 - MSVC `/Zi`/`/ZI` sidecar PDBs are intentionally **not cached**: the wrapper bails and runs `cl` directly because the PDB content is build-directory specific. `/Fd` alone (which CMake's Ninja generator passes even in Release) does not create a PDB without `/Zi`, so it is cacheable; `test_msvc_fd_without_zi_cached` requires a miss then a byte-identical hit. `test_msvc_pdb_side_output_passthrough` compiles with `/Zi /Fd`, deletes the object and PDB, recompiles, and asserts no hit plus a freshly created PDB.
 - Rust: `test_rust_cache_cross_process_gc` runs three `fastci wrap -- rustc` workers against one shared cache while GC loops, changing the source between phases and running every binary (exit code catches stale/partial hits); `test_rust_cache_missing_blob` deletes the cached binary and requires a recompile. Both tests return early when rustc is absent. Negative: reporting a missing blob as a hit leaves the executable absent (verified by temporarily changing `fci_cas_get_blob`).
 - Cargo: `test_cargo_wrapper_cache_hits` runs real `cargo build --release --offline` with `RUSTC_WRAPPER=fastci`; touching `src/main.rs` without changing content must hit the wrapper cache, while a content change must miss and produce the new exit code. Skips when cargo/rustc are absent.
+
+### Measured cost of the safety net
+
+Measured on the `cache-parity` branch with GCC 12.2 on ext4 (WSL2), 40 cold
+misses of a small translation unit with one header, after a warm-up:
+
+| Case | Direct compiler | FastCi cold miss | Added per compile |
+| --- | ---: | ---: | ---: |
+| No PCH | 419 ms | 489 ms | +1.75 ms (4.2%) |
+| Implicit `.gch` present | 434 ms | 685 ms | +6.28 ms (14.5%) |
+
+The normal path pays only for `-MD` plus parsing the depfile. The extra `-M`
+probe runs only when a `.gch` is actually present in a searched directory; it
+is the price of not returning stale objects after a PCH swap.
+
+## Parità con ccache
+
+Checklist derived from `doc/news.adoc` (ccache 3.1 → 4.14.4) and the closed
+GitHub bug issues reachable from the searches `false hit`, `false positive`,
+`stale`, `wrong`, `wrong object`, `invalidat`, `PCH` (`#184`, `#1032`).
+`bd2a956` is the imported compiler-exact baseline; the commit column also
+lists the `cache-parity` commits that closed a gap. Every row has a regression
+test that compiles twice, mutates the hidden input and requires a miss or a
+byte-identical result.
+
+| voce ccache (versione) | sintomo | stato FastCi | test | commit |
+| --- | --- | --- | --- | --- |
+| 4.14.4 indented MSVC include lines | header not tracked, stale direct-mode hit | **Gestito**: compiler-exact `/showIncludes`; parser tolerates indentation and localized text | `test_ccache_msvc_show_includes_localized`, `test_ccache_msvc_includer_dir_header_change` | `f02165a`, `33469c4` |
+| 4.14.4 MSVC `/Yc` macro changes | PCH built from wrong defines | **Gestito (bail)**: `/Yc`/`/Yu` compile directly | `test_ccache_unmodeled_file_flags_not_cached` | `ca47c28`, `6aa8908` |
+| 4.14.4 `-v` stale include paths | cached `-v` output feeds CMake wrong dirs | **Gestito (bail)**: `-v`, `-###`, `--verbose` are never cached | `test_ccache_wrapper` | `bd2a956` |
+| 4.14.4 MSVC `/dynamicdeopt` | too hard to model | **Gestito (bail)** | `test_ccache_unmodeled_file_flags_not_cached` | `ca47c28`, `6aa8908` |
+| 4.14.3 `.incbin` with macro operands | embedded file not in key | **Gestito (bail)**: inline-asm file directives and unresolved asm includes bail | `test_asm_incbin_variants`, `test_inline_asm_file_directive_not_cached` | `bd2a956` |
+| 4.14.3 GCC PCH not found in depend mode | stale object after PCH swap | **Gestito**: `.gch` discovery + `-M` probe + binary hash | `test_implicit_gch_not_stale` | `0c04c48` |
+| 4.14.1 C++20 modules / `-fprebuilt-module-path` | changed PCM/IFC not hashed | **Gestito (bail)**: module translations and `-fmodule-*` bail | `test_cpp_modules_not_cached` | `bd2a956` |
+| 4.14.1 `/clang:`, `/FA`, `/Fa` | smuggled flags / side outputs | **Gestito (bail)** | `test_ccache_unmodeled_file_flags_not_cached` | `ca47c28`, `6aa8908` |
+| 4.14 C23 `#embed` | embedded file changes object | **Gestito**: compiler dep list + `#embed` safety scan | `test_embed_file_not_stale` | `bd2a956` |
+| 4.13.3 MSVC PCH toolset update | old PCH reused after toolset update | **Gestito (bail)**: `/Yu`/`/Yc` | `test_ccache_unmodeled_file_flags_not_cached` | `bd2a956`, `6aa8908` |
+| 4.12 `-march=native` | objects shared across CPUs | **Gestito (bail)** | `test_arch_identity_and_native_cpu_guard` | `bd2a956` |
+| 4.10 false direct-mode headers | header found in wrong dir | **Gestito**: compiler-exact deps + hot-directory name hashes | `test_has_include_not_stale`, `test_framework_include_cache` | `bd2a956` |
+| 4.10 `-fprofile-arcs` object path | `.gcno` path not in key | **Gestito (bail)**: coverage/profile flags | `test_profile_use_flag_not_cached` | `bd2a956` |
+| 4.8.3 hard-link bookkeeping | wrong size/count stats | **Non applicabile**: statistics-only bug, not returned bytes | — | — |
+| 4.7 debug filename timestamps | overwritten debug files | **Non applicabile**: FastCi has no ccache `debug` file layout | — | — |
+| 4.6.2 inline `__asm__(".incbin" "file")` | file not in key | **Gestito (bail)** | `test_inline_asm_file_directive_not_cached` | `bd2a956` |
+| 4.6 `.incbin` false positives | over-invalidation only | **Gestito**: safety scan recognizes directives, no false hits | `test_asm_incbin_variants` | `bd2a956` |
+| 4.4 `-fprofile-generate` relative paths | stale profile paths | **Gestito (bail)** | `test_profile_use_flag_not_cached` | `bd2a956` |
+| 4.3 `-fprofile-arcs` object path | stale `.gcda` path | **Gestito (bail)** | `test_profile_use_flag_not_cached` | `bd2a956` |
+| 4.2.1 `-frecord-gcc-switches` | `-o` embedded in object | **Gestito**: object path/cwd hashed when command line is recorded | `test_ccache_record_command_line_output_key` | `bd2a956` |
+| 4.2.1 stale Windows results | coarse file times/USN | **Gestito**: exact identity + USN + sample MAC | `test_statcache_v2_tamper_and_critical_inputs`, `test_scheduler_statcache_mtime_preserved` | `49fa2c0` |
+| 4.2 PCH/header too new | race between read and hash | **Gestito**: compile-start mtime/ctime guard + recent-file FAST fallback | `test_ccache_input_modified_during_compile_not_cached`, `test_statcache_v2_tamper_and_critical_inputs` | `49fa2c0`, `bb783dc` |
+| 3.7.7 `-MD`/`-MMD` object location | wrong target in depfile | **Gestito**: depfile path/key derived from object; restored with object | `test_implicit_depfile_cached`, `test_compiler_parity` | `bd2a956` |
+| 3.7.6 file-macro sloppiness | identical sources in different dirs collide | **Gestito**: source path spelling always hashed | `test_source_path_spelling_not_stale` | `bd2a956` |
+| 3.7 `-gsplit-dwarf`/`-fdebug-prefix-map` | `.dwo` link or prefix map stale | **Gestito**: `-gsplit-dwarf` bails; prefix-map flags and cwd hashed | `test_asm_listing_not_cached`, `test_debug_info_cwd_not_stale` | `bd2a956` |
+| 3.7 manifest LRU marking | manifests evicted early | **Non applicabile**: cleanup performance only | — | — |
+| 3.6 `LANG`/locale in hash | localized diagnostics replayed wrong | **Gestito**: locale/diagnostic env hashed | `test_locale_env_cache_key` | `bd2a956` |
+| 3.6 `__DATE__` substring | false positive only | **Gestito**: token-aware safety scan (over-approximates) | `test_time_macro_header_not_cached`, `test_time_macro_from_define_not_cached` | `bd2a956` |
+| 3.5 sanitizer blacklist content | ignore-list change ignored | **Gestito (bail)**: sanitizer blacklists/ignorelists | `test_ccache_unmodeled_file_flags_not_cached` | `ca47c28`, `6aa8908` |
+| 3.4.2 `.gch` directory | PCH directory not hashed | **Gestito**: file and directory forms added to key | `test_implicit_gch_not_stale` | `0c04c48` |
+| 3.2.7 missing option argument | option/value shift false hit | **Gestito**: recognized value-taking flags bail when the value is missing; unknown failures are never stored | `test_ccache_unmodeled_file_flags_not_cached` | `bd2a956`, `6aa8908` |
+| 3.2.6 / 3.1.12 `CCACHE_BASEDIR` symlink | rewritten path picks wrong header | **Non applicabile**: FastCi does not rewrite paths into a base dir | — | — |
+| 3.2.5 stale NFS handles | stale metadata | **Gestito**: `sample`/`strict` verification; `fast` is opt-in on POSIX | `test_statcache_and_fast_io` | `49fa2c0` |
+| 3.1.11 `'"' /*` source scanning | comment/string confuses include scanner | **Non applicabile**: cold paths use compiler output, not source include parsing | — | — |
+| 3.1.8 Clang plugins | plugin update not hashed | **Gestito (bail)**: `-fplugin`/`-fpass-plugin`/`-Xclang` plugin flags | `test_ccache_unmodeled_file_flags_not_cached`, `test_xclang_file_flag_not_cached` | `ca47c28`, `6aa8908` |
+| 3.1.7 `CPATH` / `C_INCLUDE_PATH` | env include change ignored | **Gestito**: env paths hashed and scanned | `test_env_include_paths_depscan_and_ccache` | `bd2a956` |
+| GitHub #184 | PCH causes wrong rebuilds | **Gestito**: same PCH fix as 4.14.3/4.2 | `test_implicit_gch_not_stale` | `0c04c48` |
+| GitHub #1032 | `-fprofile-arcs` absolute source in `.gcno` | **Gestito (bail)**: coverage/profile flags | `test_profile_use_flag_not_cached` | `bd2a956` |
+| ccache 4.14-era `-frandomize-layout-seed-file` | seed file content changes layout | **Gestito (bail)** | `test_ccache_unmodeled_file_flags_not_cached` | `ca47c28`, `6aa8908` |
+| ccache 4.14-era `-ivfsoverlay` | overlay changes header resolution | **Gestito (bail)** | `test_ccache_unmodeled_file_flags_not_cached` | `ca47c28`, `6aa8908` |
+
+Two additional FastCi regressions found while building this checklist are not
+ccache entries but are guarded by the same tests: linked executables in a hot
+source directory no longer invalidate a valid manifest (`6abdb03`), and
+compiler-exact discovery now caches computed includes whose header is known
+(`a3c674f`).
 
 ## Link cache
 
@@ -108,7 +185,8 @@ These currently run the compiler directly instead of caching. They are deliberat
 
 - MSVC `#import` (generates `.tlh`/`.tli` next to the object).
 - Sanitizer/OpenMP/PGO/coverage links and `-static-lib*`/`-rtlib=` (implicit runtimes).
-- `-fsanitize-*` ignore lists, `-specs`, `-fplugin`, `-wrapper`, `-Xclang` file/plugin flags, `--config`, and Clang config directories (`CLANG_CONFIG_FILE_SYSTEM_DIR`/`CLANG_CONFIG_FILE_USER_DIR`, whose implicit `.cfg` flags are not in the key). Test: `test_clang_config_env_not_cached`.
+- `-fsanitize-*` ignore lists, `-specs`, `-fplugin`/`-fpass-plugin`, `-wrapper`, `-frandomize-layout-seed-file`, `-ivfsoverlay`, `-Xclang` file/plugin flags, `--config`, and Clang config directories (`CLANG_CONFIG_FILE_SYSTEM_DIR`/`CLANG_CONFIG_FILE_USER_DIR`, whose implicit `.cfg` flags are not in the key). Test: `test_clang_config_env_not_cached`, `test_ccache_unmodeled_file_flags_not_cached`.
+- MSVC `/clang:` passthrough, `/dynamicdeopt`, `/FA`/`/Fa`, `/Yc`/`/Yu` and profile/coverage side outputs. Test: `test_ccache_unmodeled_file_flags_not_cached`.
 - `-save-temps`, `-gsplit-dwarf`, `-ftime-trace`, `-fstack-usage`, `-fdump-*`, optimization records, MSVC `/Zi`/`/ZI` and `/sourceDependencies`.
 - `-E`/`-M`/`-MM`/`-S`/`-x`/`-fsyntax-only` (and MSVC `/Zs`): no object at the modeled output path; `-o` default derivation does not apply.
 - Linker options that read extra files (scripts, version/dynamic lists, `-filelist`, `-force_load`, ...).
