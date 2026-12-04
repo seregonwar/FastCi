@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
   "label": "Fil-C 12-job DAG",
-  "message": "9.7 ms (10x vs cold)",
+  "message": "6.5 ms (9.9x vs cold)",
   "color": "brightgreen"
 }
