@@ -280,6 +280,50 @@
         <table>
           <thead>
             <tr>
+              <th>Real-World Open-Source Builds (GCC 13.3 · SHA-256 Verified)</th>
+              <th>FastCi Cold / Warm</th>
+              <th>ccache 4.9.1 Cold / Warm</th>
+              <th>sccache 0.7.7 Cold / Warm</th>
+              <th>Bit-for-Bit Parity</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Linux kernel 6.12.6</strong> &middot; 872 <code>.o</code> (<code>vmlinux</code>, 94.17s base)</td>
+              <td class="metric-fast">98.55s (+4.7%) / 10.35s (9.1&times;)</td>
+              <td>132.07s (+40.2%) / 8.74s (10.8&times;)</td>
+              <td>error (exit 2)</td>
+              <td class="metric-fast">EXACT / EXACT</td>
+            </tr>
+            <tr>
+              <td><strong>SQLite 3.47.2</strong> &middot; 2 <code>.o</code> (21.62s base)</td>
+              <td class="metric-fast">21.57s (-0.3%) / 0.03s (826.5&times;)</td>
+              <td>21.80s (+0.8%) / 0.03s (729.1&times;)</td>
+              <td>21.94s (+1.5%) / 0.04s (607.3&times;)</td>
+              <td class="metric-fast">EXACT / EXACT</td>
+            </tr>
+            <tr>
+              <td><strong>zstd 1.5.6</strong> &middot; 74 <code>.o</code> (25.63s base)</td>
+              <td class="metric-fast">25.81s (+0.7%) / 0.61s (42.0&times;)</td>
+              <td>25.64s (+0.0%) / 0.69s (36.9&times;)</td>
+              <td>25.82s (+0.8%) / 0.87s (29.5&times;)</td>
+              <td class="metric-fast">EXACT / EXACT</td>
+            </tr>
+            <tr>
+              <td><strong>curl 8.11.1</strong> &middot; 215 <code>.o</code> (6.94s base)</td>
+              <td class="metric-fast">7.24s (+4.4%) / 0.56s (12.4&times;)</td>
+              <td>8.97s (+29.2%) / 0.35s (19.7&times;)</td>
+              <td>9.40s (+35.4%) / 0.51s (13.6&times;)</td>
+              <td class="metric-fast">EXACT / EXACT</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="table-wrap" style="margin-top: 20px;">
+        <table>
+          <thead>
+            <tr>
               <th>CI Target (Latest <code>bench-data</code>)</th>
               <th>Cold Pipeline</th>
               <th>Warm Pipeline (CAS Hit)</th>

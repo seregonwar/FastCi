@@ -18,6 +18,39 @@ free of bot commits).
   <img alt="FastCi cross-platform 12-job DAG cold vs warm latency and hardware ASM kernel throughput across Linux Fil-C, Linux GCC, macOS ARM64, and Windows MSVC+MASM64" src="https://raw.githubusercontent.com/seregonwar/FastCi/bench-data/svg/hero-light.svg">
 </picture>
 
+## Real-World Open-Source Builds (Bit-for-Bit Parity)
+
+Run via [`.github/workflows/real-world-bench.yml`](../.github/workflows/real-world-bench.yml) and
+[`benchmarks/real_world_bench.py`](../benchmarks/real_world_bench.py) on `ubuntu-24.04` (4 vCPU,
+GCC 13.3.0, `ccache 4.9.1`, `sccache 0.7.7`, commit `859f3da`). Every generated `.o` file and final
+executable (`vmlinux`, `sqlite3`, `zstd`, `curl`) is SHA-256 checked against the uncached `gcc`
+baseline on both cold and warm runs:
+
+| Project | TUs (`.o`) | Tool | Cold (s) | Cold vs Baseline | Warm (s) | Warm Speedup | Bit-for-Bit Parity (Cold / Warm) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
+| **Linux kernel 6.12.6** (`allnoconfig`, `vmlinux`) | 872 | `baseline (gcc)` | 94.17s | ref | — | 1.0x | reference SHA-256 |
+| Linux kernel 6.12.6 (`allnoconfig`, `vmlinux`) | 872 | **`fastci`** | **98.55s** | **+4.7%** | **10.35s** | **9.1x** | **EXACT / EXACT** |
+| Linux kernel 6.12.6 (`allnoconfig`, `vmlinux`) | 872 | `ccache 4.9.1` | 132.07s | +40.2% | 8.74s | 10.8x | EXACT / EXACT |
+| Linux kernel 6.12.6 (`allnoconfig`, `vmlinux`) | 872 | `sccache 0.7.7` | — | — | — | — | `error` (exit 2) |
+| **SQLite 3.47.2** (`sqlite3`) | 2 | `baseline (gcc)` | 21.62s | ref | — | 1.0x | reference SHA-256 |
+| SQLite 3.47.2 (`sqlite3`) | 2 | **`fastci`** | **21.57s** | **-0.3%** | **0.03s** | **826.5x** | **EXACT / EXACT** |
+| SQLite 3.47.2 (`sqlite3`) | 2 | `ccache 4.9.1` | 21.80s | +0.8% | 0.03s | 729.1x | EXACT / EXACT |
+| SQLite 3.47.2 (`sqlite3`) | 2 | `sccache 0.7.7` | 21.94s | +1.5% | 0.04s | 607.3x | EXACT / EXACT |
+| **zstd 1.5.6** (`zstd`) | 74 | `baseline (gcc)` | 25.63s | ref | — | 1.0x | reference SHA-256 |
+| zstd 1.5.6 (`zstd`) | 74 | **`fastci`** | **25.81s** | **+0.7%** | **0.61s** | **42.0x** | **EXACT / EXACT** |
+| zstd 1.5.6 (`zstd`) | 74 | `ccache 4.9.1` | 25.64s | +0.0% | 0.69s | 36.9x | EXACT / EXACT |
+| zstd 1.5.6 (`zstd`) | 74 | `sccache 0.7.7` | 25.82s | +0.8% | 0.87s | 29.5x | EXACT / EXACT |
+| **curl 8.11.1** (`curl`) | 215 | `baseline (gcc)` | 6.94s | ref | — | 1.0x | reference SHA-256 |
+| curl 8.11.1 (`curl`) | 215 | **`fastci`** | **7.24s** | **+4.4%** | **0.56s** | **12.4x** | **EXACT / EXACT** |
+| curl 8.11.1 (`curl`) | 215 | `ccache 4.9.1` | 8.97s | +29.2% | 0.35s | 19.7x | EXACT / EXACT |
+| curl 8.11.1 (`curl`) | 215 | `sccache 0.7.7` | 9.40s | +35.4% | 0.51s | 13.6x | EXACT / EXACT |
+
+Reproduce locally:
+
+```sh
+python3 benchmarks/real_world_bench.py --fastci ./build/fastci --projects sqlite,zstd,curl,linux
+```
+
 ## Continuous benchmarks
 
 <picture>
