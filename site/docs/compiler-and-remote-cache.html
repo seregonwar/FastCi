@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Compiler Cache, Remote CAS &amp; Distributed Compilation — FastCi Docs</title>
+  <meta name="description" content="Scale FastCi across teams and build farms using direct-mode compiler/link caching, HTTP/1.1 Keep-Alive Remote CAS, PR read-only isolation, and sandboxed distributed workers." />
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
+  <link rel="stylesheet" href="../assets/style.css" />
+  <script src="../assets/app.js"></script>
+</head>
+<body>
+  <header class="site-nav">
+    <div class="nav-inner">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-label="Toggle menu" aria-expanded="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+        <a class="brand" href="../index.html">
+          <img src="../assets/logo.svg" alt="FastCi logo" width="32" height="32" />
+          <span>FastCi</span>
+          <span class="brand-badge">Docs</span>
+        </a>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./index.html">Docs</a>
+        <a href="./performance-playbook.html">Playbook</a>
+        <a href="./manifest-reference.html">Manifest</a>
+        <a href="./ai-guide.html">AI Guide</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <div class="nav-actions">
+        <button type="button" class="search-trigger" data-search-open aria-label="Search documentation">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span>Search</span><kbd>Ctrl K</kbd>
+        </button>
+        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme"></button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside class="docs-sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Core Guides</div>
+        <a class="sidebar-link" href="./index.html">Getting Started</a>
+        <a class="sidebar-link" href="./performance-playbook.html">High-Performance Playbook</a>
+        <a class="sidebar-link" href="./manifest-reference.html">Manifest (fastci.json)</a>
+        <a class="sidebar-link active" href="./compiler-and-remote-cache.html">Compiler, Remote &amp; Dist</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">AI &amp; Tooling</div>
+        <a class="sidebar-link" href="./ai-guide.html">AI &amp; Agent Authoring Guide</a>
+        <a class="sidebar-link" href="./cli-reference.html">CLI &amp; Env Reference</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Machine-Readable</div>
+        <a class="sidebar-link" href="../llms.txt">llms.txt</a>
+        <a class="sidebar-link" href="../llms-full.txt">llms-full.txt</a>
+        <a class="sidebar-link" href="../schema/fastci.schema.json">fastci.schema.json</a>
+      </div>
+    </aside>
+
+    <article class="docs-main">
+      <div class="docs-header">
+        <div class="eyebrow">Scale · Compiler Cache, Remote CAS &amp; Build Farm</div>
+        <h1>Compiler Cache, Remote CAS &amp; Distributed Compilation</h1>
+        <p class="lead">Move from single-machine caching to team-wide Remote CAS and sandboxed multi-node compilation — all using the same <code>fastci</code> binary.</p>
+      </div>
+
+      <h2 id="compiler-cache">1. Direct-Mode Compiler &amp; Link Cache</h2>
+      <p>FastCi acts as a zero-config drop-in compiler and linker launcher. When invoked via <code>CMAKE_*_LAUNCHER=fastci</code>, <code>RUSTC_WRAPPER=fastci</code>, or <code>fastci wrap -- &lt;tool&gt; &lt;args...&gt;</code>, it computes a deterministic key over compiler identity, normalized flags, response files (<code>@file.rsp</code>), and transitive dependencies.</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Toolchain</th><th>How to Enable</th><th>Notes</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>GCC / Clang / MinGW</strong></td>
+              <td><code>CMAKE_C/CXX_COMPILER_LAUNCHER=fastci</code><br><code>CMAKE_C/CXX_LINKER_LAUNCHER=fastci</code></td>
+              <td>Direct-mode include manifests + link caching (<code>.o</code>, binaries, shared libs). Set <code>FASTCI_PP_CACHE=1</code> for computed <code>#include MACRO</code> headers.</td>
+            </tr>
+            <tr>
+              <td><strong>MSVC (<code>cl.exe</code>)</strong></td>
+              <td><code>CMAKE_C/CXX_COMPILER_LAUNCHER=fastci</code></td>
+              <td>Use <code>/Z7</code> (embedded debug info) instead of <code>/Zi</code> so <code>cl.exe</code> does not lock a shared <code>.pdb</code>. <code>link.exe</code> passes through safely.</td>
+            </tr>
+            <tr>
+              <td><strong>Rust (<code>rustc</code>)</strong></td>
+              <td><code>RUSTC_WRAPPER=fastci</code></td>
+              <td>Caches crate compilation units cleanly across CI runs; verify with <code>fastci stats</code>.</td>
+            </tr>
+            <tr>
+              <td><strong>Zig / Swift / esbuild</strong></td>
+              <td><code>fastci wrap -- zig ...</code> / <code>swiftc</code> / <code>esbuild</code></td>
+              <td>Direct-mode caching for supported compile invocations; unsupported flags pass through transparently.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout tip">
+        <div class="callout-title">Handling Computed <code>#include</code> Macros</div>
+        <p>Some C/C++ projects (e.g. FreeType, Boost, generated tables) use <code>#include SOME_MACRO</code> which cannot be resolved purely statically. Enable <code>FASTCI_PP_CACHE=1</code> so FastCi falls back to hashing preprocessed output while still keeping direct-mode speed for all ordinary translation units.</p>
+      </div>
+
+      <h2 id="remote-cas">2. Self-Hosted Remote CAS (<code>fastci remote-serve</code>)</h2>
+      <p>Local caches expire on ephemeral CI runners. Run <code>fastci remote-serve</code> on a small team VM or internal Kubernetes pod to share BLAKE3-verified <code>.slz</code> artifacts across all CI runners and developer workstations over HTTP/1.1 Keep-Alive:</p>
+<pre><code># Start an authenticated Remote CAS server (bind localhost behind TLS reverse proxy)
+fastci remote-serve \
+  --dir /var/lib/fastci-cas \
+  --host 127.0.0.1 \
+  --port 8980 \
+  --workers 16 \
+  --max-mb 51200 \
+  --token "$FASTCI_REMOTE_TOKEN"</code></pre>
+
+      <p>Terminate TLS in front of <code>remote-serve</code> with Caddy or Nginx (e.g. <code>https://cas.ci.internal</code>), then point CI runners at it:</p>
+<pre><code># GitHub Actions (main pushes read+write; pull_request auto-switches to read-only!)
+- uses: seregonwar/FastCi@v0.3.0
+  with:
+    enable-cmake-launcher: true
+    remote-cache: https://cas.ci.internal
+    remote-token: ${{ secrets.FASTCI_REMOTE_TOKEN }}</code></pre>
+
+      <div class="callout danger">
+        <div class="callout-title">Mandatory PR Cache-Poisoning Guard</div>
+        <p>Never allow untrusted pull requests (especially from forks) to write into a shared Remote CAS. Set <code>FASTCI_REMOTE_READ_ONLY=1</code> (or pass <code>--remote-read-only</code>) on all PR triggers. <code>seregonwar/FastCi@v0.3.0</code> enforces this automatically whenever <code>github.event_name</code> is <code>pull_request</code> or <code>pull_request_target</code>.</p>
+      </div>
+
+      <h2 id="distributed">3. Distributed Compilation (<code>dist-serve</code> + <code>dist-worker</code>)</h2>
+      <p>When a single CI runner runs out of CPU cores (cold builds, large C++/Rust codebases), offload compilation to a fleet of stateless <code>dist-worker</code> nodes coordinated by <code>dist-serve</code>:</p>
+
+      <h3>Step A — Start the Coordinator</h3>
+<pre><code>fastci dist-serve \
+  --host 127.0.0.1 --port 8990 \
+  --token "$FASTCI_DIST_TOKEN" \
+  --state-file /var/lib/fastci/dist-state.json \
+  --max-pending-jobs 2048 \
+  --max-running-jobs 256</code></pre>
+
+      <h3>Step B — Connect Sandboxed Workers</h3>
+<pre><code>fastci dist-worker \
+  --scheduler https://dist.ci.internal \
+  --token "$FASTCI_DIST_TOKEN" \
+  --cas https://cas.ci.internal \
+  --cas-token "$FASTCI_REMOTE_TOKEN" \
+  --id worker-linux-01 \
+  --cc /usr/bin/clang \
+  --slots 16 \
+  --toolchain-tag clang-18 \
+  --toolchain-hash \
+  --sandbox auto \
+  --sandbox-mem-mb 4096 \
+  --sandbox-max-procs 64</code></pre>
+      <p>With <code>--sandbox auto</code>, Linux workers prefer <code>bwrap</code> (Bubblewrap mount/PID/network namespace isolation) and fall back to <code>setrlimit</code>; Windows workers enforce Job Objects with memory and process limits.</p>
+
+      <h3>Step C — Point Clients at the Coordinator</h3>
+<pre><code>export FASTCI_DIST_URL=https://dist.ci.internal
+export FASTCI_DIST_TOKEN="$FASTCI_DIST_TOKEN"
+export FASTCI_REMOTE_CACHE=https://cas.ci.internal
+export FASTCI_REMOTE_TOKEN="$FASTCI_REMOTE_TOKEN"
+export FASTCI_DIST_TOOLCHAIN_TAG=clang-18
+
+# Optional: enable FCIA v1 archive mode for multi-file / Rust / arbitrary builds
+# export FASTCI_DIST_ARCHIVE=1
+
+cmake --build build -j 32</code></pre>
+
+      <h2 id="observability">4. Health Checks &amp; Prometheus Metrics</h2>
+      <ul>
+        <li><code>fastci doctor --remote-cache https://cas.ci.internal --json</code> validates connectivity, auth, and latency before your build starts.</li>
+        <li><code>fastci dist-serve</code> exposes Prometheus-compatible metrics on <code>/dist/metrics</code> (queued jobs, running jobs, active workers, slots, error rates) for Grafana alerting.</li>
+        <li><code>fastci dist-info</code> prints the compiled distributed capabilities and supported <code>FASTCI_DIST_*</code> environment variables for the current binary.</li>
+      </ul>
+
+      <div class="docs-pager">
+        <a class="pager-card" href="./manifest-reference.html">
+          <small>&larr; Previous</small>
+          <strong>Manifest Reference (fastci.json)</strong>
+        </a>
+        <a class="pager-card next" href="./ai-guide.html">
+          <small>Next &rarr;</small>
+          <strong>AI &amp; Coding Agent Authoring Guide</strong>
+        </a>
+      </div>
+    </article>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="toc-title">On This Page</div>
+      <a href="#compiler-cache">1. Compiler &amp; Link Cache</a>
+      <a href="#remote-cas">2. Remote CAS Server</a>
+      <a href="#distributed">3. Distributed Compilation</a>
+      <a href="#observability">4. Health &amp; Metrics</a>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>FastCi Documentation · GPL-3.0-only OR LicenseRef-FastCi-Commercial</span>
+        <span><a href="../llms.txt">llms.txt</a> · <a href="../llms-full.txt">llms-full.txt</a> · <a href="https://github.com/seregonwar/FastCi">GitHub</a></span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

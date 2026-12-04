@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="title">
+  <title id="title">FastCi - Cross-platform CI/CD acceleration engine</title>
+  <rect width="1280" height="640" fill="#1C1A18"/>
+
+  <g font-family="Arial, Helvetica, sans-serif">
+    <text x="82" y="277" font-size="170" font-weight="700" letter-spacing="-5" fill="#FAF4E9">FastCi</text>
+    <text x="92" y="355" font-size="49" fill="#CCC1B4">Cross-platform CI/CD</text>
+    <text x="92" y="413" font-size="49" fill="#CCC1B4">acceleration engine</text>
+  </g>
+
+  <g transform="translate(818 80) scale(4.2)">
+    <path d="M36 18H86L70 36H29Z" fill="#FF805D"/>
+    <path d="M27 42H68L52 60H38L31 78H13Z" fill="#FAF4E9"/>
+  </g>
+
+  <path d="M92 508H1188" fill="none" stroke="#423A35" stroke-width="2"/>
+  <g font-family="Consolas, Menlo, monospace" font-size="21" letter-spacing="2" fill="#CCC1B4">
+    <text x="92" y="559">DAG SCHEDULING</text>
+    <text x="640" y="559" text-anchor="middle">COMPILER CACHE</text>
+    <text x="1188" y="559" text-anchor="end">REMOTE CAS</text>
+  </g>
+</svg>

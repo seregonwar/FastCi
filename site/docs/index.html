@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Getting Started &amp; Architecture — FastCi Docs</title>
+  <meta name="description" content="Install FastCi on GitHub Actions, Linux, macOS, or Windows and pick the highest-leverage acceleration mode for your CI pipeline." />
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
+  <link rel="stylesheet" href="../assets/style.css" />
+  <script src="../assets/app.js"></script>
+</head>
+<body>
+  <header class="site-nav">
+    <div class="nav-inner">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-label="Toggle menu" aria-expanded="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+        <a class="brand" href="../index.html">
+          <img src="../assets/logo.svg" alt="FastCi logo" width="32" height="32" />
+          <span>FastCi</span>
+          <span class="brand-badge">Docs</span>
+        </a>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./index.html" class="active">Docs</a>
+        <a href="./performance-playbook.html">Playbook</a>
+        <a href="./manifest-reference.html">Manifest</a>
+        <a href="./ai-guide.html">AI Guide</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <div class="nav-actions">
+        <button type="button" class="search-trigger" data-search-open aria-label="Search documentation">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span>Search</span><kbd>Ctrl K</kbd>
+        </button>
+        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme"></button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside class="docs-sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Core Guides</div>
+        <a class="sidebar-link active" href="./index.html">Getting Started</a>
+        <a class="sidebar-link" href="./performance-playbook.html">High-Performance Playbook</a>
+        <a class="sidebar-link" href="./manifest-reference.html">Manifest (fastci.json)</a>
+        <a class="sidebar-link" href="./compiler-and-remote-cache.html">Compiler, Remote &amp; Dist</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">AI &amp; Tooling</div>
+        <a class="sidebar-link" href="./ai-guide.html">AI &amp; Agent Authoring Guide</a>
+        <a class="sidebar-link" href="./cli-reference.html">CLI &amp; Env Reference</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Machine-Readable</div>
+        <a class="sidebar-link" href="../llms.txt">llms.txt</a>
+        <a class="sidebar-link" href="../llms-full.txt">llms-full.txt</a>
+        <a class="sidebar-link" href="../schema/fastci.schema.json">fastci.schema.json</a>
+      </div>
+    </aside>
+
+    <article class="docs-main">
+      <div class="docs-header">
+        <div class="eyebrow">Guide · 5-Minute Setup</div>
+        <h1>Getting Started &amp; Architecture</h1>
+        <p class="lead">FastCi plugs into your existing CI provider and build tools as a single native binary — delivering immediate compiler/link cache wins and scalable DAG orchestration.</p>
+        <div class="ai-bar">
+          <a class="ai-chip" href="../llms.txt">llms.txt</a>
+          <a class="ai-chip" href="../llms-full.txt">llms-full.txt</a>
+          <a class="ai-chip" href="../schema/fastci.schema.json">JSON Schema</a>
+          <a class="ai-chip" href="./ai-guide.html">AI Authoring Rules</a>
+        </div>
+      </div>
+
+      <div class="callout warn">
+        <div class="callout-title">Pre-v1.0.0 Notice</div>
+        <p>FastCi (<code>v0.3.0</code>) is in early-stage development. Benchmark it on a branch or staging pipeline and verify cache soundness with <code>fastci stats</code> and <code>fastci doctor</code> before adopting it in mission-critical production workflows.</p>
+      </div>
+
+      <h2 id="three-layers">Choose the Right Acceleration Layer</h2>
+      <p>FastCi does <strong>not</strong> force you to rewrite your entire CI from scratch. Adopt one layer at a time or combine all three:</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Layer</th><th>Best For</th><th>Adoption Effort</th><th>Primary Win</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. Compiler &amp; Link Cache</strong><br><code>fastci wrap</code> / launchers</td>
+              <td>CMake, Ninja, Make, Cargo, Zig, Swift, esbuild</td>
+              <td><strong>1 step</strong> (env vars / GitHub Action)</td>
+              <td>2&times;&ndash;10&times; faster warm rebuilds across PRs; zero manifest required</td>
+            </tr>
+            <tr>
+              <td><strong>2. DAG Pipeline Runner</strong><br><code>fastci run fastci.json</code></td>
+              <td>Polyglot repos, codegen, lint, tests, packaging</td>
+              <td>1 manifest (<code>fastci init</code>)</td>
+              <td>Critical-path parallelism, direct-spawn zero-shell, CAS output caching</td>
+            </tr>
+            <tr>
+              <td><strong>3. Remote CAS &amp; Distributed</strong><br><code>remote-serve</code> / <code>dist-*</code></td>
+              <td>Teams, monorepos, ephemeral CI runners</td>
+              <td>1 self-hosted container / VM</td>
+              <td>Shared team-wide cache hits + sandboxed multi-node compile offload</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="github-actions">1-Step GitHub Actions Setup</h2>
+      <p>The official composite action <code>seregonwar/FastCi@v0.3.0</code> downloads the verified release binary (checking <code>SHA256SUMS.txt</code>), restores/saves the local CAS via <code>actions/cache@v4</code>, configures <code>FASTCI_CACHE_DIR</code>, and safely defaults pull requests to read-only Remote CAS.</p>
+<pre><code>name: CI
+on: [push, pull_request]
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: seregonwar/FastCi@v0.3.0
+        with:
+          enable-cmake-launcher: true   # exports CMAKE_C/CXX_COMPILER_LAUNCHER &amp; LINKER_LAUNCHER
+          enable-rustc-wrapper: false   # set true for Rust / Cargo projects
+          verify-inputs: sample         # fast metadata/USN + 12 KiB CRC32C edge check
+          run-doctor: true
+
+      - name: Configure &amp; Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Cache Report
+        if: always()
+        run: fastci stats</code></pre>
+
+      <div class="callout tip">
+        <div class="callout-title">Fil-C Memory-Safe Linux Variant</div>
+        <p>On Linux <code>x86_64</code> / <code>aarch64</code> runners, set <code>variant: filc</code> in <code>seregonwar/FastCi@v0.3.0</code> to run the garbage-collected memory-safe Fil-C + SaRCAsm build. On macOS it automatically falls back to <code>native</code>.</p>
+      </div>
+
+      <h2 id="local-install">Local Installation &amp; Verification</h2>
+      <p>Download the archive for your OS from <a href="https://github.com/seregonwar/FastCi/releases" target="_blank" rel="noopener">GitHub Releases</a>, verify its SHA-256 checksum, extract <code>fastci</code> onto your <code>PATH</code>, or build from source with CMake:</p>
+<pre><code># Linux / macOS build from source
+git clone --recursive https://github.com/seregonwar/FastCi.git
+cmake -S FastCi -B FastCi/build -DCMAKE_BUILD_TYPE=Release -DFASTCI_ASM=ON
+cmake --build FastCi/build -j
+./FastCi/build/fastci version</code></pre>
+
+      <p>Run <code>fastci doctor</code> to verify CPU SIMD acceleration (AVX2/SSE4.2 on x86_64, NEON/ARM-CRC32 on ARM64), cache directory health, and Remote CAS reachability:</p>
+<pre><code>fastci doctor
+# Machine-readable output for scripts and AI agents:
+fastci doctor --json</code></pre>
+
+      <h2 id="scaffold-dag">Scaffold a DAG Pipeline in 30 Seconds</h2>
+      <p>Use <code>fastci init</code> to inspect your repository and generate a starter <code>fastci.json</code>, then validate and preview the critical-path schedule before running anything:</p>
+<pre><code>fastci init
+fastci validate -f fastci.json
+fastci plan -f fastci.json
+fastci run -f fastci.json --report fastci-report.json --trace fastci-trace.json</code></pre>
+
+      <h2 id="architecture-overview">How FastCi Achieves Sub-Millisecond Overhead</h2>
+      <ul>
+        <li><strong>Single static-friendly C11 engine</strong>: zero JVM, Node.js, or Python startup tax (startup is measured in single-digit milliseconds).</li>
+        <li><strong>Direct-mode include manifests</strong>: on a compiler cache hit, FastCi hashes only the source file and its recorded header graph using Statcache v4 — avoiding a preprocessor spawn completely.</li>
+        <li><strong>Statcache v4 (<code>statcache.bin</code>)</strong>: validates unchanged inputs via inode/mtime/size + NTFS USN journal on Windows + 12 KiB CRC32C edge sampling (<code>sample</code> mode), while <code>critical_inputs</code> always receive full BLAKE3-256 hashing.</li>
+        <li><strong>Hardlink-first CAS restoration</strong>: outputs stored in <code>.slz</code> LZ4 archives are materialized into the workspace via O(1) filesystem hardlinks when on the same volume.</li>
+        <li><strong>Exact iterative O(P&times;S) glob matching</strong>: no exponential regex/backtracking stalls on complex input globs or deep directory trees.</li>
+      </ul>
+
+      <div class="docs-pager">
+        <a class="pager-card" href="../index.html">
+          <small>&larr; Back</small>
+          <strong>Landing Page</strong>
+        </a>
+        <a class="pager-card next" href="./performance-playbook.html">
+          <small>Next &rarr;</small>
+          <strong>High-Performance CI Playbook</strong>
+        </a>
+      </div>
+    </article>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="toc-title">On This Page</div>
+      <a href="#three-layers">Choose the Right Layer</a>
+      <a href="#github-actions">1-Step GitHub Actions</a>
+      <a href="#local-install">Local Install &amp; Doctor</a>
+      <a href="#scaffold-dag">Scaffold a DAG Pipeline</a>
+      <a href="#architecture-overview">Architecture Overview</a>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>FastCi Documentation · GPL-3.0-only OR LicenseRef-FastCi-Commercial</span>
+        <span><a href="../llms.txt">llms.txt</a> · <a href="../llms-full.txt">llms-full.txt</a> · <a href="https://github.com/seregonwar/FastCi">GitHub</a></span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

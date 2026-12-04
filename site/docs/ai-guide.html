@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en" data-root="../">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI &amp; Coding Agent Authoring Guide — FastCi Docs</title>
+  <meta name="description" content="Machine-readable specs, llms.txt, JSON Schema, hard invariants, anti-hallucination field map, and verification workflows for writing FastCi pipelines with AI coding assistants." />
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
+  <link rel="stylesheet" href="../assets/style.css" />
+  <script src="../assets/app.js"></script>
+</head>
+<body>
+  <header class="site-nav">
+    <div class="nav-inner">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-label="Toggle menu" aria-expanded="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+        <a class="brand" href="../index.html">
+          <img src="../assets/logo.svg" alt="FastCi logo" width="32" height="32" />
+          <span>FastCi</span>
+          <span class="brand-badge">Docs</span>
+        </a>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./index.html">Docs</a>
+        <a href="./performance-playbook.html">Playbook</a>
+        <a href="./manifest-reference.html">Manifest</a>
+        <a href="./ai-guide.html" class="active">AI Guide</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <div class="nav-actions">
+        <button type="button" class="search-trigger" data-search-open aria-label="Search documentation">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <span>Search</span><kbd>Ctrl K</kbd>
+        </button>
+        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme"></button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-shell">
+    <aside class="docs-sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-group">
+        <div class="sidebar-title">Core Guides</div>
+        <a class="sidebar-link" href="./index.html">Getting Started</a>
+        <a class="sidebar-link" href="./performance-playbook.html">High-Performance Playbook</a>
+        <a class="sidebar-link" href="./manifest-reference.html">Manifest (fastci.json)</a>
+        <a class="sidebar-link" href="./compiler-and-remote-cache.html">Compiler, Remote &amp; Dist</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">AI &amp; Tooling</div>
+        <a class="sidebar-link active" href="./ai-guide.html">AI &amp; Agent Authoring Guide</a>
+        <a class="sidebar-link" href="./cli-reference.html">CLI &amp; Env Reference</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Machine-Readable</div>
+        <a class="sidebar-link" href="../llms.txt">llms.txt</a>
+        <a class="sidebar-link" href="../llms-full.txt">llms-full.txt</a>
+        <a class="sidebar-link" href="../schema/fastci.schema.json">fastci.schema.json</a>
+      </div>
+    </aside>
+
+    <article class="docs-main">
+      <div class="docs-header">
+        <div class="eyebrow">AI-First Engineering · LLMs &amp; Coding Agents</div>
+        <h1>AI &amp; Coding Agent Authoring Guide</h1>
+        <p class="lead">FastCi is documented from the ground up so LLMs and coding agents generate valid, cache-sound, high-throughput CI pipelines on the first try — with zero guessed fields and deterministic verification.</p>
+        <div class="ai-bar">
+          <a class="ai-chip" href="../llms.txt">Fetch /llms.txt</a>
+          <a class="ai-chip" href="../llms-full.txt">Fetch /llms-full.txt</a>
+          <a class="ai-chip" href="../schema/fastci.schema.json">Fetch JSON Schema</a>
+        </div>
+      </div>
+
+      <h2 id="machine-endpoints">1. Canonical Machine-Readable Endpoints</h2>
+      <p>Point your LLM context window, RAG pipeline, or coding assistant directly at these static endpoints hosted on GitHub Pages:</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Artifact</th><th>URL</th><th>Purpose</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong><code>llms.txt</code></strong></td>
+              <td><a href="../llms.txt"><code>https://seregonwar.github.io/FastCi/llms.txt</code></a></td>
+              <td>Compact documentation map + core invariants (&lt; 4 KB). Ideal for system prompts and discovery.</td>
+            </tr>
+            <tr>
+              <td><strong><code>llms-full.txt</code></strong></td>
+              <td><a href="../llms-full.txt"><code>https://seregonwar.github.io/FastCi/llms-full.txt</code></a></td>
+              <td>Complete, single-fetch Markdown reference covering <code>action.yml</code>, <code>fastci.json</code>, all 18 CLI commands, and all <code>FASTCI_*</code> env vars.</td>
+            </tr>
+            <tr>
+              <td><strong>JSON Schema</strong></td>
+              <td><a href="../schema/fastci.schema.json"><code>https://seregonwar.github.io/FastCi/schema/fastci.schema.json</code></a></td>
+              <td>Strict Draft 2020-12 JSON Schema (<code>additionalProperties: false</code>) verified against <code>src/pipeline/manifest.c</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="anti-hallucination">2. Anti-Hallucination Field Map</h2>
+      <p>General-purpose LLMs frequently confuse FastCi's JSON manifest keys with GitHub Actions, Bazel, or C struct names. Enforce this exact mapping:</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Intent</th><th>Valid <code>fastci.json</code> Key</th><th>Invalid Keys (NEVER Emit)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Direct argv execution (preferred)</td><td><code>"cmd": ["tool", "arg"]</code></td><td><code>"command"</code>, <code>"argv"</code>, <code>"exec"</code></td></tr>
+            <tr><td>Shell string execution (fallback)</td><td><code>"shell": "cmd && cmd2"</code></td><td><code>"shell_cmd"</code>, <code>"run"</code>, <code>"script"</code></td></tr>
+            <tr><td>Upstream DAG dependencies</td><td><code>"needs": ["job-a"]</code></td><td><code>"depends_on"</code>, <code>"deps"</code>, <code>"after"</code></td></tr>
+            <tr><td>Enable/disable job cache</td><td><code>"cache": true</code></td><td><code>"cacheable"</code>, <code>"cached"</code></td></tr>
+            <tr><td>Top-level concurrency</td><td><code>"workers": 8</code></td><td><code>"default_workers"</code>, <code>"concurrency"</code>, <code>"jobs_parallel"</code></td></tr>
+            <tr><td>Transitive dependency scan</td><td><code>"scan_deps": ["src/main.c"]</code></td><td><code>"auto_deps"</code>, <code>"headers"</code></td></tr>
+            <tr><td>Scanner language hint</td><td><code>"lang": "c"</code></td><td><code>"scan_deps_lang"</code>, <code>"language"</code></td></tr>
+            <tr><td>Per-job RAM budget (MiB)</td><td><code>"mem_mb": 2048</code> (or <code>"ram_mb"</code>)</td><td><code>"memory"</code>, <code>"memory_mb"</code></td></tr>
+            <tr><td>Strict-hashed lockfiles/scripts</td><td><code>"critical_inputs": [...]</code></td><td><code>"strict_inputs"</code>, <code>"lockfiles"</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2 id="hard-invariants">3. Seven Hard Invariants for AI-Generated Pipelines</h2>
+      <div class="callout ai">
+        <div class="callout-title">Ruleset to Embed in Repository Instructions</div>
+        <p>Copy these seven invariants into your project's repository instructions so every generated CI edit remains fast, portable, and cache-sound:</p>
+      </div>
+      <ol>
+        <li><strong>Always attach <code>"$schema"</code></strong> to <code>fastci.json</code> pointing to <code>https://seregonwar.github.io/FastCi/schema/fastci.schema.json</code>.</li>
+        <li><strong>Use <code>cmd</code> arrays, never <code>shell</code></strong> unless shell piping/redirection is genuinely unavoidable.</li>
+        <li><strong>Declare complete <code>inputs</code> (or <code>scan_deps</code>) AND exact <code>outputs</code></strong> for every cached job; never glob <code>["**"]</code> without excluding docs and build artifacts.</li>
+        <li><strong>Put lockfiles, build scripts, and compiler configs in <code>critical_inputs</code></strong> so they always undergo full BLAKE3-256 verification.</li>
+        <li><strong>Declare <code>toolchain_cmd</code></strong> on every cached DAG job (e.g. <code>["cc", "--version"]</code>, <code>["rustc", "-vV"]</code>, <code>["go", "version"]</code>).</li>
+        <li><strong>Protect shared Remote CAS on pull requests</strong>: never set <code>remote-read-only: false</code> or <code>FASTCI_REMOTE_READ_ONLY=0</code> on untrusted PR events, and never enable <code>--unsafe-win-defender-exclude</code> on PR workflows.</li>
+        <li><strong>On Windows MSVC CMake builds</strong>, always choose <code>-G Ninja</code> and <code>/Z7</code> (never <code>/Zi</code>) when enabling <code>CMAKE_C/CXX_COMPILER_LAUNCHER=fastci</code>.</li>
+      </ol>
+
+      <h2 id="verification-loop">4. Mandatory Deterministic Verification Loop</h2>
+      <p>Never trust an unverified manifest or workflow edit. Instruct coding agents to run this exact 5-command loop and parse the structured JSON outputs before declaring a CI task complete:</p>
+<pre><code># 1. Schema + DAG acyclicity check (fails fast on unknown/invalid keys or cycles)
+fastci validate -f fastci.json
+
+# 2. Verify topological order, critical-path weights, CPU slots, and RAM hints
+fastci plan -f fastci.json
+
+# 3. Side-effect-free execution check
+fastci run -f fastci.json --dry-run
+
+# 4. Execute and emit machine-readable telemetry + Chrome trace
+fastci run -f fastci.json --report fastci-report.json --trace fastci-trace.json
+
+# 5. Audit compiler cache hits/misses &amp; host health in JSON
+fastci cache stats --json
+fastci doctor --json</code></pre>
+
+      <h2 id="prompt-templates">5. Copy-Paste Repository Instructions &amp; Prompts</h2>
+
+      <h3>Drop-in Repository Instructions Snippet</h3>
+<pre><code>## CI / FastCi Rules
+- Reference FastCi authoritative spec before editing CI or `fastci.json`:
+  https://seregonwar.github.io/FastCi/llms-full.txt
+- Schema: https://seregonwar.github.io/FastCi/schema/fastci.schema.json
+- In `fastci.json`, prefer `cmd` arrays over `shell`, put lockfiles/build files in
+  `critical_inputs`, set `toolchain_cmd`, and assign `weight` + `mem_mb` to heavy jobs.
+- On Windows CMake builds, use `-G Ninja` with `/Z7` (not `/Zi`) and `seregonwar/FastCi@v0.3.0`.
+- Never allow untrusted PRs to write to Remote CAS (`FASTCI_REMOTE_READ_ONLY=1`).
+- After editing `fastci.json`, always run `fastci validate` and `fastci plan`.</code></pre>
+
+      <h3>Prompt Template: Optimize an Existing Slow GitHub Actions Workflow</h3>
+<pre><code>Read https://seregonwar.github.io/FastCi/llms-full.txt and inspect .github/workflows/*.yml
+plus our build files.
+1. Enable seregonwar/FastCi@v0.3.0 with the right launcher flags (enable-cmake-launcher /
+   enable-rustc-wrapper) and verify-inputs: sample.
+2. On Windows jobs, switch CMake to Ninja + /Z7 (if MSVC) so compiler caching hits 100%.
+3. Keep Remote CAS read-only on pull_request events.
+4. Append an `if: always()` step running `fastci stats` so we can verify hit rate.
+5. If multiple independent build/lint/codegen steps run serially, propose a `fastci.json`
+   validated against https://seregonwar.github.io/FastCi/schema/fastci.schema.json.</code></pre>
+
+      <div class="docs-pager">
+        <a class="pager-card" href="./compiler-and-remote-cache.html">
+          <small>&larr; Previous</small>
+          <strong>Compiler, Remote CAS &amp; Distributed</strong>
+        </a>
+        <a class="pager-card next" href="./cli-reference.html">
+          <small>Next &rarr;</small>
+          <strong>CLI &amp; Environment Variables Reference</strong>
+        </a>
+      </div>
+    </article>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="toc-title">On This Page</div>
+      <a href="#machine-endpoints">1. Machine Endpoints</a>
+      <a href="#anti-hallucination">2. Anti-Hallucination Map</a>
+      <a href="#hard-invariants">3. Seven Hard Invariants</a>
+      <a href="#verification-loop">4. Verification Loop</a>
+      <a href="#prompt-templates">5. Copy-Paste Prompts</a>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>FastCi Documentation · GPL-3.0-only OR LicenseRef-FastCi-Commercial</span>
+        <span><a href="../llms.txt">llms.txt</a> · <a href="../llms-full.txt">llms-full.txt</a> · <a href="https://github.com/seregonwar/FastCi">GitHub</a></span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
