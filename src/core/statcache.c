@@ -30,6 +30,8 @@
 #  include <unistd.h>
 #endif
 
+#define SC_SAMPLE_TAG "fci-sc-mac-v1"
+
 enum {
     SC_MAGIC           = 0x32534346U, /* "FCS2" */
     SC_VERSION         = 5U,
@@ -40,7 +42,7 @@ enum {
     SC_FLAG_EXACT_META = 2U,
     SC_SAMPLE_SLICE    = 1024U,
     SC_SAMPLE_MAX      = 4096U, /* <= 4 KiB hashed in full; > 4 KiB: head+mid+tail+secret 1 KiB (1x 4-way SIMD batch) */
-    SC_SAMPLE_TRAILER  = 21U,   /* 13-byte domain tag + 8-byte le64 file_size */
+    SC_SAMPLE_TRAILER  = (unsigned)(sizeof(SC_SAMPLE_TAG) - 1U) + 8U, /* domain tag + le64 file_size */
     SC_MAX_ENTRIES     = 65536U,
     SC_INIT_CAP        = 256U,
     SC_MAX_FILE        = 16U * 1024U * 1024U
@@ -150,11 +152,12 @@ static void sc_compute_sample_mac_aligned(const uint8_t sample_key[FCI_BLAKE3_OU
                                           uint64_t file_size,
                                           uint8_t *buf_with_room, size_t sample_len,
                                           uint8_t mac_out[SC_MAC_LEN]) {
-    static const char k_tag[] = "fci-sc-mac-v1";
-    memcpy(buf_with_room + sample_len, k_tag, 13U);
-    fci_store_le64(buf_with_room + sample_len + 13U, file_size);
+    static const char k_tag[] = SC_SAMPLE_TAG;
+    const size_t      tag_len = sizeof(k_tag) - 1U;
+    memcpy(buf_with_room + sample_len, k_tag, tag_len);
+    fci_store_le64(buf_with_room + sample_len + tag_len, file_size);
     fci_digest_t d;
-    fci_blake3_keyed(sample_key, buf_with_room, sample_len + (size_t)SC_SAMPLE_TRAILER, &d);
+    fci_blake3_keyed(sample_key, buf_with_room, sample_len + tag_len + 8U, &d);
     memcpy(mac_out, d.bytes, (size_t)SC_MAC_LEN);
 }
 
