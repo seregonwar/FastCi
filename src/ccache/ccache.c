@@ -5421,6 +5421,7 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
                                                const char *cwd,
                                                bool is_msvc,
                                                fci_statcache_t *sc,
+                                               uint64_t compile_start_ns,
                                                fci_digest_t *combined_out,
                                                const char **bail_reason_out) {
     if (bail_reason_out != NULL) *bail_reason_out = NULL;
@@ -5479,6 +5480,13 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
                         (post_rec.flags & CC_SAFE_SCANNED) != 0U) {
                         sflags   = is_pch ? CC_SAFE_SCANNED : post_rec.flags;
                         fast_hit = true;
+                        if (bail_reason == NULL && compile_start_ns != 0U &&
+                            ((post_rec.mtime_ns > 0 &&
+                              (uint64_t)post_rec.mtime_ns >= compile_start_ns) ||
+                             (post_rec.ctime_ns > 0 &&
+                              (uint64_t)post_rec.ctime_ns >= compile_start_ns))) {
+                            bail_reason = "input modified during compile";
+                        }
                     }
                 }
             }
@@ -5493,6 +5501,13 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
                                    &fbuf, &flen, &fmeta, NULL) != FCI_OK) {
                 ok = false;
                 break;
+            }
+            if (bail_reason == NULL && compile_start_ns != 0U &&
+                ((fmeta.mtime_ns > 0 &&
+                  (uint64_t)fmeta.mtime_ns >= compile_start_ns) ||
+                 (fmeta.ctime_ns > 0 &&
+                  (uint64_t)fmeta.ctime_ns >= compile_start_ns))) {
+                bail_reason = "input modified during compile";
             }
             bool f_time = false, f_asminc = false, f_import = false;
             if (!is_pch) {
@@ -6315,7 +6330,7 @@ static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
     }
 
     const char *bail_reason = NULL;
-    if (!cc_hash_dep_files_and_check_safety(files_out, cwd, is_msvc, sc,
+    if (!cc_hash_dep_files_and_check_safety(files_out, cwd, is_msvc, sc, 0U,
                                             combined_out, &bail_reason) ||
         bail_reason != NULL) {
         fci_str_list_free(files_out);
@@ -7503,7 +7518,7 @@ path_c_compiler_exact:;
     if (stale_files.count > 0U) {
         fci_digest_t stale_comb;
         const char  *stale_bail = NULL;
-        if (cc_hash_dep_files_and_check_safety(&stale_files, cwd, is_msvc, sc,
+        if (cc_hash_dep_files_and_check_safety(&stale_files, cwd, is_msvc, sc, 0U,
                                                &stale_comb, &stale_bail) &&
             stale_bail == NULL) {
             fci_blake3_t sh = prefix_h;
@@ -7653,6 +7668,8 @@ path_c_compiler_exact:;
     cspec.inherit_stdio = false;
     fci_proc_result_t cres;
     memset(&cres, 0, sizeof(cres));
+    const uint64_t t_compile_start =
+        (uint64_t)fci_wall_time_ms() * 1000000ULL;
     fci_status_t cst = fci_proc_run(&cspec, &cres, err);
     free(exec_argv);
 
@@ -7764,6 +7781,7 @@ path_c_compiler_exact:;
     const char *bail_reason = NULL;
     if (deps_ok) {
         deps_ok = cc_hash_dep_files_and_check_safety(&deps, cwd, is_msvc, sc,
+                                                     t_compile_start,
                                                      &combined_dep_digest, &bail_reason);
     }
     st_local.scan_ns        = fci_now_ns() - t_post;

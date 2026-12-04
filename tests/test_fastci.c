@@ -8823,6 +8823,66 @@ static void test_ccache_unmodeled_file_flags_not_cached(void) {
 #endif
 }
 
+/* ccache 4.2: a dependency modified while the compiler is running must not be
+ * stored under its new bytes, because the object may have used the old ones.
+ * A future mtime is a deterministic stand-in for the same race. */
+static void test_ccache_input_modified_during_compile_not_cached(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], hdr[FCI_MAX_PATH], obj[FCI_MAX_PATH], fo[FCI_MAX_PATH + 8U];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_toonew_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), root, "h.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+    const char *htext = "#define FCI_TOO_NEW 1\n";
+    const char *stext = "#include \"h.h\"\nint fci_too_new(void) { return FCI_TOO_NEW; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, htext, strlen(htext), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, stext, strlen(stext), 0644U, &err), FCI_OK);
+
+    fci_stat_t hs;
+    EXPECT_EQ_U64(fci_stat(hdr, &hs), FCI_OK);
+    int64_t future_ns = (fci_wall_time_ms() + 3600LL * 1000LL) * 1000000LL;
+    uint8_t same = 0U;
+    {
+        uint8_t *hb = NULL;
+        size_t   hl = 0U;
+        EXPECT_EQ_U64(fci_read_file(hdr, 1024U, &hb, &hl, &err), FCI_OK);
+        EXPECT_TRUE(hb != NULL && hl > 0U);
+        same = hb[0];
+        free(hb);
+    }
+    EXPECT_TRUE(test_overwrite_preserve_mtime(hdr, 0U, same, future_ns));
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st1, st2;
+#if defined(_MSC_VER)
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    int fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[5] = {FASTCI_TEST_CC, "/nologo", "/c", src, fo};
+#else
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    const char *argv[5] = {FASTCI_TEST_CC, "-c", src, "-o", obj};
+#endif
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)st1.exit_code, 0U);
+    EXPECT_TRUE(!st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(strstr(st1.reason, "modified during compile") != NULL);
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st2, &err), FCI_OK);
+    EXPECT_TRUE(!st2.cache_hit);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* Locale/diagnostic environment is part of the key because cached stderr and
  * MSVC /showIncludes are replayed. Changing LANG must miss, restoring it must
  * hit the original entry. */
@@ -15421,6 +15481,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ccache_header_map_not_cached);
     RUN_TEST(test_ccache_msvc_show_includes_localized);
     RUN_TEST(test_ccache_unmodeled_file_flags_not_cached);
+    RUN_TEST(test_ccache_input_modified_during_compile_not_cached);
 #if defined(_MSC_VER)
     RUN_TEST(test_ccache_msvc_includer_dir_header_change);
 #else
