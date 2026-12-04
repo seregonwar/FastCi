@@ -6835,10 +6835,10 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                 xl = a + 2;
                 norm_flags[flag_count++] = a;
             }
-            if (strcmp(xl, "c") == 0 || strcmp(xl, "objective-c") == 0) {
+            if (strcmp(xl, "c") == 0 || strcmp(xl, "objective-c") == 0 ||
+                strcmp(xl, "c++") == 0 || strcmp(xl, "objective-c++") == 0) {
+                /* One scanner covers C, C++, Objective-C and Objective-C++. */
                 x_lang_override = FCI_LANG_C;
-            } else if (strcmp(xl, "c++") == 0 || strcmp(xl, "objective-c++") == 0) {
-                x_lang_override = FCI_LANG_C; /* one C/C++/ObjC scanner */
             } else if (strcmp(xl, "assembler-with-cpp") == 0) {
                 x_lang_override = FCI_LANG_ASM;
             } else if (strcmp(xl, "none") == 0) {
