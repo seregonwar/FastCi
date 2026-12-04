@@ -349,7 +349,8 @@ bool fci_glob_match(const char *pattern, const char *path) {
             }
             if (at_seg_start && glob_is_sep(pattern[pi])) {
                 pi++;
-                /* '**/' at a path-segment boundary matches zero or more directory segments. */
+                /* Double-star followed by slash at a path-segment boundary matches
+                 * zero or more directory segments. */
                 uint8_t active = 0U;
                 for (size_t j = 0U; j <= slen; ++j) {
                     if (dp[j] != 0U) {

@@ -7594,7 +7594,7 @@ static void test_globs_exclusions_and_toolchain_cmd(void) {
     EXPECT_TRUE(fci_glob_match("**/*.o", "build/x/foo.o"));
     EXPECT_TRUE(fci_glob_match("**/*.o", "foo.o"));
     EXPECT_TRUE(!fci_glob_match("**/*.o", "build/x/foo.c"));
-    /* '**/' must only collapse zero segments when '**' starts a path segment */
+    /* Double-star slash must only collapse zero segments at a path-segment boundary */
     EXPECT_TRUE(!fci_glob_match("foo**/bar", "foobar"));
     EXPECT_TRUE(!fci_glob_match("src**/*.c", "srcfoo.c"));
     EXPECT_TRUE(!fci_glob_match("foo**\\bar", "foobar"));
