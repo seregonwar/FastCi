@@ -14908,9 +14908,9 @@ static void test_compiler_exact_deps_kbuild_and_cow(void) {
         EXPECT_EQ_U64(fci_blake3_file(dst, &d2, NULL, &err), FCI_OK);
         EXPECT_TRUE(fci_digest_eq(&d1, &d2));
 
-        fci_file_lock_t lk = fci_file_lock_acquire(lkp, &err);
-        EXPECT_TRUE(lk != NULL);
-        fci_file_lock_release(lk);
+        fci_file_lock_t lk;
+        EXPECT_TRUE(fci_file_lock_acquire(lkp, &lk));
+        fci_file_lock_release(&lk);
     }
 
     /* 2. statcache user-flag persistence across reopen */

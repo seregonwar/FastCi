@@ -2670,9 +2670,22 @@ bool fci_file_lock_acquire(const char *lock_path, fci_file_lock_t *out) {
     if (lock_path == NULL || lock_path[0] == '\0' || strstr(lock_path, "..") != NULL) {
         return false;
     }
-    char dir[FCI_MAX_PATH];
-    if (fci_path_dirname(lock_path, dir, sizeof(dir)) == FCI_OK && dir[0] != '\0') {
-        (void)fci_mkdir_p(dir, NULL);
+    {
+        size_t plen = strlen(lock_path);
+        if (plen < FCI_MAX_PATH) {
+            char dir[FCI_MAX_PATH];
+            memcpy(dir, lock_path, plen + 1U);
+            char *sep = NULL;
+            for (char *p = dir; *p != '\0'; ++p) {
+                if (*p == '/' || *p == '\\') {
+                    sep = p;
+                }
+            }
+            if (sep != NULL && sep > dir) {
+                *sep = '\0';
+                (void)fci_mkdir_p(dir, NULL);
+            }
+        }
     }
 #if defined(FCI_OS_WINDOWS)
     char wbuf[FCI_MAX_PATH + 8U];
