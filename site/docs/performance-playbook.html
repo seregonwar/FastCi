@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>High-Performance CI Playbook — FastCi Docs</title>
-  <meta name="description" content="Engineering guide to writing ultra-fast, cache-sound, cost-efficient CI pipelines with FastCi across Linux, Windows (2x billing), and macOS (10x billing)." />
+  <title>High-Performance CI Playbook — FastCi Dev Docs</title>
+  <meta name="description" content="Practical engineering patterns for ultra-fast CI/CD with FastCi: critical-path DAGs, direct-spawn cmd, Windows 2x & macOS 10x cost reduction, cache-key hygiene, and Chrome trace profiling." />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
   <link rel="stylesheet" href="../assets/style.css" />
   <script src="../assets/app.js"></script>
@@ -12,194 +12,184 @@
 <body>
   <header class="site-nav">
     <div class="nav-inner">
-      <div style="display:flex;align-items:center;gap:10px;">
-        <button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-label="Toggle menu" aria-expanded="false">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
-        </button>
+      <div class="nav-left">
+        <button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">&#9776;</button>
         <a class="brand" href="../index.html">
-          <img src="../assets/logo.svg" alt="FastCi logo" width="32" height="32" />
+          <img src="../assets/logo.svg" alt="FastCi logo" width="24" height="24" />
           <span>FastCi</span>
-          <span class="brand-badge">Docs</span>
+          <span class="brand-sub">dev docs</span>
         </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="./index.html">Guides</a>
+          <a class="active" href="./performance-playbook.html">Playbook</a>
+          <a href="./manifest-reference.html">Manifest</a>
+          <a href="./compiler-and-remote-cache.html">Cache &amp; Dist</a>
+          <a href="./ai-guide.html">AI Toolkit</a>
+          <a href="./cli-reference.html">CLI</a>
+        </nav>
       </div>
-      <nav class="nav-links" aria-label="Primary">
-        <a href="./index.html">Docs</a>
-        <a href="./performance-playbook.html" class="active">Playbook</a>
-        <a href="./manifest-reference.html">Manifest</a>
-        <a href="./ai-guide.html">AI Guide</a>
-        <a href="../llms.txt">llms.txt</a>
-        <a href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener">GitHub</a>
-      </nav>
       <div class="nav-actions">
-        <button type="button" class="search-trigger" data-search-open aria-label="Search documentation">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <span>Search</span><kbd>Ctrl K</kbd>
-        </button>
-        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme"></button>
+        <a class="nav-pill-btn" href="../llms.txt"><span>llms.txt</span><kbd>md</kbd></a>
+        <button type="button" class="icon-btn" data-search-open aria-label="Search documentation" title="Search (/ or Ctrl+K)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></button>
+        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle color theme"></button>
+        <a class="icon-btn" href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener" aria-label="GitHub repository"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.02 11.02 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg></a>
       </div>
     </div>
   </header>
 
   <div class="docs-shell">
-    <aside class="docs-sidebar" aria-label="Documentation navigation">
+    <aside class="docs-sidebar" aria-label="Documentation sections">
       <div class="sidebar-group">
         <div class="sidebar-title">Core Guides</div>
-        <a class="sidebar-link" href="./index.html">Getting Started</a>
-        <a class="sidebar-link active" href="./performance-playbook.html">High-Performance Playbook</a>
+        <a class="sidebar-link" href="./index.html">Getting Started &amp; Architecture</a>
+        <a class="sidebar-link active" href="./performance-playbook.html">High-Performance CI Playbook</a>
+        <a class="sidebar-link" href="./compiler-and-remote-cache.html">Compiler, Remote &amp; Distributed</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Reference</div>
         <a class="sidebar-link" href="./manifest-reference.html">Manifest (fastci.json)</a>
-        <a class="sidebar-link" href="./compiler-and-remote-cache.html">Compiler, Remote &amp; Dist</a>
+        <a class="sidebar-link" href="./cli-reference.html">CLI &amp; Env Variables</a>
       </div>
       <div class="sidebar-group">
-        <div class="sidebar-title">AI &amp; Tooling</div>
-        <a class="sidebar-link" href="./ai-guide.html">AI &amp; Agent Authoring Guide</a>
-        <a class="sidebar-link" href="./cli-reference.html">CLI &amp; Env Reference</a>
-      </div>
-      <div class="sidebar-group">
-        <div class="sidebar-title">Machine-Readable</div>
+        <div class="sidebar-title">AI &amp; Machine Specs</div>
+        <a class="sidebar-link" href="./ai-guide.html">AI &amp; Coding Agent Guide</a>
         <a class="sidebar-link" href="../llms.txt">llms.txt</a>
         <a class="sidebar-link" href="../llms-full.txt">llms-full.txt</a>
         <a class="sidebar-link" href="../schema/fastci.schema.json">fastci.schema.json</a>
       </div>
     </aside>
 
-    <article class="docs-main">
-      <div class="docs-header">
-        <div class="eyebrow">Playbook · Speed &amp; Cost Engineering</div>
+    <main class="docs-main">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="../index.html">FastCi Docs</a>
+        <span>/</span>
+        <span>High-Performance CI Playbook</span>
+      </nav>
+
+      <header class="docs-header">
         <h1>High-Performance CI Playbook</h1>
-        <p class="lead">Every millisecond in CI compounds across hundreds of commits and multiplied runner billing. Follow these seven concrete engineering techniques to reach near-zero warm build times without sacrificing correctness.</p>
-        <div class="ai-bar">
-          <a class="ai-chip" href="./ai-guide.html">See AI Agent Checklist</a>
-          <a class="ai-chip" href="../llms-full.txt">Full Text for LLMs</a>
+        <p class="lead">Every millisecond in CI comes from five bottlenecks: unnecessary serial dependencies, process-spawn overhead, cache misses, heavy link/test thrashing, and expensive Windows/macOS runners. Here is how to eliminate all five with FastCi.</p>
+        <div class="docs-meta-bar">
+          <button type="button" class="meta-btn" data-copy-md>Copy page as Markdown</button>
+          <a class="meta-btn" href="../llms-full.txt">View llms-full.txt</a>
+          <a class="meta-btn" href="./manifest-reference.html">Manifest Schema</a>
         </div>
-      </div>
+      </header>
 
-      <h2 id="direct-spawn">1. Always Prefer Direct-Spawn <code>cmd</code> over <code>shell</code></h2>
-      <p>FastCi gives you two ways to invoke a job: <code>cmd</code> (an argv array) and <code>shell</code> (a string executed via <code>/bin/sh -c</code> or <code>cmd.exe /c</code>). Using <code>cmd</code> invokes <code>posix_spawn</code> / <code>CreateProcessA</code> directly — bypassing shell initialization, profile parsing, and Windows quoting traps.</p>
-<pre><code>// FAST: Direct spawn, zero shell tax, identical behavior on Linux/macOS/Windows
-{
-  "id": "build-release",
-  "cmd": ["cmake", "--build", "build", "--config", "Release", "--parallel"]
-}
-
-// SLOW: Spawns cmd.exe / sh on every execution (+20–80 ms on Windows)
-{
-  "id": "build-release",
-  "shell": "cmake --build build --config Release --parallel"
-}</code></pre>
-
-      <h2 id="dag-width">2. Shape the DAG for Critical-Path Concurrency</h2>
-      <p>Most CI slowness comes from false serialization: running lint, codegen, library builds, and independent test binaries in one sequential script. FastCi computes each job's <strong>critical-path weight</strong> (its own <code>weight</code> plus the heaviest downstream chain) and always schedules the longest pole first.</p>
+      <h2 id="dag-design">1. Design Shallow, Critical-Path DAGs</h2>
+      <p>FastCi's scheduler ranks ready jobs by <strong>longest critical path</strong> (<code>weight</code> + downstream dependency chain). A flat graph with explicit <code>weight</code> lets slow compilation start on millisecond 0 while linters and generators fill remaining CPU cores.</p>
       <ul>
-        <li><strong>Split independent targets</strong>: run static analysis, formatting, codegen, and separate crates/libraries in parallel at <code>t = 0</code>.</li>
-        <li><strong>Give long-pole jobs high <code>weight</code></strong>: e.g., <code>100</code> for core compile/LTO, <code>40</code> for integration tests, <code>10</code> for lint. Verify the schedule order with <code>fastci plan -f fastci.json</code>.</li>
-        <li><strong>Prevent OOM thrashing with <code>cpu_slots</code> + <code>mem_mb</code></strong>: heavy Rust/C++ linkers and LTO steps consume gigabytes of RAM. Declare realistic <code>mem_mb</code> (e.g. <code>3072</code>) and <code>cpu_slots</code> (e.g. <code>2</code>) alongside top-level <code>max_ram_mb</code> so FastCi packs light jobs into spare cores without triggering the OS OOM killer.</li>
+        <li><strong>Split build from test:</strong> If a PR only touches a unit test file, a separate <code>build-lib</code> job stays a 100% CAS hit.</li>
+        <li><strong>Keep <code>needs</code> minimal:</strong> Never make <code>lint</code> or <code>format</code> depend on <code>build</code> unless it reads generated headers.</li>
+        <li><strong>Assign realistic <code>weight</code> values:</strong> Put high weights (e.g., <code>100</code>&ndash;<code>500</code>) on core library builds and link steps so the scheduler never delays them behind short 1-second jobs.</li>
+        <li><strong>Decompose coarse monoliths:</strong> Two 20-second library targets + one 2-second link finishes in ~22s instead of 42s and doubles cache reuse.</li>
       </ul>
-<pre><code>{
-  "name": "monorepo-fast",
-  "workers": 8,
-  "max_ram_mb": 14336,
-  "jobs": [
-    { "id": "codegen",  "cmd": ["python3", "tools/gen.py"], "inputs": ["schemas/**"], "outputs": ["gen/"], "weight": 80 },
-    { "id": "lint",     "cmd": ["clang-tidy", "src/core.c"], "inputs": ["src/**"], "weight": 10, "cpu_slots": 1, "mem_mb": 512 },
-    { "id": "core-lib", "needs": ["codegen"], "cmd": ["cmake", "--build", "build", "--target", "core"], "weight": 120, "cpu_slots": 4, "mem_mb": 4096, "outputs": ["build/libcore.a"] },
-    { "id": "unit",     "needs": ["core-lib"], "cmd": ["./build/unit_tests"], "weight": 30, "cpu_slots": 2, "mem_mb": 1024 }
-  ]
-}</code></pre>
 
-      <h2 id="tight-cache-keys">3. Keep Cache Keys Tight, Hermetic &amp; Sound</h2>
-      <p>A cache is only fast when it <em>hits</em>, and only useful when it never returns stale artifacts. Apply these four rules to every cached job:</p>
-      <ol>
-        <li><strong>Never glob the entire repo (<code>["**"]</code>)</strong>: editing <code>README.md</code> or a docs page will bust every compile job. Scope <code>inputs</code> to the exact subtrees and explicitly exclude scratch/output folders with <code>!</code> (e.g. <code>["src/**", "!src/**/*.tmp", "!build/**"]</code>).</li>
-        <li><strong>Put lockfiles &amp; build definitions in <code>critical_inputs</code></strong>: files listed in <code>critical_inputs</code> (<code>CMakeLists.txt</code>, <code>Cargo.lock</code>, <code>package-lock.json</code>, <code>go.sum</code>, linker scripts) <em>always</em> undergo full strict BLAKE3-256 verification, even when the rest of the pipeline uses <code>verify_inputs: "sample"</code> or <code>"fast"</code>.</li>
-        <li><strong>Use <code>scan_deps</code> instead of hand-maintained header lists</strong>: FastCi's SIMD scanner traverses transitive dependencies across 10 languages (C/C++, ASM, Rust, Go, Zig, Python, JS/TS, Java, C#, Swift). Pass entry-point files in <code>scan_deps</code> and header/import paths in <code>include_dirs</code>.</li>
-        <li><strong>Always fingerprint your toolchain with <code>toolchain_cmd</code></strong>: e.g. <code>["cc", "--version"]</code> or <code>["rustc", "-vV"]</code>. FastCi runs each unique <code>toolchain_cmd</code> once per pipeline and hashes its stdout into the cache key so runner image upgrades never cause subtle ABI mismatches.</li>
-      </ol>
-
-      <div class="callout tip">
-        <div class="callout-title">Deterministic Build Flags Maximize Cross-Runner Hits</div>
-        <p>Embed relative paths instead of runner-specific absolute directories (<code>/home/runner/work/...</code> vs <code>D:\a\...</code>) so Remote CAS hits transfer cleanly between CI runners and developer machines:</p>
-        <p style="margin-top:8px;">
-          <strong>GCC / Clang:</strong> <code>-ffile-prefix-map=${workspace}=.</code><br>
-          <strong>MSVC:</strong> <code>/Z7 /Brepro /experimental:deterministic</code><br>
-          <strong>Rust:</strong> <code>RUSTFLAGS="--remap-path-prefix=${workspace}=."</code>
-        </p>
-      </div>
-
-      <h2 id="windows-cost">4. Slash Windows Runner Costs (2&times; Billing Multiplier)</h2>
-      <p>Windows CI is historically the slowest and most expensive x86_64 target. FastCi includes Windows-specific optimizations that cut warm rebuild times by 28%&ndash;77% vs competing caches — unlock all of them with this checklist:</p>
+      <h2 id="cmd-vs-shell">2. Prefer Direct-Spawn <code>cmd</code> Over <code>shell</code></h2>
+      <p><code>cmd</code> invokes <code>posix_spawn</code> / <code>CreateProcessW</code> directly with an argv array. <code>shell</code> spawns <code>/bin/sh -c</code> or <code>cmd.exe /c</code> on every invocation.</p>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Optimization</th><th>Why It Matters on Windows</th><th>Action</th></tr>
+            <tr><th>Aspect</th><th><code>"cmd": [...]</code> (Recommended)</th><th><code>"shell": "..."</code></th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Windows process overhead</strong></td><td>Single <code>CreateProcessW</code> (~2&ndash;4 ms)</td><td>Extra <code>cmd.exe</code> + AV scan overhead (~15&ndash;40 ms)</td></tr>
+            <tr><td><strong>Portability</strong></td><td>Identical across Linux, macOS, Windows</td><td>Diverges between POSIX <code>sh</code> and Windows <code>cmd.exe</code></td></tr>
+            <tr><td><strong>Injection safety</strong></td><td>No shell expansion / quoting bugs</td><td>Must carefully escape paths and spaces</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Reserve <code>shell</code> strictly for genuine pipes, redirects, or shell-builtin chains.</p>
+
+      <h2 id="cache-hygiene">3. Cache-Key Hygiene &amp; Deterministic Inputs</h2>
+      <p>A build cache is only fast when its keys are <strong>both sound and stable</strong>:</p>
+      <ul>
+        <li><strong>Narrow <code>inputs</code> with exclusions:</strong> Use <code>!build/**</code>, <code>!dist/**</code>, <code>!*.log</code>, and <code>!.git/**</code> so unrelated docs or build artifacts never bust the cache key.</li>
+        <li><strong>Put build-shaping files in <code>critical_inputs</code>:</strong> Put <code>CMakeLists.txt</code>, <code>Cargo.lock</code>, <code>package-lock.json</code>, and compiler configs in <code>critical_inputs</code>. Even under <code>verify_inputs: "sample"</code>, critical inputs are <em>always</em> verified strictly.</li>
+        <li><strong>Pin the compiler with <code>toolchain_cmd</code>:</strong> E.g., <code>["cc", "--version"]</code> or <code>["rustc", "--version"]</code>. FastCi caches the probe output per run and folds it into the BLAKE3 key so runner image upgrades never serve ABI-incompatible binaries.</li>
+        <li><strong>Use <code>scan_deps</code> + <code>include_dirs</code>:</strong> Let FastCi's SIMD scanner trace transitive imports across 10 languages (C/C++, ASM, Rust, Go, Zig, Python, JS/TS, Java, C#, Swift) instead of globbing the entire repo.</li>
+        <li><strong>Strip non-determinism:</strong> Pass <code>-ffile-prefix-map=$PWD=.</code> (GCC/Clang) or <code>/Brepro</code> (MSVC), avoid embedding timestamps in build flags, and set <code>SOURCE_DATE_EPOCH</code> when archiving.</li>
+      </ul>
+
+      <h2 id="verify-inputs">4. Tune <code>verify_inputs</code> for Your Repo Size</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Mode</th><th>Behavior</th><th>When to Use</th></tr>
           </thead>
           <tbody>
             <tr>
-              <td><strong>Use Ninja, not MSBuild</strong></td>
-              <td>MSBuild serializes projects and blocks fine-grained compiler launcher caching.</td>
-              <td>Run <code>vcvars64.bat</code> (e.g. <code>ilammy/msvc-dev-cmd@v1</code>) + <code>cmake -G Ninja</code></td>
+              <td><code>"fast"</code></td>
+              <td>Trusts statcache <code>(mtime_ns, size, inode)</code> + NTFS USN journal with zero re-hashing on metadata match.</td>
+              <td>Local developer workstations and large monorepos (10k+ files).</td>
             </tr>
             <tr>
-              <td><strong>Replace <code>/Zi</code> with <code>/Z7</code></strong></td>
-              <td>MSVC <code>/Zi</code> writes to a shared <code>vc140.pdb</code> lockfile, forcing compiler wrappers to pass through uncached!</td>
-              <td>Set <code>CMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded</code> or pass <code>/Z7</code> in CI</td>
+              <td><code>"sample"</code></td>
+              <td>Uses statcache for normal <code>inputs</code>, verifies a deterministic 64-file sample by content, and strictly hashes every <code>critical_inputs</code> entry.</td>
+              <td><strong>Recommended CI default</strong> — near-<code>fast</code> speed with strong tamper/clock-skew protection.</td>
             </tr>
             <tr>
-              <td><strong>Short, same-volume <code>FASTCI_CACHE_DIR</code></strong></td>
-              <td>Enables zero-copy NTFS hardlinks, NTFS USN journal statcache validation, and avoids 260-char path overhead.</td>
-              <td>Use <code>${{ runner.temp }}\fastci-cache</code> or <code>C:\fc</code> on the same drive as the workspace</td>
-            </tr>
-            <tr>
-              <td><strong><code>verify_inputs: "sample"</code></strong></td>
-              <td>NTFS USN + 12 KiB CRC32C edge sampling avoids full-file reads while catching silent edits.</td>
-              <td>Keep default <code>sample</code> in CI; reserve <code>strict</code> for release signing jobs</td>
-            </tr>
-            <tr>
-              <td><strong>Direct-spawn <code>cmd</code></strong></td>
-              <td>Bypasses <code>cmd.exe</code> process startup overhead on every DAG node.</td>
-              <td>Use <code>"cmd": [...]</code> everywhere in <code>fastci.json</code></td>
+              <td><code>"strict"</code></td>
+              <td>Re-hashes every input byte on every run.</td>
+              <td>Release signing pipelines, reproducible build verification, and untrusted workspaces.</td>
             </tr>
           </tbody>
         </table>
       </div>
 
-      <div class="callout danger">
-        <div class="callout-title">Security Note on Windows Defender Exclusions</div>
-        <p>FastCi never modifies Windows Defender automatically. The <code>--unsafe-win-defender-exclude</code> option in <code>fastci emit-gha</code> is strictly opt-in and must <strong>never</strong> be enabled on workflows that execute untrusted pull requests.</p>
-      </div>
+      <h2 id="resource-packing">5. Resource-Aware Scheduling (<code>cpu_slots</code> &amp; <code>mem_mb</code>)</h2>
+      <p>Blindly running <code>N</code> linkers or Rust crates in parallel causes OOM kills and swap thrashing on 4-core / 7 GB GitHub-hosted runners. FastCi tracks both CPU slots and RAM budget (<code>max_ram_mb</code>):</p>
+<pre data-label="fastci.json"><code>{
+  "$schema": "https://seregonwar.github.io/FastCi/schema/fastci.schema.json",
+  "name": "cpp-service",
+  "verify_inputs": "sample",
+  "max_ram_mb": 6144,
+  "jobs": [
+    {
+      "id": "compile-core",
+      "cmd": ["cmake", "--build", "build", "--target", "core", "--parallel"],
+      "cpu_slots": 2,
+      "mem_mb": 2048,
+      "weight": 120,
+      "critical_inputs": ["CMakeLists.txt"],
+      "scan_deps": ["src/core/engine.c"],
+      "include_dirs": ["include"],
+      "outputs": ["build/libcore.a"]
+    },
+    {
+      "id": "link-release",
+      "needs": ["compile-core"],
+      "cmd": ["cmake", "--build", "build", "--target", "app"],
+      "cpu_slots": 2,
+      "mem_mb": 3072,
+      "weight": 80,
+      "inputs": ["build/libcore.a"],
+      "outputs": ["build/app"]
+    }
+  ]
+}</code></pre>
 
-      <h2 id="macos-cost">5. Slash macOS Runner Costs (10&times; Billing Multiplier)</h2>
-      <p>Every minute saved on <code>macos-latest</code> equals 10 Linux minutes on GitHub Actions. Combine these three levers:</p>
-      <ul>
-        <li><strong>Enable Remote CAS for macOS runners</strong>: <code>actions/cache</code> tar/untar overhead scales linearly with cache size, whereas FastCi Remote CAS fetches only the exact needed <code>.slz</code> blobs over persistent HTTP/1.1 Keep-Alive connections.</li>
-        <li><strong>Enable both compiler AND linker launchers</strong>: <code>enable-cmake-launcher: true</code> exports <code>CMAKE_C/CXX_LINKER_LAUNCHER=fastci</code> as well as compiler launchers, caching final binary/dylib link steps on macOS.</li>
-        <li><strong>Move OS-agnostic checks off macOS</strong>: keep formatting, docs, schema validation, and non-Apple unit tests on Linux runners; run only Apple-specific compile + smoke tests on macOS.</li>
-      </ul>
-
-      <h2 id="eliminate-misses">6. Eliminate Uncacheable Compiler Calls with <code>fastci stats</code></h2>
-      <p>Never guess whether your compiler cache is working. Always append <code>fastci stats</code> (or <code>fastci cache stats --json</code>) as an <code>if: always()</code> step in CI. FastCi breaks down:</p>
-      <ul>
-        <li><strong>Direct-mode hits</strong> (fastest: zero preprocessor spawn).</li>
-        <li><strong>Preprocessor hits</strong> (enabled when <code>FASTCI_PP_CACHE=1</code> is set for codebases using computed <code>#include MACRO</code> headers).</li>
-        <li><strong>Remote CAS hits</strong> vs local hits.</li>
-        <li><strong>Exact uncacheable reasons</strong> (for example: MSVC <code>/Zi</code>, computed <code>#include</code> without <code>FASTCI_PP_CACHE=1</code>, missing <code>-o</code> output, or unsupported flags).</li>
-      </ul>
-<pre><code># Reset counters before a benchmarked build, then inspect JSON stats
-fastci cache zero
-cmake --build build --parallel
-fastci cache stats --json</code></pre>
-
-      <h2 id="profiling">7. Profile Every Millisecond with Chrome Traces</h2>
-      <p>When optimizing a DAG pipeline, export a Chrome Trace Event JSON file and open it in <code>chrome://tracing</code> or <a href="https://ui.perfetto.dev" target="_blank" rel="noopener">Perfetto UI</a>:</p>
-<pre><code>fastci run -f fastci.json \
-  --trace fastci-trace.json \
-  --report fastci-report.json \
-  --summary "$GITHUB_STEP_SUMMARY"</code></pre>
-      <p>Look for three visual patterns in the timeline:</p>
+      <h2 id="windows-macos">6. Cutting Windows (2&times;) &amp; macOS (10&times;) CI Costs</h2>
+      <p>GitHub Actions bills Windows minutes at <strong>2&times;</strong> and macOS minutes at <strong>10&times;</strong> relative to Linux. Apply these rules to minimize minutes on expensive runners:</p>
       <ol>
-        <li><strong>Long empty lanes next to a single bar</strong> &rarr; a serial bottleneck. Split that job or reduce its upstream <code>needs</code>.</li>
-        <li><strong>Late-starting heavy bar</strong> &rarr; increase its <code>weight</code> so critical-path scheduling launches it at <code>t = 0</code>.</li>
-        <li><strong>Repeated misses on unchanged code</strong> &rarr; inspect <code>fastci-report.json</code>, narrow <code>inputs</code> globs, and check for volatile environment variables leaked into <code>env</code>.</li>
+        <li><strong>Gate Windows &amp; macOS behind a fast Linux pre-check:</strong> Run formatting, static analysis, and unit tests on <code>ubuntu-latest</code> first; skip Windows/macOS jobs on broken commits.</li>
+        <li><strong>Always use Ninja + MSVC <code>/Z7</code> on Windows:</strong> Never use MSBuild solution builds when Ninja works, and never pass <code>/Zi</code> (shared PDB locks kill cache hits).</li>
+        <li><strong>Exclude cache &amp; build dirs from Windows Defender on self-hosted runners:</strong> Add <code>FASTCI_CACHE_DIR</code> and <code>build/</code> to Defender exclusions to avoid real-time scanning on every restored <code>.obj</code>.</li>
+        <li><strong>Use <code>fastci wrap</code> + <code>CMAKE_*_LINKER_LAUNCHER</code>:</strong> Caching final static libs and binaries avoids re-linking unchanged executables on macOS and Windows.</li>
+        <li><strong>Use <code>FASTCI_PP_CACHE=1</code> on Windows:</strong> Caches preprocessed output in direct-mode misses to eliminate redundant <code>cl.exe /P</code> invocations.</li>
+        <li><strong>Warm a shared Remote CAS on <code>main</code>:</strong> Let branch pushes populate the remote cache while PRs read from it with <code>FASTCI_REMOTE_READ_ONLY=1</code>.</li>
       </ol>
+
+      <h2 id="profiling">7. Profile &amp; Optimize with Chrome Trace</h2>
+      <p>Stop guessing where build time goes. Export a Chrome Trace Event file and structured JSON report on every CI run:</p>
+<pre data-label="Terminal"><code>fastci run -f fastci.json --trace trace.json --report report.json
+fastci stats</code></pre>
+      <p>Open <code>trace.json</code> in <a href="https://ui.perfetto.dev/" target="_blank" rel="noopener">ui.perfetto.dev</a> or <code>chrome://tracing</code> to spot:</p>
+      <ul>
+        <li><strong>Long tail jobs:</strong> One unsplit job holding up the entire build after other cores go idle.</li>
+        <li><strong>Unexpected cache misses:</strong> Compare <code>fastci plan</code> and <code>fastci hash &lt;file&gt;</code> between two runs to find the exact mutating input.</li>
+        <li><strong>Scheduler stalls:</strong> Check whether <code>mem_mb</code> or <code>cpu_slots</code> over-reserved the runner's capacity.</li>
+      </ul>
 
       <div class="docs-pager">
         <a class="pager-card" href="./index.html">
@@ -211,25 +201,29 @@ fastci cache stats --json</code></pre>
           <strong>Manifest Reference (fastci.json)</strong>
         </a>
       </div>
-    </article>
+    </main>
 
     <aside class="docs-toc" aria-label="On this page">
-      <div class="toc-title">On This Page</div>
-      <a href="#direct-spawn">1. Direct-Spawn cmd</a>
-      <a href="#dag-width">2. Critical-Path DAG</a>
-      <a href="#tight-cache-keys">3. Tight &amp; Sound Keys</a>
-      <a href="#windows-cost">4. Cut Windows 2&times; Cost</a>
-      <a href="#macos-cost">5. Cut macOS 10&times; Cost</a>
-      <a href="#eliminate-misses">6. Diagnose with stats</a>
+      <div class="toc-title">On this page</div>
+      <a href="#dag-design">1. Critical-Path DAGs</a>
+      <a href="#cmd-vs-shell">2. cmd vs shell</a>
+      <a href="#cache-hygiene">3. Cache-Key Hygiene</a>
+      <a href="#verify-inputs">4. verify_inputs Modes</a>
+      <a href="#resource-packing">5. Resource Packing</a>
+      <a href="#windows-macos">6. Windows &amp; macOS Costs</a>
       <a href="#profiling">7. Chrome Trace Profiling</a>
     </aside>
   </div>
 
   <footer class="site-footer">
-    <div class="container">
-      <div class="footer-bottom">
-        <span>FastCi Documentation · GPL-3.0-only OR LicenseRef-FastCi-Commercial</span>
-        <span><a href="../llms.txt">llms.txt</a> · <a href="../llms-full.txt">llms-full.txt</a> · <a href="https://github.com/seregonwar/FastCi">GitHub</a></span>
+    <div class="footer-inner">
+      <span>FastCi Dev Docs · v0.3.0 (pre-v1.0.0)</span>
+      <div class="footer-links">
+        <a href="../index.html">Home</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
+        <a href="../schema/fastci.schema.json">Schema</a>
+        <a href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener">GitHub</a>
       </div>
     </div>
   </footer>

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Manifest Reference (fastci.json) — FastCi Docs</title>
-  <meta name="description" content="Complete verified schema reference for fastci.json: top-level keys, job fields, variable expansion, glob semantics, matrix builds, and multi-language recipes." />
+  <title>Manifest Reference (fastci.json) — FastCi Dev Docs</title>
+  <meta name="description" content="Complete authoritative reference for fastci.json verified against src/pipeline/manifest.c and include/fastci/types.h, with JSON Schema, matrix expansion, and glob rules." />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
   <link rel="stylesheet" href="../assets/style.css" />
   <script src="../assets/app.js"></script>
@@ -12,236 +12,193 @@
 <body>
   <header class="site-nav">
     <div class="nav-inner">
-      <div style="display:flex;align-items:center;gap:10px;">
-        <button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-label="Toggle menu" aria-expanded="false">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
-        </button>
+      <div class="nav-left">
+        <button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">&#9776;</button>
         <a class="brand" href="../index.html">
-          <img src="../assets/logo.svg" alt="FastCi logo" width="32" height="32" />
+          <img src="../assets/logo.svg" alt="FastCi logo" width="24" height="24" />
           <span>FastCi</span>
-          <span class="brand-badge">Docs</span>
+          <span class="brand-sub">dev docs</span>
         </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="./index.html">Guides</a>
+          <a href="./performance-playbook.html">Playbook</a>
+          <a class="active" href="./manifest-reference.html">Manifest</a>
+          <a href="./compiler-and-remote-cache.html">Cache &amp; Dist</a>
+          <a href="./ai-guide.html">AI Toolkit</a>
+          <a href="./cli-reference.html">CLI</a>
+        </nav>
       </div>
-      <nav class="nav-links" aria-label="Primary">
-        <a href="./index.html">Docs</a>
-        <a href="./performance-playbook.html">Playbook</a>
-        <a href="./manifest-reference.html" class="active">Manifest</a>
-        <a href="./ai-guide.html">AI Guide</a>
-        <a href="../llms.txt">llms.txt</a>
-        <a href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener">GitHub</a>
-      </nav>
       <div class="nav-actions">
-        <button type="button" class="search-trigger" data-search-open aria-label="Search documentation">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <span>Search</span><kbd>Ctrl K</kbd>
-        </button>
-        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme"></button>
+        <a class="nav-pill-btn" href="../llms.txt"><span>llms.txt</span><kbd>md</kbd></a>
+        <button type="button" class="icon-btn" data-search-open aria-label="Search documentation" title="Search (/ or Ctrl+K)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></button>
+        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle color theme"></button>
+        <a class="icon-btn" href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener" aria-label="GitHub repository"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.02 11.02 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg></a>
       </div>
     </div>
   </header>
 
   <div class="docs-shell">
-    <aside class="docs-sidebar" aria-label="Documentation navigation">
+    <aside class="docs-sidebar" aria-label="Documentation sections">
       <div class="sidebar-group">
         <div class="sidebar-title">Core Guides</div>
-        <a class="sidebar-link" href="./index.html">Getting Started</a>
-        <a class="sidebar-link" href="./performance-playbook.html">High-Performance Playbook</a>
+        <a class="sidebar-link" href="./index.html">Getting Started &amp; Architecture</a>
+        <a class="sidebar-link" href="./performance-playbook.html">High-Performance CI Playbook</a>
+        <a class="sidebar-link" href="./compiler-and-remote-cache.html">Compiler, Remote &amp; Distributed</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Reference</div>
         <a class="sidebar-link active" href="./manifest-reference.html">Manifest (fastci.json)</a>
-        <a class="sidebar-link" href="./compiler-and-remote-cache.html">Compiler, Remote &amp; Dist</a>
+        <a class="sidebar-link" href="./cli-reference.html">CLI &amp; Env Variables</a>
       </div>
       <div class="sidebar-group">
-        <div class="sidebar-title">AI &amp; Tooling</div>
-        <a class="sidebar-link" href="./ai-guide.html">AI &amp; Agent Authoring Guide</a>
-        <a class="sidebar-link" href="./cli-reference.html">CLI &amp; Env Reference</a>
-      </div>
-      <div class="sidebar-group">
-        <div class="sidebar-title">Machine-Readable</div>
+        <div class="sidebar-title">AI &amp; Machine Specs</div>
+        <a class="sidebar-link" href="./ai-guide.html">AI &amp; Coding Agent Guide</a>
         <a class="sidebar-link" href="../llms.txt">llms.txt</a>
         <a class="sidebar-link" href="../llms-full.txt">llms-full.txt</a>
         <a class="sidebar-link" href="../schema/fastci.schema.json">fastci.schema.json</a>
       </div>
     </aside>
 
-    <article class="docs-main">
-      <div class="docs-header">
-        <div class="eyebrow">Reference · Verified Against src/pipeline/manifest.c</div>
+    <main class="docs-main">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="../index.html">FastCi Docs</a>
+        <span>/</span>
+        <span>Manifest Reference</span>
+      </nav>
+
+      <header class="docs-header">
         <h1>Manifest Reference (<code>fastci.json</code>)</h1>
-        <p class="lead">Every valid key, limit, expansion token, and glob rule accepted by FastCi v0.3.0. Add <code>"$schema"</code> at the top of your manifest for instant IDE autocomplete and schema validation.</p>
-        <div class="ai-bar">
-          <a class="ai-chip" href="../schema/fastci.schema.json">Download fastci.schema.json</a>
-          <a class="ai-chip" href="../llms-full.txt">llms-full.txt</a>
+        <p class="lead">Every field, type, default, and hard parser limit verified directly against <code>src/pipeline/manifest.c</code> and <code>include/fastci/types.h</code>.</p>
+        <div class="docs-meta-bar">
+          <button type="button" class="meta-btn" data-copy-md>Copy page as Markdown</button>
+          <a class="meta-btn" href="../schema/fastci.schema.json">Download fastci.schema.json</a>
+          <a class="meta-btn" href="../llms-full.txt">View llms-full.txt</a>
         </div>
+      </header>
+
+      <div class="callout tip">
+        <div class="callout-title">IDE Autocomplete &amp; Validation</div>
+        <p>Add <code>"$schema": "https://seregonwar.github.io/FastCi/schema/fastci.schema.json"</code> at the top of <code>fastci.json</code> for instant hover docs and schema checks in VS Code, JetBrains, and CI.</p>
       </div>
 
-      <h2 id="top-level">Top-Level Fields</h2>
+      <h2 id="top-level">Top-Level Properties</h2>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Key</th><th>Type</th><th>Default / Limits</th><th>Description</th></tr>
+            <tr><th>Field</th><th>Type</th><th>Default / Limits</th><th>Description</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>$schema</code></td><td>string</td><td>optional</td><td>Point to <code>https://seregonwar.github.io/FastCi/schema/fastci.schema.json</code> for editor validation.</td></tr>
-            <tr><td><code>name</code></td><td>string</td><td>filename</td><td>Human-readable pipeline name used in logs, reports, and GitHub Step Summaries.</td></tr>
-            <tr><td><code>version</code></td><td>string</td><td><code>"1"</code></td><td>Pipeline version string.</td></tr>
-            <tr><td><code>cache_dir</code></td><td>string</td><td><code>.fastci-cache</code></td><td>Local CAS &amp; Statcache directory (overridden by <code>--cache-dir</code> or <code>FASTCI_CACHE_DIR</code>).</td></tr>
-            <tr><td><code>verify_inputs</code></td><td>enum</td><td><code>"sample"</code></td><td><code>"fast"</code> | <code>"sample"</code> | <code>"strict"</code>. Overridden by <code>--verify-inputs</code> or <code>FASTCI_VERIFY_INPUTS</code>.</td></tr>
-            <tr><td><code>remote_cache</code></td><td>string</td><td>none</td><td>Remote CAS URL (<code>http://</code>, <code>https://</code>, <code>file://</code>). Never embed secrets here; use <code>FASTCI_REMOTE_TOKEN</code>.</td></tr>
-            <tr><td><code>remote_read_only</code></td><td>boolean</td><td><code>false</code></td><td>Fetch from Remote CAS without uploading (overridden by <code>--remote-read-only</code> / <code>FASTCI_REMOTE_READ_ONLY=1</code>).</td></tr>
-            <tr><td><code>workers</code></td><td>integer</td><td>host CPUs (1..256)</td><td>Default scheduler CPU slot capacity (overridden by <code>-j</code> / <code>FASTCI_JOBS</code>).</td></tr>
-            <tr><td><code>max_ram_mb</code></td><td>integer</td><td>host RAM</td><td>Scheduler RAM budget in MiB (overridden by <code>--ram</code>).</td></tr>
-            <tr><td><code>env</code></td><td>object</td><td><code>{}</code> (max 128)</td><td>Global string environment variables inherited by all jobs and hashed into cache keys.</td></tr>
-            <tr><td><code>jobs</code></td><td>array</td><td><strong>required</strong> (1..1024)</td><td>DAG job objects (total count after matrix expansion &le; 1024).</td></tr>
+            <tr><td><code>$schema</code></td><td>string</td><td>Optional</td><td>JSON Schema URL for editor &amp; AI validation.</td></tr>
+            <tr><td><code>name</code></td><td>string</td><td><code>"default"</code></td><td>Human-readable pipeline name.</td></tr>
+            <tr><td><code>version</code></td><td>string</td><td><code>"1"</code></td><td>Manifest schema version string.</td></tr>
+            <tr><td><code>cache_dir</code></td><td>string</td><td><code>.fastci-cache</code></td><td>Default local CAS directory (overridden by <code>FASTCI_CACHE_DIR</code> or <code>-c</code>).</td></tr>
+            <tr><td><code>verify_inputs</code></td><td>enum</td><td><code>"fast"</code></td><td><code>"fast"</code> | <code>"sample"</code> | <code>"strict"</code>. Inherited by jobs unless overridden.</td></tr>
+            <tr><td><code>remote_cache</code></td><td>string</td><td>Optional</td><td>HTTP/HTTPS Remote CAS base URL (e.g. <code>https://cas.internal:8080</code>).</td></tr>
+            <tr><td><code>remote_read_only</code></td><td>boolean</td><td><code>false</code></td><td>Disable remote uploads; read-only cache lookups (ideal for untrusted PRs).</td></tr>
+            <tr><td><code>workers</code></td><td>integer</td><td>CPU count (<code>1..256</code>)</td><td>Maximum concurrent jobs executed by the DAG scheduler.</td></tr>
+            <tr><td><code>max_ram_mb</code></td><td>integer</td><td>Auto (0 = auto)</td><td>Total RAM budget in MiB enforced across jobs declaring <code>mem_mb</code>.</td></tr>
+            <tr><td><code>env</code></td><td>object</td><td>Max 128 keys</td><td>Pipeline-wide environment variables (<code>string &rarr; string</code>).</td></tr>
+            <tr><td><code>jobs</code></td><td>array</td><td><strong>Required</strong> (<code>1..1024</code>)</td><td>Array of job definitions. Matrix-expanded total cannot exceed <code>1024</code>.</td></tr>
           </tbody>
         </table>
       </div>
 
-      <h2 id="job-fields">Job Object Fields</h2>
+      <h2 id="job-fields">Job Properties</h2>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Key</th><th>Type</th><th>Default / Limits</th><th>Description</th></tr>
+            <tr><th>Field</th><th>Type</th><th>Default / Limits</th><th>Description</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>id</code></td><td>string</td><td><strong>required</strong></td><td>Unique identifier (supports <code>${matrix.key}</code> expansion).</td></tr>
-            <tr><td><code>name</code></td><td>string</td><td><code>id</code></td><td>Optional display label.</td></tr>
-            <tr><td><code>cwd</code></td><td>string</td><td>workspace root</td><td>Working directory inside the workspace (path traversal outside workspace is rejected).</td></tr>
-            <tr><td><code>cmd</code></td><td>string[]</td><td>1..512 args</td><td><strong>Preferred.</strong> Direct argv array executed without a shell. Mutually exclusive with <code>shell</code>.</td></tr>
-            <tr><td><code>shell</code></td><td>string</td><td>non-empty</td><td>Shell command string. Mutually exclusive with <code>cmd</code>. Avoid when <code>cmd</code> suffices.</td></tr>
-            <tr><td><code>toolchain_cmd</code></td><td>string[]</td><td>1..512 args</td><td>Command executed once per pipeline whose stdout fingerprints the compiler/runtime into the cache key.</td></tr>
-            <tr><td><code>needs</code></td><td>string[]</td><td><code>[]</code> (max 64)</td><td>Upstream job IDs that must complete before this job runs. Must be acyclic.</td></tr>
-            <tr><td><code>inputs</code></td><td>string[]</td><td><code>[]</code> (max 128)</td><td>Relative paths or globs (<code>*</code>, <code>?</code>, <code>**</code>, <code>!exclude</code>) hashed into the cache key.</td></tr>
-            <tr><td><code>critical_inputs</code></td><td>string[]</td><td><code>[]</code> (max 128)</td><td>Inputs that <strong>always</strong> bypass statcache sampling and undergo full strict BLAKE3-256 verification.</td></tr>
-            <tr><td><code>outputs</code></td><td>string[]</td><td><code>[]</code> (max 64)</td><td>Relative files/directories archived into CAS on success and restored on cache hit.</td></tr>
-            <tr><td><code>scan_deps</code></td><td>string[]</td><td><code>[]</code> (max 128)</td><td>Entry-point files/globs for the 10-language SIMD dependency scanner (legacy alias: <code>scan_c_deps</code>).</td></tr>
-            <tr><td><code>lang</code></td><td>enum</td><td><code>"auto"</code></td><td><code>auto</code> | <code>c</code> | <code>asm</code> | <code>rust</code> | <code>go</code> | <code>zig</code> | <code>python</code> | <code>js</code> | <code>java</code> | <code>csharp</code> | <code>swift</code>.</td></tr>
-            <tr><td><code>include_dirs</code></td><td>string[]</td><td><code>[]</code> (max 128)</td><td>Search paths for <code>scan_deps</code> resolution (alias: <code>search_dirs</code>).</td></tr>
-            <tr><td><code>verify_inputs</code></td><td>enum</td><td>pipeline default</td><td>Per-job override: <code>"fast"</code> | <code>"sample"</code> | <code>"strict"</code>.</td></tr>
-            <tr><td><code>env</code></td><td>object</td><td><code>{}</code> (max 128)</td><td>Job-specific environment variables merged on top of pipeline <code>env</code>.</td></tr>
-            <tr><td><code>cpu_slots</code></td><td>integer</td><td><code>1</code> (1..256)</td><td>CPU worker slots reserved while this job executes.</td></tr>
-            <tr><td><code>mem_mb</code></td><td>integer</td><td><code>256</code> (1..1048576)</td><td>Estimated peak RAM in MiB for the memory-aware scheduler (alias: <code>ram_mb</code>).</td></tr>
-            <tr><td><code>retries</code></td><td>integer</td><td><code>0</code> (0..10)</td><td>Retry count on non-zero exit status.</td></tr>
-            <tr><td><code>timeout_ms</code></td><td>integer</td><td><code>0</code> (unlimited)</td><td>Hard per-job timeout in milliseconds.</td></tr>
-            <tr><td><code>weight</code></td><td>integer</td><td><code>10</code> (1..1000000)</td><td>Relative cost used to prioritize critical-path jobs.</td></tr>
-            <tr><td><code>cache</code></td><td>boolean</td><td>auto</td><td>Defaults to <code>true</code> whenever any of <code>inputs</code>, <code>critical_inputs</code>, <code>outputs</code>, or <code>scan_deps</code> is set.</td></tr>
-            <tr><td><code>allow_failure</code></td><td>boolean</td><td><code>false</code></td><td>Records job failure without making the pipeline exit non-zero.</td></tr>
-            <tr><td><code>matrix</code></td><td>object</td><td>max 256 combos</td><td>Map of dimension names to string arrays expanded into Cartesian product jobs.</td></tr>
+            <tr><td><code>id</code></td><td>string</td><td><strong>Required</strong></td><td>Unique identifier (ASCII alphanumeric, <code>-</code>, <code>_</code>, <code>.</code>).</td></tr>
+            <tr><td><code>name</code></td><td>string</td><td>Equals <code>id</code></td><td>Display label for logs, plans, and trace events.</td></tr>
+            <tr><td><code>cwd</code></td><td>string</td><td>Repo root</td><td>Working directory relative to the manifest directory.</td></tr>
+            <tr><td><code>cmd</code></td><td>string[]</td><td>1..512 args</td><td>Direct-spawn executable and arguments (no shell). Provide <code>cmd</code> or <code>shell</code>.</td></tr>
+            <tr><td><code>shell</code></td><td>string</td><td>Optional</td><td>Shell command string (<code>sh -c</code> / <code>cmd /c</code>). Use only when shell features are required.</td></tr>
+            <tr><td><code>toolchain_cmd</code></td><td>string[]</td><td>Optional</td><td>Version probe argv (e.g. <code>["cc", "--version"]</code>) hashed into the job's CAS key.</td></tr>
+            <tr><td><code>needs</code></td><td>string[]</td><td>Max 64</td><td>Upstream job IDs that must succeed first. Referencing a matrix parent depends on all expanded variants.</td></tr>
+            <tr><td><code>inputs</code></td><td>string[]</td><td>Max 128</td><td>File paths or globs (<code>*</code>, <code>?</code>, <code>**</code>). Prefix with <code>!</code> to exclude paths.</td></tr>
+            <tr><td><code>critical_inputs</code></td><td>string[]</td><td>Max 128</td><td>High-priority inputs always verified strictly, even under <code>verify_inputs: "sample"</code>.</td></tr>
+            <tr><td><code>outputs</code></td><td>string[]</td><td>Max 64</td><td>Files or directories stored in CAS on success and restored on cache hit.</td></tr>
+            <tr><td><code>scan_deps</code></td><td>string[]</td><td>Max 128</td><td>Entry-point files for FastCi's SIMD transitive dependency scanner. Alias: <code>scan_c_deps</code>.</td></tr>
+            <tr><td><code>lang</code></td><td>enum</td><td><code>"auto"</code></td><td><code>auto</code>, <code>c</code>, <code>asm</code>, <code>rust</code>, <code>go</code>, <code>zig</code>, <code>python</code>, <code>js</code>, <code>java</code>, <code>csharp</code>, <code>swift</code>.</td></tr>
+            <tr><td><code>include_dirs</code></td><td>string[]</td><td>Max 64</td><td>Search roots for <code>scan_deps</code>. Alias: <code>search_dirs</code>.</td></tr>
+            <tr><td><code>verify_inputs</code></td><td>enum</td><td>Inherited</td><td>Per-job override: <code>"fast"</code> | <code>"sample"</code> | <code>"strict"</code>.</td></tr>
+            <tr><td><code>env</code></td><td>object</td><td>Max 128 keys</td><td>Job-level env overrides (merged over pipeline <code>env</code>).</td></tr>
+            <tr><td><code>cpu_slots</code></td><td>integer</td><td><code>1</code></td><td>Worker slots reserved while this job executes.</td></tr>
+            <tr><td><code>mem_mb</code></td><td>integer</td><td><code>0</code></td><td>Estimated RAM footprint in MiB for memory-aware scheduling. Alias: <code>ram_mb</code>.</td></tr>
+            <tr><td><code>retries</code></td><td>integer</td><td><code>0</code> (<code>0..10</code>)</td><td>Automatic retry count on non-zero exit code.</td></tr>
+            <tr><td><code>timeout_ms</code></td><td>integer</td><td><code>0</code> (none)</td><td>Hard per-job timeout in milliseconds.</td></tr>
+            <tr><td><code>weight</code></td><td>integer</td><td><code>10</code> (<code>1..1000000</code>)</td><td>Critical-path priority weight. Higher values run earlier.</td></tr>
+            <tr><td><code>cache</code></td><td>boolean</td><td><code>true</code></td><td>Enable/disable CAS lookup and storage for this job.</td></tr>
+            <tr><td><code>allow_failure</code></td><td>boolean</td><td><code>false</code></td><td>Allow pipeline to continue if this job fails.</td></tr>
+            <tr><td><code>matrix</code></td><td>object</td><td>Max 256 combos</td><td>Cartesian expansion map: <code>{ "axis": ["v1", "v2"] }</code>.</td></tr>
           </tbody>
         </table>
       </div>
 
-      <h2 id="variables">Variable Expansion &amp; Matrix Jobs</h2>
-      <p>FastCi expands built-in tokens inside <code>id</code>, <code>name</code>, <code>cwd</code>, <code>cmd</code>, <code>shell</code>, <code>toolchain_cmd</code>, <code>needs</code>, <code>inputs</code>, <code>critical_inputs</code>, <code>outputs</code>, <code>scan_deps</code>, <code>include_dirs</code>, <code>lang</code>, and <code>env</code>:</p>
-      <ul>
-        <li><code>${workspace}</code> — canonical workspace root directory</li>
-        <li><code>${os}</code> — <code>linux</code>, <code>macos</code>, <code>windows</code>, or <code>posix</code></li>
-        <li><code>${arch}</code> — host CPU architecture (<code>x86_64</code>, <code>aarch64</code>, <code>arm64</code>)</li>
-        <li><code>${cpus}</code> — logical CPU count</li>
-        <li><code>${matrix.&lt;key&gt;}</code> — current matrix dimension value</li>
-        <li><code>${env.&lt;NAME&gt;}</code> — environment variable expansion</li>
-      </ul>
-<pre><code>{
-  "id": "build-${matrix.target}-${matrix.mode}",
+      <h2 id="matrix">Matrix Expansion</h2>
+      <p>Declaring a <code>matrix</code> object expands the job into the Cartesian product of all axes (up to <code>256</code> combinations per job). Substitute variables anywhere in <code>cmd</code>, <code>shell</code>, <code>outputs</code>, <code>inputs</code>, <code>env</code>, or <code>cwd</code> using <code>${{ matrix.KEY }}</code>:</p>
+<pre data-label="fastci.json (matrix example)"><code>{
+  "id": "build",
   "matrix": {
-    "target": ["core", "cli"],
+    "arch": ["x86_64", "arm64"],
     "mode": ["debug", "release"]
   },
-  "cmd": ["cargo", "build", "--package", "${matrix.target}", "--profile", "${matrix.mode}"],
-  "toolchain_cmd": ["rustc", "-vV"],
-  "critical_inputs": ["Cargo.toml", "Cargo.lock"],
-  "scan_deps": ["crates/${matrix.target}/src/lib.rs"],
-  "lang": "rust",
-  "outputs": ["target/${matrix.mode}/${matrix.target}"],
-  "weight": 80,
-  "mem_mb": 2048
+  "cmd": ["cmake", "--build", "build-${{ matrix.arch }}-${{ matrix.mode }}"],
+  "outputs": ["build-${{ matrix.arch }}-${{ matrix.mode }}/app"],
+  "weight": 100
 }</code></pre>
+      <p>Expanded IDs become <code>build[arch=x86_64,mode=debug]</code>, etc. A downstream job listing <code>"needs": ["build"]</code> automatically waits for every expanded variant.</p>
 
-      <h2 id="globs">Glob Semantics &amp; Exclusions</h2>
-      <p>FastCi uses an exact iterative O(P&times;S) dynamic-programming matcher (zero backtracking risk, bounded memory):</p>
+      <h2 id="globs">Glob &amp; Exclusion Rules</h2>
       <ul>
-        <li><code>*</code> matches any characters within a <strong>single path segment</strong> (never crosses <code>/</code>).</li>
-        <li><code>?</code> matches any single non-slash character.</li>
-        <li><code>**</code> matches across path segments.</li>
-        <li><code>**/</code> collapses zero or more path segments <strong>only at a segment boundary</strong> (start of pattern or immediately after <code>/</code>): <code>src/**/*.c</code> matches both <code>src/main.c</code> and <code>src/a/b/main.c</code>.</li>
-        <li>Prefix a pattern with <code>!</code> to exclude paths (e.g. <code>["src/**", "!src/**/*.tmp", "!**/testdata/scratch/**"]</code>).</li>
+        <li><code>*</code> matches any sequence within a single path segment (never crosses <code>/</code>).</li>
+        <li><code>**</code> matches zero or more directory levels (e.g. <code>src/**/*.c</code>).</li>
+        <li><code>?</code> matches any single non-separator character.</li>
+        <li><code>!pattern</code> removes matching files from the expanded input set (e.g. <code>["src/**/*.c", "!src/**/bench_*.c"]</code>).</li>
+        <li>Always use forward slashes <code>/</code> in manifests — FastCi normalizes paths across Windows and POSIX automatically.</li>
       </ul>
 
-      <h2 id="recipes">Production-Ready Polyglot Recipes</h2>
-      <h3>C / C++ + Python Codegen + Unit Tests</h3>
-<pre><code>{
+      <h2 id="full-example">Complete Polyglot Example</h2>
+<pre data-label="fastci.json"><code>{
   "$schema": "https://seregonwar.github.io/FastCi/schema/fastci.schema.json",
-  "name": "cpp-engine",
+  "name": "acme-platform",
+  "version": "1",
   "verify_inputs": "sample",
+  "max_ram_mb": 6144,
+  "env": {
+    "SOURCE_DATE_EPOCH": "1700000000"
+  },
   "jobs": [
     {
-      "id": "codegen",
-      "cmd": ["python3", "scripts/gen_tables.py", "--out", "build/gen/tables.h"],
-      "toolchain_cmd": ["python3", "--version"],
-      "critical_inputs": ["scripts/gen_tables.py"],
-      "inputs": ["schemas/*.json"],
-      "outputs": ["build/gen/tables.h"],
-      "weight": 40
+      "id": "lint-c",
+      "cmd": ["clang-format", "--dry-run", "--Werror", "src/main.c"],
+      "inputs": ["src/**/*.c", "include/**/*.h", ".clang-format"],
+      "cache": true,
+      "weight": 20
     },
     {
-      "id": "configure",
-      "needs": ["codegen"],
-      "cmd": ["cmake", "-S", ".", "-B", "build", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"],
-      "toolchain_cmd": ["cmake", "--version"],
-      "critical_inputs": ["CMakeLists.txt", "cmake/**"],
-      "outputs": ["build/build.ninja", "build/CMakeCache.txt"],
-      "weight": 30
-    },
-    {
-      "id": "build",
-      "needs": ["configure"],
-      "cmd": ["cmake", "--build", "build", "--parallel"],
+      "id": "build-core",
+      "cmd": ["cmake", "--build", "build", "--target", "core", "--parallel"],
       "toolchain_cmd": ["cc", "--version"],
-      "critical_inputs": ["CMakeLists.txt", "build/gen/tables.h"],
-      "scan_deps": ["src/**/*.c"],
-      "include_dirs": ["include", "build/gen"],
+      "critical_inputs": ["CMakeLists.txt"],
+      "scan_deps": ["src/main.c"],
       "lang": "c",
-      "outputs": ["build/engine", "build/test_engine"],
-      "cpu_slots": 4,
-      "mem_mb": 3072,
+      "include_dirs": ["include"],
+      "outputs": ["build/libcore.a"],
+      "cpu_slots": 2,
+      "mem_mb": 2048,
       "weight": 120
     },
     {
-      "id": "test",
-      "needs": ["build"],
-      "cmd": ["ctest", "--test-dir", "build", "--output-on-failure", "-j", "${cpus}"],
-      "inputs": ["build/test_engine", "tests/fixtures/**"],
-      "cache": false,
-      "weight": 50
-    }
-  ]
-}</code></pre>
-
-      <h3>TypeScript / Node + Go Polyglot Monorepo</h3>
-<pre><code>{
-  "$schema": "https://seregonwar.github.io/FastCi/schema/fastci.schema.json",
-  "name": "polyglot-monorepo",
-  "verify_inputs": "sample",
-  "jobs": [
-    {
-      "id": "api-go",
-      "cwd": "services/api",
-      "cmd": ["go", "build", "-o", "../../dist/api", "./cmd/server"],
-      "toolchain_cmd": ["go", "version"],
-      "critical_inputs": ["services/api/go.mod", "services/api/go.sum"],
-      "scan_deps": ["services/api/cmd/server/main.go"],
-      "lang": "go",
-      "outputs": ["dist/api"],
-      "weight": 90,
-      "mem_mb": 2048
-    },
-    {
-      "id": "web-ts",
-      "cwd": "apps/web",
-      "cmd": ["npx", "tsc", "--noEmit"],
-      "toolchain_cmd": ["node", "--version"],
-      "critical_inputs": ["apps/web/package-lock.json", "apps/web/tsconfig.json"],
-      "inputs": ["apps/web/src/**", "!apps/web/src/**/*.test.ts"],
-      "weight": 60,
-      "mem_mb": 1536
+      "id": "test-core",
+      "needs": ["build-core"],
+      "cmd": ["ctest", "--test-dir", "build", "--output-on-failure"],
+      "inputs": ["build/libcore.a", "tests/**/*.c"],
+      "retries": 1,
+      "timeout_ms": 60000,
+      "weight": 40
     }
   ]
 }</code></pre>
@@ -253,26 +210,30 @@
         </a>
         <a class="pager-card next" href="./compiler-and-remote-cache.html">
           <small>Next &rarr;</small>
-          <strong>Compiler, Remote CAS &amp; Distributed</strong>
+          <strong>Compiler, Remote &amp; Distributed</strong>
         </a>
       </div>
-    </article>
+    </main>
 
     <aside class="docs-toc" aria-label="On this page">
-      <div class="toc-title">On This Page</div>
-      <a href="#top-level">Top-Level Fields</a>
-      <a href="#job-fields">Job Object Fields</a>
-      <a href="#variables">Variables &amp; Matrix</a>
-      <a href="#globs">Glob Semantics</a>
-      <a href="#recipes">Polyglot Recipes</a>
+      <div class="toc-title">On this page</div>
+      <a href="#top-level">Top-Level Properties</a>
+      <a href="#job-fields">Job Properties</a>
+      <a href="#matrix">Matrix Expansion</a>
+      <a href="#globs">Glob &amp; Exclusions</a>
+      <a href="#full-example">Full Polyglot Example</a>
     </aside>
   </div>
 
   <footer class="site-footer">
-    <div class="container">
-      <div class="footer-bottom">
-        <span>FastCi Documentation · GPL-3.0-only OR LicenseRef-FastCi-Commercial</span>
-        <span><a href="../llms.txt">llms.txt</a> · <a href="../llms-full.txt">llms-full.txt</a> · <a href="https://github.com/seregonwar/FastCi">GitHub</a></span>
+    <div class="footer-inner">
+      <span>FastCi Dev Docs · v0.3.0 (pre-v1.0.0)</span>
+      <div class="footer-links">
+        <a href="../index.html">Home</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
+        <a href="../schema/fastci.schema.json">Schema</a>
+        <a href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener">GitHub</a>
       </div>
     </div>
   </footer>

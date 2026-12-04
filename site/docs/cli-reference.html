@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>CLI &amp; Environment Variables Reference — FastCi Docs</title>
-  <meta name="description" content="Complete reference for all 18 FastCi CLI subcommands, flags, and FASTCI_* environment variables verified against src/main.c." />
+  <title>CLI &amp; Environment Variables Reference — FastCi Dev Docs</title>
+  <meta name="description" content="Complete reference for all 18 FastCi CLI subcommands, global flags, FASTCI_* environment variables, and GitHub Action inputs verified against src/main.c and action.yml." />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
   <link rel="stylesheet" href="../assets/style.css" />
   <script src="../assets/app.js"></script>
@@ -12,197 +12,137 @@
 <body>
   <header class="site-nav">
     <div class="nav-inner">
-      <div style="display:flex;align-items:center;gap:10px;">
-        <button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-label="Toggle menu" aria-expanded="false">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
-        </button>
+      <div class="nav-left">
+        <button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">&#9776;</button>
         <a class="brand" href="../index.html">
-          <img src="../assets/logo.svg" alt="FastCi logo" width="32" height="32" />
+          <img src="../assets/logo.svg" alt="FastCi logo" width="24" height="24" />
           <span>FastCi</span>
-          <span class="brand-badge">Docs</span>
+          <span class="brand-sub">dev docs</span>
         </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="./index.html">Guides</a>
+          <a href="./performance-playbook.html">Playbook</a>
+          <a href="./manifest-reference.html">Manifest</a>
+          <a href="./compiler-and-remote-cache.html">Cache &amp; Dist</a>
+          <a href="./ai-guide.html">AI Toolkit</a>
+          <a class="active" href="./cli-reference.html">CLI</a>
+        </nav>
       </div>
-      <nav class="nav-links" aria-label="Primary">
-        <a href="./index.html">Docs</a>
-        <a href="./performance-playbook.html">Playbook</a>
-        <a href="./manifest-reference.html">Manifest</a>
-        <a href="./ai-guide.html">AI Guide</a>
-        <a href="../llms.txt">llms.txt</a>
-        <a href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener">GitHub</a>
-      </nav>
       <div class="nav-actions">
-        <button type="button" class="search-trigger" data-search-open aria-label="Search documentation">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          <span>Search</span><kbd>Ctrl K</kbd>
-        </button>
-        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme"></button>
+        <a class="nav-pill-btn" href="../llms.txt"><span>llms.txt</span><kbd>md</kbd></a>
+        <button type="button" class="icon-btn" data-search-open aria-label="Search documentation" title="Search (/ or Ctrl+K)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></button>
+        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle color theme"></button>
+        <a class="icon-btn" href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener" aria-label="GitHub repository"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.02 11.02 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg></a>
       </div>
     </div>
   </header>
 
   <div class="docs-shell">
-    <aside class="docs-sidebar" aria-label="Documentation navigation">
+    <aside class="docs-sidebar" aria-label="Documentation sections">
       <div class="sidebar-group">
         <div class="sidebar-title">Core Guides</div>
-        <a class="sidebar-link" href="./index.html">Getting Started</a>
-        <a class="sidebar-link" href="./performance-playbook.html">High-Performance Playbook</a>
+        <a class="sidebar-link" href="./index.html">Getting Started &amp; Architecture</a>
+        <a class="sidebar-link" href="./performance-playbook.html">High-Performance CI Playbook</a>
+        <a class="sidebar-link" href="./compiler-and-remote-cache.html">Compiler, Remote &amp; Distributed</a>
+      </div>
+      <div class="sidebar-group">
+        <div class="sidebar-title">Reference</div>
         <a class="sidebar-link" href="./manifest-reference.html">Manifest (fastci.json)</a>
-        <a class="sidebar-link" href="./compiler-and-remote-cache.html">Compiler, Remote &amp; Dist</a>
+        <a class="sidebar-link active" href="./cli-reference.html">CLI &amp; Env Variables</a>
       </div>
       <div class="sidebar-group">
-        <div class="sidebar-title">AI &amp; Tooling</div>
-        <a class="sidebar-link" href="./ai-guide.html">AI &amp; Agent Authoring Guide</a>
-        <a class="sidebar-link active" href="./cli-reference.html">CLI &amp; Env Reference</a>
-      </div>
-      <div class="sidebar-group">
-        <div class="sidebar-title">Machine-Readable</div>
+        <div class="sidebar-title">AI &amp; Machine Specs</div>
+        <a class="sidebar-link" href="./ai-guide.html">AI &amp; Coding Agent Guide</a>
         <a class="sidebar-link" href="../llms.txt">llms.txt</a>
         <a class="sidebar-link" href="../llms-full.txt">llms-full.txt</a>
         <a class="sidebar-link" href="../schema/fastci.schema.json">fastci.schema.json</a>
       </div>
     </aside>
 
-    <article class="docs-main">
-      <div class="docs-header">
-        <div class="eyebrow">Reference · Verified Against src/main.c</div>
+    <main class="docs-main">
+      <nav class="breadcrumb" aria-label="Breadcrumb">
+        <a href="../index.html">FastCi Docs</a>
+        <span>/</span>
+        <span>CLI &amp; Env Variables</span>
+      </nav>
+
+      <header class="docs-header">
         <h1>CLI &amp; Environment Variables Reference</h1>
-        <p class="lead">Complete command-line interface and environment variable documentation for FastCi v0.3.0.</p>
-      </div>
+        <p class="lead">All 18 subcommands, global options, <code>FASTCI_*</code> environment variables, and GitHub Action parameters verified directly against <code>src/main.c</code> and <code>action.yml</code>.</p>
+        <div class="docs-meta-bar">
+          <button type="button" class="meta-btn" data-copy-md>Copy page as Markdown</button>
+          <a class="meta-btn" href="../llms-full.txt">View llms-full.txt</a>
+          <a class="meta-btn" href="../schema/fastci.schema.json">JSON Schema</a>
+        </div>
+      </header>
 
-      <h2 id="pipeline-cmds">Pipeline &amp; Diagnostics Commands</h2>
+      <h2 id="subcommands">1. CLI Subcommands (18 Total)</h2>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Command</th><th>Flags &amp; Summary</th></tr>
+            <tr><th>Subcommand</th><th>Description &amp; Key Flags</th></tr>
           </thead>
           <tbody>
-            <tr>
-              <td><code>fastci run</code></td>
-              <td><code>[-f fastci.json] [-j N] [--ram MB] [--target ID] [--cache-dir DIR] [--no-cache] [--no-stat-cache] [--verify-inputs fast|sample|strict] [--remote-cache URL] [--remote-read-only] [--remote-token TOK] [--keep-going] [--dry-run] [--report FILE] [--trace FILE] [--summary FILE] [-v]</code><br>Execute a DAG manifest with critical-path scheduling and CAS caching.</td>
-            </tr>
-            <tr>
-              <td><code>fastci init</code></td>
-              <td><code>[--dir DIR] [-o fastci.json] [--force]</code><br>Auto-detect project build system and scaffold a starter <code>fastci.json</code>.</td>
-            </tr>
-            <tr>
-              <td><code>fastci validate</code></td>
-              <td><code>[-f fastci.json] [-w DIR]</code><br>Validate manifest JSON syntax, field types, and DAG acyclicity.</td>
-            </tr>
-            <tr>
-              <td><code>fastci plan</code></td>
-              <td><code>[-f fastci.json] [-w DIR]</code><br>Display topological critical-path execution order, CPU slots, RAM hints, and weights.</td>
-            </tr>
-            <tr>
-              <td><code>fastci emit-gha</code></td>
-              <td><code>[-f fastci.json] [-o .github/workflows/fastci.yml] [--unsafe-win-defender-exclude]</code><br>Generate a GitHub Actions workflow wired for FastCi caching.</td>
-            </tr>
-            <tr>
-              <td><code>fastci doctor</code></td>
-              <td><code>[--cache-dir DIR] [--remote-cache URL] [--remote-token TOK] [--json]</code><br>Check SIMD capabilities, cache directory health, statcache version, and Remote CAS connectivity.</td>
-            </tr>
-            <tr>
-              <td><code>fastci version</code></td>
-              <td>Print FastCi version, host CPU/RAM, runtime (Native C11 vs Fil-C), ASM kernels, and <code>sJson</code>/<code>slibz</code> versions.</td>
-            </tr>
+            <tr><td><code>fastci run</code></td><td>Execute DAG pipeline. Flags: <code>-f &lt;file&gt;</code>, <code>-j &lt;workers&gt;</code>, <code>-c &lt;cache_dir&gt;</code>, <code>--dry-run</code>, <code>--no-cache</code>, <code>--keep-going</code>, <code>--verify &lt;fast|sample|strict&gt;</code>, <code>--trace &lt;file&gt;</code>, <code>--report &lt;file&gt;</code>, <code>--target &lt;id&gt;</code>, <code>--remote &lt;url&gt;</code>, <code>--remote-ro</code>.</td></tr>
+            <tr><td><code>fastci init</code></td><td>Generate a starter <code>fastci.json</code> in the current directory.</td></tr>
+            <tr><td><code>fastci validate</code></td><td>Validate manifest syntax, limits, and DAG acyclicity (<code>-f fastci.json</code>).</td></tr>
+            <tr><td><code>fastci plan</code></td><td>Print topological execution order, matrix expansions, and critical-path weights.</td></tr>
+            <tr><td><code>fastci wrap</code></td><td>Wrap any compiler/linker invocation with direct-mode caching (<code>fastci wrap -- gcc -c a.c -o a.o</code>).</td></tr>
+            <tr><td><code>fastci cc</code></td><td>Alias for compiler-cache wrapper mode (<code>fastci cc gcc ...</code>).</td></tr>
+            <tr><td><code>fastci stats</code></td><td>Display compiler/link cache hit rate, direct-mode hits, misses, and bypass reasons.</td></tr>
+            <tr><td><code>fastci cache</code></td><td>Manage local CAS: <code>cache stats [--json]</code>, <code>cache gc [--max-size-mb N]</code>, <code>cache clean</code>.</td></tr>
+            <tr><td><code>fastci remote-serve</code></td><td>Run self-hosted HTTP/1.1 keep-alive Remote CAS server (<code>--listen</code>, <code>--dir</code>, <code>--token</code>, <code>--max-size-gb</code>).</td></tr>
+            <tr><td><code>fastci dist-serve</code></td><td>Run distributed compilation coordinator (<code>--listen</code>, <code>--token</code>).</td></tr>
+            <tr><td><code>fastci dist-worker</code></td><td>Run sandboxed distributed compilation worker (<code>--scheduler</code>, <code>--token</code>, <code>--toolchain</code>, <code>--slots</code>, <code>--sandbox bwrap|none</code>).</td></tr>
+            <tr><td><code>fastci doctor</code></td><td>Inspect OS, CPU SIMD flags (AVX2/SSE4.2/NEON), Fil-C status, and cache health (<code>--json</code>).</td></tr>
+            <tr><td><code>fastci deps</code></td><td>Run the 10-language SIMD dependency scanner on entry files (<code>--lang</code>, <code>-I &lt;dir&gt;</code>).</td></tr>
+            <tr><td><code>fastci hash</code></td><td>Compute BLAKE3-256 hex digest of files or stdin.</td></tr>
+            <tr><td><code>fastci pack</code></td><td>Compress files/directories into streaming <code>slibz</code> (<code>.slz</code>) archive.</td></tr>
+            <tr><td><code>fastci unpack</code></td><td>Decompress a <code>.slz</code> archive to a target directory.</td></tr>
+            <tr><td><code>fastci emit-gha</code></td><td>Generate a GitHub Actions workflow wired with FastCi from <code>fastci.json</code>.</td></tr>
+            <tr><td><code>fastci bench</code> / <code>version</code></td><td>Run built-in BLAKE3/SIMD micro-benchmarks (<code>bench</code>) or print version &amp; build info (<code>version</code>).</td></tr>
           </tbody>
         </table>
       </div>
 
-      <h2 id="cache-cmds">Compiler Cache, CAS &amp; Utility Commands</h2>
+      <h2 id="env-vars">2. Environment Variables (<code>FASTCI_*</code>)</h2>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Command</th><th>Flags &amp; Summary</th></tr>
+            <tr><th>Variable</th><th>Default</th><th>Effect</th></tr>
           </thead>
           <tbody>
-            <tr>
-              <td><code>fastci wrap</code><br><em>(alias: <code>fastci cc</code>)</em></td>
-              <td><code>[--cache-dir DIR] [--remote-cache URL] [--remote-read-only] [--verify-inputs fast|sample|strict] [-v] -- &lt;tool&gt; &lt;args...&gt;</code><br>Direct-mode compiler/linker cache wrapper. Also works directly as <code>CMAKE_*_LAUNCHER</code> or <code>RUSTC_WRAPPER</code>.</td>
-            </tr>
-            <tr>
-              <td><code>fastci cache</code><br><em>(alias: <code>fastci stats</code>)</em></td>
-              <td><code>&lt;stats|zero|gc|clear&gt; [--cache-dir DIR] [--max-mb N] [--json]</code><br>Inspect hit/miss rates and uncacheable reasons, reset counters, run LRU GC, or clear local CAS.</td>
-            </tr>
-            <tr>
-              <td><code>fastci deps</code></td>
-              <td><code>[--lang auto|c|asm|rust|go|zig|python|js|java|csharp|swift] [-I DIR]... [-w DIR] [--json] &lt;files...&gt;</code><br>Run the 10-language SIMD transitive dependency scanner directly.</td>
-            </tr>
-            <tr>
-              <td><code>fastci hash</code></td>
-              <td><code>&lt;path...&gt;</code> — Compute SIMD-accelerated BLAKE3-256 digests.</td>
-            </tr>
-            <tr>
-              <td><code>fastci pack</code> / <code>unpack</code></td>
-              <td><code>pack &lt;out.slz&gt; &lt;inputs...&gt; [--codec lz4|store|zstd] [-j N]</code><br><code>unpack &lt;archive&gt; &lt;dest_dir&gt; [-j N]</code></td>
-            </tr>
-            <tr>
-              <td><code>fastci bench</code></td>
-              <td><code>[--iters N] [--json]</code> — Run built-in BLAKE3, CRC32C, LZ4, and scanner microbenchmarks.</td>
-            </tr>
+            <tr><td><code>FASTCI_CACHE_DIR</code></td><td><code>.fastci-cache</code></td><td>Override local CAS storage directory.</td></tr>
+            <tr><td><code>FASTCI_VERIFY_INPUTS</code></td><td><code>fast</code></td><td>Override input verification mode: <code>fast</code> | <code>sample</code> | <code>strict</code>.</td></tr>
+            <tr><td><code>FASTCI_PP_CACHE</code></td><td><code>0</code></td><td>Set <code>1</code> to cache preprocessed output on direct-mode misses (helpful on Windows/MSVC).</td></tr>
+            <tr><td><code>FASTCI_DISABLE</code></td><td><code>0</code></td><td>Set <code>1</code> to bypass caching and pass compiler/linker commands straight through.</td></tr>
+            <tr><td><code>FASTCI_REMOTE_CACHE</code></td><td>Unset</td><td>Remote CAS base URL (<code>http://</code> or <code>https://</code>).</td></tr>
+            <tr><td><code>FASTCI_REMOTE_TOKEN</code></td><td>Unset</td><td>Bearer authentication token for Remote CAS.</td></tr>
+            <tr><td><code>FASTCI_REMOTE_READ_ONLY</code></td><td><code>0</code></td><td>Set <code>1</code> to disable Remote CAS uploads (mandatory on untrusted PRs).</td></tr>
+            <tr><td><code>FASTCI_DIST_URL</code></td><td>Unset</td><td>Distributed compilation coordinator URL.</td></tr>
+            <tr><td><code>FASTCI_DIST_TOKEN</code></td><td>Unset</td><td>Bearer token for distributed compilation requests.</td></tr>
+            <tr><td><code>FASTCI_DIST_LOCAL_FALLBACK</code></td><td><code>1</code></td><td>Fallback transparently to local compiler if remote worker fails.</td></tr>
+            <tr><td><code>FASTCI_VERBOSE</code></td><td><code>0</code></td><td>Set <code>1</code> for detailed cache key / bypass diagnostics on stderr.</td></tr>
           </tbody>
         </table>
       </div>
 
-      <h2 id="service-cmds">Remote CAS &amp; Distributed Service Commands</h2>
+      <h2 id="action-inputs">3. GitHub Action Inputs (<code>seregonwar/FastCi@v0.3.0</code>)</h2>
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Command</th><th>Flags &amp; Summary</th></tr>
+            <tr><th>Input</th><th>Default</th><th>Description</th></tr>
           </thead>
           <tbody>
-            <tr>
-              <td><code>fastci remote-serve</code></td>
-              <td><code>--dir DIR [--host 127.0.0.1] [--port 8980] [--workers N] [--max-mb N] [--token SECRET] [--read-only] [--max-requests N]</code><br>Multi-threaded HTTP/1.1 Keep-Alive Remote CAS server with Bearer auth and LRU eviction.</td>
-            </tr>
-            <tr>
-              <td><code>fastci dist-serve</code></td>
-              <td><code>--token SECRET [--host H] [--port N] [--max-jobs N] [--worker-ttl-ms N] [--job-ttl-ms N] [--state-file PATH] [--save-interval-ms N] [--max-pending-jobs N] [--max-running-jobs N] [--max-slots-per-worker N] [--max-jobs-per-worker N] [--quiet]</code><br>Distributed build coordinator with capability matching, quotas, persistence, and <code>/dist/metrics</code>.</td>
-            </tr>
-            <tr>
-              <td><code>fastci dist-worker</code></td>
-              <td><code>--scheduler URL --token TOK --cas URL --id ID --cc PATH [--slots N] [--work DIR] [--compiler-id HEX] [--cas-token TOK] [--toolchain-tag TAG] [--toolchain-hash] [--sandbox auto|off|rlimit|bwrap] [--bwrap PATH] [--sandbox-mem-mb N] [--sandbox-max-procs N]</code><br>Stateless sandboxed worker node executing remote <code>preproc</code> and <code>FCIA</code> archive jobs.</td>
-            </tr>
-            <tr>
-              <td><code>fastci dist-info</code></td>
-              <td>Display compiled distributed compilation features and supported <code>FASTCI_DIST_*</code> variables.</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-      <h2 id="env-vars">Environment Variables (<code>FASTCI_*</code>)</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr><th>Variable</th><th>Scope</th><th>Description</th></tr>
-          </thead>
-          <tbody>
-            <tr><td><code>FASTCI_CACHE_DIR</code></td><td>Core</td><td>Local CAS &amp; Statcache v4 directory path.</td></tr>
-            <tr><td><code>FASTCI_VERIFY_INPUTS</code></td><td>Core</td><td><code>fast</code> | <code>sample</code> (default) | <code>strict</code>.</td></tr>
-            <tr><td><code>FASTCI_JOBS</code></td><td>DAG</td><td>Default worker concurrency (overridden by <code>-j</code>).</td></tr>
-            <tr><td><code>FASTCI_NO_CACHE</code></td><td>DAG</td><td>Set <code>1</code> to bypass DAG CAS lookups and stores.</td></tr>
-            <tr><td><code>FASTCI_STAT_CACHE</code></td><td>Core</td><td>Set <code>0</code> to disable Statcache v4.</td></tr>
-            <tr><td><code>FASTCI_WALK_CACHE_DIRS</code></td><td>Core</td><td>Set <code>1</code> to include cache directories during glob walks.</td></tr>
-            <tr><td><code>FASTCI_CC_DISABLE</code></td><td>Wrapper</td><td>Set <code>1</code> to pass compiler/linker calls through uncached.</td></tr>
-            <tr><td><code>FASTCI_PP_CACHE</code></td><td>Wrapper</td><td>Set <code>1</code> to enable preprocessor fallback cache for computed <code>#include</code> macros.</td></tr>
-            <tr><td><code>FASTCI_STATS</code></td><td>Wrapper</td><td>Set <code>0</code> to disable compiler cache stats logging.</td></tr>
-            <tr><td><code>FASTCI_STATS_MAX_BYTES</code></td><td>Wrapper</td><td>Maximum stats log size before rotation.</td></tr>
-            <tr><td><code>FASTCI_REMOTE_CACHE</code></td><td>Remote</td><td>Remote CAS base URL (<code>http://</code>, <code>https://</code>, <code>file://</code>).</td></tr>
-            <tr><td><code>FASTCI_REMOTE_TOKEN</code></td><td>Remote</td><td>Bearer token for Remote CAS authentication.</td></tr>
-            <tr><td><code>FASTCI_REMOTE_READ_ONLY</code></td><td>Remote</td><td>Set <code>1</code> to enforce fetch-only Remote CAS (mandatory on untrusted PRs).</td></tr>
-            <tr><td><code>FASTCI_DIST</code></td><td>Dist</td><td>Set <code>0</code> to disable distributed compilation offload.</td></tr>
-            <tr><td><code>FASTCI_DIST_URL</code></td><td>Dist</td><td>Coordinator base URL.</td></tr>
-            <tr><td><code>FASTCI_DIST_TOKEN</code></td><td>Dist</td><td>Bearer token for coordinator API.</td></tr>
-            <tr><td><code>FASTCI_DIST_CAS_URL</code></td><td>Dist</td><td>CAS URL for distributed artifacts (defaults to <code>FASTCI_REMOTE_CACHE</code>).</td></tr>
-            <tr><td><code>FASTCI_DIST_CAS_TOKEN</code></td><td>Dist</td><td>CAS token for distributed artifacts (defaults to <code>FASTCI_REMOTE_TOKEN</code>).</td></tr>
-            <tr><td><code>FASTCI_DIST_TIMEOUT_MS</code></td><td>Dist</td><td>Per-job distributed execution timeout in milliseconds.</td></tr>
-            <tr><td><code>FASTCI_DIST_COMPILER_ID</code></td><td>Dist</td><td>Explicit compiler fingerprint hex for worker matching.</td></tr>
-            <tr><td><code>FASTCI_DIST_TARGET_TRIPLE</code></td><td>Dist</td><td>Target triple (e.g. <code>x86_64-linux-gnu</code>) for capability matching.</td></tr>
-            <tr><td><code>FASTCI_DIST_SYSROOT_HASH</code></td><td>Dist</td><td>Sysroot digest for cross-compilation isolation.</td></tr>
-            <tr><td><code>FASTCI_DIST_TOOLCHAIN_TAG</code></td><td>Dist</td><td>Logical toolchain tag (e.g. <code>clang-18</code>, <code>rust-1.85</code>).</td></tr>
-            <tr><td><code>FASTCI_DIST_TOOLCHAIN_HASH</code></td><td>Dist</td><td>Exact toolchain hash for strict matching.</td></tr>
-            <tr><td><code>FASTCI_DIST_ARCHIVE</code></td><td>Dist</td><td>Set <code>1</code> to use <code>FCIA</code> v1 archive transport mode.</td></tr>
-            <tr><td><code>FASTCI_DIST_ARCHIVE_ROOT</code></td><td>Dist</td><td>Workspace root for <code>FCIA</code> archive packaging.</td></tr>
+            <tr><td><code>version</code></td><td><code>latest</code></td><td>FastCi release tag to install (e.g. <code>v0.3.0</code>).</td></tr>
+            <tr><td><code>variant</code></td><td><code>native</code></td><td><code>native</code> or <code>filc</code> (Linux x86_64 memory-safe Fil-C build).</td></tr>
+            <tr><td><code>cache-dir</code></td><td><code>.fastci-cache</code></td><td>Path persisted with <code>actions/cache@v4</code>.</td></tr>
+            <tr><td><code>cache-key-prefix</code></td><td><code>fastci</code></td><td>Prefix for GitHub Actions cache keys.</td></tr>
+            <tr><td><code>verify-inputs</code></td><td><code>sample</code></td><td>Sets <code>FASTCI_VERIFY_INPUTS</code> for all subsequent steps.</td></tr>
+            <tr><td><code>enable-cmake-launcher</code></td><td><code>false</code></td><td>Exports <code>CMAKE_C/CXX_COMPILER_LAUNCHER=fastci</code> and linker launchers.</td></tr>
+            <tr><td><code>enable-rustc-wrapper</code></td><td><code>false</code></td><td>Exports <code>RUSTC_WRAPPER=fastci</code> for Cargo builds.</td></tr>
+            <tr><td><code>remote-cache</code></td><td><code>""</code></td><td>Sets <code>FASTCI_REMOTE_CACHE</code>.</td></tr>
+            <tr><td><code>remote-read-only</code></td><td>Auto on PRs</td><td>Sets <code>FASTCI_REMOTE_READ_ONLY</code> (defaults to read-only on untrusted PRs).</td></tr>
           </tbody>
         </table>
       </div>
@@ -210,29 +150,32 @@
       <div class="docs-pager">
         <a class="pager-card" href="./ai-guide.html">
           <small>&larr; Previous</small>
-          <strong>AI &amp; Coding Agent Authoring Guide</strong>
+          <strong>AI &amp; Coding Agent Guide</strong>
         </a>
         <a class="pager-card next" href="../index.html">
-          <small>Home &rarr;</small>
-          <strong>Back to Landing Page</strong>
+          <small>Back to &rarr;</small>
+          <strong>FastCi Dev Docs Home</strong>
         </a>
       </div>
-    </article>
+    </main>
 
     <aside class="docs-toc" aria-label="On this page">
-      <div class="toc-title">On This Page</div>
-      <a href="#pipeline-cmds">Pipeline Commands</a>
-      <a href="#cache-cmds">Cache &amp; Utilities</a>
-      <a href="#service-cmds">Remote &amp; Distributed</a>
-      <a href="#env-vars">FASTCI_* Env Vars</a>
+      <div class="toc-title">On this page</div>
+      <a href="#subcommands">1. CLI Subcommands</a>
+      <a href="#env-vars">2. Env Variables</a>
+      <a href="#action-inputs">3. GitHub Action Inputs</a>
     </aside>
   </div>
 
   <footer class="site-footer">
-    <div class="container">
-      <div class="footer-bottom">
-        <span>FastCi Documentation · GPL-3.0-only OR LicenseRef-FastCi-Commercial</span>
-        <span><a href="../llms.txt">llms.txt</a> · <a href="../llms-full.txt">llms-full.txt</a> · <a href="https://github.com/seregonwar/FastCi">GitHub</a></span>
+    <div class="footer-inner">
+      <span>FastCi Dev Docs · v0.3.0 (pre-v1.0.0)</span>
+      <div class="footer-links">
+        <a href="../index.html">Home</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
+        <a href="../schema/fastci.schema.json">Schema</a>
+        <a href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener">GitHub</a>
       </div>
     </div>
   </footer>
