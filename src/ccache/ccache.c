@@ -5134,15 +5134,115 @@ static bool cc_parse_make_depfile(const uint8_t *data, size_t len,
     return true;
 }
 
+/* Locate the include path in one /showIncludes line. The prefix is localized by
+ * cl.exe (VSLANG) and configurable like ccache's msvc_dep_prefix, so after the
+ * configured prefix fall back to the first absolute path token or, for relative
+ * paths, the last "<text>: <existing file>" tail. */
+static bool cc_msvc_show_include_path(const char *line, size_t len, const char *cwd,
+                                      const char *prefix, size_t *path_start,
+                                      size_t *path_len) {
+    size_t p = 0U;
+    while (p < len && (line[p] == ' ' || line[p] == '\t')) {
+        ++p;
+    }
+    size_t plen = (prefix != NULL) ? strlen(prefix) : 0U;
+    if (plen > 0U && len - p >= plen) {
+#if defined(FCI_OS_WINDOWS)
+        bool eq = true;
+        for (size_t i = 0U; i < plen; ++i) {
+            if (tolower((unsigned char)line[p + i]) !=
+                tolower((unsigned char)prefix[i])) {
+                eq = false;
+                break;
+            }
+        }
+#else
+        bool eq = memcmp(line + p, prefix, plen) == 0;
+#endif
+        if (eq) {
+            size_t q = p + plen;
+            while (q < len && (line[q] == ' ' || line[q] == '\t')) {
+                ++q;
+            }
+            if (q < len) {
+                size_t e = len;
+                while (e > q && (line[e - 1U] == '\r' || line[e - 1U] == '\n' ||
+                                 line[e - 1U] == ' ' || line[e - 1U] == '\t')) {
+                    --e;
+                }
+                if (e > q) {
+                    *path_start = q;
+                    *path_len   = e - q;
+                    return true;
+                }
+            }
+        }
+    }
+
+    for (size_t i = p; i < len; ++i) {
+        bool abs_drive = (i + 2U < len && isalpha((unsigned char)line[i]) &&
+                          line[i + 1U] == ':' &&
+                          (line[i + 2U] == '\\' || line[i + 2U] == '/'));
+        bool abs_posix = (line[i] == '/' && i + 1U < len && line[i + 1U] != '/');
+        if (abs_drive || abs_posix) {
+            size_t e = len;
+            while (e > i && (line[e - 1U] == '\r' || line[e - 1U] == '\n' ||
+                             line[e - 1U] == ' ' || line[e - 1U] == '\t')) {
+                --e;
+            }
+            *path_start = i;
+            *path_len   = e - i;
+            return *path_len > 0U;
+        }
+    }
+
+    char pbuf[FCI_MAX_PATH];
+    char norm[FCI_MAX_PATH];
+    size_t colon = len;
+    while (colon > p) {
+        --colon;
+        if (line[colon] != ':') {
+            continue;
+        }
+        if (colon + 1U < len &&
+            (line[colon + 1U] == '/' || line[colon + 1U] == '\\')) {
+            continue; /* drive prefix inside an absolute path */
+        }
+        size_t q = colon + 1U;
+        while (q < len && (line[q] == ' ' || line[q] == '\t')) {
+            ++q;
+        }
+        size_t e = len;
+        while (e > q && (line[e - 1U] == '\r' || line[e - 1U] == '\n' ||
+                         line[e - 1U] == ' ' || line[e - 1U] == '\t')) {
+            --e;
+        }
+        size_t n = e - q;
+        if (n > 0U && n < sizeof(pbuf)) {
+            memcpy(pbuf, line + q, n);
+            pbuf[n] = '\0';
+            if (cc_norm_abs_path(cwd, pbuf, norm, sizeof(norm)) &&
+                fci_is_regular_file(norm)) {
+                *path_start = q;
+                *path_len   = n;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* Parse MSVC cl.exe `/showIncludes` stdout stream. When `strip_lines` is true
- * (FastCi injected `/showIncludes` itself), all `Note: including file:` lines
- * are stripped from `*filtered_out` so user-visible stdout stays identical. */
+ * (FastCi injected `/showIncludes` itself), every include line is stripped from
+ * `*filtered_out` so user-visible stdout stays identical. */
 static bool cc_parse_msvc_show_includes(const char *stdout_buf, size_t stdout_len,
                                         const char *cwd, bool strip_lines,
                                         fci_str_list_t *deps_out,
                                         char **filtered_out, size_t *filtered_len_out) {
-    static const char k_prefix[] = "Note: including file:";
-    const size_t      k_plen     = sizeof(k_prefix) - 1U;
+    const char *prefix = fci_getenv("FASTCI_MSVC_DEP_PREFIX");
+    if (prefix == NULL || prefix[0] == '\0') {
+        prefix = "Note: including file:";
+    }
     if (filtered_out != NULL) *filtered_out = NULL;
     if (filtered_len_out != NULL) *filtered_len_out = 0U;
     if (deps_out == NULL) {
@@ -5168,32 +5268,23 @@ static bool cc_parse_msvc_show_includes(const char *stdout_buf, size_t stdout_le
         size_t lend = (pos < stdout_len) ? (pos + 1U) : pos;
         pos         = lend;
 
-        size_t line_n = lend - lstart;
-        bool   is_inc = (line_n >= k_plen &&
-                         memcmp(stdout_buf + lstart, k_prefix, k_plen) == 0);
-        if (is_inc) {
-            size_t p = lstart + k_plen;
-            while (p < lend && (stdout_buf[p] == ' ' || stdout_buf[p] == '\t')) {
-                ++p;
+        size_t line_n     = lend - lstart;
+        size_t path_start = 0U;
+        size_t path_len   = 0U;
+        bool   is_inc     = cc_msvc_show_include_path(stdout_buf + lstart, line_n,
+                                                      cwd, prefix,
+                                                      &path_start, &path_len);
+        if (is_inc && path_len < sizeof(pbuf)) {
+            memcpy(pbuf, stdout_buf + lstart + path_start, path_len);
+            pbuf[path_len] = '\0';
+            if (!cc_norm_abs_path(cwd, pbuf, norm, sizeof(norm)) ||
+                !cc_str_list_push_unique(deps_out, norm)) {
+                free(fbuf);
+                return false;
             }
-            size_t e = lend;
-            while (e > p && (stdout_buf[e - 1U] == '\n' || stdout_buf[e - 1U] == '\r' ||
-                             stdout_buf[e - 1U] == ' ' || stdout_buf[e - 1U] == '\t')) {
-                --e;
-            }
-            size_t n = e - p;
-            if (n > 0U && n < sizeof(pbuf)) {
-                memcpy(pbuf, stdout_buf + p, n);
-                pbuf[n] = '\0';
-                if (!cc_norm_abs_path(cwd, pbuf, norm, sizeof(norm)) ||
-                    !cc_str_list_push_unique(deps_out, norm)) {
-                    free(fbuf);
-                    return false;
-                }
-            }
-            if (strip_lines) {
-                continue;
-            }
+        }
+        if (strip_lines && is_inc) {
+            continue;
         }
         if (strip_lines && fbuf != NULL) {
             memcpy(fbuf + flen, stdout_buf + lstart, line_n);

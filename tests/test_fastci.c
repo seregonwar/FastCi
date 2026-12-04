@@ -8692,6 +8692,73 @@ static void test_env_restore_all(test_env_slot_t *slots, size_t n) {
     }
 }
 
+/* ccache 4.14.4: MSVC /showIncludes is localized (VSLANG), so matching only
+ * "Note: including file:" silently drops every header from the key and returns
+ * a stale object after a header change. The parser must recognize the path
+ * independently of the localized text and strip injected lines from stdout. */
+static void test_ccache_msvc_show_includes_localized(void) {
+#if defined(FASTCI_FAKE_CC)
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char fake_cl[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH], extra[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvcloc_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    EXPECT_EQ_U64(fci_path_join(fake_cl, sizeof(fake_cl), root, "cl.exe"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(fake_cl, sizeof(fake_cl), root, "cl"), FCI_OK);
+#endif
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(extra, sizeof(extra), root, "localized.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_copy_file(FASTCI_FAKE_CC, fake_cl, &err), FCI_OK);
+
+    const char *body = "int fci_localized(void) { return 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, body, strlen(body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(extra, "#define LOCALIZED 1\n", 22U, 0644U, &err),
+                  FCI_OK);
+
+    test_env_slot_t saved[3];
+    saved[0].name = "FASTCI_FAKE_SHOW_INCLUDES";
+    saved[1].name = "FASTCI_FAKE_INCLUDE_PATH";
+    saved[2].name = "FASTCI_MSVC_DEP_PREFIX";
+    test_env_save_all(saved, 3U);
+    test_env_set_var("FASTCI_FAKE_SHOW_INCLUDES", "1");
+    test_env_set_var("FASTCI_FAKE_INCLUDE_PATH", extra);
+    test_env_set_var("FASTCI_MSVC_DEP_PREFIX", "Prefisso localizzato: file incluso:");
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[5] = {fake_cl, "/nologo", "/c", src, fo};
+
+    fci_ccache_stats_t s1, s2, s3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &s1, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)s1.exit_code, 0U);
+    EXPECT_TRUE(s1.cacheable && !s1.cache_hit);
+
+    const char *changed = "#define LOCALIZED 2\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(extra, changed, strlen(changed), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &s2, &err), FCI_OK);
+    EXPECT_TRUE(!s2.cache_hit);
+
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &s3, &err), FCI_OK);
+    EXPECT_TRUE(s3.cache_hit);
+
+    test_env_restore_all(saved, 3U);
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* Locale/diagnostic environment is part of the key because cached stderr and
  * MSVC /showIncludes are replayed. Changing LANG must miss, restoring it must
  * hit the original entry. */
@@ -15288,6 +15355,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_clang_config_env_not_cached);
     RUN_TEST(test_deployment_target_env_cache_key);
     RUN_TEST(test_ccache_header_map_not_cached);
+    RUN_TEST(test_ccache_msvc_show_includes_localized);
 #if defined(_MSC_VER)
     RUN_TEST(test_ccache_msvc_includer_dir_header_change);
 #else

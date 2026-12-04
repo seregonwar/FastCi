@@ -316,6 +316,10 @@ if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
 
   # Distributed worker end-to-end (fake compiler, file Remote CAS, loopback).
   add_executable(fastci_fake_cc tests/fake_cc.c)
+  # The MSVC /showIncludes parser test copies this helper to a file named cl.
+  target_compile_definitions(fastci_tests PRIVATE
+    FASTCI_FAKE_CC="$<TARGET_FILE:fastci_fake_cc>")
+  add_dependencies(fastci_tests fastci_fake_cc)
   if(FASTCI_SANITIZE AND NOT MSVC AND NOT FASTCI_IS_FILC)
     # The fake compiler is a subprocess fixture. Keep it uninstrumented so the
     # sanitizer runtime is not duplicated in every worker-spawned child.
