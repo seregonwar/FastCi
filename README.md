@@ -206,7 +206,31 @@ Additional correctness guarantees:
 - **Shim-resilient compiler fingerprinting**: Caches real compiler identity (`rustc -vV`, `zig version`, MSVC `cl` banner, `--version`) rather than hashing proxy wrappers like `rustup` or `xcrun`.
 - **Response-file expansion (`@file.rsp`)**: Bounded recursive parsing in `fastci wrap` for cache keying while passing original unexpanded `argv` to the compiler (respecting Windows' 32 KiB command-line limit).
 - **Final link cache**: Set `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.21+) to reuse executables/shared libraries. Link keys hash every object/library by content and ignore build-directory paths; MinGW `--out-implib` side outputs are restored too. MSVC `cl.exe` link steps are transparent pass-throughs (not cached) until the CRT/import-library set is fingerprinted; the compiler cache still applies.
-- **Compiler-exact dependency discovery**: `fastci cc` does **not** guess C/C++ `#include` resolution by hand. On a cache miss it runs the real compiler once (reusing existing `-MD`/`-MMD -MF` flags, injecting `-MD -MF` on GCC/Clang, or `/showIncludes` on MSVC), parses the compiler's exact resolved header list, and saves a self-contained manifest for sub-millisecond direct-mode warm hits — including computed `#include` macros (e.g. Linux kernel `kconfig`, Lua `LUA_USER_H`) natively.
+- **Compiler-exact dependency discovery**: `fastci cc` does **not** guess C/C++ `#include` resolution by hand. On a cache miss it runs the real compiler once (reusing existing `-MD`/`-MMD -MF` flags, injecting `-MD -MF` on GCC/Clang, or `/showIncludes` on MSVC, plus a `/clang:-MD` depfile on clang-cl because `/showIncludes` omits `#embed` files), parses the compiler's exact resolved header list, and saves a self-contained manifest for sub-millisecond direct-mode warm hits — including computed `#include` macros (e.g. Linux kernel `kconfig`, Lua `LUA_USER_H`) natively.
+
+### Differential Test Against ccache and sccache (`tools/cachefuzz`)
+
+[`tools/cachefuzz`](tools/cachefuzz/README.md) generates random include trees from a seed. Between builds it changes, shadows, deletes, renames and moves headers, changes `#embed` data, and creates or deletes `__has_include` targets. Each build is compiled once without a cache and once through each cache, and the objects are compared byte for byte. A **wrong hit** is a cache hit whose object is not the one the compiler produces.
+
+Measured on Windows 11 with `--scenarios 50 --steps 8 --seed 1`, which gives 450 builds per compiler. Toolchains: MSVC 19.44, clang/clang-cl 20.1.0 and MSYS2 gcc 16.2.0. Caches, all with default settings: FastCi at the commit that adds this section, ccache 4.14.3 (MSYS2) and sccache 0.20.1.
+
+| Compiler | FastCi wrong hits | ccache wrong hits | sccache wrong hits |
+| --- | --- | --- | --- |
+| MSVC `cl` | **0** | 63 (in 18 of 50 trees) | 84 (in 20 of 50 trees) |
+| `clang-cl` | **0** | 17 (in 7 of 50 trees) | 40 (in 17 of 50 trees) |
+| `clang` | **0** | 18 (in 5 of 50 trees) | 42 (in 17 of 50 trees) |
+| `gcc` | **0** | 18 (in 5 of 50 trees) | 42 (in 17 of 50 trees) |
+
+| Compiler | FastCi correct reuse | ccache correct reuse | sccache correct reuse |
+| --- | --- | --- | --- |
+| MSVC `cl` | 58.8% | 76.5% | 65.8% |
+| `clang-cl` | 62.4% | 95.2% | 88.2% |
+| `clang` | 62.2% | 93.0% | 87.1% |
+| `gcc` | 62.0% | 92.7% | 86.5% |
+
+*Correct reuse* is the share of builds that the cache could have served (the same object was already built earlier in the tree) and did serve correctly. In this run, every tree where ccache went wrong started with a file that ccache did not look for: a header added or moved into a folder that is searched first (18 trees), or a `__has_include` target that was created (17). For sccache, the first wrong hit in a tree followed a header shadowed in a folder searched first (25 trees), changed `#embed` data (19), a created `__has_include` target (19), or a header that was moved, renamed or deleted (7). One sccache wrong hit came on a tree's first build.
+
+The harness also caught two FastCi regressions before this run: 13 wrong hits at `787dcb8` (MSVC and clang-cl, headers found in the includer's folder) and 10 at `64d012a` (clang-cl, `#embed` data missing from `/showIncludes`). Both are fixed. To reproduce any line, run `python tools/cachefuzz/cachefuzz.py`. A failing tree can be rebuilt from its seed.
 
 ### Shared Remote CAS for Ephemeral CI Runners
 
