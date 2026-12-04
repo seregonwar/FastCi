@@ -509,7 +509,9 @@ static fci_status_t make_tmp_file_path(const fci_cas_t *cas, const char *tag,
     int n = snprintf(out, cap, "%s/tmp/rc_%s_%lu_%llu_%llu.part",
                      cas->root_dir, tag, rc_pid(),
                      (unsigned long long)fci_now_ns(), (unsigned long long)seq);
-    return (n >= 0 && (size_t)n < cap) ? FCI_OK : FCI_ERR_LIMIT;
+    if (n < 0 || (size_t)n >= cap) return FCI_ERR_LIMIT;
+    if (strstr(out, "..") != NULL) return FCI_ERR_INVAL;
+    return FCI_OK;
 }
 
 /* ============================================================================
@@ -1285,7 +1287,7 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
         int pn = snprintf(cfg_path, sizeof(cfg_path), "%s/rc_cfg_%lu_%llu_%llu.txt",
                           tmp_dir, rc_pid(), (unsigned long long)fci_now_ns(),
                           (unsigned long long)cseq);
-        if (pn <= 0 || (size_t)pn >= sizeof(cfg_path)) {
+        if (pn <= 0 || (size_t)pn >= sizeof(cfg_path) || strstr(cfg_path, "..") != NULL) {
             return false;
         }
         if (fci_write_file_atomic(cfg_path, cfg_body, pos, 0600U, NULL) != FCI_OK) {
@@ -1301,7 +1303,7 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
         int hn = snprintf(hdr_path, sizeof(hdr_path), "%s/rc_hdr_%lu_%llu_%llu.txt",
                           tmp_dir, rc_pid(), (unsigned long long)fci_now_ns(),
                           (unsigned long long)hseq);
-        if (hn <= 0 || (size_t)hn >= sizeof(hdr_path)) {
+        if (hn <= 0 || (size_t)hn >= sizeof(hdr_path) || strstr(hdr_path, "..") != NULL) {
             if (cfg_path[0] != '\0') (void)fci_remove_file(cfg_path);
             return false;
         }
@@ -1368,7 +1370,7 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
     bool ok = (st == FCI_OK && !pres.timed_out && pres.exit_code == 0);
     fci_proc_result_free(&pres);
     if (hdr_path[0] != '\0') {
-        if (ok && action_mac_out != NULL) {
+        if (ok && action_mac_out != NULL && strstr(hdr_path, "..") == NULL) {
             uint8_t *hdata = NULL;
             size_t   hlen  = 0U;
             if (fci_read_file(hdr_path, RC_HDR_BUF_MAX, &hdata, &hlen, NULL) == FCI_OK &&
@@ -1401,7 +1403,9 @@ static fci_status_t file_remote_path(const fci_remote_cas_t *rc, const char *kin
                                      char *out, size_t cap) {
     char pfx[3] = {hex[0], hex[1], '\0'};
     int  n = snprintf(out, cap, "%s/%s/%s/%s%s", rc->file_root, kind, pfx, hex, ext);
-    return (n >= 0 && (size_t)n < cap) ? FCI_OK : FCI_ERR_LIMIT;
+    if (n < 0 || (size_t)n >= cap) return FCI_ERR_LIMIT;
+    if (strstr(out, "..") != NULL) return FCI_ERR_INVAL;
+    return FCI_OK;
 }
 
 static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
@@ -1504,6 +1508,7 @@ static bool remote_put_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
                             uint64_t *bytes_out) {
     if (bytes_out != NULL) *bytes_out = 0;
     if (rc->read_only) return false;
+    if (src_path == NULL || src_path[0] == '\0' || strstr(src_path, "..") != NULL) return false;
 
     if (rc->scheme == FCI_REMOTE_FILE) {
         char rpath[FCI_MAX_PATH + 128U];
@@ -2449,9 +2454,12 @@ void fci_remote_cas_push_cc_action(fci_remote_cas_t *rc,
     }
 
     uint64_t mtx = 0;
-    bool     ok  = remote_put_file(rc, local_cas, "ac", ac_hex, ".json", tmp_meta,
-                                   "application/json", mhex,
-                                   (ac_mac[0] != '\0') ? ac_mac : NULL, &mtx);
+    bool     ok  = false;
+    if (strstr(tmp_meta, "..") == NULL) {
+        ok = remote_put_file(rc, local_cas, "ac", ac_hex, ".json", tmp_meta,
+                             "application/json", mhex,
+                             (ac_mac[0] != '\0') ? ac_mac : NULL, &mtx);
+    }
     (void)fci_remove_file(tmp_meta);
 
     fci_mutex_lock(rc->mu);
@@ -3584,7 +3592,8 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
             if (strcmp(route_kind, "ac") == 0) {
                 char mpath[FCI_MAX_PATH + 16U];
                 int  mn = snprintf(mpath, sizeof(mpath), "%s.mac", fs_path);
-                if (mn > 0 && (size_t)mn < sizeof(mpath) && fci_file_exists(mpath)) {
+                if (mn > 0 && (size_t)mn < sizeof(mpath) &&
+                    strstr(mpath, "..") == NULL && fci_file_exists(mpath)) {
                     uint8_t *md = NULL;
                     size_t   ml = 0U;
                     if (fci_read_file(mpath, 128U, &md, &ml, NULL) == FCI_OK &&

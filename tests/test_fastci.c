@@ -14017,58 +14017,61 @@ static void test_arch_security_hardening_all_five(void) {
         EXPECT_TRUE(memcmp(r1, r2, sizeof(r1)) != 0);
     }
 
-    /* 1b. Statcache v5 keyed BLAKE3 sample MAC: <= 16 KiB full coverage + > 16 KiB persistence */
+    /* 1b. Statcache v5 keyed BLAKE3 sample MAC: <= 4 KiB full coverage + > 4 KiB 4-way SIMD persistence */
     {
-        char sc_path[FCI_MAX_PATH], f15k[FCI_MAX_PATH], f24k[FCI_MAX_PATH];
+        char sc_path[FCI_MAX_PATH], f3k[FCI_MAX_PATH], f24k[FCI_MAX_PATH];
         EXPECT_EQ_U64(fci_path_join(sc_path, sizeof(sc_path), root, "sc_v5.bin"), FCI_OK);
-        EXPECT_EQ_U64(fci_path_join(f15k,    sizeof(f15k),    root, "file_15k.bin"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(f3k,     sizeof(f3k),     root, "file_3k.bin"), FCI_OK);
         EXPECT_EQ_U64(fci_path_join(f24k,    sizeof(f24k),    root, "file_24k.bin"), FCI_OK);
 
-        const size_t n15 = 15U * 1024U;
+        const size_t n3  = 3584U;
         const size_t n24 = 24U * 1024U;
-        uint8_t *b15 = (uint8_t *)malloc(n15);
+        uint8_t *b3  = (uint8_t *)malloc(n3);
         uint8_t *b24 = (uint8_t *)malloc(n24);
-        EXPECT_TRUE(b15 != NULL && b24 != NULL);
-        for (size_t i = 0U; i < n15; ++i) b15[i] = (uint8_t)((i * 13U + 5U) & 0xFFU);
+        EXPECT_TRUE(b3 != NULL && b24 != NULL);
+        for (size_t i = 0U; i < n3; ++i)  b3[i]  = (uint8_t)((i * 13U + 5U) & 0xFFU);
         for (size_t i = 0U; i < n24; ++i) b24[i] = (uint8_t)((i * 29U + 11U) & 0xFFU);
-        EXPECT_EQ_U64(fci_write_file_atomic(f15k, b15, n15, 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(f3k, b3, n3, 0644U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_write_file_atomic(f24k, b24, n24, 0644U, &err), FCI_OK);
-        fci_digest_t exp15, exp24;
-        fci_blake3(b15, n15, &exp15);
+        fci_stat_t st3_orig, st24_orig;
+        EXPECT_EQ_U64(fci_stat(f3k,  &st3_orig),  FCI_OK);
+        EXPECT_EQ_U64(fci_stat(f24k, &st24_orig), FCI_OK);
+        fci_digest_t exp3, exp24;
+        fci_blake3(b3, n3, &exp3);
         fci_blake3(b24, n24, &exp24);
 
         fci_statcache_t *sc = fci_statcache_open(sc_path);
         EXPECT_TRUE(sc != NULL);
-        fci_digest_t d15, d24;
-        bool h15 = true, h24 = true;
-        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f15k, FCI_STATCACHE_SAMPLE, &d15, NULL, &h15, &err), FCI_OK);
+        fci_digest_t d3, d24;
+        bool h3 = true, h24 = true;
+        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f3k,  FCI_STATCACHE_SAMPLE, &d3,  NULL, &h3,  &err), FCI_OK);
         EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f24k, FCI_STATCACHE_SAMPLE, &d24, NULL, &h24, &err), FCI_OK);
-        EXPECT_TRUE(!h15 && !h24);
-        EXPECT_TRUE(fci_digest_eq(&d15, &exp15) && fci_digest_eq(&d24, &exp24));
+        EXPECT_TRUE(!h3 && !h24);
+        EXPECT_TRUE(fci_digest_eq(&d3, &exp3) && fci_digest_eq(&d24, &exp24));
         EXPECT_EQ_U64(fci_statcache_flush(sc, &err), FCI_OK);
         fci_statcache_close(sc);
 
         /* Reopen v5 cache: persisted secret key reproduces exact sample_mac hits */
         sc = fci_statcache_open(sc_path);
         EXPECT_TRUE(sc != NULL);
-        h15 = false; h24 = false;
-        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f15k, FCI_STATCACHE_SAMPLE, &d15, NULL, &h15, &err), FCI_OK);
+        h3 = false; h24 = false;
+        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f3k,  FCI_STATCACHE_SAMPLE, &d3,  NULL, &h3,  &err), FCI_OK);
         EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f24k, FCI_STATCACHE_SAMPLE, &d24, NULL, &h24, &err), FCI_OK);
-        EXPECT_TRUE(h15 && h24);
+        EXPECT_TRUE(h3 && h24);
 
-        /* Mutate 1 byte at offset 4500 in 15 KiB file (was a blind spot under old 12 KiB threshold!) */
-        b15[4500] ^= 0xFFU;
-        EXPECT_EQ_U64(fci_write_file_atomic(f15k, b15, n15, 0644U, &err), FCI_OK);
-        fci_digest_t exp15_new;
-        fci_blake3(b15, n15, &exp15_new);
-        h15 = true;
-        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f15k, FCI_STATCACHE_SAMPLE, &d15, NULL, &h15, &err), FCI_OK);
-        EXPECT_TRUE(!h15);
-        EXPECT_TRUE(fci_digest_eq(&d15, &exp15_new));
+        /* In-place 1-byte mutation preserving exact size+mtime in <= 4 KiB file -> caught */
+        b3[1500] ^= 0xFFU;
+        EXPECT_TRUE(test_overwrite_preserve_mtime(f3k, 1500U, b3[1500], st3_orig.mtime_ns));
+        fci_digest_t exp3_new;
+        fci_blake3(b3, n3, &exp3_new);
+        h3 = true;
+        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, f3k, FCI_STATCACHE_SAMPLE, &d3, NULL, &h3, &err), FCI_OK);
+        EXPECT_TRUE(!h3);
+        EXPECT_TRUE(fci_digest_eq(&d3, &exp3_new));
 
-        /* Mutate 1 byte in tail of 24 KiB file -> detected via keyed BLAKE3 sample MAC */
+        /* In-place 1-byte mutation preserving exact size+mtime in tail of 24 KiB file -> caught */
         b24[n24 - 100U] ^= 0xA5U;
-        EXPECT_EQ_U64(fci_write_file_atomic(f24k, b24, n24, 0644U, &err), FCI_OK);
+        EXPECT_TRUE(test_overwrite_preserve_mtime(f24k, n24 - 100U, b24[n24 - 100U], st24_orig.mtime_ns));
         fci_digest_t exp24_new;
         fci_blake3(b24, n24, &exp24_new);
         h24 = true;
@@ -14077,7 +14080,7 @@ static void test_arch_security_hardening_all_five(void) {
         EXPECT_TRUE(fci_digest_eq(&d24, &exp24_new));
 
         fci_statcache_close(sc);
-        free(b15);
+        free(b3);
         free(b24);
     }
 

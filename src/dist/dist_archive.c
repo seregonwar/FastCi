@@ -412,6 +412,11 @@ fci_status_t fci_dist_archive_pack_files(const char *root_dir,
         if (items[i].size > 0U) {
             char lbuf[FCI_MAX_PATH + 8U];
             const char *open_path = fci_path_long(items[i].full_path, lbuf, sizeof(lbuf));
+            if (open_path == NULL || strstr(open_path, "..") != NULL) {
+                free(buf);
+                free(items);
+                return fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: invalid path");
+            }
             FILE *fp = fopen(open_path, "rb");
             if (fp == NULL) {
                 free(buf);

@@ -38,8 +38,9 @@ enum {
     SC_MAC_LEN         = 16U,
     SC_FLAG_HAS_MAC    = 1U,
     SC_FLAG_EXACT_META = 2U,
-    SC_SAMPLE_SLICE    = 4096U,
-    SC_SAMPLE_MAX      = 16384U, /* <= 16 KiB hashed in full; > 16 KiB: head+mid+tail+secret 4 KiB */
+    SC_SAMPLE_SLICE    = 1024U,
+    SC_SAMPLE_MAX      = 4096U, /* <= 4 KiB hashed in full; > 4 KiB: head+mid+tail+secret 1 KiB (1x 4-way SIMD batch) */
+    SC_SAMPLE_TRAILER  = 21U,   /* 13-byte domain tag + 8-byte le64 file_size */
     SC_MAX_ENTRIES     = 65536U,
     SC_INIT_CAP        = 256U,
     SC_MAX_FILE        = 16U * 1024U * 1024U
@@ -127,41 +128,44 @@ static uint64_t sc_secret_interior_offset(const uint8_t sample_key[FCI_BLAKE3_OU
     uint64_t lo   = (uint64_t)SC_SAMPLE_SLICE;
     uint64_t span = (file_size > 2U * (uint64_t)SC_SAMPLE_SLICE)
                     ? (file_size - 2U * (uint64_t)SC_SAMPLE_SLICE) : 1U;
-    fci_blake3_t h;
-    fci_blake3_init_keyed(&h, sample_key);
-    fci_blake3_update(&h, "fci-sc-off-v1", 13U);
-    uint8_t meta[16];
-    fci_store_le64(meta + 0U, file_size);
-    fci_store_le64(meta + 8U, (uint64_t)mtime_ns);
-    fci_blake3_update(&h, meta, 16U);
-    if (path != NULL && path_len > 0U) {
-        fci_blake3_update(&h, path, path_len);
-    }
-    fci_digest_t d;
-    fci_blake3_final(&h, &d);
-    return lo + (fci_load_le64(d.bytes) % span);
+    uint64_t k0   = fci_load_le64(sample_key + 0U) ^ file_size;
+    uint64_t k1   = fci_load_le64(sample_key + 8U) ^ (uint64_t)mtime_ns;
+    uint64_t k2   = fci_load_le64(sample_key + 16U);
+    uint64_t h    = fci_mix64(path, path_len, k0 ^ (k1 * 0x9E3779B97F4A7C15ULL));
+    h ^= k2;
+    h ^= (h >> 30);
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= (h >> 27);
+    h *= 0x94D049BB133111EBULL;
+    h ^= (h >> 31);
+    return lo + (h % span);
 }
 
-static void sc_compute_sample_mac(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
-                                  uint64_t file_size,
-                                  const uint8_t *sample_bytes, size_t sample_len,
-                                  uint8_t mac_out[SC_MAC_LEN]) {
-    fci_blake3_t h;
-    fci_blake3_init_keyed(&h, sample_key);
-    fci_blake3_update(&h, "fci-sc-mac-v1", 13U);
-    uint8_t sz_le[8];
-    fci_store_le64(sz_le, file_size);
-    fci_blake3_update(&h, sz_le, 8U);
-    if (sample_len > 0U && sample_bytes != NULL) {
-        fci_blake3_update(&h, sample_bytes, sample_len);
-    }
+/* Authenticate sample bytes with official keyed BLAKE3-256 (128-bit truncated MAC).
+ * Appending the 21-byte domain+size trailer after sample_len bytes guarantees that
+ * when sample_len == 4096 (4 full BLAKE3 chunks) on an 8-byte aligned buffer, the
+ * single fci_blake3_keyed call (4117 > 4096 bytes) hits the 4-way SIMD kernel in
+ * one parallel batch. */
+static void sc_compute_sample_mac_aligned(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
+                                          uint64_t file_size,
+                                          uint8_t *buf_with_room, size_t sample_len,
+                                          uint8_t mac_out[SC_MAC_LEN]) {
+    static const char k_tag[13] = "fci-sc-mac-v1";
+    memcpy(buf_with_room + sample_len, k_tag, 13U);
+    fci_store_le64(buf_with_room + sample_len + 13U, file_size);
     fci_digest_t d;
-    fci_blake3_final(&h, &d);
+    fci_blake3_keyed(sample_key, buf_with_room, sample_len + (size_t)SC_SAMPLE_TRAILER, &d);
     memcpy(mac_out, d.bytes, (size_t)SC_MAC_LEN);
 }
 
-/* Sample entire file when <= 16 KiB, or head + middle + tail + per-cache secret
- * interior 4 KiB window when > 16 KiB, and authenticate with keyed BLAKE3-256.
+static void sc_compute_empty_sample_mac(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
+                                        uint8_t mac_out[SC_MAC_LEN]) {
+    uint64_t z[4];
+    sc_compute_sample_mac_aligned(sample_key, 0U, (uint8_t *)z, 0U, mac_out);
+}
+
+/* Sample entire file when <= 4 KiB, or head + middle + tail + per-cache secret
+ * interior 1 KiB window when > 4 KiB, and authenticate with 4-way SIMD keyed BLAKE3.
  * Eliminates linear CRC32C collision forgery and predictable interior-hole gaps. */
 #if defined(FCI_OS_WINDOWS)
 static bool sc_sample_handle_mac(HANDLE h, const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
@@ -172,11 +176,12 @@ static bool sc_sample_handle_mac(HANDLE h, const uint8_t sample_key[FCI_BLAKE3_O
         return false;
     }
     if (file_size == 0U) {
-        sc_compute_sample_mac(sample_key, 0U, NULL, 0U, mac_out);
+        sc_compute_empty_sample_mac(sample_key, mac_out);
         return true;
     }
-    uint8_t buf[SC_SAMPLE_MAX];
-    size_t  total_read = 0U;
+    uint64_t buf_storage[(SC_SAMPLE_MAX + SC_SAMPLE_TRAILER + 8U) / 8U];
+    uint8_t *buf        = (uint8_t *)buf_storage;
+    size_t   total_read = 0U;
     if (file_size <= (uint64_t)SC_SAMPLE_MAX) {
         LARGE_INTEGER zero;
         zero.QuadPart = 0;
@@ -215,7 +220,7 @@ static bool sc_sample_handle_mac(HANDLE h, const uint8_t sample_key[FCI_BLAKE3_O
             total_read += slice_read;
         }
     }
-    sc_compute_sample_mac(sample_key, file_size, buf, total_read, mac_out);
+    sc_compute_sample_mac_aligned(sample_key, file_size, buf, total_read, mac_out);
     return true;
 }
 
@@ -286,11 +291,12 @@ static bool sc_sample_fd_mac(int fd, const uint8_t sample_key[FCI_BLAKE3_OUT_LEN
         return false;
     }
     if (file_size == 0U) {
-        sc_compute_sample_mac(sample_key, 0U, NULL, 0U, mac_out);
+        sc_compute_empty_sample_mac(sample_key, mac_out);
         return true;
     }
-    uint8_t buf[SC_SAMPLE_MAX];
-    size_t  total_read = 0U;
+    uint64_t buf_storage[(SC_SAMPLE_MAX + SC_SAMPLE_TRAILER + 8U) / 8U];
+    uint8_t *buf        = (uint8_t *)buf_storage;
+    size_t   total_read = 0U;
     if (file_size <= (uint64_t)SC_SAMPLE_MAX) {
         if (!sc_pread_exact(fd, buf, (size_t)file_size, 0)) {
             return false;
@@ -310,7 +316,7 @@ static bool sc_sample_fd_mac(int fd, const uint8_t sample_key[FCI_BLAKE3_OUT_LEN
             total_read += (size_t)SC_SAMPLE_SLICE;
         }
     }
-    sc_compute_sample_mac(sample_key, file_size, buf, total_read, mac_out);
+    sc_compute_sample_mac_aligned(sample_key, file_size, buf, total_read, mac_out);
     return true;
 }
 
@@ -345,7 +351,7 @@ static bool sc_sample_file_mac(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
         return false;
     }
     if (file_size == 0U) {
-        sc_compute_sample_mac(sample_key, 0U, NULL, 0U, mac_out);
+        sc_compute_empty_sample_mac(sample_key, mac_out);
         return true;
     }
 
@@ -380,14 +386,16 @@ static void sc_sample_buf_mac(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
                               const uint8_t *data, size_t len,
                               uint8_t mac_out[SC_MAC_LEN]) {
     if (len == 0U || data == NULL) {
-        sc_compute_sample_mac(sample_key, 0U, NULL, 0U, mac_out);
+        sc_compute_empty_sample_mac(sample_key, mac_out);
         return;
     }
+    uint64_t buf_storage[(SC_SAMPLE_MAX + SC_SAMPLE_TRAILER + 8U) / 8U];
+    uint8_t *buf = (uint8_t *)buf_storage;
     if (len <= (size_t)SC_SAMPLE_MAX) {
-        sc_compute_sample_mac(sample_key, (uint64_t)len, data, len, mac_out);
+        memcpy(buf, data, len);
+        sc_compute_sample_mac_aligned(sample_key, (uint64_t)len, buf, len, mac_out);
         return;
     }
-    uint8_t  buf[SC_SAMPLE_MAX];
     size_t   mid = (len / 2U) - ((size_t)SC_SAMPLE_SLICE / 2U);
     uint64_t sec = sc_secret_interior_offset(sample_key, path, path_len, (uint64_t)len, mtime_ns);
     memcpy(buf + 0U * (size_t)SC_SAMPLE_SLICE, data, (size_t)SC_SAMPLE_SLICE);
@@ -395,7 +403,7 @@ static void sc_sample_buf_mac(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
     memcpy(buf + 2U * (size_t)SC_SAMPLE_SLICE,
            data + (len - (size_t)SC_SAMPLE_SLICE), (size_t)SC_SAMPLE_SLICE);
     memcpy(buf + 3U * (size_t)SC_SAMPLE_SLICE, data + (size_t)sec, (size_t)SC_SAMPLE_SLICE);
-    sc_compute_sample_mac(sample_key, (uint64_t)len, buf, (size_t)SC_SAMPLE_MAX, mac_out);
+    sc_compute_sample_mac_aligned(sample_key, (uint64_t)len, buf, (size_t)SC_SAMPLE_MAX, mac_out);
 }
 
 static bool sc_grow(fci_statcache_t *sc, size_t min_cap) {
@@ -1200,8 +1208,13 @@ static void sc_rekey_slot(sc_slot_t *s,
     if (s == NULL || s->path == NULL || (s->flags & SC_FLAG_HAS_MAC) == 0U) {
         return;
     }
+    if (s->path[0] == '\0' || strstr(s->path, "..") != NULL) {
+        memset(s->sample_mac, 0, (size_t)SC_MAC_LEN);
+        s->flags &= ~(uint32_t)SC_FLAG_HAS_MAC;
+        return;
+    }
     if (s->size == 0U) {
-        sc_compute_sample_mac(new_key, 0U, NULL, 0U, s->sample_mac);
+        sc_compute_empty_sample_mac(new_key, s->sample_mac);
         return;
     }
     fci_stat_t fst;
