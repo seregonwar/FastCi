@@ -5500,6 +5500,39 @@ static bool cc_dep_is_precompiled(const char *path) {
     return strstr(path, ".gch/") != NULL;
 }
 
+/* True when a dependency asks whether a file exists (__has_include,
+ * __has_include_next, __has_embed). The compiler's dependency list names only
+ * the files that were found and read, so a probe for a missing file leaves no
+ * trace in it: creating that file later changes the output but not a key built
+ * from the list. Callers that key on such a list must not serve a hit then. */
+static bool cc_deps_probe_file_existence(const fci_str_list_t *deps) {
+    static const char *const k_tokens[] = { "__has_include", "__has_embed" };
+    for (size_t i = 0U; i < deps->count; ++i) {
+        const char *p = deps->paths[i];
+        if (p == NULL || cc_dep_is_precompiled(p)) continue;
+        uint8_t   *buf = NULL;
+        size_t     len = 0U;
+        fci_stat_t meta;
+        memset(&meta, 0, sizeof(meta));
+        if (fci_read_file_meta(p, 64U * 1024U * 1024U, &buf, &len, &meta, NULL) != FCI_OK) {
+            return true;
+        }
+        bool found = false;
+        for (size_t t = 0U; t < sizeof(k_tokens) / sizeof(k_tokens[0]) && !found; ++t) {
+            const size_t tl = strlen(k_tokens[t]);
+            for (size_t j = 0U; j + tl <= len; ++j) {
+                if (buf[j] == '_' && memcmp(buf + j, k_tokens[t], tl) == 0) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        free(buf);
+        if (found) return true;
+    }
+    return false;
+}
+
 static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
                                                const char *cwd,
                                                bool is_msvc,
@@ -7892,7 +7925,9 @@ path_c_compiler_exact:;
      * dependency list with a preprocess-only run, build the same key the compile
      * path would, and serve a hit without compiling. On a miss, compile below.
      * Skipped for -MMD (its list deliberately omits system headers, so the key
-     * would never match) and when no manifest existed (a true first build). */
+     * would never match), when no manifest existed (a true first build) and when
+     * a dependency tests for a file's existence (__has_include/__has_embed): the
+     * list omits files that were looked for and not found. */
     if (have_man_path && !user_has_mmd && fci_file_exists(man_path)) {
         char probe_tmp[FCI_MAX_PATH];
         fci_str_list_t pdeps;
@@ -7912,6 +7947,7 @@ path_c_compiler_exact:;
                                             iquote_dirs, iquote_count, i_dirs, i_count,
                                             &probe_bail, &probe_stage) &&
                        probe_bail == NULL &&
+                       !cc_deps_probe_file_existence(&pdeps) &&
                        cc_hash_dep_files_and_check_safety(&pdeps, cwd, is_msvc, sc,
                                                           t_probe_start,
                                                           &probe_comb, &probe_bail) &&

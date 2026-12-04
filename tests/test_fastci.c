@@ -10642,7 +10642,8 @@ static void test_ccache_clang_cl_embed_change(void) {
  * to the earlier tree must hit again. */
 static void test_ccache_dir_change_probe_reuse(void) {
     char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
-    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], opt[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], opt[FCI_MAX_PATH], unrel[FCI_MAX_PATH];
+    char qsrc[FCI_MAX_PATH], qobj[FCI_MAX_PATH];
     EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
     char rel[64];
     (void)snprintf(rel, sizeof(rel), ".fastci_t_probe_%llu", (unsigned long long)fci_now_ns());
@@ -10650,12 +10651,16 @@ static void test_ccache_dir_change_probe_reuse(void) {
     EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "p.c"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(opt, sizeof(opt), root, "opt.h"), FCI_OK);
-    test_write_rel(root, "p.c",
-                   "#include \"a.h\"\n"
-                   "#if defined(__has_include)\n#if __has_include(\"opt.h\")\n#include \"opt.h\"\n#endif\n#endif\n"
-                   "#ifndef OPT\n#define OPT 0\n#endif\n"
-                   "int fci_probe(void) { return A + OPT; }\n");
+    EXPECT_EQ_U64(fci_path_join(unrel, sizeof(unrel), root, "unrelated.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(qsrc, sizeof(qsrc), root, "q.c"), FCI_OK);
+    test_write_rel(root, "p.c", "#include \"a.h\"\nint fci_probe(void) { return A; }\n");
     test_write_rel(root, "a.h", "#define A 1\n");
+    /* q.c tests for opt.h without including it: the dependency list never names
+     * opt.h, so creating it must not be served from a key built on that list. */
+    test_write_rel(root, "q.c",
+                   "#if defined(__has_include)\n#if __has_include(\"opt.h\")\n#define V 1\n"
+                   "#else\n#define V 2\n#endif\n#else\n#define V 2\n#endif\n"
+                   "int fci_probe_q(void) { return V; }\n");
 
     fci_err_t err;
     fci_err_clear(&err);
@@ -10670,12 +10675,22 @@ static void test_ccache_dir_change_probe_reuse(void) {
     EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
     const char *argv[6] = {FASTCI_TEST_CC, "/nologo", "/std:clatest", "/c", src, fo};
     size_t argc = 6U;
+    EXPECT_EQ_U64(fci_path_join(qobj, sizeof(qobj), root, "q.obj"), FCI_OK);
+    char qfo[FCI_MAX_PATH + 8U];
+    fn = snprintf(qfo, sizeof(qfo), "/Fo%s", qobj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(qfo));
+    const char *qargv[6] = {FASTCI_TEST_CC, "/nologo", "/std:clatest", "/c", qsrc, qfo};
 #else
     EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "p.o"), FCI_OK);
     const char *argv[6] = {FASTCI_TEST_CC, "-O1", "-c", src, "-o", obj};
     size_t argc = 6U;
+    EXPECT_EQ_U64(fci_path_join(qobj, sizeof(qobj), root, "q.o"), FCI_OK);
+    const char *qargv[6] = {FASTCI_TEST_CC, "-O1", "-c", qsrc, "-o", qobj};
 #endif
     EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0U);
+    EXPECT_TRUE(st.cacheable && !st.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, qargv, argc, &st, &err), FCI_OK);
     EXPECT_EQ_U64(st.exit_code, 0U);
     EXPECT_TRUE(st.cacheable && !st.cache_hit);
 
@@ -10684,16 +10699,17 @@ static void test_ccache_dir_change_probe_reuse(void) {
     EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
     EXPECT_TRUE(st.cache_hit);
 
-    /* __has_include target created: the object changes, must miss. */
-    test_write_rel(root, "opt.h", "#define OPT 40\n");
-    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
-    EXPECT_TRUE(!st.cache_hit);
+    /* Back to the first tree: the earlier object is reused. */
+    EXPECT_EQ_U64(fci_remove_file(unrel), FCI_OK);
     EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
     EXPECT_TRUE(st.cache_hit);
 
-    /* Back to the first tree: the earlier object is reused. */
-    EXPECT_EQ_U64(fci_remove_file(opt), FCI_OK);
-    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, argc, &st, &err), FCI_OK);
+    /* __has_include target created but not included: the object changes, must miss. */
+    test_write_rel(root, "opt.h", "#define OPT 40\n");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, qargv, argc, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.exit_code, 0U);
+    EXPECT_TRUE(!st.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, qargv, argc, &st, &err), FCI_OK);
     EXPECT_TRUE(st.cache_hit);
     (void)fci_remove_tree(root, NULL);
 }
