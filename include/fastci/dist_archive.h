@@ -1,6 +1,6 @@
 /* FastCi - Deterministic content-addressed input-tree archive for distributed builds.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * Binary format (little-endian, canonical sorted order, no OS metadata):
  *   Header (16 bytes):

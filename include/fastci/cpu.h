@@ -1,5 +1,5 @@
 /* FastCi - CPU feature detection and Fil-C Memory Safe Inline Assembly primitives.
- * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  *
  * All inline assembly in this header obeys Fil-C's Memory Safe Inline Assembly rules:
  *   - No memory accesses and no control flow inside asm blocks.

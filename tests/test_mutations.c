@@ -1,6 +1,6 @@
 /* FastCi - Randomized differential mutation engine for cache correctness.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * Each iteration picks a category (all categories run once per cycle, in a
  * shuffled order) and mutates one channel the compiler can read: a header, an

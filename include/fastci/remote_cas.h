@@ -1,6 +1,6 @@
 /* FastCi - Remote Content-Addressable Store (file://, native HTTP/1.1, HTTPS) + built-in server.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_REMOTE_CAS_H
 #define FCI_REMOTE_CAS_H

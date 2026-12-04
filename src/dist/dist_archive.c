@@ -1,6 +1,6 @@
 /* FastCi - Deterministic content-addressed input-tree archive.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #include "fastci/dist_archive.h"
 

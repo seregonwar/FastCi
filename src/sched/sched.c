@@ -1,6 +1,6 @@
 /* FastCi - Critical-path parallel DAG scheduler with CPU/RAM admission & CAS.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #include "fastci/sched.h"
 #include "fastci/dep_scan.h"
@@ -379,6 +379,7 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
                                        const fci_job_t *job,
                                        const fci_job_run_t *runs,
                                        const fci_env_kv_t *merged_env, size_t merged_env_n,
+                                       const fci_env_snapshot_t *base_env_snap,
                                        fci_statcache_t *sc,
                                        fci_statcache_verify_t verify_mode,
                                        fci_digest_t *out_key,
@@ -412,22 +413,31 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
         hash_str_field(&h, job->shell_cmd);
     }
 
-    /* Full effective child environment (inherited process env + manifest overrides) */
-    fci_env_snapshot_t env_snap;
-    fci_status_t       est = fci_env_snapshot_build(merged_env, merged_env_n, &env_snap, err);
-    if (est != FCI_OK) {
-        return est;
+    /* Full effective child environment (inherited process env + manifest overrides).
+     * Reuse the scheduler's pre-sorted base snapshot when the job defines no overrides. */
+    fci_env_snapshot_t        local_snap;
+    const fci_env_snapshot_t *env_snap = NULL;
+    if (merged_env_n == 0U && base_env_snap != NULL) {
+        env_snap = base_env_snap;
+    } else {
+        fci_status_t est = fci_env_snapshot_build(merged_env, merged_env_n, &local_snap, err);
+        if (est != FCI_OK) {
+            return est;
+        }
+        env_snap = &local_snap;
     }
     hash_str_field(&h, "env");
-    for (size_t i = 0; i < env_snap.count; ++i) {
-        const char *k = env_snap.entries[i].key;
+    for (size_t i = 0; i < env_snap->count; ++i) {
+        const char *k = env_snap->entries[i].key;
         if (is_non_semantic_inherited_env(k) && !env_list_contains(merged_env, merged_env_n, k)) {
             continue;
         }
         hash_str_field(&h, k);
-        hash_str_field(&h, env_snap.entries[i].val);
+        hash_str_field(&h, env_snap->entries[i].val);
     }
-    fci_env_snapshot_free(&env_snap);
+    if (env_snap == &local_snap) {
+        fci_env_snapshot_free(&local_snap);
+    }
 
     /* Upstream dependency action keys (Merkle-DAG invalidation) */
     hash_str_field(&h, "deps");
@@ -584,6 +594,8 @@ typedef struct {
     fci_remote_cas_t       *remote_cas;
     fci_statcache_t        *statcache;
     fci_statcache_verify_t  default_verify;
+    fci_env_snapshot_t      base_env_snap;
+    bool                    has_base_env_snap;
     uint32_t                direct_spawns;
     fci_job_run_t          *runs;
 
@@ -802,6 +814,7 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
                                                                       : ctx->default_verify);
         bool uncacheable = false;
         st = compute_action_key(p, job, ctx->runs, merged_env, merged_env_n,
+                                ctx->has_base_env_snap ? &ctx->base_env_snap : NULL,
                                 ctx->statcache, job_verify, &run->action_key,
                                 &uncacheable, &err);
         if (st == FCI_OK) {
@@ -1341,6 +1354,8 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
         return fci_err_set(err, FCI_ERR_NOMEM, "OOM creating worker pool");
     }
 
+    ctx.has_base_env_snap = (fci_env_snapshot_build(NULL, 0U, &ctx.base_env_snap, NULL) == FCI_OK);
+
     uint32_t spawned = 0U;
     for (uint32_t w = 0; w < spawn_n; ++w) {
         wargs[w].ctx       = &ctx;
@@ -1353,6 +1368,9 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
     if (spawned == 0U && ctx.remaining_active > 0U) {
         free(threads);
         free(wargs);
+        if (ctx.has_base_env_snap) {
+            fci_env_snapshot_free(&ctx.base_env_snap);
+        }
         fci_remote_cas_close(ctx.remote_cas);
         fci_statcache_close(ctx.statcache);
         for (size_t u = 0; u < n; ++u) free(ctx.children[u]);
@@ -1439,6 +1457,9 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
 
     free(threads);
     free(wargs);
+    if (ctx.has_base_env_snap) {
+        fci_env_snapshot_free(&ctx.base_env_snap);
+    }
     for (size_t u = 0; u < n; ++u) free(ctx.children[u]);
     free(ctx.rem_deps);
     free(ctx.active);

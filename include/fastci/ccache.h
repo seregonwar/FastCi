@@ -1,7 +1,7 @@
 /* FastCi - Ultra-fast content-addressed multi-language compiler cache wrapper
  * (`fastci cc` / `fastci wrap`, compatible with `RUSTC_WRAPPER`).
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_CCACHE_H
 #define FCI_CCACHE_H

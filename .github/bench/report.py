@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # FastCi - Copyright (c) 2026 Seregon.
-# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+# SPDX-License-Identifier: GPL-3.0-only
 """Benchmark merger, regression checker, and SVG/badge renderer (Python 3.8+, stdlib only).
 
 Subcommands:

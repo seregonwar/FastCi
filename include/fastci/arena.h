@@ -1,5 +1,5 @@
 /* FastCi - Hardened 16-byte-aligned bump arena allocator with footprint telemetry.
- * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_ARENA_H
 #define FCI_ARENA_H

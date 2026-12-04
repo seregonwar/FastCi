@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # FastCi - Copyright (c) 2026 Seregon.
-# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+# SPDX-License-Identifier: GPL-3.0-only
 """Cross-platform benchmark harness for .github/workflows/bench.yml (Python 3.8+, stdlib only).
 
 Runs:

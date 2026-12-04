@@ -1,6 +1,6 @@
 # FastCi - Hardened C11 + Assembly CI/CD pipeline engine (Fil-C + Native)
 # Copyright (c) 2026 Seregon.
-# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+# SPDX-License-Identifier: GPL-3.0-only
 cmake_minimum_required(VERSION 3.18)
 project(FastCi VERSION 0.3.0 LANGUAGES C)
 

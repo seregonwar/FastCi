@@ -195,9 +195,9 @@ fastci run -f fastci.json --trace trace.json --report report.json</code></pre>
         <li><strong>Zero-dependency C11 + Assembly core:</strong> No JVM, Go runtime, or Node startup tax. Sub-millisecond process launch keeps wrapper overhead tiny across hundreds of compiler invocations.</li>
         <li><strong>BLAKE3-256 + SaRCAsm SIMD kernels:</strong> AVX2, SSE4.2, and ARM64 NEON assembly routines accelerate hashing, globbing, and line/dependency scanning.</li>
         <li><strong>Statcache v4 + Windows NTFS USN Journal:</strong> Unchanged files are skipped via <code>(mtime_ns, size, inode/file_index)</code> and NTFS USN Journal tracking instead of re-hashing every input.</li>
-        <li><strong>Direct-Mode Compiler Cache:</strong> Stores a manifest of resolved header paths and hashes per translation unit, skipping the preprocessor spawn entirely on warm hits.</li>
+        <li><strong>Compiler-Exact Direct-Mode Cache:</strong> Captures the exact header list emitted by the real compiler (<code>-MD -MF</code> on GCC/Clang, <code>/showIncludes</code> on MSVC) into a self-contained manifest — no hand-rolled C/C++ include guessing — and skips compiler spawns entirely on warm hits.</li>
         <li><strong>Streaming slibz CAS &amp; Hardlink/Reflink Materialization:</strong> Artifacts are stored content-addressed in <code>.slz</code> format and restored with instant OS hardlinks/reflinks where supported.</li>
-        <li><strong>Fil-C Memory-Safe Linux Option:</strong> First-class <a href="https://fil-c.org/" target="_blank" rel="noopener">Fil-C</a> target provides deterministic garbage-collected memory safety for C without changing the CLI or cache format.</li>
+        <li><strong>Fil-C Memory-Safe Linux Option:</strong> First-class <a href="https://fil-c.org/" target="_blank" rel="noopener">Fil-C</a> target provides garbage-collected memory safety for all C code without changing the CLI or cache format. Note that optional hand-written assembly kernels (<code>src/asm/</code>, ~2.4k LOC per target) execute outside Fil-C; pass <code>-DFASTCI_ASM=OFF</code> for a 100% pure Fil-C binary.</li>
       </ul>
 
       <div class="docs-pager">

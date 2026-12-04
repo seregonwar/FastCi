@@ -346,12 +346,12 @@
         <div class="security-card">
           <span class="sec-tag">Remote CAS</span>
           <h3>Split RBAC &amp; Signed Manifests</h3>
-          <p>Separate <code>--read-token</code> and <code>--token</code> credentials enforce read-only PR access while keyed <code>X-FastCi-Action-Mac</code> headers authenticate action manifests before download.</p>
+          <p>Separate <code>FASTCI_REMOTE_READ_TOKEN</code> and <code>FASTCI_REMOTE_TOKEN</code> env credentials enforce read-only PR access (avoiding <code>ps</code> token exposure) while keyed <code>X-FastCi-Action-Mac</code> headers authenticate action manifests before download.</p>
         </div>
         <div class="security-card">
           <span class="sec-tag">Memory Safety</span>
           <h3>Fil-C + Hardened Native Builds</h3>
-          <p>Compiles cleanly under Fil-C (garbage-collected pointer-capability C) and passes ASan, UBSan, TSan, CodeQL, and mutation test suites across Linux, macOS, and Windows.</p>
+          <p>Compiles all C code under Fil-C (garbage-collected pointer-capability C) and passes ASan, UBSan, TSan, CodeQL, and mutation test suites. Note: the optional ~2.4k LOC/target assembly kernels execute outside Fil-C — build with <code>-DFASTCI_ASM=OFF</code> for 100% pure Fil-C memory safety.</p>
         </div>
       </div>
     </section>
@@ -525,18 +525,18 @@ curl -fsSL https://fastci.dev/llms-full.txt</code></pre>
       </div>
     </section>
 
-    <!-- Open Source, Dual Licensing & Support -->
+    <!-- Open Source Licensing & Support -->
     <section class="landing-section">
       <div class="license-banner">
         <div>
-          <h2>Open source with clear commercial licensing</h2>
+          <h2>Free &amp; open source under GPL-3.0-only</h2>
           <p>
-            FastCi is dual-licensed under <strong>GPL-3.0-only</strong> for open-source use and <strong>LicenseRef-FastCi-Commercial</strong> for proprietary embedding and commercial support. Source, release checksums, and security scans are public on GitHub.
+            FastCi is licensed exclusively under <strong>GPL-3.0-only</strong> with no Contributor License Agreement (CLA) required. Source, release checksums, benchmarks, and security scans are public on GitHub.
           </p>
         </div>
         <div class="license-actions">
           <a class="btn btn-dark" href="./docs/index.html">Start Reading Docs</a>
-          <a class="btn" href="https://github.com/seregonwar/FastCi/blob/main/LICENSE-COMMERCIAL.md" target="_blank" rel="noopener">Commercial License &#8599;</a>
+          <a class="btn" href="https://github.com/seregonwar/FastCi/blob/main/LICENSE" target="_blank" rel="noopener">GPL-3.0 License &#8599;</a>
           <a class="btn" href="https://ko-fi.com/seregon" target="_blank" rel="noopener">Sponsor on Ko-fi &#8599;</a>
         </div>
       </div>
@@ -545,7 +545,7 @@ curl -fsSL https://fastci.dev/llms-full.txt</code></pre>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>Copyright &copy; 2026 Seregon · FastCi (fastci.dev) · v0.3.0 (pre-v1.0.0) · GPL-3.0-only OR LicenseRef-FastCi-Commercial</span>
+      <span>Copyright &copy; 2026 Seregon · FastCi (fastci.dev) · v0.3.0 (pre-v1.0.0) · GPL-3.0-only</span>
       <div class="footer-links">
         <a href="./docs/index.html">Docs</a>
         <a href="./llms.txt">llms.txt</a>

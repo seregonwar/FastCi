@@ -110,11 +110,11 @@ fastci stats</code></pre>
       <h2 id="remote-cas">2. Shared Remote CAS Server (<code>remote-serve</code>)</h2>
       <p>FastCi includes a lightweight, persistent-connection HTTP/1.1 Remote CAS server with bearer-token authentication and size-bounded LRU storage:</p>
 
-<pre data-label="Server (self-hosted runner or build VM)"><code>fastci remote-serve \
-  --listen 0.0.0.0:8080 \
+<pre data-label="Server (self-hosted runner or build VM)"><code>export FASTCI_REMOTE_TOKEN="$SECRET_CAS_TOKEN"
+fastci remote-serve \
+  --host 0.0.0.0 --port 8980 \
   --dir /var/lib/fastci-cas \
-  --token "$FASTCI_REMOTE_TOKEN" \
-  --max-size-gb 50</code></pre>
+  --max-mb 51200</code></pre>
 
 <pre data-label="Clients &amp; CI Runners"><code># Main branch (read + write)
 export FASTCI_REMOTE_CACHE=https://cas.internal:8080
@@ -131,14 +131,15 @@ export FASTCI_REMOTE_READ_ONLY=1</code></pre>
       <h2 id="distributed">3. Distributed Compilation (<code>dist-serve</code> &amp; <code>dist-worker</code>)</h2>
       <p>For large C/C++ clean builds where even a warm cache is cold (e.g., editing a core header), FastCi's distributed mode dispatches preprocessed translation units across a pool of workers over HTTP/1.1 with <strong>FCIA v1</strong> archive framing and BLAKE3 integrity verification.</p>
 
-<pre data-label="1. Start the Coordinator (dist-serve)"><code>fastci dist-serve \
-  --listen 0.0.0.0:9090 \
-  --token "$FASTCI_DIST_TOKEN"</code></pre>
+<pre data-label="1. Start the Coordinator (dist-serve)"><code>export FASTCI_DIST_TOKEN="$SECRET_DIST_TOKEN"
+fastci dist-serve --host 0.0.0.0 --port 8981</code></pre>
 
-<pre data-label="2. Start Sandboxed Workers (dist-worker)"><code>fastci dist-worker \
-  --scheduler http://coordinator.internal:9090 \
-  --token "$FASTCI_DIST_TOKEN" \
-  --toolchain /usr/bin/clang \
+<pre data-label="2. Start Sandboxed Workers (dist-worker)"><code>export FASTCI_DIST_TOKEN="$SECRET_DIST_TOKEN"
+fastci dist-worker \
+  --scheduler http://coordinator.internal:8981 \
+  --cas http://cas.internal:8980 \
+  --id worker-1 \
+  --cc /usr/bin/clang \
   --slots 8 \
   --sandbox bwrap</code></pre>
 

@@ -1,5 +1,5 @@
 /* FastCi - Ultra-fast hardened C/Assembly CI/CD build infrastructure.
- * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_TYPES_H
 #define FCI_TYPES_H

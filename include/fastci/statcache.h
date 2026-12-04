@@ -1,6 +1,6 @@
 /* FastCi - Persistent CRC32C-verified stat+BLAKE3 cache for ultra-fast NTFS/POSIX scans.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_STATCACHE_H
 #define FCI_STATCACHE_H
@@ -92,6 +92,13 @@ void fci_statcache_get_sample_key(fci_statcache_t *sc, uint8_t key_out[FCI_BLAKE
 /* Copy the cached record for an already-hashed path (returns false if absent). */
 bool fci_statcache_get_record(fci_statcache_t *sc, const char *file_path,
                               fci_statcache_record_t *rec_out);
+
+/* Upper 16 bits of record.flags are reserved for caller-defined metadata
+ * (e.g. cached per-file safety scan bits) and are automatically cleared when
+ * the underlying file's digest is recomputed. */
+#define FCI_SC_USER_FLAG_MASK 0xFFFF0000U
+void fci_statcache_set_user_flags(fci_statcache_t *sc, const char *file_path,
+                                  uint32_t user_flags);
 
 /* Verify a single file directly against a stored record without loading statcache.bin. */
 bool fci_statcache_verify_record(const char *file_path,

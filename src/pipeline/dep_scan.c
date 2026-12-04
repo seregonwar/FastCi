@@ -1,6 +1,6 @@
 /* FastCi - ASM-accelerated multi-language transitive dependency scanner.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #include "fastci/dep_scan.h"
 
@@ -1568,6 +1568,59 @@ static bool buffer_has_asm_file_directive(const uint8_t *buf, size_t len) {
         i++;
     }
     return false;
+}
+
+/* Single-pass SIMD check for preprocessor `#import` directives (used by MSVC
+ * COM type libraries, which emit unmodeled .tlh/.tli side outputs). */
+static bool buffer_has_import_directive(const uint8_t *buf, size_t len) {
+    size_t i = 0U;
+    while (i + 7U < len) {
+        size_t off = fci_find_byte(buf + i, len - i, '#');
+        i += off;
+        if (i + 7U >= len) {
+            break;
+        }
+        /* Must be at start of line (only spaces/tabs before '#'). */
+        size_t b = i;
+        while (b > 0U && (buf[b - 1U] == ' ' || buf[b - 1U] == '\t')) {
+            b--;
+        }
+        if (b == 0U || buf[b - 1U] == '\n' || buf[b - 1U] == '\r') {
+            size_t j = i + 1U;
+            while (j < len && (buf[j] == ' ' || buf[j] == '\t')) {
+                j++;
+            }
+            if (j + 6U < len && memcmp(buf + j, "import", 6U) == 0) {
+                uint8_t after = buf[j + 6U];
+                if (after == ' ' || after == '\t' || after == '"' || after == '<') {
+                    return true;
+                }
+            }
+        }
+        i++;
+    }
+    return false;
+}
+
+void fci_dep_check_c_safety(const uint8_t *buf, size_t len,
+                            bool *has_time_macros,
+                            bool *has_asm_file_directive,
+                            bool *has_import_directive) {
+    if (has_time_macros != NULL)        *has_time_macros        = false;
+    if (has_asm_file_directive != NULL) *has_asm_file_directive = false;
+    if (has_import_directive != NULL)   *has_import_directive   = false;
+    if (buf == NULL || len == 0U) {
+        return;
+    }
+    if (has_time_macros != NULL) {
+        *has_time_macros = buffer_has_time_macro(buf, len);
+    }
+    if (has_asm_file_directive != NULL) {
+        *has_asm_file_directive = buffer_has_asm_file_directive(buf, len);
+    }
+    if (has_import_directive != NULL) {
+        *has_import_directive = buffer_has_import_directive(buf, len);
+    }
 }
 
 /* C23 __has_include / __has_embed (and the _next variant) reprobe the file

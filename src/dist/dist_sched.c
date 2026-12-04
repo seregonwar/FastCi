@@ -1,6 +1,6 @@
 /* FastCi - Distributed compilation scheduler core.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #include "fastci/dist_sched.h"
 #include "fastci/dist_archive.h"

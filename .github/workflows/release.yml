@@ -105,11 +105,11 @@ jobs:
           VER="${{ steps.ver.outputs.tag }}"
           ASSET="fastci-${VER}-${{ matrix.id }}.tar.gz"
           mkdir -p dist stage
-          cp build/fastci LICENSE LICENSE-COMMERCIAL.md README.md stage/
+          cp build/fastci LICENSE README.md stage/
           chmod +x stage/fastci
           stage/fastci version
           stage/fastci doctor --json > /dev/null
-          tar -C stage -czf "dist/${ASSET}" fastci LICENSE LICENSE-COMMERCIAL.md README.md
+          tar -C stage -czf "dist/${ASSET}" fastci LICENSE README.md
 
       - name: Build, test & package self-contained Fil-C bundle (Linux)
         if: matrix.variant == 'filc'
@@ -131,7 +131,7 @@ jobs:
           VER="${{ steps.ver.outputs.tag }}"
           ASSET="fastci-${VER}-${{ matrix.id }}.tar.gz"
           mkdir -p dist stage/lib
-          cp LICENSE LICENSE-COMMERCIAL.md README.md stage/
+          cp LICENSE README.md stage/
 
           # Bundle every Fil-C runtime shared library referenced by ldd
           ldd build-filc/fastci | tee /dev/stderr
@@ -172,7 +172,7 @@ jobs:
           esac
 
           # Standalone portability verification: hide ~/filc-toolchain and execute extracted bundle
-          tar -C stage -czf "dist/${ASSET}" fastci lib LICENSE LICENSE-COMMERCIAL.md README.md
+          tar -C stage -czf "dist/${ASSET}" fastci lib LICENSE README.md
           mv "$HOME/filc-toolchain" "$HOME/filc-toolchain.hidden"
           mkdir -p /tmp/filc-verify
           tar -xzf "dist/${ASSET}" -C /tmp/filc-verify
@@ -197,7 +197,7 @@ jobs:
           $ver = "${{ steps.ver.outputs.tag }}"
           $asset = "fastci-$ver-${{ matrix.id }}.zip"
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
-          Copy-Item build-win\Release\fastci.exe, LICENSE, LICENSE-COMMERCIAL.md, README.md stage\
+          Copy-Item build-win\Release\fastci.exe, LICENSE, README.md stage\
           & .\stage\fastci.exe version
           & .\stage\fastci.exe doctor --json | Out-Null
           Compress-Archive -Path stage\* -DestinationPath "dist\$asset" -Force

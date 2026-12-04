@@ -1,6 +1,6 @@
 /* FastCi - Portable TCP socket helpers shared by remote CAS and distributed HTTP.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_NET_H
 #define FCI_NET_H

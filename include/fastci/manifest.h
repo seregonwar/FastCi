@@ -1,6 +1,6 @@
 /* FastCi - Pipeline manifest (fastci.json), matrix expansion, and DAG validation.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_MANIFEST_H
 #define FCI_MANIFEST_H

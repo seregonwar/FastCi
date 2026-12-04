@@ -1,5 +1,5 @@
 /* FastCi - Error codes and structured error context.
- * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_ERR_H
 #define FCI_ERR_H

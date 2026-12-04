@@ -1,0 +1,153 @@
+# FastCi - Copyright (c) 2026 Seregon.
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Real-world C build benchmark suite: Linux kernel 6.12.6, SQLite 3.47.2,
+# zstd 1.5.6, and curl 8.11.1. Measures cold/warm wall-clock times and verifies
+# bit-for-bit SHA-256 parity of every .o file and final binary against baseline
+# gcc, ccache, and sccache.
+name: real-world-bench
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/ccache/**'
+      - 'src/core/**'
+      - 'src/cas/**'
+      - 'src/pipeline/**'
+      - '.github/bench/real_world.py'
+      - '.github/workflows/real-world-bench.yml'
+
+permissions: {}
+
+concurrency:
+  group: real-world-bench-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  bench-project:
+    name: Real-World (${{ matrix.label }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: sqlite
+            label: "SQLite 3.47.2"
+          - project: zstd
+            label: "zstd 1.5.6"
+          - project: curl
+            label: "curl 8.11.1"
+          - project: linux
+            label: "Linux kernel 6.12.6"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install build & benchmark toolchains
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential cmake ninja-build ccache \
+            bc bison flex libelf-dev libssl-dev dwarves xz-utils unzip zlib1g-dev
+          if ! command -v sccache >/dev/null 2>&1; then
+            sudo apt-get install -y -qq sccache || true
+          fi
+          if ! command -v sccache >/dev/null 2>&1; then
+            SCCACHE_VER="0.9.1"
+            curl -fSL "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VER}/sccache-v${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz" \
+              -o /tmp/sccache.tar.gz
+            tar -xzf /tmp/sccache.tar.gz -C /tmp
+            sudo install -m 0755 "/tmp/sccache-v${SCCACHE_VER}-x86_64-unknown-linux-musl/sccache" /usr/local/bin/sccache
+            rm -rf /tmp/sccache.tar.gz "/tmp/sccache-v${SCCACHE_VER}-x86_64-unknown-linux-musl"
+          fi
+          gcc --version | head -n 1
+          ccache --version | head -n 1
+          sccache --version | head -n 1
+
+      - name: Cache upstream source tarballs
+        uses: actions/cache@v4
+        with:
+          path: /tmp/fastci-real-world-dl
+          key: real-world-dl-${{ matrix.project }}-v1
+
+      - name: Build FastCi (Release + ASM)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-rw \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFASTCI_ASM=ON \
+            -DFASTCI_TESTS=OFF
+          cmake --build build-rw -j "$(nproc)"
+
+      - name: Run ${{ matrix.label }} benchmark & SHA-256 parity check
+        run: |
+          set -euo pipefail
+          python3 .github/bench/real_world.py \
+            --project "${{ matrix.project }}" \
+            --fastci ./build-rw/fastci \
+            --work "$RUNNER_TEMP/rw-work" \
+            --downloads /tmp/fastci-real-world-dl \
+            --jobs "$(nproc)" \
+            --out "$RUNNER_TEMP/rw-out/${{ matrix.project }}.json" \
+            --markdown-out "$RUNNER_TEMP/rw-out/${{ matrix.project }}.md"
+          cat "$RUNNER_TEMP/rw-out/${{ matrix.project }}.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rw-bench-${{ matrix.project }}
+          path: ${{ runner.temp }}/rw-out/
+          retention-days: 14
+          overwrite: true
+
+  summary:
+    name: Real-World Summary
+    needs: bench-project
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rw-bench-*
+          path: ${{ runner.temp }}/rw-parts
+          merge-multiple: true
+
+      - name: Merge & publish Step Summary
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          PARTS=("$RUNNER_TEMP"/rw-parts/*.json)
+          if [ "${#PARTS[@]}" -eq 0 ]; then
+            echo "No benchmark parts found."
+            exit 1
+          fi
+          python3 .github/bench/real_world.py \
+            --fastci /bin/true \
+            --merge "${PARTS[@]}" \
+            --out "$RUNNER_TEMP/real-world-summary.json" \
+            --markdown-out "$RUNNER_TEMP/real-world-summary.md"
+          cat "$RUNNER_TEMP/real-world-summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: real-world-summary
+          path: |
+            ${{ runner.temp }}/real-world-summary.json
+            ${{ runner.temp }}/real-world-summary.md
+          retention-days: 30
+          overwrite: true

@@ -159,17 +159,16 @@ export FASTCI_DIST_TOOLCHAIN_HASH=1           # optional: include compiler binar
 # optional explicit override:
 export FASTCI_DIST_COMPILER_ID=<blake3>
 
-fastci dist-serve --port 8981 --token "$FASTCI_DIST_TOKEN" \
+fastci dist-serve --port 8981 \
   --state-file /var/lib/fastci/sched-state.json \
   --max-pending-jobs 1024 --max-running-jobs 256 --max-jobs-per-worker 16
 
-fastci dist-worker --scheduler "$FASTCI_DIST_URL" --token "$FASTCI_DIST_TOKEN" \
+fastci dist-worker --scheduler "$FASTCI_DIST_URL" \
   --cas "$FASTCI_DIST_CAS_URL" --id worker-1 --cc /usr/bin/gcc --slots 4 \
   --sandbox auto --toolchain-tag ubuntu24-v1 --toolchain-hash
 ```
 
-`fastci cc --dist-url ... --dist-token ... --dist-cas ...` overrides the
-environment. The client checks `/healthz` for a registered worker before doing
+Prefer `FASTCI_DIST_TOKEN` / `FASTCI_DIST_CAS_TOKEN` environment variables so secrets are not exposed in `ps` output. CLI flags (`--dist-url`, `--dist-cas`, and fallback `--dist-token`) override the environment. The client checks `/healthz` for a registered worker before doing
 preprocessing or archive packing, so a scheduler with no workers falls back
 immediately.
 

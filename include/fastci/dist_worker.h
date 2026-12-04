@@ -1,6 +1,6 @@
 /* FastCi - Distributed compilation worker.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * The worker is deliberately small: register capabilities, poll the scheduler,
  * fetch the preprocessed source from Remote CAS, run the configured compiler

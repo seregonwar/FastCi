@@ -1,6 +1,6 @@
 /* FastCi - Content-Addressable Store (CAS) backed by slibz (.slz) and sJson.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_CAS_H
 #define FCI_CAS_H

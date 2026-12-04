@@ -1,6 +1,6 @@
 /* FastCi - Distributed compilation scheduler core.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * This module is transport-independent on purpose: the HTTP scheduler will be
  * a thin adapter over these state transitions. Time is injected (now_ms) so

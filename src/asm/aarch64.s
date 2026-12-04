@@ -1,5 +1,5 @@
 /* FastCi - ARM64 ELF assembly kernels (Fil-C SaRCAsm & native Linux GCC/Clang).
- * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  *
  * Dual-compatible annotations:
  *   - Under Fil-C, clang invokes SaRCAsm which parses `//! RET(ARGS)` function

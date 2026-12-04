@@ -1,6 +1,6 @@
 /* FastCi - Cross-platform OS PAL (POSIX & Windows).
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #if !defined(_WIN32) && !defined(_WIN64)
 #  ifndef _GNU_SOURCE
@@ -1883,6 +1883,10 @@ fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err) {
     return os_copy_file_impl(src, dst, false, NULL, err);
 }
 
+fci_status_t fci_copy_file_cow(const char *src, const char *dst, fci_err_t *err) {
+    return os_copy_file_impl(src, dst, true, NULL, err);
+}
+
 fci_status_t fci_restore_file_meta(const char *src, const char *dst,
                                    int64_t *src_mtime_ns_out, fci_err_t *err) {
     if (src_mtime_ns_out != NULL) {
@@ -2654,6 +2658,91 @@ void fci_thread_join(fci_thread_t *t) {
     }
 }
 #endif
+
+bool fci_file_lock_acquire(const char *lock_path, fci_file_lock_t *out) {
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+#if !defined(FCI_OS_WINDOWS)
+    out->fd = -1;
+#endif
+    if (lock_path == NULL || lock_path[0] == '\0' || strstr(lock_path, "..") != NULL) {
+        return false;
+    }
+    char dir[FCI_MAX_PATH];
+    if (fci_path_dirname(lock_path, dir, sizeof(dir)) == FCI_OK && dir[0] != '\0') {
+        (void)fci_mkdir_p(dir, NULL);
+    }
+#if defined(FCI_OS_WINDOWS)
+    char wbuf[FCI_MAX_PATH + 8U];
+    const char *wpath = fci_path_long(lock_path, wbuf, sizeof(wbuf));
+    HANDLE h = CreateFileA(wpath, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof(ov));
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK, 0U, 1U, 0U, &ov)) {
+        CloseHandle(h);
+        return false;
+    }
+    out->handle = (void *)h;
+    out->locked = true;
+    return true;
+#else
+    int fd = open(lock_path, O_CREAT | O_RDWR, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type   = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start  = 0;
+    fl.l_len    = 0;
+    while (fcntl(fd, F_SETLKW, &fl) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        (void)close(fd);
+        return false;
+    }
+    out->fd     = fd;
+    out->locked = true;
+    return true;
+#endif
+}
+
+void fci_file_lock_release(fci_file_lock_t *lock) {
+    if (lock == NULL || !lock->locked) {
+        return;
+    }
+#if defined(FCI_OS_WINDOWS)
+    if (lock->handle != NULL) {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        (void)UnlockFileEx((HANDLE)lock->handle, 0U, 1U, 0U, &ov);
+        CloseHandle((HANDLE)lock->handle);
+        lock->handle = NULL;
+    }
+#else
+    if (lock->fd >= 0) {
+        struct flock fl;
+        memset(&fl, 0, sizeof(fl));
+        fl.l_type   = F_UNLCK;
+        fl.l_whence = SEEK_SET;
+        fl.l_start  = 0;
+        fl.l_len    = 0;
+        (void)fcntl(lock->fd, F_SETLK, &fl);
+        (void)close(lock->fd);
+        lock->fd = -1;
+    }
+#endif
+    lock->locked = false;
+}
 
 /* ============================================================================
  * Subprocess Execution with Bounded Capture, Timeout, and Rusage Telemetry

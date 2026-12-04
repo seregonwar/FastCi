@@ -1,6 +1,6 @@
 /* FastCi - distributed compilation client (fastci cc miss path).
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * The client preprocesses a C/C++ translation unit locally, uploads the
  * preprocessed source to Remote CAS, submits a scheduler job, waits for a

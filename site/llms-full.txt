@@ -4,20 +4,19 @@
 > Repository: https://github.com/seregonwar/FastCi
 > Web Docs: https://fastci.dev/docs/
 > JSON Schema: https://fastci.dev/schema/fastci.schema.json
-> License: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+> License: GPL-3.0-only
 > Status: Early-stage (pre-v1.0.0) — benchmark and validate in staging before production rollouts.
 
 ---
 
 ## 1. What FastCi Does (and Does Not Do)
 
-FastCi is a single hardened C11 + Assembly binary (also compiled with memory-safe Fil-C + SaRCAsm on Linux) designed to slash CI wall-clock time and runner billing minutes (especially 2x Windows and 10x macOS runners) without forcing a migration off GitHub Actions, GitLab CI, CMake, Ninja, or Cargo.
+FastCi is a single hardened C11 + optional Assembly binary (also compiled with Fil-C on Linux; note that Fil-C memory safety applies to the C codebase only — optional hand-written assembly kernels in `src/asm/` execute outside Fil-C and can be disabled with `-DFASTCI_ASM=OFF` for a 100% pure Fil-C binary) designed to slash CI wall-clock time and runner billing minutes (especially 2x Windows and 10x macOS runners) without forcing a migration off GitHub Actions, GitLab CI, CMake, Ninja, or Cargo.
 
 Three complementary acceleration layers:
 1. **Compiler & Link Cache (`fastci wrap` / `fastci cc`)**:
    - Works directly as `CMAKE_C_COMPILER_LAUNCHER=fastci`, `CMAKE_CXX_COMPILER_LAUNCHER=fastci`, `CMAKE_C_LINKER_LAUNCHER=fastci`, `CMAKE_CXX_LINKER_LAUNCHER=fastci`, and `RUSTC_WRAPPER=fastci`.
-   - Direct-mode include manifest cache (hashes transitive headers/imports directly without spawning the preprocessor on hits).
-   - Opt-in preprocessor fallback cache (`FASTCI_PP_CACHE=1`) for computed `#include MACRO` directives.
+   - Compiler-exact direct-mode manifest cache: on a cache miss, runs the real compiler once (`-MD -MF` on GCC/Clang or `/showIncludes` on MSVC) to capture the exact compiler-resolved dependency list (including computed `#include MACRO` directives natively) without hand-rolled C/C++ include guessing; warm hits validate the manifest in sub-millisecond time with zero compiler spawns.
    - Supports GCC, Clang, MinGW, MSVC `cl.exe`, `rustc`, `zig`, `swiftc`, `esbuild`, `@file.rsp` response files, and C/C++ link invocations (Linux/macOS/MinGW; MSVC `link.exe` passes through cleanly).
 2. **Critical-Path DAG Runner (`fastci run fastci.json`)**:
    - Memory-aware, slot-aware critical-path scheduler (`cpu_slots`, `mem_mb`, `weight`).
@@ -191,23 +190,23 @@ Available in `id`, `name`, `cwd`, `cmd`, `shell`, `toolchain_cmd`, `needs`, `inp
 
 ### Rule 6: Security & Cache Poisoning Prevention
 - NEVER give pull requests from forks write access to a shared Remote CAS. Always set `FASTCI_REMOTE_READ_ONLY=1` (or `remote-read-only: true`, which `seregonwar/FastCi@v0.3.0` sets automatically on `pull_request` / `pull_request_target`).
-- Always authenticate `fastci remote-serve` and `fastci dist-serve` with `--token` / `FASTCI_REMOTE_TOKEN` / `FASTCI_DIST_TOKEN` behind TLS (Caddy/Nginx reverse proxy).
+- Always authenticate `fastci remote-serve` and `fastci dist-serve` using `FASTCI_REMOTE_TOKEN` / `FASTCI_REMOTE_READ_TOKEN` / `FASTCI_DIST_TOKEN` environment variables (preferred over CLI `--token`/`--remote-token`, which are exposed in `ps` before process startup) behind TLS (Caddy/Nginx reverse proxy).
 - Never enable `--unsafe-win-defender-exclude` on untrusted PR workflows.
 
 ---
 
 ## 5. Complete CLI Subcommand Reference (`src/main.c`)
 
-- `fastci run [-f fastci.json] [-j N] [--ram MB] [--target ID] [--cache-dir DIR] [--no-cache] [--no-stat-cache] [--verify-inputs fast|sample|strict] [--remote-cache URL] [--remote-read-only] [--remote-token TOK] [--keep-going] [--dry-run] [--report FILE] [--trace FILE] [--summary FILE] [-v]`
+- `fastci run [-f fastci.json] [-j N] [--ram MB] [--target ID] [--cache-dir DIR] [--no-cache] [--no-stat-cache] [--verify-inputs fast|sample|strict] [--remote-cache URL] [--remote-read-only] [--keep-going] [--dry-run] [--report FILE] [--trace FILE] [--summary FILE] [-v]` (auth via `FASTCI_REMOTE_TOKEN`)
 - `fastci init [--dir DIR] [-o fastci.json] [--force]` — Auto-detects project build system and scaffolds `fastci.json`.
 - `fastci validate [-f fastci.json]` — Parses manifest, validates schema, checks DAG acyclicity.
 - `fastci plan [-f fastci.json]` — Prints topological critical-path execution plan (Rank, Job ID, Slots, RAM, CritWt, Cache, Needs).
 - `fastci wrap [--cache-dir DIR] [--remote-cache URL] [--remote-read-only] [--verify-inputs fast|sample|strict] [-v] -- <tool> <args...>` — Compiler/linker cache wrapper (alias: `fastci cc`). Also works directly as `CMAKE_*_LAUNCHER` / `RUSTC_WRAPPER` without the `wrap` subcommand.
-- `fastci remote-serve --dir DIR [--host 127.0.0.1] [--port 8980] [--workers N] [--max-mb N] [--token SECRET] [--read-only] [--max-requests N]`
-- `fastci dist-serve --token SECRET [--host H] [--port N] [--max-jobs N] [--worker-ttl-ms N] [--job-ttl-ms N] [--state-file PATH] [--save-interval-ms N] [--max-pending-jobs N] [--max-running-jobs N] [--max-slots-per-worker N] [--max-jobs-per-worker N] [--quiet]`
-- `fastci dist-worker --scheduler URL --token TOK --cas URL --id ID --cc PATH [--slots N] [--work DIR] [--compiler-id HEX] [--cas-token TOK] [--toolchain-tag TAG] [--toolchain-hash] [--sandbox auto|off|rlimit|bwrap] [--bwrap PATH] [--sandbox-mem-mb N] [--sandbox-max-procs N]`
+- `fastci remote-serve --dir DIR [--host 127.0.0.1] [--port 8980] [--workers N] [--max-mb N] [--read-only] [--max-requests N]` (auth via `FASTCI_REMOTE_TOKEN` / `FASTCI_REMOTE_READ_TOKEN` / `FASTCI_REMOTE_SIGN_KEY`)
+- `fastci dist-serve [--host H] [--port N] [--max-jobs N] [--worker-ttl-ms N] [--job-ttl-ms N] [--state-file PATH] [--save-interval-ms N] [--max-pending-jobs N] [--max-running-jobs N] [--max-slots-per-worker N] [--max-jobs-per-worker N] [--quiet]` (auth via `FASTCI_DIST_TOKEN`)
+- `fastci dist-worker --scheduler URL --cas URL --id ID --cc PATH [--slots N] [--work DIR] [--compiler-id HEX] [--toolchain-tag TAG] [--toolchain-hash] [--sandbox auto|off|rlimit|bwrap] [--bwrap PATH] [--sandbox-mem-mb N] [--sandbox-max-procs N]` (auth via `FASTCI_DIST_TOKEN` / `FASTCI_DIST_CAS_TOKEN`)
 - `fastci dist-info` — Prints compiled distributed support and env vars.
-- `fastci doctor [--cache-dir DIR] [--remote-cache URL] [--remote-token TOK] [--json]`
+- `fastci doctor [--cache-dir DIR] [--remote-cache URL] [--json]` (auth via `FASTCI_REMOTE_TOKEN`)
 - `fastci deps [--lang auto|c|asm|rust|go|zig|python|js|java|csharp|swift] [-I DIR]... [-w DIR] [--json] <files...>`
 - `fastci hash <path...>` — Hardware-accelerated BLAKE3-256 hash.
 - `fastci pack <out.slz> <inputs...> [--codec lz4|store|zstd] [-j N]`

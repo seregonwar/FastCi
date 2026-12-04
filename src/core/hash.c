@@ -1,6 +1,6 @@
 /* FastCi - BLAKE3-256, CRC32C, Mix64, byte scanner, and CPU runtime dispatch.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #include "fastci/asm_kernels.h"
 #include "fastci/cpu.h"
@@ -17,7 +17,10 @@
 #  endif
 #  include <windows.h>
 #else
+#  include <errno.h>
+#  include <fcntl.h>
 #  include <pthread.h>
+#  include <unistd.h>
 #endif
 
 #if defined(FCI_CC_MSVC) && defined(FCI_ARCH_X86_64)
@@ -645,13 +648,9 @@ fci_status_t fci_blake3_file(const char *path, fci_digest_t *out, uint64_t *byte
         return fci_err_set(err, FCI_ERR_INVAL, "null path or digest output");
     }
 
-    size_t   buf_cap  = 256U * 1024U;
-    uint8_t *heap_buf = (uint8_t *)malloc(buf_cap);
-    uint8_t  stack_buf[16384];
-    uint8_t *buf      = (heap_buf != NULL) ? heap_buf : stack_buf;
-    if (heap_buf == NULL) {
-        buf_cap = sizeof(stack_buf);
-    }
+    /* 64 KiB stack buffer: avoids glibc/musl 256 KiB mmap/munmap churn and stdio
+     * FILE buffering overhead on every hashed header and object file. */
+    uint8_t buf[65536];
 
     fci_blake3_t ctx;
     fci_blake3_init(&ctx);
@@ -665,14 +664,12 @@ fci_status_t fci_blake3_file(const char *path, fci_digest_t *out, uint64_t *byte
                            NULL, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     if (h == INVALID_HANDLE_VALUE) {
-        free(heap_buf);
         return fci_err_set(err, FCI_ERR_IO, "cannot open file for hashing: %s", path);
     }
     for (;;) {
         DWORD got = 0;
-        if (!ReadFile(h, buf, (DWORD)buf_cap, &got, NULL)) {
+        if (!ReadFile(h, buf, (DWORD)sizeof(buf), &got, NULL)) {
             CloseHandle(h);
-            free(heap_buf);
             return fci_err_set(err, FCI_ERR_IO, "read error while hashing: %s", path);
         }
         if (got == 0) {
@@ -683,30 +680,25 @@ fci_status_t fci_blake3_file(const char *path, fci_digest_t *out, uint64_t *byte
     }
     CloseHandle(h);
 #else
-    FILE *fp = fopen(path, "rb");
-    if (fp == NULL) {
-        free(heap_buf);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
         return fci_err_set(err, FCI_ERR_IO, "cannot open file for hashing: %s", path);
     }
     for (;;) {
-        size_t n = fread(buf, 1, buf_cap, fp);
+        ssize_t n = read(fd, buf, sizeof(buf));
         if (n > 0) {
-            fci_blake3_update(&ctx, buf, n);
+            fci_blake3_update(&ctx, buf, (size_t)n);
             total += (uint64_t)n;
-        }
-        if (n < buf_cap) {
-            if (ferror(fp)) {
-                (void)fclose(fp);
-                free(heap_buf);
-                return fci_err_set(err, FCI_ERR_IO, "read error while hashing: %s", path);
-            }
+        } else if (n == 0) {
             break;
+        } else if (errno != EINTR) {
+            (void)close(fd);
+            return fci_err_set(err, FCI_ERR_IO, "read error while hashing: %s", path);
         }
     }
-    (void)fclose(fp);
+    (void)close(fd);
 #endif
 
-    free(heap_buf);
     fci_blake3_final(&ctx, out);
     if (bytes_out != NULL) {
         *bytes_out = total;

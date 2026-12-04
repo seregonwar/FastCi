@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.sh | sh
 #   curl -fsSL ... | sh -s -- --version v0.1.0 --variant filc --prefix ~/.local/bin
 # Copyright (c) 2026 Seregon.
-# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+# SPDX-License-Identifier: GPL-3.0-only
 set -eu
 
 REPO="seregonwar/FastCi"

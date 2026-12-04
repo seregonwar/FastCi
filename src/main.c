@@ -1,6 +1,6 @@
 /* FastCi - Hardened C11 + Assembly CI/CD acceleration engine CLI.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #include "fastci/asm_kernels.h"
 #include "fastci/bench.h"
@@ -28,6 +28,39 @@
 #include <stdlib.h>
 #include <string.h>
 
+static char  *g_scrubbed_secrets[16];
+static size_t g_scrubbed_secret_count = 0U;
+
+static void main_free_scrubbed_secrets(void) {
+    for (size_t i = 0U; i < g_scrubbed_secret_count; ++i) {
+        if (g_scrubbed_secrets[i] != NULL) {
+            size_t n = strlen(g_scrubbed_secrets[i]);
+            volatile unsigned char *p = (volatile unsigned char *)g_scrubbed_secrets[i];
+            for (size_t k = 0U; k < n; ++k) p[k] = 0U;
+            free(g_scrubbed_secrets[i]);
+            g_scrubbed_secrets[i] = NULL;
+        }
+    }
+    g_scrubbed_secret_count = 0U;
+}
+
+/* Duplicate a CLI secret flag and scrub argv in-place (best-effort ps hygiene;
+ * callers should still prefer FASTCI_REMOTE_TOKEN / FASTCI_DIST_TOKEN env vars). */
+static const char *main_take_secret_arg(char *arg) {
+    if (arg == NULL) return NULL;
+    size_t len = strlen(arg);
+    if (len == 0U || g_scrubbed_secret_count >= 16U) return arg;
+    char *copy = (char *)malloc(len + 1U);
+    if (copy == NULL) return arg;
+    memcpy(copy, arg, len + 1U);
+    if (g_scrubbed_secret_count == 0U) {
+        (void)atexit(main_free_scrubbed_secrets);
+    }
+    g_scrubbed_secrets[g_scrubbed_secret_count++] = copy;
+    memset(arg, 'x', len);
+    return copy;
+}
+
 static bool main_parse_u64_range(const char *s, uint64_t min_v, uint64_t max_v,
                                  uint64_t *out) {
     if (s == NULL || s[0] < '0' || s[0] > '9' || out == NULL) return false;
@@ -44,38 +77,38 @@ static void print_usage(void) {
     fprintf(stdout,
         "FastCi %s - A cross-platform acceleration engine for modern CI/CD pipelines\n"
         "Accelerates GitHub Actions, GitLab CI, LocalCI, and local builds without replacing them.\n"
-        "License: GPL-3.0-only OR LicenseRef-FastCi-Commercial\n\n"
+        "License: GPL-3.0-only\n\n"
         "Usage:\n"
         "  fastci run          [-f fastci.json] [-j N] [--ram MB] [--target ID]\n"
         "                      [--cache-dir DIR] [--no-cache] [--no-stat-cache]\n"
         "                      [--verify-inputs fast|sample|strict]\n"
-        "                      [--remote-cache URL] [--remote-read-only] [--remote-token TOK]\n"
-        "                      [--remote-sign-key KEY] [--keep-going] [--dry-run] [--report FILE]\n"
+        "                      [--remote-cache URL] [--remote-read-only]\n"
+        "                      [--keep-going] [--dry-run] [--report FILE]\n"
         "                      [--trace FILE] [--summary FILE] [-v]\n"
         "  fastci init         [--dir DIR] [-o fastci.json] [--force]\n"
         "  fastci validate     [-f fastci.json]\n"
         "  fastci plan         [-f fastci.json]\n"
         "  fastci wrap         [--cache-dir DIR] [--remote-cache URL] [--remote-read-only]\n"
-        "                      [--remote-token TOK] [--remote-sign-key KEY]\n"
         "                      [--verify-inputs fast|sample|strict] [-v] -- <tool> <args...>\n"
         "                      (also works directly as CMAKE_C_COMPILER_LAUNCHER / RUSTC_WRAPPER)\n"
         "  fastci cc           (alias for 'fastci wrap')\n"
         "  fastci remote-serve --dir DIR [--host 127.0.0.1] [--port 8980]\n"
-        "                      [--workers N] [--max-mb N] [--token SECRET]\n"
-        "                      [--read-token SECRET] [--sign-key SECRET]\n"
-        "                      [--read-only] [--max-requests N]\n"
-        "  fastci dist-serve   --token SECRET [--host H] [--port N]\n"
+        "                      [--workers N] [--max-mb N] [--read-only] [--max-requests N]\n"
+        "                      (auth: set FASTCI_REMOTE_TOKEN / FASTCI_REMOTE_READ_TOKEN / FASTCI_REMOTE_SIGN_KEY)\n"
+        "  fastci dist-serve   [--host H] [--port N]\n"
         "                      [--max-jobs N] [--worker-ttl-ms N] [--job-ttl-ms N]\n"
         "                      [--state-file PATH] [--save-interval-ms N]\n"
         "                      [--max-pending-jobs N] [--max-running-jobs N]\n"
         "                      [--max-slots-per-worker N] [--max-jobs-per-worker N] [--quiet]\n"
-        "  fastci dist-worker  --scheduler URL --token TOK --cas URL --id ID --cc PATH\n"
-        "                      [--slots N] [--work DIR] [--compiler-id HEX] [--cas-token TOK]\n"
+        "                      (auth: set FASTCI_DIST_TOKEN)\n"
+        "  fastci dist-worker  --scheduler URL --cas URL --id ID --cc PATH\n"
+        "                      [--slots N] [--work DIR] [--compiler-id HEX]\n"
         "                      [--toolchain-tag TAG] [--toolchain-hash]\n"
         "                      [--sandbox auto|off|rlimit|bwrap] [--bwrap PATH]\n"
         "                      [--sandbox-mem-mb N] [--sandbox-max-procs N]\n"
+        "                      (auth: set FASTCI_DIST_TOKEN / FASTCI_DIST_CAS_TOKEN)\n"
         "  fastci dist-info    (print this build's distributed support)\n"
-        "  fastci doctor       [--cache-dir DIR] [--remote-cache URL] [--remote-token TOK] [--json]\n"
+        "  fastci doctor       [--cache-dir DIR] [--remote-cache URL] [--json]\n"
         "  fastci deps         [--lang auto|c|asm|rust|go|zig|python|js|java|csharp|swift]\n"
         "                      [-I DIR]... [-w DIR] [--json] <files...>\n"
         "  fastci hash         <path...>\n"
@@ -86,7 +119,14 @@ static void print_usage(void) {
         "  fastci emit-gha     [-f fastci.json] [-o .github/workflows/fastci.yml]\n"
         "                      [--unsafe-win-defender-exclude]\n"
         "  fastci bench        [--iters N] [--json]\n"
-        "  fastci version\n",
+        "  fastci version\n\n"
+        "Authentication (recommended via environment variables — CLI --token/--remote-token\n"
+        "flags remain supported for compatibility but are visible in ps before startup):\n"
+        "  FASTCI_REMOTE_TOKEN      Bearer token for Remote CAS read/write\n"
+        "  FASTCI_REMOTE_READ_TOKEN Read-only Bearer token for PR builds (remote-serve)\n"
+        "  FASTCI_REMOTE_SIGN_KEY   HMAC-BLAKE3 key for action manifest authentication\n"
+        "  FASTCI_DIST_TOKEN        Bearer token for dist-serve / dist-worker / cc --dist-url\n"
+        "  FASTCI_DIST_CAS_TOKEN    Optional separate CAS Bearer token for dist-worker\n",
         FCI_VERSION_STR);
 }
 
@@ -96,14 +136,18 @@ static int cmd_version(void) {
     printf("  Host        : %s (%u logical CPUs, %llu MiB RAM)\n",
            fci_os_host_name(), fci_os_cpu_count(), (unsigned long long)fci_os_total_ram_mb());
     printf("  Runtime     : %s\n",
-           FCI_IS_FILC ? "Fil-C (Garbage-Collected Memory-Safe C + SaRCAsm)" : "Native C11");
+           FCI_IS_FILC
+               ? (FCI_HAS_ASM_KERNELS
+                      ? "Fil-C (memory-safe C; ASM kernels outside Fil-C — build with -DFASTCI_ASM=OFF for 100% Fil-C)"
+                      : "Fil-C (100% memory-safe pure C)")
+               : "Native C11");
     printf("  ASM Kernels : %s (SSE2=%d SSE4.2=%d AVX2=%d NEON=%d ARM-CRC32=%d)\n",
            FCI_HAS_ASM_KERNELS ? "enabled" : "portable-c-fallback",
            caps->has_sse2 ? 1 : 0, caps->has_sse42 ? 1 : 0, caps->has_avx2 ? 1 : 0,
            caps->has_neon ? 1 : 0, caps->has_arm_crc32 ? 1 : 0);
     printf("  Libraries   : sJson %s | slibz %s (zstd=%s)\n",
            SJSON_VERSION, slz_version_string(), slz_has_zstd() ? "yes" : "no");
-    printf("  License     : GPL-3.0-only OR LicenseRef-FastCi-Commercial\n");
+    printf("  License     : GPL-3.0-only\n");
     return 0;
 }
 
@@ -212,9 +256,9 @@ static int cmd_run(int argc, char **argv) {
         } else if (strcmp(argv[i], "--remote-cache") == 0 && i + 1 < argc) {
             opts.remote_cache_url = argv[++i];
         } else if (strcmp(argv[i], "--remote-token") == 0 && i + 1 < argc) {
-            opts.remote_token = argv[++i];
+            opts.remote_token = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--remote-sign-key") == 0 && i + 1 < argc) {
-            opts.remote_sign_key = argv[++i];
+            opts.remote_sign_key = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--remote-read-only") == 0) {
             opts.remote_read_only = true;
         } else if (strcmp(argv[i], "--keep-going") == 0) {
@@ -321,10 +365,10 @@ static int cmd_cc(int argc, char **argv) {
             opts.remote_url = argv[++i];
         } else if (strcmp(argv[i], "--remote-token") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --remote-token requires a value\n"); return 2; }
-            opts.remote_token = argv[++i];
+            opts.remote_token = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--remote-sign-key") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --remote-sign-key requires a value\n"); return 2; }
-            opts.remote_sign_key = argv[++i];
+            opts.remote_sign_key = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--remote-read-only") == 0) {
             opts.remote_read_only = true;
         } else if (strcmp(argv[i], "--dist-url") == 0) {
@@ -332,13 +376,13 @@ static int cmd_cc(int argc, char **argv) {
             opts.dist_url = argv[++i];
         } else if (strcmp(argv[i], "--dist-token") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --dist-token requires a value\n"); return 2; }
-            opts.dist_token = argv[++i];
+            opts.dist_token = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--dist-cas") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --dist-cas requires a value\n"); return 2; }
             opts.dist_cas_url = argv[++i];
         } else if (strcmp(argv[i], "--dist-cas-token") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --dist-cas-token requires a value\n"); return 2; }
-            opts.dist_cas_token = argv[++i];
+            opts.dist_cas_token = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--dist-compiler-id") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "fastci cc: --dist-compiler-id requires a value\n"); return 2; }
             opts.dist_compiler_id = argv[++i];
@@ -799,11 +843,11 @@ static int cmd_remote_serve(int argc, char **argv) {
             }
             opts.port = (uint16_t)pv;
         } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
-            opts.bearer_token = argv[++i];
+            opts.bearer_token = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--read-token") == 0 && i + 1 < argc) {
-            opts.read_token = argv[++i];
+            opts.read_token = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--sign-key") == 0 && i + 1 < argc) {
-            opts.signing_key = argv[++i];
+            opts.signing_key = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--read-only") == 0) {
             opts.read_only = true;
         } else if ((strcmp(argv[i], "--workers") == 0 || strcmp(argv[i], "-j") == 0) &&
@@ -861,7 +905,7 @@ static int cmd_dist_serve(int argc, char **argv) {
             }
             opts.port = (uint16_t)v;
         } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
-            opts.bearer_token = argv[++i];
+            opts.bearer_token = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--max-jobs") == 0 && i + 1 < argc) {
             uint64_t v = 0U;
             if (!main_parse_u64_range(argv[++i], 1ULL, (uint64_t)FCI_DIST_MAX_JOBS, &v)) {
@@ -931,7 +975,7 @@ static int cmd_dist_serve(int argc, char **argv) {
         opts.bearer_token = fci_getenv("FASTCI_DIST_TOKEN");
     }
     if (opts.bearer_token == NULL || opts.bearer_token[0] == '\0') {
-        fprintf(stderr, "fastci dist-serve: --token or FASTCI_DIST_TOKEN is required\n");
+        fprintf(stderr, "fastci dist-serve: set FASTCI_DIST_TOKEN (recommended) or pass --token\n");
         return 2;
     }
     fci_dist_http_ctl_t *ctl = fci_dist_http_ctl_create();
@@ -961,11 +1005,11 @@ static int cmd_dist_worker(int argc, char **argv) {
         if (strcmp(argv[i], "--scheduler") == 0 && i + 1 < argc) {
             opts.scheduler_url = argv[++i];
         } else if (strcmp(argv[i], "--token") == 0 && i + 1 < argc) {
-            opts.scheduler_token = argv[++i];
+            opts.scheduler_token = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--cas") == 0 && i + 1 < argc) {
             opts.cas_url = argv[++i];
         } else if (strcmp(argv[i], "--cas-token") == 0 && i + 1 < argc) {
-            opts.cas_token = argv[++i];
+            opts.cas_token = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--id") == 0 && i + 1 < argc) {
             opts.worker_id = argv[++i];
         } else if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) {
@@ -1055,7 +1099,7 @@ static int cmd_dist_worker(int argc, char **argv) {
     if (opts.scheduler_url == NULL || opts.scheduler_token == NULL ||
         opts.cas_url == NULL || opts.worker_id == NULL || opts.compiler_path == NULL) {
         fprintf(stderr,
-                "fastci dist-worker: --scheduler, --token, --cas, --id and --cc are required\n");
+                "fastci dist-worker: --scheduler, FASTCI_DIST_TOKEN (or --token), --cas, --id and --cc are required\n");
         return 2;
     }
     char compiler_id[FCI_DIST_COMPILER_ID_CAP];
@@ -1176,7 +1220,7 @@ static int cmd_doctor(int argc, char **argv) {
         } else if (strcmp(argv[i], "--remote-cache") == 0 && i + 1 < argc) {
             remote_url = argv[++i];
         } else if (strcmp(argv[i], "--remote-token") == 0 && i + 1 < argc) {
-            remote_token = argv[++i];
+            remote_token = main_take_secret_arg(argv[++i]);
         } else if (strcmp(argv[i], "--json") == 0) {
             json_out = true;
         } else {
@@ -1298,7 +1342,11 @@ static int cmd_doctor(int argc, char **argv) {
     printf("  [OK] Host        : %s (%u logical CPUs, %llu MiB RAM)\n",
            fci_os_host_name(), fci_os_cpu_count(), (unsigned long long)fci_os_total_ram_mb());
     printf("  [OK] Runtime     : %s\n",
-           FCI_IS_FILC ? "Fil-C (Garbage-Collected Memory-Safe C + SaRCAsm)" : "Native C11");
+           FCI_IS_FILC
+               ? (FCI_HAS_ASM_KERNELS
+                      ? "Fil-C (memory-safe C; ASM kernels outside Fil-C — build with -DFASTCI_ASM=OFF for 100% Fil-C)"
+                      : "Fil-C (100% memory-safe pure C)")
+               : "Native C11");
     printf("  [OK] ASM Kernels : %s (SSE2=%d SSE4.2=%d AVX2=%d NEON=%d ARM-CRC32=%d)\n",
            FCI_HAS_ASM_KERNELS ? "enabled" : "portable-c-fallback",
            caps->has_sse2 ? 1 : 0, caps->has_sse42 ? 1 : 0, caps->has_avx2 ? 1 : 0,

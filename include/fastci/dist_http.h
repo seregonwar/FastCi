@@ -1,6 +1,6 @@
 /* FastCi - Distributed compilation HTTP transport (client + bounded server).
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * Phase 1 deliberately supports plain HTTP on a trusted LAN. Every request is
  * bounded (header/body/response), connections are short-lived, and the server

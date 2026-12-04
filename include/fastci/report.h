@@ -1,6 +1,6 @@
 /* FastCi - Report exporters (sJson JSON, Chrome Trace, GitHub Actions YAML & Summary).
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_REPORT_H
 #define FCI_REPORT_H

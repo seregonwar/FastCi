@@ -1,5 +1,5 @@
 # FastCi - Copyright (c) 2026 Seregon.
-# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # Continuous cross-platform benchmarks (modeled after slibz).
 # Measures FastCi on 6 targets in parallel (Linux x86_64/ARM64 Fil-C + SaRCAsm, Linux x86_64/ARM64

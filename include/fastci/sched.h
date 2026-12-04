@@ -1,6 +1,6 @@
 /* FastCi - Critical-path parallel DAG scheduler with CPU/RAM budgets and CAS.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_SCHED_H
 #define FCI_SCHED_H

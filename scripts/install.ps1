@@ -2,7 +2,7 @@
 # Usage:
 #   irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1 | iex
 # Copyright (c) 2026 Seregon.
-# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+# SPDX-License-Identifier: GPL-3.0-only
 param(
     [string]$Version = "latest",
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "FastCi\bin"),

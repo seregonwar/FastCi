@@ -15,14 +15,16 @@ Ephemeral CI runners (GitHub Actions, GitLab CI, Buildkite, LocalCI) discard loc
 FastCi includes a zero-dependency, multi-threaded HTTP/1.1 Keep-Alive CAS server:
 
 ```bash
+export FASTCI_REMOTE_TOKEN="<your-secret-token>"
 fastci remote-serve \
   --host 0.0.0.0 \
   --port 8980 \
   --dir /var/cache/fastci \
   --workers 16 \
-  --max-mb 20480 \
-  --token "$FASTCI_REMOTE_TOKEN"
+  --max-mb 20480
 ```
+
+> **Security note**: Prefer `FASTCI_REMOTE_TOKEN` (and `FASTCI_REMOTE_READ_TOKEN` / `FASTCI_REMOTE_SIGN_KEY`) environment variables over CLI flags (`--token`, `--remote-token`), which are visible in `ps` before startup.
 
 ### Server Options
 
@@ -33,7 +35,7 @@ fastci remote-serve \
 | `--port PORT` | `8980` | TCP listening port (`0` selects an ephemeral port). |
 | `--workers N` / `-j N` | `min(16, max(4, 2*CPUs))` | Bounded worker thread pool serving concurrent Keep-Alive connections (up to 64). |
 | `--max-mb N` | `0` (unlimited) | Storage quota in MiB; automatically evicts oldest-`mtime` artifacts down to 85% when exceeded. |
-| `--token SECRET` | `$FASTCI_REMOTE_TOKEN` | Requires `Authorization: Bearer <SECRET>` verified in constant time. |
+| `$FASTCI_REMOTE_TOKEN` (fallback: `--token SECRET`) | unset | Requires `Authorization: Bearer <SECRET>` verified in constant time. Prefer the env var over `--token` to avoid `ps` exposure. |
 | `--read-only` | off | Rejects all `PUT` requests with `403 Forbidden`. |
 
 ### Endpoints
@@ -72,7 +74,7 @@ cache.example.com {
 Then verify connectivity from any runner or developer machine:
 
 ```bash
-fastci doctor --remote-cache https://cache.example.com --remote-token "$FASTCI_REMOTE_TOKEN"
+FASTCI_REMOTE_TOKEN="$SECRET" fastci doctor --remote-cache https://cache.example.com
 ```
 
 ## Security Best Practices

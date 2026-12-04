@@ -1,6 +1,6 @@
 /* FastCi - Persistent keyed-BLAKE3 stat+content cache implementation.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #  define _DARWIN_C_SOURCE 1 /* expose flock(2)/LOCK_EX hidden by strict POSIX */
@@ -1169,6 +1169,31 @@ bool fci_statcache_get_record(fci_statcache_t *sc, const char *file_path,
     rec_out->digest = slot->digest;
     fci_mutex_unlock(sc->mu);
     return true;
+}
+
+void fci_statcache_set_user_flags(fci_statcache_t *sc, const char *file_path,
+                                  uint32_t user_flags) {
+    if (sc == NULL || file_path == NULL || file_path[0] == '\0') {
+        return;
+    }
+    size_t plen_sz = strlen(file_path);
+    if (plen_sz == 0U || plen_sz >= FCI_MAX_PATH) {
+        return;
+    }
+    uint32_t plen  = (uint32_t)plen_sz;
+    uint64_t h     = fci_mix64(file_path, plen, SC_HASH_SEED);
+    uint32_t umask = user_flags & FCI_SC_USER_FLAG_MASK;
+
+    fci_mutex_lock(sc->mu);
+    sc_slot_t *slot = sc_find_slot(sc, file_path, plen, h);
+    if (slot != NULL) {
+        uint32_t nflags = (slot->flags & ~FCI_SC_USER_FLAG_MASK) | umask;
+        if (nflags != slot->flags) {
+            slot->flags = nflags;
+            sc->dirty   = true;
+        }
+    }
+    fci_mutex_unlock(sc->mu);
 }
 
 bool fci_statcache_verify_record(const char *file_path,

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # FastCi - Copyright (c) 2026 Seregon.
-# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+# SPDX-License-Identifier: GPL-3.0-only
 """Real-world comparative build benchmarks (Python 3.8+, stdlib only).
 
 Measures real end-to-end compilation workloads across cold builds, single-file

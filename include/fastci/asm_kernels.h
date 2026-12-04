@@ -1,5 +1,5 @@
 /* FastCi - SaRCAsm / native assembly kernel declarations & C reference fallbacks.
- * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  *
  * Every assembly function obeys <= 3 arguments so it maps cleanly onto both
  * x86_64 System V / Fil-C SaRCAsm fast-CC AND ARM64 AAPCS64 / Fil-C SaRCAsm

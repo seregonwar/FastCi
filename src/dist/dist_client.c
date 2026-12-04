@@ -1,6 +1,6 @@
 /* FastCi - distributed compilation client.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #if !defined(_WIN32) && !defined(_WIN64)
 #  ifndef _POSIX_C_SOURCE

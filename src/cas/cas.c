@@ -1,6 +1,6 @@
 /* FastCi - Content-Addressable Store (CAS) backed by slibz (.slz) and sJson.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #if !defined(_WIN32) && !defined(_WIN64)
 #  ifndef _POSIX_C_SOURCE
@@ -773,7 +773,7 @@ fci_status_t fci_cas_put_blob(const fci_cas_t *cas, const fci_digest_t *key,
     if (fci_file_exists(bpath)) {
         return FCI_OK; /* Content-addressed deduplication: identical blob already stored */
     }
-    return fci_copy_file(file_path, bpath, err);
+    return fci_copy_file_cow(file_path, bpath, err);
 }
 
 bool fci_cas_has_blob(const fci_cas_t *cas, const fci_digest_t *key) {

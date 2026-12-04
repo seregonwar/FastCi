@@ -94,9 +94,9 @@
             <tr><td><code>fastci cc</code></td><td>Alias for compiler-cache wrapper mode (<code>fastci cc gcc ...</code>).</td></tr>
             <tr><td><code>fastci stats</code></td><td>Display compiler/link cache hit rate, direct-mode hits, misses, and bypass reasons.</td></tr>
             <tr><td><code>fastci cache</code></td><td>Manage local CAS: <code>cache stats [--json]</code>, <code>cache gc [--max-size-mb N]</code>, <code>cache clean</code>.</td></tr>
-            <tr><td><code>fastci remote-serve</code></td><td>Run self-hosted HTTP/1.1 keep-alive Remote CAS server (<code>--listen</code>, <code>--dir</code>, <code>--token</code>, <code>--max-size-gb</code>).</td></tr>
-            <tr><td><code>fastci dist-serve</code></td><td>Run distributed compilation coordinator (<code>--listen</code>, <code>--token</code>).</td></tr>
-            <tr><td><code>fastci dist-worker</code></td><td>Run sandboxed distributed compilation worker (<code>--scheduler</code>, <code>--token</code>, <code>--toolchain</code>, <code>--slots</code>, <code>--sandbox bwrap|none</code>).</td></tr>
+            <tr><td><code>fastci remote-serve</code></td><td>Run self-hosted HTTP/1.1 keep-alive Remote CAS server (<code>--host</code>, <code>--port</code>, <code>--dir</code>, <code>--max-mb</code>; auth via <code>FASTCI_REMOTE_TOKEN</code>).</td></tr>
+            <tr><td><code>fastci dist-serve</code></td><td>Run distributed compilation coordinator (<code>--host</code>, <code>--port</code>; auth via <code>FASTCI_DIST_TOKEN</code>).</td></tr>
+            <tr><td><code>fastci dist-worker</code></td><td>Run sandboxed distributed compilation worker (<code>--scheduler</code>, <code>--cas</code>, <code>--id</code>, <code>--cc</code>, <code>--slots</code>, <code>--sandbox bwrap|rlimit|off</code>; auth via <code>FASTCI_DIST_TOKEN</code>).</td></tr>
             <tr><td><code>fastci doctor</code></td><td>Inspect OS, CPU SIMD flags (AVX2/SSE4.2/NEON), Fil-C status, and cache health (<code>--json</code>).</td></tr>
             <tr><td><code>fastci deps</code></td><td>Run the 10-language SIMD dependency scanner on entry files (<code>--lang</code>, <code>-I &lt;dir&gt;</code>).</td></tr>
             <tr><td><code>fastci hash</code></td><td>Compute BLAKE3-256 hex digest of files or stdin.</td></tr>

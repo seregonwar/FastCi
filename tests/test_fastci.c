@@ -1,6 +1,6 @@
 /* FastCi - Comprehensive unit, differential ASM, security, CAS & E2E test suite.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
 #  define _POSIX_C_SOURCE 200809L
@@ -11394,13 +11394,19 @@ static void test_forced_includes_import_include_next_and_macro_include(void) {
             EXPECT_EQ_U64((uint64_t)rr.exit_code, 32U); fci_proc_result_free(&rr);
         }
 
-        /* 3. Computed #include HDR_MACRO MUST bypass cache safely */
+        /* 3. Computed #include HDR_MACRO is cached safely via compiler-exact depfiles
+         *    and invalidates when the included header changes. */
         const char *mc_argv[6] = {cc, "-DHDR_MACRO=\"imp.h\"", "-c", main_mac, "-o", obj};
-        fci_ccache_stats_t sm1, sm2;
+        fci_ccache_stats_t sm1, sm2, sm3;
         EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm1, &err), FCI_OK);
-        EXPECT_TRUE(!sm1.cacheable && !sm1.cache_hit && sm1.exit_code == 0);
+        EXPECT_TRUE(sm1.cacheable && !sm1.cache_hit && sm1.exit_code == 0);
+        (void)fci_remove_file(obj);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm2, &err), FCI_OK);
-        EXPECT_TRUE(!sm2.cacheable && !sm2.cache_hit && sm2.exit_code == 0);
+        EXPECT_TRUE(sm2.cacheable && sm2.cache_hit && sm2.exit_code == 0);
+        const char *im3 = "static inline int imp_v(void) { return 44; }\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(imp_h, im3, strlen(im3), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm3, &err), FCI_OK);
+        EXPECT_TRUE(sm3.cacheable && !sm3.cache_hit && sm3.exit_code == 0);
     }
 #else
     const char *probe_argv[1] = {"cl"};
@@ -11453,11 +11459,18 @@ static void test_forced_includes_import_include_next_and_macro_include(void) {
             EXPECT_EQ_U64((uint64_t)rr.exit_code, 20U); fci_proc_result_free(&rr);
         }
 
-        /* Computed #include HDR_MACRO MUST bypass cache safely on MSVC too */
+        /* Computed #include HDR_MACRO is cached safely via /showIncludes on MSVC too */
         const char *mc_argv[6] = {"cl", "/nologo", "/c", "/DHDR_MACRO=\"imp.h\"", main_mac, fo_arg};
-        fci_ccache_stats_t sm1;
+        fci_ccache_stats_t sm1, sm2, sm3;
         EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm1, &err), FCI_OK);
-        EXPECT_TRUE(!sm1.cacheable && !sm1.cache_hit && sm1.exit_code == 0);
+        EXPECT_TRUE(sm1.cacheable && !sm1.cache_hit && sm1.exit_code == 0);
+        (void)fci_remove_file(obj);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm2, &err), FCI_OK);
+        EXPECT_TRUE(sm2.cacheable && sm2.cache_hit && sm2.exit_code == 0);
+        const char *im3 = "static inline int imp_v(void) { return 44; }\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(imp_h, im3, strlen(im3), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, mc_argv, 6U, &sm3, &err), FCI_OK);
+        EXPECT_TRUE(sm3.cacheable && !sm3.cache_hit && sm3.exit_code == 0);
     }
 #endif
 
@@ -14565,6 +14578,106 @@ static void test_arch_security_hardening_all_five(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+static void test_compiler_exact_deps_kbuild_and_cow(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_pass3_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+
+    /* 1. fci_copy_file_cow + fci_file_lock_acquire/release */
+    {
+        char src[FCI_MAX_PATH], dst[FCI_MAX_PATH], lkp[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "src.bin"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(dst, sizeof(dst), root, "dst.bin"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(lkp, sizeof(lkp), root, "probe.lock"), FCI_OK);
+        const char payload[] = "fastci-pass3-cow-and-lock-payload-0123456789abcdef";
+        EXPECT_EQ_U64(fci_write_file_atomic(src, payload, sizeof(payload) - 1U, 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_copy_file_cow(src, dst, &err), FCI_OK);
+        fci_digest_t d1, d2;
+        EXPECT_EQ_U64(fci_blake3_file(src, &d1, NULL, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_blake3_file(dst, &d2, NULL, &err), FCI_OK);
+        EXPECT_TRUE(fci_digest_eq(&d1, &d2));
+
+        fci_file_lock_t lk = fci_file_lock_acquire(lkp, &err);
+        EXPECT_TRUE(lk != NULL);
+        fci_file_lock_release(lk);
+    }
+
+    /* 2. statcache user-flag persistence across reopen */
+    {
+        char cdir[FCI_MAX_PATH], fpath[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "sc"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(fpath, sizeof(fpath), root, "hdr.h"), FCI_OK);
+        const char hdr[] = "#define X 1\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(fpath, hdr, sizeof(hdr) - 1U, 0644U, &err), FCI_OK);
+
+        fci_statcache_t *sc = fci_statcache_open(cdir);
+        EXPECT_TRUE(sc != NULL);
+        fci_digest_t d;
+        bool hit = false;
+        EXPECT_EQ_U64(fci_statcache_hash_file(sc, fpath, &d, NULL, &hit, &err), FCI_OK);
+        fci_statcache_set_user_flags(sc, fpath, 0x00030000U);
+        EXPECT_EQ_U64(fci_statcache_flush(sc, &err), FCI_OK);
+        fci_statcache_close(sc);
+
+        sc = fci_statcache_open(cdir);
+        EXPECT_TRUE(sc != NULL);
+        fci_statcache_record_t rec;
+        EXPECT_TRUE(fci_statcache_get_record(sc, fpath, &rec));
+        EXPECT_EQ_U64(rec.flags & FCI_SC_USER_FLAG_MASK, 0x00030000U);
+        fci_statcache_close(sc);
+    }
+
+#if !defined(FCI_OS_WINDOWS)
+    /* 3. Linux Kbuild -Wp,-MMD,<depfile> + non-compiler -isystem invalidation */
+    const char *cc = test_pick_c_compiler();
+    if (cc != NULL) {
+        char cdir[FCI_MAX_PATH], isys[FCI_MAX_PATH], sys_h[FCI_MAX_PATH];
+        char src_c[FCI_MAX_PATH], obj[FCI_MAX_PATH], depf[FCI_MAX_PATH];
+        char wp_arg[FCI_MAX_PATH + 16U];
+        EXPECT_EQ_U64(fci_path_join(cdir,  sizeof(cdir),  root, "cache"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(isys,  sizeof(isys),  root, "kinc"),  FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(sys_h, sizeof(sys_h), isys, "kcfg.h"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(src_c, sizeof(src_c), root, "kmod.c"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(obj,   sizeof(obj),   root, "kmod.o"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(depf,  sizeof(depf),  root, ".kmod.o.d"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(isys, &err), FCI_OK);
+
+        const char *h1 = "#define KVAL 11\n";
+        const char *h2 = "#define KVAL 29\n";
+        const char *sc_txt = "#include <kcfg.h>\nint kfn(void) { return KVAL; }\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(sys_h, h1, strlen(h1), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(src_c, sc_txt, strlen(sc_txt), 0644U, &err), FCI_OK);
+        (void)snprintf(wp_arg, sizeof(wp_arg), "-Wp,-MMD,%s", depf);
+
+        fci_ccache_opts_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.cache_dir = cdir;
+
+        const char *k_argv[8] = {cc, wp_arg, "-isystem", isys, "-c", src_c, "-o", obj};
+        fci_ccache_stats_t s1, s2, s3;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, k_argv, 8U, &s1, &err), FCI_OK);
+        EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
+        EXPECT_TRUE(fci_file_exists(obj) && fci_file_exists(depf));
+
+        (void)fci_remove_file(obj);
+        (void)fci_remove_file(depf);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, k_argv, 8U, &s2, &err), FCI_OK);
+        EXPECT_TRUE(s2.cacheable && s2.cache_hit && s2.exit_code == 0);
+        EXPECT_TRUE(fci_file_exists(obj) && fci_file_exists(depf));
+
+        /* Mutating a header inside non-compiler -isystem MUST invalidate -Wp,-MMD cache */
+        EXPECT_EQ_U64(fci_write_file_atomic(sys_h, h2, strlen(h2), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, k_argv, 8U, &s3, &err), FCI_OK);
+        EXPECT_TRUE(s3.cacheable && !s3.cache_hit && s3.exit_code == 0);
+    }
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -14877,6 +14990,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_perf_hotpath_manifest_statcache_and_simd);
     RUN_TEST(test_perf_bottlenecks_dag_cond_and_remote_pool);
     RUN_TEST(test_arch_security_hardening_all_five);
+    RUN_TEST(test_compiler_exact_deps_kbuild_and_cow);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

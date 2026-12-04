@@ -1,6 +1,6 @@
 # FastCi
 
-> Hardened C11 + Assembly CI/CD acceleration engine with BLAKE3-256 content-addressable storage, Statcache v4, SIMD dependency scanning, compiler/link caching, Remote CAS, and distributed compilation. Pre-v1.0.0 (`v0.3.0`), dual-licensed under GPL-3.0-only OR LicenseRef-FastCi-Commercial.
+> Hardened C11 + optional Assembly CI/CD acceleration engine with BLAKE3-256 content-addressable storage, Statcache v4, compiler-exact dependency caching, link caching, Remote CAS, and distributed compilation. Pre-v1.0.0 (`v0.3.0`), licensed exclusively under GPL-3.0-only (no CLA).
 
 FastCi accelerates existing CI systems (GitHub Actions, GitLab CI, local builds) without replacing them. It operates in three complementary modes:
 1. Drop-in compiler & link cache (`CMAKE_C/CXX_COMPILER_LAUNCHER=fastci`, `CMAKE_C/CXX_LINKER_LAUNCHER=fastci`, `RUSTC_WRAPPER=fastci`, `fastci wrap -- <cmd>`).

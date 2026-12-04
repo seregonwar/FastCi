@@ -1,5 +1,5 @@
 /* FastCi - Cross-platform OS PAL (POSIX & Windows): spawn, threads, atomic FS, telemetry.
- * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_OS_H
 #define FCI_OS_H
@@ -78,6 +78,7 @@ fci_status_t fci_append_file_bounded(const char *path, const void *data, size_t 
 /* True when this process's stderr is an interactive terminal (console or pty). */
 bool fci_stderr_is_tty(void);
 fci_status_t fci_copy_file(const char *src, const char *dst, fci_err_t *err);
+fci_status_t fci_copy_file_cow(const char *src, const char *dst, fci_err_t *err);
 fci_status_t fci_restore_file(const char *src, const char *dst, fci_err_t *err);
 fci_status_t fci_restore_file_meta(const char *src, const char *dst,
                                    int64_t *src_mtime_ns_out, fci_err_t *err);
@@ -189,5 +190,20 @@ void          fci_cond_broadcast(fci_cond_t *c);
 
 fci_thread_t *fci_thread_create(fci_thread_fn fn, void *arg);
 void          fci_thread_join(fci_thread_t *t);
+
+/* Advisory cross-process exclusive file lock (fcntl F_SETLKW on POSIX,
+ * LockFileEx on Windows). Used for single-flight toolchain/incdir probes so
+ * N parallel workers never spawn redundant compiler probes on a cold cache. */
+typedef struct {
+#if defined(FCI_OS_WINDOWS)
+    void *handle;
+#else
+    int   fd;
+#endif
+    bool  locked;
+} fci_file_lock_t;
+
+bool fci_file_lock_acquire(const char *lock_path, fci_file_lock_t *out);
+void fci_file_lock_release(fci_file_lock_t *lock);
 
 #endif /* FCI_OS_H */

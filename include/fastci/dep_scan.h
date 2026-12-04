@@ -1,6 +1,6 @@
 /* FastCi - ASM-accelerated multi-language transitive dependency scanner.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_DEP_SCAN_H
 #define FCI_DEP_SCAN_H
@@ -97,5 +97,13 @@ fci_status_t fci_dep_scan_c(const char *workspace_root,
                             fci_err_t *err);
 
 void fci_dep_scan_result_free(fci_dep_scan_result_t *res);
+
+/* Lightweight SIMD safety scan of a single C/C++/ObjC buffer without resolving
+ * any #include directives. Detects __DATE__/__TIME__/__TIMESTAMP__, inline-asm
+ * .incbin/.include file directives, and #import directives. */
+void fci_dep_check_c_safety(const uint8_t *buf, size_t len,
+                            bool *has_time_macros,
+                            bool *has_asm_file_directive,
+                            bool *has_import_directive);
 
 #endif /* FCI_DEP_SCAN_H */

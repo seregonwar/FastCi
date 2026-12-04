@@ -2,7 +2,7 @@
  * Avoids raw-pointer inline assembly on Fil-C ARM64 while leaving the upstream
  * submodule unmodified.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #include "internal.h"
 #if defined(__FILC__) && defined(__aarch64__)

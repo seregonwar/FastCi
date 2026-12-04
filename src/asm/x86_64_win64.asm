@@ -1,6 +1,6 @@
 ; FastCi - Windows x64 MASM64 assembly kernels (MSVC / ml64.exe).
 ; Copyright (c) 2026 Seregon.
-; SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+; SPDX-License-Identifier: GPL-3.0-only
 ;
 ; Implements all 5 FastCi hot-path kernels natively under the Win64 ABI:
 ;   - fci_asm_blake3_rounds : Register-resident 7-round SSE2 BLAKE3 permutation

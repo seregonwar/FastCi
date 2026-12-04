@@ -1,6 +1,6 @@
 /* FastCi - Distributed compilation scheduler HTTP service.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  *
  * Thin authenticated adapter over fci_dist_sched_*. The service never compiles
  * and never touches artifacts: clients/workers exchange CAS keys only.

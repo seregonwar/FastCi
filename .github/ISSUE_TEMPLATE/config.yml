@@ -3,9 +3,6 @@ contact_links:
   - name: Report a security vulnerability
     url: https://github.com/seregonwar/FastCi/security/advisories/new
     about: Please report security issues privately via GitHub Security Advisories (see SECURITY.md).
-  - name: Commercial licensing inquiries
-    url: https://github.com/seregonwar/FastCi/blob/main/COMMERCIAL-LICENSE.md
-    about: Details on dual licensing (GPLv3 or commercial license).
   - name: Continuous benchmarks & results
     url: https://github.com/seregonwar/FastCi/blob/main/benchmarks/RESULTS.md
     about: Live cross-platform benchmark reports and methodology.

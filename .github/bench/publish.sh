@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # FastCi - Copyright (c) 2026 Seregon.
-# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+# SPDX-License-Identifier: GPL-3.0-only
 #
 # Publishes a merged benchmark result to the orphan bench-data branch (.github/workflows/bench.yml).
 #

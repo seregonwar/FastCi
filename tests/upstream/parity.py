@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # FastCi - Copyright (c) 2026 Seregon.
-# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+# SPDX-License-Identifier: GPL-3.0-only
 """Functional parity checks against scenarios from ccache and sccache.
 
 The upstream projects ship large, implementation-specific test suites (ccache

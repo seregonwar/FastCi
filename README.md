@@ -10,12 +10,12 @@
   <a href="https://github.com/seregonwar/FastCi/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/seregonwar/FastCi/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/seregonwar/FastCi/actions/workflows/bench.yml"><img alt="Benchmarks" src="https://github.com/seregonwar/FastCi/actions/workflows/bench.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/seregonwar/FastCi/releases"><img alt="Release" src="https://img.shields.io/github/v/release/seregonwar/FastCi?include_prereleases&color=d9532f"></a>
-  <a href="LICENSE"><img alt="License: GPLv3 | Commercial" src="https://img.shields.io/badge/license-GPLv3%20%7C%20Commercial-3b82f6"></a>
+  <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-3b82f6"></a>
 </p>
 
 <p align="center">
   <strong>A cross-platform acceleration engine for modern CI/CD pipelines.</strong><br>
-  Strict C11 &amp; Assembly · Fil-C memory-safe on Linux · Native MASM64 on Windows &amp; Mach-O ARM64 on macOS
+  Strict C11 &amp; optional Assembly · Fil-C memory-safe C on Linux · Native MASM64 on Windows &amp; Mach-O ARM64 on macOS
 </p>
 
 <p align="center">
@@ -163,7 +163,7 @@ Built under `-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion` (MSVC `/W4 
 | **macOS `arm64`** | Apple Clang | Native Mach-O ARM64 (generated from `src/asm/aarch64.s`) | `10x` |
 | **Windows `x86_64`** | MSVC + **MASM64 (`ml64.exe`)** | Native Win64 SEH `PROC FRAME` (`src/asm/x86_64_win64.asm`) | `2x` |
 
-**Hardware kernels**: 7-round **BLAKE3** SIMD (`SSE2`/`NEON`), 4x unrolled hardware **CRC32C** (`32 B/iter`), 2x unrolled SIMD/SWAR **`find_byte`**, and 128-bit **`mix64`**.
+**Hardware kernels & Fil-C scope**: 7-round **BLAKE3** SIMD (`SSE2`/`NEON`), 4x unrolled hardware **CRC32C** (`32 B/iter`), 2x unrolled SIMD/SWAR **`find_byte`**, and 128-bit **`mix64`**. In Fil-C builds, memory safety covers **all C code** (including vendored `sJson` and `slibz`), **not** the optional hand-written assembly kernels (`src/asm/`, ~2.4k LOC linked per target / ~7.3k LOC across all architectures). Pass `-DFASTCI_ASM=OFF` to build a 100% pure Fil-C memory-safe binary using the portable C fallback kernels. Note also that hashing/CRC32C is only a small fraction of end-to-end compile wall-clock time; real-world end-to-end benchmarks (Linux kernel, SQLite, zstd, curl) with bit-for-bit output parity against `ccache` and `sccache` are tracked under `benchmarks/`.
 
 ### Cache Correctness (Statcache v4 `FCS2`)
 
@@ -181,14 +181,14 @@ Additional correctness guarantees:
 - **Shim-resilient compiler fingerprinting**: Caches real compiler identity (`rustc -vV`, `zig version`, MSVC `cl` banner, `--version`) rather than hashing proxy wrappers like `rustup` or `xcrun`.
 - **Response-file expansion (`@file.rsp`)**: Bounded recursive parsing in `fastci wrap` for cache keying while passing original unexpanded `argv` to the compiler (respecting Windows' 32 KiB command-line limit).
 - **Final link cache**: Set `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.21+) to reuse executables/shared libraries. Link keys hash every object/library by content and ignore build-directory paths; MinGW `--out-implib` side outputs are restored too. MSVC `cl.exe` link steps are transparent pass-throughs (not cached) until the CRT/import-library set is fingerprinted; the compiler cache still applies.
-- **Optional preprocessed fallback (`FASTCI_PP_CACHE=1`)**: files with computed includes (e.g. Lua's conditional `#include LUA_USER_H`) are hashed through the compiler's `-E -P` output instead of bypassing the cache. This trades one extra preprocessor pass per run for full object-cache coverage; it is opt-in so first builds keep their lower overhead.
+- **Compiler-exact dependency discovery**: `fastci cc` does **not** guess C/C++ `#include` resolution by hand. On a cache miss it runs the real compiler once (reusing existing `-MD`/`-MMD -MF` flags, injecting `-MD -MF` on GCC/Clang, or `/showIncludes` on MSVC), parses the compiler's exact resolved header list, and saves a self-contained manifest for sub-millisecond direct-mode warm hits — including computed `#include` macros (e.g. Linux kernel `kconfig`, Lua `LUA_USER_H`) natively.
 
 ### Shared Remote CAS for Ephemeral CI Runners
 
 Share build outputs and compiler-cache entries across ephemeral GitHub Actions, GitLab CI, and LocalCI runners:
 
 - **Backends**: Native C11 **`http://`** (POSIX + Winsock2 with **Keep-Alive connection pooling** and `TCP_NODELAY`), **`https://`** (TLS + `0600` Bearer config), and **`file://`** (NFS/SMB/shared volumes).
-- **Built-in Server**: `fastci remote-serve --host 0.0.0.0 --port 8980 --dir /var/cache/fastci --workers 16 --max-mb 20480 --token "$FASTCI_REMOTE_TOKEN"` with bounded thread pool, oldest-`mtime` quota eviction, `/healthz`, and authenticated JSON `/metrics`.
+- **Built-in Server**: `FASTCI_REMOTE_TOKEN="$SECRET" fastci remote-serve --host 0.0.0.0 --port 8980 --dir /var/cache/fastci --workers 16 --max-mb 20480` with bounded thread pool, oldest-`mtime` quota eviction, `/healthz`, and authenticated JSON `/metrics`. (Always prefer `FASTCI_REMOTE_TOKEN` / `FASTCI_DIST_TOKEN` env vars over CLI `--token`/`--remote-token`, which are visible in `ps` before startup.)
 - **Cryptographic Verification & PR Isolation**: Every downloaded archive is verified locally against its **BLAKE3-256** digest before commit. Use `--remote-read-only` (`FASTCI_REMOTE_READ_ONLY=1` — automatic on `pull_request` in the GitHub Action) so untrusted forks can read hits without writing to the shared cache.
 
 ### Windows CI Cost Reduction (2x Billed Minutes — Safe by Default)
@@ -242,14 +242,17 @@ Reports (`--report`, `--summary`) track runner-weighted billed milliseconds save
 <summary><strong>Common CLI Workflows &amp; Example <code>fastci.json</code> Manifest</strong></summary>
 
 ```bash
+# Authenticate via environment variables (recommended — avoids token exposure in ps)
+export FASTCI_REMOTE_TOKEN="<your-secret-token>"
+
 # Run pipeline with Remote CAS, Chrome Trace, JSON telemetry & Markdown summary
 fastci run fastci.json --verify-inputs sample \
-  --remote-cache http://cache.internal:8980 --remote-token "$FASTCI_REMOTE_TOKEN" \
+  --remote-cache http://cache.internal:8980 \
   --trace trace.json --report report.json --summary summary.md
 
-# Start built-in Remote CAS server (16 workers, 20 GiB quota, Bearer auth)
+# Start built-in Remote CAS server (16 workers, 20 GiB quota, Bearer auth via FASTCI_REMOTE_TOKEN)
 fastci remote-serve --host 0.0.0.0 --port 8980 --dir /var/cache/fastci \
-  --workers 16 --max-mb 20480 --token "$FASTCI_REMOTE_TOKEN"
+  --workers 16 --max-mb 20480
 
 # Check host SIMD kernels, local CAS, detected compilers & Remote CAS RTT
 fastci doctor --json
@@ -299,7 +302,7 @@ git clone --recursive https://github.com/seregonwar/FastCi.git
 cd FastCi
 ```
 
-**With Fil-C (Linux `x86_64` / `aarch64`, memory-safe C + SaRCAsm):**
+**With Fil-C (Linux `x86_64` / `aarch64`, memory-safe C; pass `-DFASTCI_ASM=OFF` to exclude the ~2.4k LOC target assembly kernels for a 100% pure Fil-C binary):**
 
 ```bash
 CC=/path/to/filc/build/bin/clang \
@@ -335,7 +338,7 @@ Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds 
 | [`docs/verification.md`](docs/verification.md) | Hardening matrix: sanitizers, Fil-C, CodeQL, cppcheck, TSan, Safe C adoption rules and release gates |
 | [`SECURITY.md`](SECURITY.md) | Memory safety, path-traversal defense, cache integrity, Defender policy & reporting |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history and feature changelog |
-| [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md) | Commercial licensing terms for proprietary embedding and redistribution |
+| [`LICENSE`](LICENSE) | GNU General Public License v3.0 (`GPL-3.0-only`) |
 
 ---
 
@@ -351,9 +354,6 @@ If FastCi saves you CI minutes or Windows runner costs, consider supporting deve
 
 ## Licensing
 
-FastCi is dual-licensed:
-
-- **Open Source**: GNU General Public License v3.0 (`GPL-3.0-only`) — see [`LICENSE`](LICENSE).
-- **Commercial**: `LicenseRef-FastCi-Commercial` — see [`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md).
+FastCi is licensed exclusively under the **GNU General Public License v3.0 (`GPL-3.0-only`)** — see [`LICENSE`](LICENSE). No Contributor License Agreement (CLA) is required.
 
 Copyright (c) 2026 Seregon.

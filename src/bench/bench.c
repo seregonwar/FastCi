@@ -1,6 +1,6 @@
 /* FastCi - Built-in performance and memory-footprint benchmark suite.
  * Copyright (c) 2026 Seregon.
- * SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * SPDX-License-Identifier: GPL-3.0-only
  */
 #include "fastci/bench.h"
 #include "fastci/asm_kernels.h"

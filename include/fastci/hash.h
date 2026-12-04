@@ -1,5 +1,5 @@
 /* FastCi - BLAKE3-256 (Merkle tree streaming), CRC32C, Mix64, and SIMD byte scan.
- * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+ * Copyright (c) 2026 Seregon. SPDX-License-Identifier: GPL-3.0-only
  */
 #ifndef FCI_HASH_H
 #define FCI_HASH_H
