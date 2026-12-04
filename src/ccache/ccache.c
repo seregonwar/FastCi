@@ -5057,6 +5057,8 @@ static bool cc_man_dirs_push_unique(fci_str_list_t *dirs, const char *dir) {
 static void cc_dep_manifest_save(const char *man_path,
                                  const char *cwd,
                                  const char *src_file,
+                                 const char *obj_file,
+                                 const char *dep_file,
                                  const char *const *iquote_dirs, size_t iquote_count,
                                  const char *const *scan_dirs, size_t scan_count,
                                  const fci_dep_scan_result_t *dres,
@@ -5076,6 +5078,14 @@ static void cc_dep_manifest_save(const char *man_path,
     memset(&watch_dirs, 0, sizeof(watch_dirs));
     bool ok = true;
     char dbuf[FCI_MAX_PATH];
+    char src_dir[FCI_MAX_PATH];
+    char obj_dir[FCI_MAX_PATH];
+    char dep_dir[FCI_MAX_PATH];
+    bool has_src_dir = cc_norm_parent_dir(cwd, src_file, src_dir, sizeof(src_dir));
+    bool has_obj_dir = (obj_file != NULL && obj_file[0] != '\0') &&
+                       cc_norm_parent_dir(cwd, obj_file, obj_dir, sizeof(obj_dir));
+    bool has_dep_dir = (dep_file != NULL && dep_file[0] != '\0') &&
+                       cc_norm_parent_dir(cwd, dep_file, dep_dir, sizeof(dep_dir));
 
     for (size_t i = 0U; i < iquote_count && ok; ++i) {
         if (cc_norm_abs_path(cwd, iquote_dirs[i], dbuf, sizeof(dbuf))) {
@@ -5089,8 +5099,8 @@ static void cc_dep_manifest_save(const char *man_path,
                  cc_man_dirs_push_unique(&norm_search, dbuf);
         }
     }
-    if (ok && cc_norm_parent_dir(cwd, src_file, dbuf, sizeof(dbuf))) {
-        ok = cc_man_dirs_push_unique(&watch_dirs, dbuf);
+    if (ok && has_src_dir) {
+        ok = cc_man_dirs_push_unique(&watch_dirs, src_dir);
     }
 
     for (size_t i = 0U; i < dres->resolved_files.count && ok; ++i) {
@@ -5177,11 +5187,16 @@ static void cc_dep_manifest_save(const char *man_path,
             dmeta[i].mtime_ns = dst.mtime_ns;
             bool is_hot = (dst.mtime_ns > now_wall_ns) ||
                           ((now_wall_ns - dst.mtime_ns) < CC_MAN_HOT_NS);
-            if (cc_dir_name_hash(dp, &dmeta[i].nh)) {
-                dmeta[i].has_nh = (uint8_t)(0x01U | (is_hot ? 0x02U : 0x00U));
-            } else if (is_hot) {
-                ok = false;
-                break;
+            bool is_output_dir = (has_src_dir && cc_dir_eq(dp, src_dir)) ||
+                                 (has_obj_dir && cc_dir_eq(dp, obj_dir)) ||
+                                 (has_dep_dir && cc_dir_eq(dp, dep_dir));
+            if (is_hot || is_output_dir) {
+                if (cc_dir_name_hash(dp, &dmeta[i].nh)) {
+                    dmeta[i].has_nh = (uint8_t)(0x01U | (is_hot ? 0x02U : 0x00U));
+                } else if (is_hot) {
+                    ok = false;
+                    break;
+                }
             }
         }
         total_bytes += (size_t)CC_MAN_DIR_FIXED + plen;
@@ -6041,7 +6056,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         }
 
         if (have_man_path && !dres.has_computed_include) {
-            cc_dep_manifest_save(man_path, cwd, src_file,
+            cc_dep_manifest_save(man_path, cwd, src_file, obj_file, dep_file,
                                  iquote_dirs, iquote_count,
                                  scan_dirs.items, scan_dirs.count,
                                  &dres, sc);
