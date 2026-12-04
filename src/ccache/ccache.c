@@ -36,6 +36,7 @@
 #  include <windows.h>
 #else
 #  include <dirent.h>
+#  include <sys/stat.h>
 #  include <unistd.h>
 #endif
 
@@ -166,7 +167,8 @@ static bool cc_is_header_map(const char *dir) {
         return true;
     }
     fci_stat_t st;
-    return !fci_is_dir(dir) && fci_stat(dir, &st) == FCI_OK;
+    memset(&st, 0, sizeof(st));
+    return fci_stat(dir, &st) == FCI_OK && st.exists && !st.is_dir;
 }
 
 static bool cc_any_header_map(const char *const *dirs, size_t count) {
@@ -648,10 +650,10 @@ static void hash_compiler_identity_ex(fci_blake3_t *h, const char *cmd,
              * spawns --version / -dumpmachine; peers read the cached 32-byte digest. */
             fci_file_lock_t tc_lock;
             memset(&tc_lock, 0, sizeof(tc_lock));
-            if (have_tc_path) {
+            if (have_tc_path && strstr(tc_file, "..") == NULL) {
                 char lpath[FCI_MAX_PATH + 104U];
                 int ln = snprintf(lpath, sizeof(lpath), "%s.lock", tc_file);
-                if (ln > 0 && (size_t)ln < sizeof(lpath)) {
+                if (ln > 0 && (size_t)ln < sizeof(lpath) && strstr(lpath, "..") == NULL) {
                     (void)fci_file_lock_acquire(lpath, &tc_lock);
                     uint8_t *vdata = NULL;
                     size_t   vlen  = 0;
@@ -4086,7 +4088,7 @@ static bool cc_implicit_incdirs(const char *const *parse_argv, size_t parse_argc
     bool have_path = false;
     if (fci_path_join(idir, sizeof(idir), cdir, "incdirs") == FCI_OK) {
         int pn = snprintf(ipath, sizeof(ipath), "%s/%s", idir, khex);
-        have_path = (pn > 0 && (size_t)pn < sizeof(ipath));
+        have_path = (pn > 0 && (size_t)pn < sizeof(ipath) && strstr(ipath, "..") == NULL);
     }
     if (have_path && cc_pathvec_load(ipath, out)) {
         free(args);
@@ -4098,7 +4100,7 @@ static bool cc_implicit_incdirs(const char *const *parse_argv, size_t parse_argc
     if (have_path) {
         char lpath[FCI_MAX_PATH + 104U];
         int ln = snprintf(lpath, sizeof(lpath), "%s.lock", ipath);
-        if (ln > 0 && (size_t)ln < sizeof(lpath)) {
+        if (ln > 0 && (size_t)ln < sizeof(lpath) && strstr(lpath, "..") == NULL) {
             (void)fci_file_lock_acquire(lpath, &inc_lock);
             if (cc_pathvec_load(ipath, out)) {
                 fci_file_lock_release(&inc_lock);
@@ -4435,7 +4437,7 @@ static bool cc_toolset_get(const char *const *parse_argv, size_t parse_argc,
     bool have_path = false;
     if (fci_path_join(tdir, sizeof(tdir), cdir, "toolchains") == FCI_OK) {
         int pn = snprintf(tpath, sizeof(tpath), "%s/%s.tools", tdir, khex);
-        have_path = (pn > 0 && (size_t)pn < sizeof(tpath));
+        have_path = (pn > 0 && (size_t)pn < sizeof(tpath) && strstr(tpath, "..") == NULL);
     }
     char paths[CC_TOOL_COUNT][FCI_MAX_PATH];
     memset(paths, 0, sizeof(paths));
@@ -4446,7 +4448,7 @@ static bool cc_toolset_get(const char *const *parse_argv, size_t parse_argc,
         if (have_path) {
             char lpath[FCI_MAX_PATH + 104U];
             int ln = snprintf(lpath, sizeof(lpath), "%s.lock", tpath);
-            if (ln > 0 && (size_t)ln < sizeof(lpath)) {
+            if (ln > 0 && (size_t)ln < sizeof(lpath) && strstr(lpath, "..") == NULL) {
                 (void)fci_file_lock_acquire(lpath, &tlock);
                 loaded = cc_toolset_load_cache(tpath, paths);
             }
@@ -4902,6 +4904,27 @@ static bool cc_dir_name_hash(const char *dir,
             continue;
         }
 #endif
+        /* Skip extensionless POSIX executable binaries (e.g. linked test/app
+         * binaries like curl, zstd, vmlinux) and DT_UNKNOWN subdirs while
+         * preserving extensionless headers (mode 0644, e.g. C++ <vector>) and
+         * symlinks. Only runs when a directory's mtime actually changed or
+         * during cold manifest save, and only for entries with no '.'. */
+        if (strchr(de->d_name, '.') == NULL) {
+            char ep[FCI_MAX_PATH];
+            int  en = snprintf(ep, sizeof(ep), "%s/%s", dir, de->d_name);
+            if (en > 0 && (size_t)en < sizeof(ep)) {
+                struct stat est;
+                if (lstat(ep, &est) == 0) {
+                    if (S_ISDIR(est.st_mode)) {
+                        continue;
+                    }
+                    if (S_ISREG(est.st_mode) &&
+                        (est.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0) {
+                        continue;
+                    }
+                }
+            }
+        }
         count++;
         if (count > (uint64_t)CC_MAN_MAX_DIR_ENTRIES) {
             (void)closedir(dp);
@@ -5268,6 +5291,10 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
             continue;
         }
         const char  *abs_p  = items[i].abs_path;
+        if (abs_p == NULL || abs_p[0] == '\0' || strstr(abs_p, "..") != NULL) {
+            ok = false;
+            break;
+        }
         fci_digest_t fdig;
         uint32_t     sflags = 0U;
         bool         fast_hit = false;

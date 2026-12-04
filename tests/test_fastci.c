@@ -857,12 +857,6 @@ static void test_ccache_wrapper(void) {
     EXPECT_TRUE(!fci_file_exists(obj));
     EXPECT_EQ_U64(fci_ccache_exec(&copts, full_argv, 8U, &st2, &err), FCI_OK);
     EXPECT_EQ_U64(st2.exit_code, 0);
-    if (!st2.cache_hit) {
-        fprintf(stderr, "DIAG test_ccache_wrapper: cc=%s st1=(c=%d h=%d files=%zu key=%s r='%s') "
-                        "st2=(c=%d h=%d files=%zu key=%s r='%s')\n",
-                cc, (int)st1.cacheable, (int)st1.cache_hit, st1.headers_hashed, st1.key_hex, st1.reason,
-                (int)st2.cacheable, (int)st2.cache_hit, st2.headers_hashed, st2.key_hex, st2.reason);
-    }
     EXPECT_TRUE(st2.cache_hit);
     EXPECT_TRUE(fci_file_exists(obj));
 
@@ -1294,9 +1288,28 @@ static void test_compiler_parity(void) {
         parity_free(&c1);
     }
     EXPECT_EQ_U64(fci_ccache_summary(cache, &sum, NULL), FCI_OK);
-    EXPECT_EQ_U64(sum.misses, 1U);       /* inert include: first run */
-    EXPECT_EQ_U64(sum.hits, 1U);         /* ... second run */
-    EXPECT_EQ_U64(sum.uncacheable, 4U);  /* -D and #define variants, twice each */
+    /* With compiler-exact -MD/-MF dep discovery, computed `#include LIB_USER_H`
+     * is safely cached alongside the inert include: 3 cold misses, 3 warm hits. */
+    EXPECT_EQ_U64(sum.misses, 3U);
+    EXPECT_EQ_U64(sum.hits, 3U);
+    EXPECT_EQ_U64(sum.uncacheable, 0U);
+
+    /* Mutating extra.h must invalidate dflag_fc and defined_fc while inert_fc hits. */
+    const char *extra_src2 = "int extra_y = 7;\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(extra_h, extra_src2, strlen(extra_src2), 0644U, NULL), FCI_OK);
+    EXPECT_TRUE(parity_exec(cache, inert_fc, 6U, &c1));
+    EXPECT_EQ_U64(c1.exit_code, 0);
+    parity_free(&c1);
+    EXPECT_TRUE(parity_exec(cache, dflag_fc, 7U, &c1));
+    EXPECT_EQ_U64(c1.exit_code, 0);
+    parity_free(&c1);
+    EXPECT_TRUE(parity_exec(cache, defined_fc, 6U, &c1));
+    EXPECT_EQ_U64(c1.exit_code, 0);
+    parity_free(&c1);
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &sum, NULL), FCI_OK);
+    EXPECT_EQ_U64(sum.misses, 5U);
+    EXPECT_EQ_U64(sum.hits, 4U);
+    EXPECT_EQ_U64(sum.uncacheable, 0U);
 
     (void)fci_remove_tree(root, NULL);
 #endif
@@ -14963,15 +14976,16 @@ static void test_compiler_exact_deps_kbuild_and_cow(void) {
         fci_proc_result_free(&pres);
     }
     if (cc != NULL) {
-        char cdir[FCI_MAX_PATH], isys[FCI_MAX_PATH], sys_h[FCI_MAX_PATH];
+        char cdir[FCI_MAX_PATH], isys[FCI_MAX_PATH], missing_inc[FCI_MAX_PATH], sys_h[FCI_MAX_PATH];
         char src_c[FCI_MAX_PATH], obj[FCI_MAX_PATH], depf[FCI_MAX_PATH];
         char wp_arg[FCI_MAX_PATH + 16U];
-        EXPECT_EQ_U64(fci_path_join(cdir,  sizeof(cdir),  root, "cache"), FCI_OK);
-        EXPECT_EQ_U64(fci_path_join(isys,  sizeof(isys),  root, "kinc"),  FCI_OK);
-        EXPECT_EQ_U64(fci_path_join(sys_h, sizeof(sys_h), isys, "kcfg.h"), FCI_OK);
-        EXPECT_EQ_U64(fci_path_join(src_c, sizeof(src_c), root, "kmod.c"), FCI_OK);
-        EXPECT_EQ_U64(fci_path_join(obj,   sizeof(obj),   root, "kmod.o"), FCI_OK);
-        EXPECT_EQ_U64(fci_path_join(depf,  sizeof(depf),  root, ".kmod.o.d"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cdir,        sizeof(cdir),        root, "cache"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(isys,        sizeof(isys),        root, "kinc"),  FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(missing_inc, sizeof(missing_inc), root, "nonexistent_inc"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(sys_h,       sizeof(sys_h),       isys, "kcfg.h"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(src_c,       sizeof(src_c),       root, "kmod.c"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(obj,         sizeof(obj),         root, "kmod.o"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(depf,        sizeof(depf),        root, ".kmod.o.d"), FCI_OK);
         EXPECT_EQ_U64(fci_mkdir_p(isys, &err), FCI_OK);
 
         const char *h1 = "#define KVAL 11\n";
@@ -14985,21 +14999,23 @@ static void test_compiler_exact_deps_kbuild_and_cow(void) {
         memset(&copts, 0, sizeof(copts));
         copts.cache_dir = cdir;
 
-        const char *k_argv[8] = {cc, wp_arg, "-isystem", isys, "-c", src_c, "-o", obj};
+        /* Include a non-existent -I dir (as in out-of-tree Linux Kbuild O=...)
+         * to verify cc_is_header_map does not misclassify missing dirs as .hmap. */
+        const char *k_argv[10] = {cc, wp_arg, "-I", missing_inc, "-isystem", isys, "-c", src_c, "-o", obj};
         fci_ccache_stats_t s1, s2, s3;
-        EXPECT_EQ_U64(fci_ccache_exec(&copts, k_argv, 8U, &s1, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, k_argv, 10U, &s1, &err), FCI_OK);
         EXPECT_TRUE(s1.cacheable && !s1.cache_hit && s1.exit_code == 0);
         EXPECT_TRUE(fci_file_exists(obj) && fci_file_exists(depf));
 
         (void)fci_remove_file(obj);
         (void)fci_remove_file(depf);
-        EXPECT_EQ_U64(fci_ccache_exec(&copts, k_argv, 8U, &s2, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, k_argv, 10U, &s2, &err), FCI_OK);
         EXPECT_TRUE(s2.cacheable && s2.cache_hit && s2.exit_code == 0);
         EXPECT_TRUE(fci_file_exists(obj) && fci_file_exists(depf));
 
         /* Mutating a header inside non-compiler -isystem MUST invalidate -Wp,-MMD cache */
         EXPECT_EQ_U64(fci_write_file_atomic(sys_h, h2, strlen(h2), 0644U, &err), FCI_OK);
-        EXPECT_EQ_U64(fci_ccache_exec(&copts, k_argv, 8U, &s3, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, k_argv, 10U, &s3, &err), FCI_OK);
         EXPECT_TRUE(s3.cacheable && !s3.cache_hit && s3.exit_code == 0);
     }
 #endif
