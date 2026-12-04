@@ -297,63 +297,133 @@ bool fci_path_is_safe_rel(const char *rel) {
     return true;
 }
 
-static bool glob_match_impl(const char *p, const char *s, size_t *budget) {
-    if (*budget == 0U) return false;
-    (*budget)--;
+static bool glob_is_sep(char c) {
+    return c == '/' || c == '\\';
+}
 
-    while (*p != '\0') {
-        if (p[0] == '*' && p[1] == '*') {
-            while (p[0] == '*' && p[1] == '*') {
-                p++;
-            }
-            p++; /* advance past final '*' of the '**' run */
-            if (*p == '/' || *p == '\\') {
-                p++;
-                /* double-star followed by slash matches zero or more directory segments */
-                const char *cur = s;
-                for (;;) {
-                    if (glob_match_impl(p, cur, budget)) return true;
-                    const char *sep = cur;
-                    while (*sep != '\0' && *sep != '/' && *sep != '\\') sep++;
-                    if (*sep == '\0') break;
-                    cur = sep + 1;
-                }
-                return false;
-            }
-            /* Trailing '**' or '**suffix' matches any sequence including '/' */
-            if (*p == '\0') return true;
-            for (const char *cur = s;; ++cur) {
-                if (glob_match_impl(p, cur, budget)) return true;
-                if (*cur == '\0') break;
-            }
-            return false;
-        }
-        if (*p == '*') {
-            while (*p == '*') p++;
-            for (const char *cur = s;; ++cur) {
-                if (glob_match_impl(p, cur, budget)) return true;
-                if (*cur == '\0' || *cur == '/' || *cur == '\\') break;
-            }
-            return false;
-        }
-        if (*s == '\0') return false;
-        char pc = (*p == '\\') ? '/' : *p;
-        char sc = (*s == '\\') ? '/' : *s;
+bool fci_glob_match(const char *pattern, const char *path) {
+    if (pattern == NULL || path == NULL) return false;
+
+    /* Fast path: match literal/'?' prefix up to the first '*' in O(1) space. */
+    size_t pi = 0U;
+    size_t si = 0U;
+    while (pattern[pi] != '\0' && pattern[pi] != '*') {
+        if (path[si] == '\0') return false;
+        char pc = (pattern[pi] == '\\') ? '/' : pattern[pi];
+        char sc = (path[si] == '\\') ? '/' : path[si];
         if (pc == '?') {
             if (sc == '/') return false;
         } else if (pc != sc) {
             return false;
         }
-        p++;
-        s++;
+        pi++;
+        si++;
     }
-    return (*s == '\0');
-}
+    if (pattern[pi] == '\0') {
+        return path[si] == '\0';
+    }
 
-bool fci_glob_match(const char *pattern, const char *path) {
-    if (pattern == NULL || path == NULL) return false;
-    size_t budget = 32768U;
-    return glob_match_impl(pattern, path, &budget);
+    const char *s    = path + si;
+    size_t      slen = strlen(s);
+    if (slen == SIZE_MAX) return false;
+
+    /* Exact iterative O(P * S) NFA/DP over remaining path positions dp[0..slen]:
+     * no recursion (stack-safe), no backtracking budget (no false negatives). */
+    uint8_t  stack_dp[FCI_MAX_PATH + 1U];
+    uint8_t *heap_dp = NULL;
+    uint8_t *dp      = stack_dp;
+    if (slen + 1U > sizeof(stack_dp)) {
+        heap_dp = (uint8_t *)malloc(slen + 1U);
+        if (heap_dp == NULL) return false;
+        dp = heap_dp;
+    }
+    memset(dp, 0, slen + 1U);
+    dp[0] = 1U;
+
+    bool matched = false;
+    while (pattern[pi] != '\0') {
+        if (pattern[pi] == '*' && pattern[pi + 1U] == '*') {
+            bool at_seg_start = (pi == 0U || glob_is_sep(pattern[pi - 1U]));
+            while (pattern[pi] == '*') {
+                pi++;
+            }
+            if (at_seg_start && glob_is_sep(pattern[pi])) {
+                pi++;
+                /* '**/' at a path-segment boundary matches zero or more directory segments. */
+                uint8_t active = 0U;
+                for (size_t j = 0U; j <= slen; ++j) {
+                    if (dp[j] != 0U) {
+                        active = 1U;
+                    }
+                    if (active != 0U && j > 0U && glob_is_sep(s[j - 1U])) {
+                        dp[j] = 1U;
+                    }
+                }
+            } else {
+                /* '**' matches any sequence including path separators. */
+                if (pattern[pi] == '\0') {
+                    for (size_t j = 0U; j <= slen; ++j) {
+                        if (dp[j] != 0U) {
+                            matched = true;
+                            goto done;
+                        }
+                    }
+                    goto done;
+                }
+                uint8_t active = 0U;
+                for (size_t j = 0U; j <= slen; ++j) {
+                    if (dp[j] != 0U) {
+                        active = 1U;
+                    }
+                    dp[j] = active;
+                }
+            }
+            continue;
+        }
+
+        if (pattern[pi] == '*') {
+            pi++;
+            uint8_t active = 0U;
+            for (size_t j = 0U; j <= slen; ++j) {
+                if (dp[j] != 0U) {
+                    active = 1U;
+                } else if (active != 0U) {
+                    dp[j] = 1U;
+                }
+                if (j < slen && glob_is_sep(s[j])) {
+                    active = 0U;
+                }
+            }
+            continue;
+        }
+
+        char pc  = (pattern[pi] == '\\') ? '/' : pattern[pi];
+        bool any = false;
+        pi++;
+        for (size_t j = slen; j > 0U; --j) {
+            if (dp[j - 1U] == 0U) {
+                dp[j] = 0U;
+                continue;
+            }
+            char sc = (s[j - 1U] == '\\') ? '/' : s[j - 1U];
+            bool ok = (pc == '?') ? (sc != '/') : (pc == sc);
+            dp[j] = ok ? 1U : 0U;
+            if (ok) {
+                any = true;
+            }
+        }
+        dp[0] = 0U;
+        if (!any) {
+            goto done;
+        }
+    }
+
+    matched = (dp[slen] != 0U);
+done:
+    if (heap_dp != NULL) {
+        free(heap_dp);
+    }
+    return matched;
 }
 
 fci_status_t fci_path_join(char *out, size_t out_cap, const char *base, const char *rel) {

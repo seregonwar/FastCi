@@ -7592,9 +7592,47 @@ static void test_globs_exclusions_and_toolchain_cmd(void) {
     EXPECT_TRUE(fci_glob_match("a?c", "abc"));
     EXPECT_TRUE(!fci_glob_match("a?c", "a/c"));
     EXPECT_TRUE(fci_glob_match("**/*.o", "build/x/foo.o"));
+    EXPECT_TRUE(fci_glob_match("**/*.o", "foo.o"));
     EXPECT_TRUE(!fci_glob_match("**/*.o", "build/x/foo.c"));
-    /* Pathological backtracking pattern must terminate within budget */
+    /* '**/' must only collapse zero segments when '**' starts a path segment */
+    EXPECT_TRUE(!fci_glob_match("foo**/bar", "foobar"));
+    EXPECT_TRUE(!fci_glob_match("src**/*.c", "srcfoo.c"));
+    EXPECT_TRUE(!fci_glob_match("foo**\\bar", "foobar"));
+    EXPECT_TRUE(fci_glob_match("foo**/bar", "foo/bar"));
+    EXPECT_TRUE(fci_glob_match("foo**/bar", "foox/bar"));
+    EXPECT_TRUE(fci_glob_match("foo**/bar", "foox/sub/bar"));
+    EXPECT_TRUE(fci_glob_match("src**/*.c", "src2/sub/a.c"));
+    EXPECT_TRUE(fci_glob_match("a\\**\\b", "a/b"));
+    EXPECT_TRUE(fci_glob_match("a\\**\\b", "a/x/y/b"));
+    EXPECT_TRUE(fci_glob_match("src/**", "src/a/b.c"));
+    EXPECT_TRUE(!fci_glob_match("src/**", "src"));
+    EXPECT_TRUE(fci_glob_match("objects/**.slz", "objects/ab/cd.slz"));
+    /* Pathological backtracking must stay O(P*S) without false negatives or stack overflow */
     EXPECT_TRUE(!fci_glob_match("a*a*a*a*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    EXPECT_TRUE(fci_glob_match("**/*a*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaab"));
+    EXPECT_TRUE(fci_glob_match("**x*a*a*a*a*a*a*a*b", "xaaaaaaaaaaaaaaaaaaaaaaaa/xaaaaaaaab"));
+    {
+        /* Deep wildcard pattern (1024 '*'s) and >FCI_MAX_PATH heap DP fallback */
+        char deep_pat[2050];
+        char deep_str[2050];
+        for (size_t i = 0U; i < 1024U; ++i) {
+            deep_pat[2U * i]      = '*';
+            deep_pat[2U * i + 1U] = 'a';
+            deep_str[i]           = 'a';
+        }
+        deep_pat[2048] = '\0';
+        deep_str[1024] = '\0';
+        EXPECT_TRUE(fci_glob_match(deep_pat, deep_str));
+        deep_str[1023] = 'b';
+        EXPECT_TRUE(!fci_glob_match(deep_pat, deep_str));
+
+        char long_path[FCI_MAX_PATH + 64U];
+        memset(long_path, 'x', FCI_MAX_PATH + 32U);
+        long_path[FCI_MAX_PATH + 16U] = '/';
+        memcpy(long_path + FCI_MAX_PATH + 32U, "end.c", 6U);
+        EXPECT_TRUE(fci_glob_match("**/*end.c", long_path));
+        EXPECT_TRUE(!fci_glob_match("**/*end.h", long_path));
+    }
 
     char root[FCI_MAX_PATH], real_f[FCI_MAX_PATH], ign_f[FCI_MAX_PATH], tc_f[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_glob_%llu", (unsigned long long)fci_now_ns());
