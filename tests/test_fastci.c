@@ -8794,7 +8794,14 @@ static void test_ccache_unmodeled_file_flags_not_cached(void) {
     const char *gcc_flags[] = {
         "-frandomize-layout-seed-file=seed.txt",
         "-ivfsoverlay=overlay.yaml",
-        "-fcs-profile-generate"
+        "-fcs-profile-generate",
+        "-fsanitize-blacklist=blacklist.txt",
+        "-fplugin=plugin.so",
+        "-fpass-plugin=plugin.so",
+        "-specs=specs.txt",
+        "-fprofile-use=profdir",
+        "-fprofile-arcs",
+        "-fprofile-generate"
     };
     for (size_t i = 0U; i < sizeof(gcc_flags) / sizeof(gcc_flags[0]); ++i) {
         const char *argv[6] = {FASTCI_FAKE_CC, gcc_flags[i], "-c", src, "-o", obj};
@@ -8809,7 +8816,14 @@ static void test_ccache_unmodeled_file_flags_not_cached(void) {
     EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
     const char *msvc_flags[] = {
         "/clang:-fno-integrated-cc1",
-        "/dynamicdeopt"
+        "/dynamicdeopt",
+        "/FA",
+        "/Faout.asm",
+        "/Ycprecomp.h",
+        "/Yuprecomp.h",
+        "/sourceDependencies out.json",
+        "/analyze",
+        "/doc"
     };
     for (size_t i = 0U; i < sizeof(msvc_flags) / sizeof(msvc_flags[0]); ++i) {
         const char *argv[6] = {fake_cl, "/nologo", "/c", src, fo, msvc_flags[i]};
