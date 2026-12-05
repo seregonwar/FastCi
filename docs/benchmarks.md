@@ -21,34 +21,37 @@ free of bot commits).
 ## Real-World Open-Source Builds (Bit-for-Bit Parity)
 
 Run via [`.github/workflows/real-world-bench.yml`](../.github/workflows/real-world-bench.yml) and
-[`benchmarks/real_world_bench.py`](../benchmarks/real_world_bench.py) on `ubuntu-24.04` (4 vCPU,
-GCC 13.3.0, `ccache 4.9.1`, `sccache 0.7.7`, commit `859f3da`). Every generated `.o` file and final
-executable (`vmlinux`, `sqlite3`, `zstd`, `curl`) is SHA-256 checked against the uncached `gcc`
-baseline on both cold and warm runs:
+[`.github/bench/real_world.py`](../.github/bench/real_world.py) on `ubuntu-24.04` (4 vCPU,
+GCC 13.3.0, `ccache 4.9.1`, `sccache 0.7.7`, commit `b8cf0c4`). Each time is the median of 3 runs per tool. Every run builds the baseline once and, for each cache, a cold build from an empty cache followed by a warm build into a freshly configured build directory; the order of the tools rotates from one run to the next, so no tool always runs first. Every generated `.o` file and final binary is SHA-256 checked against the first uncached `gcc` build on every cold and warm run, and the uncached build is checked for reproducibility across runs.
+
+The kernel is configured from `tinyconfig` with the core subsystems enabled (64-bit, printk, TTY, ELF, proc/sysfs/tmpfs, block layer, networking with INET and UNIX sockets, SMP and a few more; debug info, BTF, stack validation, GCC plugins, KASLR and IKCONFIG off for reproducibility). It is not a `defconfig` or distribution build; `--linux-config defconfig` (also a `workflow_dispatch` input) builds the x86_64 defconfig instead, which takes several hours with 3 runs.
 
 | Project | TUs (`.o`) | Tool | Cold (s) | Cold vs Baseline | Warm (s) | Warm Speedup | Bit-for-Bit Parity (Cold / Warm) |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | --- |
-| **Linux kernel 6.12.6** (`allnoconfig`, `vmlinux`) | 872 | `baseline (gcc)` | 94.17s | ref | — | 1.0x | reference SHA-256 |
-| Linux kernel 6.12.6 (`allnoconfig`, `vmlinux`) | 872 | **`fastci`** | **98.55s** | **+4.7%** | **10.35s** | **9.1x** | **EXACT / EXACT** |
-| Linux kernel 6.12.6 (`allnoconfig`, `vmlinux`) | 872 | `ccache 4.9.1` | 132.07s | +40.2% | 8.74s | 10.8x | EXACT / EXACT |
-| Linux kernel 6.12.6 (`allnoconfig`, `vmlinux`) | 872 | `sccache 0.7.7` | — | — | — | — | `error` (exit 2) |
-| **SQLite 3.47.2** (`sqlite3`) | 2 | `baseline (gcc)` | 21.62s | ref | — | 1.0x | reference SHA-256 |
-| SQLite 3.47.2 (`sqlite3`) | 2 | **`fastci`** | **21.57s** | **-0.3%** | **0.03s** | **826.5x** | **EXACT / EXACT** |
-| SQLite 3.47.2 (`sqlite3`) | 2 | `ccache 4.9.1` | 21.80s | +0.8% | 0.03s | 729.1x | EXACT / EXACT |
-| SQLite 3.47.2 (`sqlite3`) | 2 | `sccache 0.7.7` | 21.94s | +1.5% | 0.04s | 607.3x | EXACT / EXACT |
-| **zstd 1.5.6** (`zstd`) | 74 | `baseline (gcc)` | 25.63s | ref | — | 1.0x | reference SHA-256 |
-| zstd 1.5.6 (`zstd`) | 74 | **`fastci`** | **25.81s** | **+0.7%** | **0.61s** | **42.0x** | **EXACT / EXACT** |
-| zstd 1.5.6 (`zstd`) | 74 | `ccache 4.9.1` | 25.64s | +0.0% | 0.69s | 36.9x | EXACT / EXACT |
-| zstd 1.5.6 (`zstd`) | 74 | `sccache 0.7.7` | 25.82s | +0.8% | 0.87s | 29.5x | EXACT / EXACT |
-| **curl 8.11.1** (`curl`) | 215 | `baseline (gcc)` | 6.94s | ref | — | 1.0x | reference SHA-256 |
-| curl 8.11.1 (`curl`) | 215 | **`fastci`** | **7.24s** | **+4.4%** | **0.56s** | **12.4x** | **EXACT / EXACT** |
-| curl 8.11.1 (`curl`) | 215 | `ccache 4.9.1` | 8.97s | +29.2% | 0.35s | 19.7x | EXACT / EXACT |
-| curl 8.11.1 (`curl`) | 215 | `sccache 0.7.7` | 9.40s | +35.4% | 0.51s | 13.6x | EXACT / EXACT |
+| **Linux kernel 6.12.6 (tinyconfig + core, `vmlinux`)** | 872 | `baseline (gcc)` | 91.48s | ref | — | 1.0x | reference SHA-256 |
+| Linux kernel 6.12.6 (tinyconfig + core, `vmlinux`) | 872 | **`fastci`** | **96.12s** | **+5.1%** | **10.16s** | **9.0x** | **EXACT / EXACT** |
+| Linux kernel 6.12.6 (tinyconfig + core, `vmlinux`) | 872 | `ccache 4.9.1` | 127.15s | +39.0% | 8.52s | 10.7x | EXACT / EXACT |
+| Linux kernel 6.12.6 (tinyconfig + core, `vmlinux`) | 872 | `sccache 0.7.7` | — | — | — | — | `error` (Kbuild) |
+| **SQLite 3.47.2 (`sqlite3`)** | 2 | `baseline (gcc)` | 21.32s | ref | — | 1.0x | reference SHA-256 |
+| SQLite 3.47.2 (`sqlite3`) | 2 | **`fastci`** | **21.18s** | **-0.7%** | **0.03s** | **848.7x** | **EXACT / EXACT** |
+| SQLite 3.47.2 (`sqlite3`) | 2 | `ccache 4.9.1` | 21.36s | +0.2% | 0.03s | 748.4x | EXACT / EXACT |
+| SQLite 3.47.2 (`sqlite3`) | 2 | `sccache 0.7.7` | 21.27s | -0.2% | 0.04s | 614.8x | EXACT / EXACT |
+| **zstd 1.5.6 (`zstd`)** | 74 | `baseline (gcc)` | 19.70s | ref | — | 1.0x | reference SHA-256 |
+| zstd 1.5.6 (`zstd`) | 74 | **`fastci`** | **19.58s** | **-0.6%** | **0.67s** | **29.5x** | **EXACT / EXACT** |
+| zstd 1.5.6 (`zstd`) | 74 | `ccache 4.9.1` | 19.73s | +0.2% | 0.70s | 28.2x | EXACT / EXACT |
+| zstd 1.5.6 (`zstd`) | 74 | `sccache 0.7.7` | 19.98s | +1.4% | 0.89s | 22.2x | EXACT / EXACT |
+| **curl 8.11.1 (`curl`)** | 215 | `baseline (gcc)` | 6.84s | ref | — | 1.0x | reference SHA-256 |
+| curl 8.11.1 (`curl`) | 215 | **`fastci`** | **7.18s** | **+4.9%** | **0.41s** | **16.9x** | **EXACT / EXACT** |
+| curl 8.11.1 (`curl`) | 215 | `ccache 4.9.1` | 8.84s | +29.2% | 0.34s | 19.8x | EXACT / EXACT |
+| curl 8.11.1 (`curl`) | 215 | `sccache 0.7.7` | 9.27s | +35.5% | 0.51s | 13.6x | EXACT / EXACT |
 
-Reproduce locally:
+*Key takeaway*: on a cache miss `fastci` runs the compiler once and takes the dependency list from it (`-MD`), so cold builds stay within **-0.7% to +5.1%** of uncached `gcc` and save **31.0s** on the cold kernel build compared with `ccache` (+39.0%); `sccache` fails on Kbuild. Warm builds are within a few percent of `ccache` on SQLite and zstd, but `ccache 4.9.1` is faster on curl (0.34s vs 0.41s) and on the kernel (8.52s vs 10.16s). Part of that gap is that on a warm hit FastCi opens every header to check a content sample (`FASTCI_VERIFY_INPUTS=sample`, the default), where ccache's inode cache trusts the file's inode, size and timestamps; in a local test `fast` saved 0.5-0.8 ms per file.
+
+Reproduce locally (needs `gcc`, `cmake`, `ninja`, `ccache`, and for the kernel `flex`, `bison`, `bc` and `libelf-dev`):
 
 ```sh
-python3 benchmarks/real_world_bench.py --fastci ./build/fastci --projects sqlite,zstd,curl,linux
+python3 .github/bench/real_world.py --project all --fastci ./build/fastci \
+  --repeats 3 --out rw.json --markdown-out rw.md
 ```
 
 ## Continuous benchmarks
