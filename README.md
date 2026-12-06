@@ -11,6 +11,7 @@
   <a href="https://github.com/seregonwar/FastCi/actions/workflows/bench.yml"><img alt="Benchmarks" src="https://github.com/seregonwar/FastCi/actions/workflows/bench.yml/badge.svg?branch=main"></a>
   <a href="https://github.com/seregonwar/FastCi/releases"><img alt="Release" src="https://img.shields.io/github/v/release/seregonwar/FastCi?include_prereleases&color=d9532f"></a>
   <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-3b82f6"></a>
+  <a href="Downloads"><img src="https://img.shields.io/github/downloads/seregonwar/FastCi/total?style=flat-square&color=brightgreen"></a>
 </p>
 
 <p align="center">
