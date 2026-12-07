@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- WSL builds with the workspace on `/mnt/c` no longer report freshly written sources or headers as "input modified during compile" when the Windows host filesystem clock runs a few milliseconds ahead of the Linux wall clock. The compiler-exact cache guard is calibrated from the source/object timestamp skew while still rejecting genuinely future-dated inputs.
+
 ### Added
 - **Benchmark methodology**: `.github/bench/real_world.py --repeats N` runs every tool N times, rotating the order of the tools from one run to the next, and reports the median; parity must hold on every run, and the uncached baseline is checked for reproducibility. The `real-world-bench` workflow uses 3 runs. `--linux-config defconfig` builds the x86_64 defconfig instead of tinyconfig plus the core subsystems (also a `workflow_dispatch` input)
 - `tools/cachefuzz`: differential harness that compiles random include trees with and without a cache (FastCi, ccache, sccache) on MSVC, clang-cl, clang and gcc, and compares the objects byte for byte. Results are in the README.
