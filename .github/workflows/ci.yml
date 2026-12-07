@@ -213,6 +213,9 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Verify version metadata consistency
+        run: bash scripts/check-version.sh
+
       - name: Install cppcheck
         run: |
           set -euo pipefail
