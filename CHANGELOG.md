@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - `tools/cachefuzz`: differential harness that compiles random include trees with and without a cache (FastCi, ccache, sccache) on MSVC, clang-cl, clang and gcc, and compares the objects byte for byte. Results are in the README.
 
 ### Changed
+- **Release metadata gate**: CI checks that `CMakeLists.txt` and `include/fastci/types.h` agree, and the release workflow refuses a tag that does not match the project version.
 - **Reuse after include-path changes**: when a header is added, moved or deleted in a watched directory, the direct-mode manifest is invalidated. FastCi used to recompile straight away; it now runs a preprocess-only probe (`-M` on GCC/Clang, `/P` with `/showIncludes` on cl and clang-cl, plus the clang-cl depfile), builds the same key as a compile, and serves the cached object when it exists. Builds that pass `-MMD` skip the probe. The compiler's dependency list omits a file that was looked for and not found, so the key now also records, for every `__has_include`, `__has_include_next` and `__has_embed` operand in the dependencies, whether that name exists in each search directory (the dependencies' own directories, then the quote, `-I`, system and implicit directories). A source whose operand cannot be read, such as a macro, is not served by the probe. In `tools/cachefuzz` (seed 1, 50 scenarios x 8 steps) correct reuse is 93.5-97% on all four compilers, with no wrong hits. Keys of sources that use these operators change once.
 
 ### Fixed

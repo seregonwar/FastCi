@@ -217,6 +217,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify release tag matches project version
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          bash scripts/check-version.sh "$TAG"
+
       - name: Download all release archives
         uses: actions/download-artifact@v4
         with:
