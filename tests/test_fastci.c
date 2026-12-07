@@ -8922,6 +8922,70 @@ static void test_ccache_input_modified_during_compile_not_cached(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* WSL /mnt timestamps come from the Windows host and can be a few ms ahead of
+ * the Linux wall clock. A source/header created just before the compiler runs
+ * must not be reported as "modified during compile" only because of that skew;
+ * the guard still rejects genuinely future-dated inputs (previous test). */
+static void test_ccache_clock_skew_not_false_positive(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], hdr[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_skew_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), root, "h.h"), FCI_OK);
+#if defined(_MSC_VER)
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+#else
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+#endif
+
+    const char *htext = "#define FCI_SKEW 7\n";
+    const char *stext = "#include \"h.h\"\nint fci_skew(void) { return FCI_SKEW; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, htext, strlen(htext), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, stext, strlen(stext), 0644U, &err), FCI_OK);
+
+    /* Both files look ~1 s in the future, as if the host filesystem clock is
+     * ahead of the process wall clock. */
+    int64_t future_ns = (fci_wall_time_ms() + 1000LL) * 1000000LL;
+    uint8_t *hb = NULL, *sb = NULL;
+    size_t   hl = 0U, sl = 0U;
+    EXPECT_EQ_U64(fci_read_file(hdr, 1024U, &hb, &hl, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_read_file(src, 1024U, &sb, &sl, &err), FCI_OK);
+    EXPECT_TRUE(hb != NULL && hl > 0U && sb != NULL && sl > 0U);
+    uint8_t h0 = hb[0], s0 = sb[0];
+    free(hb);
+    free(sb);
+    EXPECT_TRUE(test_overwrite_preserve_mtime(hdr, 0U, h0, future_ns));
+    EXPECT_TRUE(test_overwrite_preserve_mtime(src, 0U, s0, future_ns));
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st1, st2;
+#if defined(_MSC_VER)
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
+    const char *argv[5] = {FASTCI_TEST_CC, "/nologo", "/c", src, fo};
+#else
+    const char *argv[5] = {FASTCI_TEST_CC, "-c", src, "-o", obj};
+#endif
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)st1.exit_code, 0U);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st2, &err), FCI_OK);
+    EXPECT_TRUE(st2.cache_hit);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* Locale/diagnostic environment is part of the key because cached stderr and
  * MSVC /showIncludes are replayed. Changing LANG must miss, restoring it must
  * hit the original entry. */
@@ -15748,6 +15812,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ccache_msvc_show_includes_localized);
     RUN_TEST(test_ccache_unmodeled_file_flags_not_cached);
     RUN_TEST(test_ccache_input_modified_during_compile_not_cached);
+    RUN_TEST(test_ccache_clock_skew_not_false_positive);
 #if defined(_MSC_VER)
     RUN_TEST(test_ccache_msvc_includer_dir_header_change);
     RUN_TEST(test_ccache_clang_cl_embed_change);

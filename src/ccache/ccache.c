@@ -8412,12 +8412,39 @@ path_c_compiler_exact:;
     cspec.inherit_stdio = false;
     fci_proc_result_t cres;
     memset(&cres, 0, sizeof(cres));
+    fci_stat_t pre_src;
+    memset(&pre_src, 0, sizeof(pre_src));
+    const bool have_pre_src = (src_file != NULL && fci_stat(src_file, &pre_src) == FCI_OK &&
+                               pre_src.exists);
+    const int64_t wall_before_ns = (int64_t)fci_wall_time_ms() * 1000000LL;
+    fci_status_t cst = fci_proc_run(&cspec, &cres, err);
+    /* WSL file timestamps come from the Windows host and can run a few
+     * milliseconds ahead of the Linux wall clock under load. Calibrate the
+     * mid-compile guard with the newest filesystem timestamp we already own
+     * (source and object) so a skewed but untouched input is not mistaken for
+     * a concurrent write. Clamp the correction so a genuinely future-dated
+     * input (the +1h regression) still bails. */
+    int64_t clock_skew_ns = 0;
+    if (have_pre_src && pre_src.mtime_ns > wall_before_ns) {
+        clock_skew_ns = pre_src.mtime_ns - wall_before_ns;
+    }
+    const int64_t wall_after_ns = (int64_t)fci_wall_time_ms() * 1000000LL;
+    if (cc_outs[0] != NULL) {
+        fci_stat_t obj_st;
+        memset(&obj_st, 0, sizeof(obj_st));
+        if (fci_stat(cc_outs[0], &obj_st) == FCI_OK && obj_st.exists &&
+            obj_st.mtime_ns > wall_after_ns) {
+            int64_t s = obj_st.mtime_ns - wall_after_ns;
+            if (s > clock_skew_ns) clock_skew_ns = s;
+        }
+    }
+    if (clock_skew_ns < 0) clock_skew_ns = 0;
+    if (clock_skew_ns > 2000000000LL) clock_skew_ns = 2000000000LL;
     /* Round the wall clock up to the next millisecond: fci_wall_time_ms is
      * floored, and a file created earlier in the same millisecond must not be
      * mistaken for a mid-compile write. */
     const uint64_t t_compile_start =
-        (uint64_t)fci_wall_time_ms() * 1000000ULL + 1000000ULL;
-    fci_status_t cst = fci_proc_run(&cspec, &cres, err);
+        (uint64_t)wall_before_ns + 1000000ULL + (uint64_t)clock_skew_ns;
     free(exec_argv);
 
     st_local.exit_code = cres.exit_code;
