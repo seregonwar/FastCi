@@ -5985,7 +5985,7 @@ static void test_multilang_wrap_cache(void) {
 #if !defined(FCI_OS_WINDOWS)
     char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], out_dir[FCI_MAX_PATH];
     char fake_rustc[FCI_MAX_PATH], rs_src[FCI_MAX_PATH], ext_rlib[FCI_MAX_PATH];
-    char out_rlib[FCI_MAX_PATH], out_dep[FCI_MAX_PATH];
+    char out_rlib[FCI_MAX_PATH], out_dep[FCI_MAX_PATH], deps_arg[FCI_MAX_PATH + 16U];
     char fake_esb[FCI_MAX_PATH], ts_entry[FCI_MAX_PATH], ts_dep[FCI_MAX_PATH], js_out[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_wrap_%llu", (unsigned long long)fci_now_ns());
 
@@ -6039,19 +6039,19 @@ static void test_multilang_wrap_cache(void) {
     memset(&copts, 0, sizeof(copts));
     copts.cache_dir = cdir;
 
-    /* Rust Cargo RUSTC_WRAPPER style invocation */
+    /* Rust Cargo RUSTC_WRAPPER style invocation. Cargo always passes
+     * `-L dependency=<deps>`, even for a crate with no external crates. */
     char ext_arg[FCI_MAX_PATH + 16U];
     (void)snprintf(ext_arg, sizeof(ext_arg), "foo=%s", ext_rlib);
-    const char *r_argv[12] = {
+    (void)snprintf(deps_arg, sizeof(deps_arg), "dependency=%s", out_dir);
+    const char *r_argv[14] = {
         fake_rustc, "--crate-name", "demo", "--crate-type", "rlib",
         "--emit=dep-info,link", "--out-dir", out_dir, "--extern", ext_arg,
-        "-C", rs_src
+        "-L", deps_arg, "-O", rs_src
     };
-    /* Note: avoid `-C` taking rs_src as its arg — pass `-O` instead */
-    r_argv[10] = "-O";
 
     fci_ccache_stats_t r1, r2, r3;
-    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 12U, &r1, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 14U, &r1, &err), FCI_OK);
     EXPECT_EQ_U64(r1.exit_code, 0);
     EXPECT_TRUE(r1.cacheable && !r1.cache_hit);
     EXPECT_STREQ(r1.tool_kind, "rustc");
@@ -6060,14 +6060,14 @@ static void test_multilang_wrap_cache(void) {
     /* Delete both outputs -> warm HIT must restore both .rlib and .d */
     EXPECT_EQ_U64(fci_remove_file(out_rlib), FCI_OK);
     EXPECT_EQ_U64(fci_remove_file(out_dep), FCI_OK);
-    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 12U, &r2, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 14U, &r2, &err), FCI_OK);
     EXPECT_EQ_U64(r2.exit_code, 0);
     EXPECT_TRUE(r2.cache_hit);
     EXPECT_TRUE(fci_file_exists(out_rlib) && fci_file_exists(out_dep));
 
     /* Mutating --extern dependency crate MUST invalidate Rust cache */
     EXPECT_EQ_U64(fci_write_file_atomic(ext_rlib, "EXT-V2-CHANGED", 14U, 0644U, &err), FCI_OK);
-    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 12U, &r3, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 14U, &r3, &err), FCI_OK);
     EXPECT_EQ_U64(r3.exit_code, 0);
     EXPECT_TRUE(!r3.cache_hit);
 

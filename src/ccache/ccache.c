@@ -3558,10 +3558,27 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
                    strncmp(a, "-Clink-arg=", 11U) == 0 ||
                    strncmp(a, "-Clink-args=", 12U) == 0) {
             bail = true;
-        } else if (strcmp(a, "-L") == 0 || strncmp(a, "-L", 2U) == 0 ||
-                   strcmp(a, "-l") == 0 || strncmp(a, "-l", 2U) == 0 ||
+        } else if (strncmp(a, "-L", 2U) == 0) {
+            /* Cargo always passes `-L dependency=<target>/deps`, even when the
+             * crate has no external crates. Rust dependencies that affect codegen
+             * arrive through --extern and are content-hashed below; hash this
+             * path as a key input instead of refusing every Cargo invocation.
+             * Other -L kinds (native=, framework=) still bail because their
+             * contents are not modeled. */
+            const char *lval = a + 2;
+            norm_flags[flag_count++] = a;
+            if (lval[0] == '\0') {
+                if (i + 1U >= argc) {
+                    bail = true;
+                    break;
+                }
+                lval = argv[++i];
+                norm_flags[flag_count++] = lval;
+            }
+            if (strncmp(lval, "dependency=", 11U) != 0) bail = true;
+        } else if (strcmp(a, "-l") == 0 || strncmp(a, "-l", 2U) == 0 ||
                    a[0] == '@') {
-            /* Native/search library paths and response files are not hashed here. */
+            /* Native/search libraries and response files are not hashed here. */
             bail = true;
         } else if (strncmp(a, "-Cextra-filename=", 17U) == 0) {
             extra_filename = a + 17;
