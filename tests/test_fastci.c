@@ -5986,6 +5986,7 @@ static void test_multilang_wrap_cache(void) {
     char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], out_dir[FCI_MAX_PATH];
     char fake_rustc[FCI_MAX_PATH], rs_src[FCI_MAX_PATH], ext_rlib[FCI_MAX_PATH];
     char out_rlib[FCI_MAX_PATH], out_dep[FCI_MAX_PATH], deps_arg[FCI_MAX_PATH + 16U];
+    char native_lib[FCI_MAX_PATH];
     char fake_esb[FCI_MAX_PATH], ts_entry[FCI_MAX_PATH], ts_dep[FCI_MAX_PATH], js_out[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_wrap_%llu", (unsigned long long)fci_now_ns());
 
@@ -5996,6 +5997,7 @@ static void test_multilang_wrap_cache(void) {
     EXPECT_EQ_U64(fci_path_join(ext_rlib,   sizeof(ext_rlib),   root, "deps/libfoo.rlib"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(out_rlib,   sizeof(out_rlib),   root, "out/libdemo.rlib"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(out_dep,    sizeof(out_dep),    root, "out/demo.d"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(native_lib, sizeof(native_lib), out_dir, "libnative.a"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(fake_esb,   sizeof(fake_esb),   root, "bin/esbuild"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(ts_entry,   sizeof(ts_entry),   root, "web/app.ts"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(ts_dep,     sizeof(ts_dep),     root, "web/dep.ts"), FCI_OK);
@@ -6032,6 +6034,7 @@ static void test_multilang_wrap_cache(void) {
     EXPECT_EQ_U64(fci_write_file_atomic(fake_esb,   esb_sh,   strlen(esb_sh),   0755U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(rs_src,   "pub fn demo() -> i32 { 42 }\n", 28U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(ext_rlib, "EXT-V1", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(native_lib, "NATIVE-V1", 9U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(ts_entry, "import { x } from './dep';\nconsole.log(x);\n", 43U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(ts_dep,   "export const x = 1;\n", 20U, 0644U, &err), FCI_OK);
 
@@ -6050,7 +6053,7 @@ static void test_multilang_wrap_cache(void) {
         "-L", deps_arg, "-O", rs_src
     };
 
-    fci_ccache_stats_t r1, r2, r3;
+    fci_ccache_stats_t r1, r2, r3, r4;
     EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 14U, &r1, &err), FCI_OK);
     EXPECT_EQ_U64(r1.exit_code, 0);
     EXPECT_TRUE(r1.cacheable && !r1.cache_hit);
@@ -6065,11 +6068,18 @@ static void test_multilang_wrap_cache(void) {
     EXPECT_TRUE(r2.cache_hit);
     EXPECT_TRUE(fci_file_exists(out_rlib) && fci_file_exists(out_dep));
 
-    /* Mutating --extern dependency crate MUST invalidate Rust cache */
-    EXPECT_EQ_U64(fci_write_file_atomic(ext_rlib, "EXT-V2-CHANGED", 14U, 0644U, &err), FCI_OK);
+    /* A native archive found through -L dependency= is a codegen input even
+     * when no --extern names it (Rust #[link] attributes). */
+    EXPECT_EQ_U64(fci_write_file_atomic(native_lib, "NATIVE-V2", 9U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 14U, &r3, &err), FCI_OK);
     EXPECT_EQ_U64(r3.exit_code, 0);
     EXPECT_TRUE(!r3.cache_hit);
+
+    /* Mutating --extern dependency crate MUST invalidate Rust cache */
+    EXPECT_EQ_U64(fci_write_file_atomic(ext_rlib, "EXT-V2-CHANGED", 14U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 14U, &r4, &err), FCI_OK);
+    EXPECT_EQ_U64(r4.exit_code, 0);
+    EXPECT_TRUE(!r4.cache_hit);
 
     /* esbuild single-outfile caching + TS transitive dependency invalidation */
     char of_arg[FCI_MAX_PATH + 16U];
