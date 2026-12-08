@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Fixed
+- Cargo `RUSTC_WRAPPER` builds are cacheable again: Cargo always passes `-L dependency=<target>/deps`, and the rustc argument parser rejected every `-L`, so all Cargo invocations were reported as unsupported. `-L dependency=` is now hashed as a key input (both separate and joined spellings) and native libraries found there (`.a`, `.lib`, `.so`, `.dylib`, `.dll`) are content-hashed, so a `#[link]` archive change invalidates the cache; `-l`, response files and other `-L` kinds still disable caching.
 - WSL builds with the workspace on `/mnt/c` no longer report freshly written sources or headers as "input modified during compile" when the Windows host filesystem clock runs a few milliseconds ahead of the Linux wall clock. The compiler-exact cache guard is calibrated from the source/object timestamp skew while still rejecting genuinely future-dated inputs.
 
 ### Added

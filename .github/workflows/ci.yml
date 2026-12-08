@@ -153,6 +153,14 @@ jobs:
             -DFASTCI_TESTS=ON
           cmake --build build-native -j "$(nproc)"
 
+      - name: Install Rust for the Cargo wrapper integration test
+        if: matrix.cc == 'gcc' && matrix.arch == 'x86_64' && matrix.sanitize == 'OFF'
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - name: Run tests & benchmark
         run: |
           set -euo pipefail

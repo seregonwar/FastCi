@@ -3445,6 +3445,74 @@ static void rustc_sysroot_hash(fci_blake3_t *h, const char *cmd, const char *cdi
     }
 }
 
+static bool rustc_native_lib_name(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (dot == NULL || dot == name) return false;
+    if (cc_ascii_ieq(dot, ".a") || cc_ascii_ieq(dot, ".lib") ||
+        cc_ascii_ieq(dot, ".so") || cc_ascii_ieq(dot, ".dylib") ||
+        cc_ascii_ieq(dot, ".dll") || cc_ascii_ieq(dot, ".tbd") ||
+        cc_ascii_ieq(dot, ".o") || cc_ascii_ieq(dot, ".obj")) {
+        return true;
+    }
+    /* Versioned shared objects: libfoo.so.1, libfoo.so.1.2. */
+    const char *so = strstr(name, ".so.");
+    return so != NULL && so[4] >= '0' && so[4] <= '9';
+}
+
+/* A Cargo crate can link native libraries found through
+ * `-L dependency=<target>/deps` via #[link] in its own source or in a
+ * dependency rlib. --extern covers the rlibs, but not those native archives;
+ * hash every native library in the search directory (statcache-backed) and
+ * include the directory listing so add/remove also invalidates. */
+static bool rustc_hash_dep_native_libs(fci_blake3_t *h, fci_statcache_t *sc,
+                                       const char *const *dirs, size_t count) {
+    static const char k_tag[] = "fastci-rust-native-deps-v1";
+    for (size_t d = 0U; d < count; ++d) {
+        const char *dir = dirs[d];
+        if (dir == NULL || dir[0] == '\0') continue;
+        fci_str_list_t names;
+        if (!cc_list_dir_names(dir, &names)) {
+            /* A missing search path is harmless, but an unreadable one is not. */
+            fci_stat_t st;
+            memset(&st, 0, sizeof(st));
+            if (fci_stat(dir, &st) == FCI_OK && st.exists) {
+                return false;
+            }
+            fci_blake3_update(h, k_tag, sizeof(k_tag));
+            hash_str(h, "rust-native-dir-missing");
+            hash_str(h, dir);
+            continue;
+        }
+        fci_blake3_update(h, k_tag, sizeof(k_tag));
+        hash_str(h, dir);
+        bool any = false;
+        for (size_t i = 0U; i < names.count; ++i) {
+            const char *name = names.paths[i];
+            if (!rustc_native_lib_name(name)) continue;
+            char path[FCI_MAX_PATH];
+            if (fci_path_join(path, sizeof(path), dir, name) != FCI_OK) {
+                fci_str_list_free(&names);
+                return false;
+            }
+            fci_digest_t dig;
+            if ((sc != NULL
+                     ? fci_statcache_hash_file(sc, path, &dig, NULL, NULL, NULL)
+                     : fci_blake3_file(path, &dig, NULL, NULL)) != FCI_OK) {
+                fci_str_list_free(&names);
+                return false;
+            }
+            hash_str(h, name);
+            fci_blake3_update(h, dig.bytes, 32U);
+            any = true;
+        }
+        if (!any) {
+            hash_str(h, "rust-native-dir-empty");
+        }
+        fci_str_list_free(&names);
+    }
+    return true;
+}
+
 static bool try_exec_rustc(const fci_ccache_opts_t *opts,
                            const char *const *argv, size_t argc,
                            const char *const *exec_argv, size_t exec_argc,
@@ -3473,6 +3541,8 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
 
     const char **extern_paths = (const char **)calloc(argc + 1U, sizeof(const char *));
     size_t       extern_count = 0;
+    const char  *dep_dirs[8];
+    size_t       dep_dir_count = 0U;
     const char **norm_flags   = (const char **)calloc(argc + 1U, sizeof(const char *));
     size_t       flag_count   = 0;
     if (extern_paths == NULL || norm_flags == NULL) {
@@ -3558,10 +3628,35 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
                    strncmp(a, "-Clink-arg=", 11U) == 0 ||
                    strncmp(a, "-Clink-args=", 12U) == 0) {
             bail = true;
-        } else if (strcmp(a, "-L") == 0 || strncmp(a, "-L", 2U) == 0 ||
-                   strcmp(a, "-l") == 0 || strncmp(a, "-l", 2U) == 0 ||
+        } else if (strncmp(a, "-L", 2U) == 0) {
+            /* Cargo always passes `-L dependency=<target>/deps`, even when the
+             * crate has no external crates. Rust dependencies that affect codegen
+             * arrive through --extern and are content-hashed below; hash this
+             * path as a key input instead of refusing every Cargo invocation.
+             * Other -L kinds (native=, framework=) still bail because their
+             * contents are not modeled. */
+            const char *lval = a + 2;
+            norm_flags[flag_count++] = a;
+            if (lval[0] == '\0') {
+                if (i + 1U >= argc) {
+                    bail = true;
+                    break;
+                }
+                lval = argv[++i];
+                norm_flags[flag_count++] = lval;
+            }
+            if (strncmp(lval, "dependency=", 11U) != 0) {
+                bail = true;
+            } else if (lval[11] != '\0') {
+                if (dep_dir_count >= sizeof(dep_dirs) / sizeof(dep_dirs[0])) {
+                    bail = true;
+                } else {
+                    dep_dirs[dep_dir_count++] = lval + 11;
+                }
+            }
+        } else if (strcmp(a, "-l") == 0 || strncmp(a, "-l", 2U) == 0 ||
                    a[0] == '@') {
-            /* Native/search library paths and response files are not hashed here. */
+            /* Native/search libraries and response files are not hashed here. */
             bail = true;
         } else if (strncmp(a, "-Cextra-filename=", 17U) == 0) {
             extra_filename = a + 17;
@@ -3786,6 +3881,15 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
     }
     fci_blake3_update(&h, dres.combined_digest.bytes, 32U);
     fci_dep_scan_result_free(&dres);
+    if (!rustc_hash_dep_native_libs(&h, sc, dep_dirs, dep_dir_count)) {
+        if (sc != NULL) {
+            (void)fci_statcache_flush(sc, NULL);
+            fci_statcache_close(sc);
+        }
+        free(extern_paths);
+        free(norm_flags);
+        return false;
+    }
     free(extern_paths);
     free(norm_flags);
 
