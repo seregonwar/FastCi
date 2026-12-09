@@ -2673,13 +2673,92 @@ static bool rust_extract_path_attr(const uint8_t *line, size_t code_len,
     return false;
 }
 
+static void rust_env_name_add(fci_str_list_t *names, bool *opaque,
+                              const char *name, size_t len) {
+    if (names == NULL || opaque == NULL || *opaque) return;
+    if (len == 0U || len >= 256U) {
+        *opaque = true;
+        return;
+    }
+    char copy[256];
+    memcpy(copy, name, len);
+    copy[len] = '\0';
+    for (size_t i = 0U; i < len; ++i) {
+        unsigned char c = (unsigned char)copy[i];
+        if (c < 0x20U || c == 0x7FU || c == '=') {
+            *opaque = true;
+            return;
+        }
+    }
+    for (size_t i = 0U; i < names->count; ++i) {
+        if (strcmp(names->paths[i], copy) == 0) return;
+    }
+    if (fci_str_list_push(names, copy) != FCI_OK) *opaque = true;
+}
+
+/* Collect compile-time env reads from a Rust source line. A non-literal operand
+ * (e.g. env!(concat!("A", "B"))) marks the scan opaque so the caller compiles
+ * uncached; guessing the variable name would be a wrong-hit risk. */
+static void scan_rust_env_macros(const uint8_t *line, size_t code_len,
+                                 fci_str_list_t *names, bool *opaque) {
+    size_t scan = 0U;
+    while (scan < code_len) {
+        size_t off = fci_find_byte(line + scan, code_len - scan, '!');
+        if (off >= code_len - scan) break;
+        size_t bpos    = scan + off;
+        size_t id_end  = bpos;
+        while (id_end > 0U && (line[id_end - 1U] == ' ' || line[id_end - 1U] == '\t')) {
+            id_end--;
+        }
+        size_t id_start = id_end;
+        while (id_start > 0U && is_ident_char(line[id_start - 1U])) {
+            id_start--;
+        }
+        size_t id_len = id_end - id_start;
+        bool is_env = (id_len == 3U && memcmp(line + id_start, "env", 3U) == 0) ||
+                      (id_len == 10U && memcmp(line + id_start, "option_env", 10U) == 0);
+        if (is_env && (id_start == 0U || !is_ident_char(line[id_start - 1U]))) {
+            size_t p = bpos + 1U;
+            while (p < code_len && (line[p] == ' ' || line[p] == '\t')) p++;
+            if (p >= code_len || line[p] != '(') {
+                *opaque = true;
+            } else {
+                p++;
+                while (p < code_len && (line[p] == ' ' || line[p] == '\t')) p++;
+                if (p >= code_len || line[p] != '"') {
+                    *opaque = true;
+                } else {
+                    p++;
+                    size_t start = p;
+                    bool   esc   = false;
+                    while (p < code_len && line[p] != '"') {
+                        if (line[p] == '\\') {
+                            esc = true;
+                            break;
+                        }
+                        p++;
+                    }
+                    if (esc || p >= code_len) {
+                        *opaque = true;
+                    } else {
+                        rust_env_name_add(names, opaque,
+                                          (const char *)line + start, p - start);
+                    }
+                }
+            }
+        }
+        scan = bpos + 1U;
+    }
+}
+
 /* Scan Rust sources: mod foo;, #[path = "..."], include!("..."), include_str!("..."), include_bytes!("...") */
 static void scan_rust_buffer(const uint8_t *buf, size_t len,
                              const char *current_file,
                              const char *workspace_root,
                              const char *const *search_dirs, size_t search_dir_count,
                              path_queue_t *queue,
-                             size_t *unresolved_sys) {
+                             size_t *unresolved_sys,
+                             fci_str_list_t *env_names, bool *env_opaque) {
     size_t block_depth = 0U;
     size_t pos         = 0;
     char   cur_dir[FCI_MAX_PATH];
@@ -2871,6 +2950,8 @@ static void scan_rust_buffer(const uint8_t *buf, size_t len,
             }
             scan = bpos + 1U;
         }
+
+        scan_rust_env_macros(line, code_len, env_names, env_opaque);
 
         if (first_slash < line_len) {
             update_rust_comments(line + first_slash, line_len - first_slash, &block_depth);
@@ -4476,7 +4557,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
             case FCI_LANG_RUST:
                 scan_rust_buffer(data, len, path, workspace_root,
                                  search_dirs, search_dir_count,
-                                 &q, &out->unresolved_system_includes);
+                                 &q, &out->unresolved_system_includes,
+                                 &out->rust_env_names, &out->rust_env_opaque);
                 break;
             case FCI_LANG_GO:
                 scan_go_buffer(data, len, path, workspace_root,
@@ -4649,5 +4731,6 @@ void fci_dep_scan_result_free(fci_dep_scan_result_t *res) {
     }
     fci_str_list_free(&res->resolved_files);
     fci_str_list_free(&res->computed_macros);
+    fci_str_list_free(&res->rust_env_names);
     memset(res, 0, sizeof(*res));
 }

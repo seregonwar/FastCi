@@ -61,6 +61,16 @@
 static int g_passed = 0;
 static int g_failed = 0;
 
+typedef struct {
+    const char *name;
+    bool        was_set;
+    char       *orig_val;
+} test_env_slot_t;
+
+static void test_env_set_var(const char *name, const char *val);
+static void test_env_save_all(test_env_slot_t *slots, size_t n);
+static void test_env_restore_all(test_env_slot_t *slots, size_t n);
+
 #define EXPECT_TRUE(cond) do {                                                        \
     if (!(cond)) {                                                                    \
         fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond);            \
@@ -6032,7 +6042,10 @@ static void test_multilang_wrap_cache(void) {
 
     EXPECT_EQ_U64(fci_write_file_atomic(fake_rustc, rustc_sh, strlen(rustc_sh), 0755U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(fake_esb,   esb_sh,   strlen(esb_sh),   0755U, &err), FCI_OK);
-    EXPECT_EQ_U64(fci_write_file_atomic(rs_src,   "pub fn demo() -> i32 { 42 }\n", 28U, 0644U, &err), FCI_OK);
+    const char *rs_text =
+        "const E: &str = env!(\"FASTCI_RUST_ENV_PROBE\");\n"
+        "pub fn demo() -> i32 { 42 }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(rs_src, rs_text, strlen(rs_text), 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(ext_rlib, "EXT-V1", 6U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(native_lib, "NATIVE-V1", 9U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(ts_entry, "import { x } from './dep';\nconsole.log(x);\n", 43U, 0644U, &err), FCI_OK);
@@ -6041,6 +6054,10 @@ static void test_multilang_wrap_cache(void) {
     fci_ccache_opts_t copts;
     memset(&copts, 0, sizeof(copts));
     copts.cache_dir = cdir;
+
+    test_env_slot_t env_saved[1] = {{"FASTCI_RUST_ENV_PROBE", false, NULL}};
+    test_env_save_all(env_saved, 1U);
+    test_env_set_var("FASTCI_RUST_ENV_PROBE", "one");
 
     /* Rust Cargo RUSTC_WRAPPER style invocation. Cargo always passes
      * `-L dependency=<deps>`, even for a crate with no external crates. */
@@ -6053,7 +6070,7 @@ static void test_multilang_wrap_cache(void) {
         "-L", deps_arg, "-O", rs_src
     };
 
-    fci_ccache_stats_t r1, r2, r3, r4;
+    fci_ccache_stats_t r1, r2, r3, r4, r5, r6;
     EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 14U, &r1, &err), FCI_OK);
     EXPECT_EQ_U64(r1.exit_code, 0);
     EXPECT_TRUE(r1.cacheable && !r1.cache_hit);
@@ -6080,6 +6097,14 @@ static void test_multilang_wrap_cache(void) {
     EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 14U, &r4, &err), FCI_OK);
     EXPECT_EQ_U64(r4.exit_code, 0);
     EXPECT_TRUE(!r4.cache_hit);
+
+    /* Same inputs -> hit; changing a compile-time env! operand must miss. */
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 14U, &r5, &err), FCI_OK);
+    EXPECT_TRUE(r5.cache_hit);
+    test_env_set_var("FASTCI_RUST_ENV_PROBE", "two");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 14U, &r6, &err), FCI_OK);
+    EXPECT_TRUE(!r6.cache_hit);
+    test_env_restore_all(env_saved, 1U);
 
     /* esbuild single-outfile caching + TS transitive dependency invalidation */
     char of_arg[FCI_MAX_PATH + 16U];
@@ -8672,12 +8697,6 @@ static void test_remote_cas_http_concurrent_consistency(void) {
 }
 
 /* ---- 23. Environment include paths in dep_scan & C/C++ ccache regression (#1) ---- */
-typedef struct {
-    const char *name;
-    bool        was_set;
-    char       *orig_val;
-} test_env_slot_t;
-
 static void test_env_set_var(const char *name, const char *val) {
 #if defined(FCI_OS_WINDOWS)
     (void)_putenv_s(name, val != NULL ? val : "");
@@ -9702,11 +9721,14 @@ static void test_rust_cargo_env_not_stale(void) {
 
     fci_err_t err;
     fci_err_clear(&err);
-    const char *text = "fn main() { println!(\"{}\", env!(\"CARGO_PKG_DESCRIPTION\")); }\n";
+    const char *text =
+        "fn main() { println!(\"{}:{}\", env!(\"CARGO_PKG_DESCRIPTION\"), "
+        "env!(\"FASTCI_RUST_ENV_PROBE\")); }\n";
     EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
 
-    test_env_slot_t saved[1] = {{"CARGO_PKG_DESCRIPTION", false, NULL}};
-    test_env_save_all(saved, 1U);
+    test_env_slot_t saved[2] = {{"CARGO_PKG_DESCRIPTION", false, NULL},
+                                {"FASTCI_RUST_ENV_PROBE", false, NULL}};
+    test_env_save_all(saved, 2U);
 
     const char *argv[17] = {FASTCI_TEST_BIN, "wrap", "--cache-dir", cdir, "--",
                             rustc, "--crate-name", "fci_rust_env", "--crate-type", "bin",
@@ -9717,11 +9739,12 @@ static void test_rust_cargo_env_not_stale(void) {
     pspec.cwd        = root;
     pspec.timeout_ms = 120000U;
     test_env_set_var("CARGO_PKG_DESCRIPTION", "one");
+    test_env_set_var("FASTCI_RUST_ENV_PROBE", "alpha");
     memset(&pres, 0, sizeof(pres));
     bool first_ok = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
     fci_proc_result_free(&pres);
     if (!first_ok) {
-        test_env_restore_all(saved, 1U);
+        test_env_restore_all(saved, 2U);
         (void)fci_remove_tree(root, NULL);
         return;
     }
@@ -9733,11 +9756,12 @@ static void test_rust_cargo_env_not_stale(void) {
     pspec.cwd  = root;
     memset(&pres, 0, sizeof(pres));
     bool ran1 = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0 &&
-                 pres.stdout_buf != NULL && strstr(pres.stdout_buf, "one") != NULL);
+                 pres.stdout_buf != NULL && strstr(pres.stdout_buf, "one:alpha") != NULL);
     fci_proc_result_free(&pres);
     EXPECT_TRUE(ran1);
 
-    test_env_set_var("CARGO_PKG_DESCRIPTION", "two");
+    /* Custom env! operand changed, Cargo package metadata unchanged. */
+    test_env_set_var("FASTCI_RUST_ENV_PROBE", "beta");
     EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
     memset(&pspec, 0, sizeof(pspec));
     pspec.argv       = argv;
@@ -9755,15 +9779,38 @@ static void test_rust_cargo_env_not_stale(void) {
     pspec.cwd  = root;
     memset(&pres, 0, sizeof(pres));
     bool ran2 = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0 &&
-                 pres.stdout_buf != NULL && strstr(pres.stdout_buf, "two") != NULL);
+                 pres.stdout_buf != NULL && strstr(pres.stdout_buf, "one:beta") != NULL);
     fci_proc_result_free(&pres);
     EXPECT_TRUE(ran2);
+
+    /* Cargo package env changed, custom env unchanged. */
+    test_env_set_var("CARGO_PKG_DESCRIPTION", "two");
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv       = argv;
+    pspec.argc       = 17U;
+    pspec.cwd        = root;
+    pspec.timeout_ms = 120000U;
+    memset(&pres, 0, sizeof(pres));
+    bool third_ok = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0);
+    fci_proc_result_free(&pres);
+    EXPECT_TRUE(third_ok);
+
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = run_argv;
+    pspec.argc = 1U;
+    pspec.cwd  = root;
+    memset(&pres, 0, sizeof(pres));
+    bool ran3 = (fci_proc_run(&pspec, &pres, NULL) == FCI_OK && pres.exit_code == 0 &&
+                 pres.stdout_buf != NULL && strstr(pres.stdout_buf, "two:beta") != NULL);
+    fci_proc_result_free(&pres);
+    EXPECT_TRUE(ran3);
 
     fci_ccache_summary_t sum;
     EXPECT_EQ_U64(fci_ccache_summary(cdir, &sum, &err), FCI_OK);
     EXPECT_EQ_U64(sum.hits, 0U);
 
-    test_env_restore_all(saved, 1U);
+    test_env_restore_all(saved, 2U);
     (void)fci_remove_tree(root, NULL);
 #endif
 }
