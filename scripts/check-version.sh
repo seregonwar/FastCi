@@ -13,14 +13,21 @@ cmake_version="$(sed -n 's/^project(FastCi VERSION \([0-9][0-9.]*\) LANGUAGES C)
     CMakeLists.txt | head -n 1)"
 header_version="$(sed -n 's/^#define FCI_VERSION_STRING "\([0-9][0-9.]*\)"$/\1/p' \
     include/fastci/types.h | head -n 1)"
+action_version="$(sed -n "s/^[[:space:]]*default: 'v\([0-9][0-9.]*\)'\$/\1/p" \
+    action.yml | head -n 1)"
 
-if [ -z "$cmake_version" ] || [ -z "$header_version" ]; then
-    echo "error: cannot read the project version from CMakeLists.txt/types.h" >&2
+if [ -z "$cmake_version" ] || [ -z "$header_version" ] || [ -z "$action_version" ]; then
+    echo "error: cannot read the project version from CMakeLists.txt/types.h/action.yml" >&2
     exit 1
 fi
 
 if [ "$cmake_version" != "$header_version" ]; then
     echo "error: CMake version $cmake_version != FastCi banner $header_version" >&2
+    exit 1
+fi
+
+if [ "$cmake_version" != "$action_version" ]; then
+    echo "error: CMake version $cmake_version != action.yml default v$action_version" >&2
     exit 1
 fi
 
