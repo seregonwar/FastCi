@@ -6,7 +6,7 @@ FastCi integrates into existing GitHub Actions workflows with a single step — 
 
 ```yaml
 - name: Setup FastCi
-  uses: seregonwar/FastCi@v0.3.0
+  uses: seregonwar/FastCi@v0.4.1
   with:
     cache-key-prefix: my-app
 ```
@@ -23,7 +23,7 @@ By default, the Action:
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `version` | `v0.3.0` | Release tag to install (e.g. `v0.3.0`, `latest`, or `source`). |
+| `version` | `v0.4.1` | Release tag to install (e.g. `v0.4.1`, `latest`, or `source`). |
 | `variant` | `auto` | Binary variant: `auto` (`native` everywhere), `native`, or `filc` (memory-safe Fil-C bundle on Linux `x86_64`/`aarch64`). |
 | `cache-dir` | `${{ runner.temp }}/fastci-cache` | Local CAS + Statcache v2 storage directory (exported as `FASTCI_CACHE_DIR`). |
 | `cache-enable` | `true` | Automatically restore/save `cache-dir` with `actions/cache@v4`. |
@@ -58,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: seregonwar/FastCi@v0.3.0
+      - uses: seregonwar/FastCi@v0.4.1
         with:
           enable-cmake-launcher: 'true'
           verify-inputs: sample
@@ -73,7 +73,7 @@ jobs:
 ## Recipe 2: Rust / Cargo (`RUSTC_WRAPPER`)
 
 ```yaml
-      - uses: seregonwar/FastCi@v0.3.0
+      - uses: seregonwar/FastCi@v0.4.1
         with:
           enable-rustc-wrapper: 'true'
           cache-key-prefix: cargo
@@ -85,7 +85,7 @@ jobs:
 ## Recipe 3: Multi-Job DAG Pipeline + Shared Remote CAS (Safe for Fork PRs)
 
 ```yaml
-      - uses: seregonwar/FastCi@v0.3.0
+      - uses: seregonwar/FastCi@v0.4.1
         with:
           variant: filc # Memory-safe Fil-C build on Linux
           remote-cache: ${{ vars.FASTCI_REMOTE_CACHE }}

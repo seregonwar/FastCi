@@ -6,7 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-10
+
 ### Fixed
+- WSL clock drift of several seconds after a VM suspend no longer disables caching: the mid-compile skew calibration now allows up to 60 s and is also applied to the directory-change preprocess probe. Genuinely future-dated inputs (the +1 h regression) still compile uncached.
 - Rust `env!("NAME")` / `option_env!("NAME")` reads are now cache inputs: the dependency scanner records the literal names and the rustc key hashes each variable's presence and value. Changing a custom compile-time env variable now misses instead of returning a stale executable; non-literal operands compile uncached.
 - Cargo `RUSTC_WRAPPER` builds are cacheable again: Cargo always passes `-L dependency=<target>/deps`, and the rustc argument parser rejected every `-L`, so all Cargo invocations were reported as unsupported. `-L dependency=` is now hashed as a key input (both separate and joined spellings) and native libraries found there (`.a`, `.lib`, `.so`, `.dylib`, `.dll`) are content-hashed, so a `#[link]` archive change invalidates the cache; `-l`, response files and other `-L` kinds still disable caching.
 - WSL builds with the workspace on `/mnt/c` no longer report freshly written sources or headers as "input modified during compile" when the Windows host filesystem clock runs a few milliseconds ahead of the Linux wall clock. The compiler-exact cache guard is calibrated from the source/object timestamp skew while still rejecting genuinely future-dated inputs.
@@ -16,7 +19,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - `tools/cachefuzz`: differential harness that compiles random include trees with and without a cache (FastCi, ccache, sccache) on MSVC, clang-cl, clang and gcc, and compares the objects byte for byte. Results are in the README.
 
 ### Changed
-- **Release metadata gate**: CI checks that `CMakeLists.txt` and `include/fastci/types.h` agree, and the release workflow refuses a tag that does not match the project version.
+- **Release metadata gate**: CI checks that `CMakeLists.txt`, `include/fastci/types.h` and the `action.yml` default agree, and the release workflow refuses a tag that does not match the project version.
 - **Reuse after include-path changes**: when a header is added, moved or deleted in a watched directory, the direct-mode manifest is invalidated. FastCi used to recompile straight away; it now runs a preprocess-only probe (`-M` on GCC/Clang, `/P` with `/showIncludes` on cl and clang-cl, plus the clang-cl depfile), builds the same key as a compile, and serves the cached object when it exists. Builds that pass `-MMD` skip the probe. The compiler's dependency list omits a file that was looked for and not found, so the key now also records, for every `__has_include`, `__has_include_next` and `__has_embed` operand in the dependencies, whether that name exists in each search directory (the dependencies' own directories, then the quote, `-I`, system and implicit directories). A source whose operand cannot be read, such as a macro, is not served by the probe. In `tools/cachefuzz` (seed 1, 50 scenarios x 8 steps) correct reuse is 93.5-97% on all four compilers, with no wrong hits. Keys of sources that use these operators change once.
 
 ### Fixed

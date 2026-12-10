@@ -8951,9 +8951,10 @@ static void test_ccache_input_modified_during_compile_not_cached(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
-/* WSL /mnt timestamps come from the Windows host and can be a few ms ahead of
- * the Linux wall clock. A source/header created just before the compiler runs
- * must not be reported as "modified during compile" only because of that skew;
+/* WSL /mnt timestamps come from the Windows host and can be seconds ahead of
+ * the Linux wall clock after a VM suspend. A source/header created just before
+ * the compiler runs must not be reported as "modified during compile" only
+ * because of that skew;
  * the guard still rejects genuinely future-dated inputs (previous test). */
 static void test_ccache_clock_skew_not_false_positive(void) {
     char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
@@ -8981,7 +8982,7 @@ static void test_ccache_clock_skew_not_false_positive(void) {
 
     /* Both files look ~1 s in the future, as if the host filesystem clock is
      * ahead of the process wall clock. */
-    int64_t future_ns = (fci_wall_time_ms() + 1000LL) * 1000000LL;
+    int64_t future_ns = (fci_wall_time_ms() + 10000LL) * 1000000LL;
     uint8_t *hb = NULL, *sb = NULL;
     size_t   hl = 0U, sl = 0U;
     EXPECT_EQ_U64(fci_read_file(hdr, 1024U, &hb, &hl, &err), FCI_OK);

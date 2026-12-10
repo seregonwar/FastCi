@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Seregon.
 # SPDX-License-Identifier: GPL-3.0-only
 cmake_minimum_required(VERSION 3.21)
-project(FastCi VERSION 0.3.0 LANGUAGES C)
+project(FastCi VERSION 0.4.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)

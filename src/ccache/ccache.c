@@ -5108,6 +5108,9 @@ static bool cc_dep_manifest_path(const char *cdir, const fci_digest_t *key,
  * CC_SAFE_EXISTPROBE, and before it covered aliases such as
  * __glibc_has_include); those are rescanned once instead of trusted. */
 #define CC_SAFE_SCANNED    (1U << 22)
+/* WSL's realtime clock can lag the Windows host by seconds after a VM
+ * suspend, while /mnt timestamps keep the host time. */
+#define CC_MAX_CLOCK_SKEW_NS (60LL * 1000000000LL)
 
 static bool cc_str_list_push_unique(fci_str_list_t *list, const char *s) {
     if (list == NULL || s == NULL || s[0] == '\0') {
@@ -8386,8 +8389,25 @@ path_c_compiler_exact:;
         char probe_tmp[FCI_MAX_PATH];
         fci_str_list_t pdeps;
         memset(&pdeps, 0, sizeof(pdeps));
+        const int64_t probe_wall_ns = (int64_t)fci_wall_time_ms() * 1000000LL;
+        int64_t       probe_skew_ns = 0;
+        fci_stat_t    probe_st;
+        if (src_file != NULL && fci_stat(src_file, &probe_st) == FCI_OK &&
+            probe_st.exists && probe_st.mtime_ns > probe_wall_ns) {
+            probe_skew_ns = probe_st.mtime_ns - probe_wall_ns;
+        }
+        if (cc_outs[0] != NULL) {
+            memset(&probe_st, 0, sizeof(probe_st));
+            if (fci_stat(cc_outs[0], &probe_st) == FCI_OK && probe_st.exists &&
+                probe_st.mtime_ns > probe_wall_ns) {
+                int64_t s = probe_st.mtime_ns - probe_wall_ns;
+                if (s > probe_skew_ns) probe_skew_ns = s;
+            }
+        }
+        if (probe_skew_ns < 0) probe_skew_ns = 0;
+        if (probe_skew_ns > CC_MAX_CLOCK_SKEW_NS) probe_skew_ns = CC_MAX_CLOCK_SKEW_NS;
         const uint64_t t_probe_start =
-            (uint64_t)fci_wall_time_ms() * 1000000ULL + 1000000ULL;
+            (uint64_t)probe_wall_ns + 1000000ULL + (uint64_t)probe_skew_ns;
         bool probe_ok = is_msvc
             ? cc_run_msvc_pp_probe(parse_argv, parse_argc,
                                    strcmp(tname, "clang-cl") == 0, cdir, cwd, &pdeps)
@@ -8556,7 +8576,8 @@ path_c_compiler_exact:;
         }
     }
     if (clock_skew_ns < 0) clock_skew_ns = 0;
-    if (clock_skew_ns > 2000000000LL) clock_skew_ns = 2000000000LL;
+    /* The existing +1 h future-input regression still bails at this clamp. */
+    if (clock_skew_ns > CC_MAX_CLOCK_SKEW_NS) clock_skew_ns = CC_MAX_CLOCK_SKEW_NS;
     /* Round the wall clock up to the next millisecond: fci_wall_time_ms is
      * floored, and a file created earlier in the same millisecond must not be
      * mistaken for a mid-compile write. */
