@@ -11,8 +11,8 @@
 
 #define FCI_VERSION_MAJOR 0
 #define FCI_VERSION_MINOR 4
-#define FCI_VERSION_PATCH 1
-#define FCI_VERSION_STRING "0.4.1"
+#define FCI_VERSION_PATCH 2
+#define FCI_VERSION_STRING "0.4.2"
 #define FCI_VERSION_STR    FCI_VERSION_STRING
 
 /* Compiler & Fil-C detection */
