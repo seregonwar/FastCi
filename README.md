@@ -92,7 +92,7 @@ RUSTC_WRAPPER=fastci cargo build --release
 # Or auto-generate and run a FastCi DAG pipeline for any repository
 fastci init
 fastci run fastci.json --verify-inputs sample --summary summary.md
-```
+
 
 ---
 
