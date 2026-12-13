@@ -8807,6 +8807,55 @@ static void test_ccache_msvc_show_includes_localized(void) {
 #endif
 }
 
+/* `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` with MSVC or clang-cl runs `fastci link.exe ...` /
+ * `fastci lld-link.exe ...`: the launcher must run the linker, not reject it as an unknown
+ * command (which failed CMake's compiler check). Other names are still rejected. */
+static void test_launcher_runs_msvc_linkers(void) {
+#if defined(FASTCI_FAKE_CC) && defined(FASTCI_TEST_BIN)
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH], tool[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_linkers_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+
+    static const struct { const char *name; int exit_code; } k_tools[] = {
+#if defined(FCI_OS_WINDOWS)
+        {"link.exe", 0}, {"LLD-LINK.EXE", 0}, {"notatool.exe", 2},
+#else
+        {"link", 0}, {"lld-link", 0}, {"notatool", 2},
+#endif
+    };
+    fci_env_kv_t env[1] = {{"FASTCI_CACHE_DIR", cache}};
+    for (size_t i = 0; i < sizeof(k_tools) / sizeof(k_tools[0]); ++i) {
+        EXPECT_EQ_U64(fci_path_join(tool, sizeof(tool), root, k_tools[i].name), FCI_OK);
+        EXPECT_EQ_U64(fci_copy_file(FASTCI_FAKE_CC, tool, &err), FCI_OK);
+        const char *argv[3] = {FASTCI_TEST_BIN, tool, "--version"};
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv             = argv;
+        spec.argc             = 3U;
+        spec.cwd              = root;
+        spec.env              = env;
+        spec.env_count        = 1U;
+        spec.timeout_ms       = 60000U;
+        spec.max_output_bytes = 64U * 1024U;
+        fci_proc_result_t res;
+        memset(&res, 0, sizeof(res));
+        EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)res.exit_code, (uint64_t)k_tools[i].exit_code);
+        if (k_tools[i].exit_code == 0) {
+            EXPECT_TRUE(res.stdout_buf != NULL && strstr(res.stdout_buf, "fastci-fake-cc 1.0") != NULL);
+        }
+        fci_proc_result_free(&res);
+    }
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ccache 4.14.1/4.14.4 and the Clang/ICC file-input fixes: options that read
  * unmodeled files or smuggle driver flags must compile directly, never cache. */
 static void test_ccache_unmodeled_file_flags_not_cached(void) {
@@ -15868,6 +15917,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_deployment_target_env_cache_key);
     RUN_TEST(test_ccache_header_map_not_cached);
     RUN_TEST(test_ccache_msvc_show_includes_localized);
+    RUN_TEST(test_launcher_runs_msvc_linkers);
     RUN_TEST(test_ccache_unmodeled_file_flags_not_cached);
     RUN_TEST(test_ccache_input_modified_during_compile_not_cached);
     RUN_TEST(test_ccache_clock_skew_not_false_positive);

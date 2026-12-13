@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (set by the action's `enable-cmake-launcher`) works with MSVC and clang-cl: the direct launcher now accepts `link.exe` and `lld-link.exe`, which it used to reject as `unknown command`, failing CMake's compiler check before any project file was built. The link runs uncached, as under `fastci wrap --`.
+
 ## [0.4.1] - 2026-12-10
 
 ### Fixed
