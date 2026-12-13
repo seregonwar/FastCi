@@ -1817,7 +1817,10 @@ int main(int argc, char **argv) {
 
     /* Direct compiler-launcher support:
      *   - Cargo: RUSTC_WRAPPER=fastci (`fastci /path/to/rustc <args...>`)
-     *   - CMake: -DCMAKE_C_COMPILER_LAUNCHER=fastci (`fastci /usr/bin/cc <args...>`) */
+     *   - CMake: -DCMAKE_C_COMPILER_LAUNCHER=fastci (`fastci /usr/bin/cc <args...>`)
+     *   - CMake: -DCMAKE_<LANG>_LINKER_LAUNCHER=fastci. GCC/Clang link through the compiler
+     *     driver; MSVC and clang-cl call link.exe / lld-link.exe directly, which run uncached
+     *     exactly as under `fastci wrap --`. */
     {
         const char *slash  = strrchr(cmd, '/');
         const char *bslash = strrchr(cmd, '\\');
@@ -1839,7 +1842,7 @@ int main(int argc, char **argv) {
 
         static const char *const k_wrapped_tools[] = {
             "rustc", "gcc", "g++", "cc", "c++", "clang", "clang++",
-            "cl", "clang-cl", "zig", "swiftc", "esbuild"
+            "cl", "clang-cl", "zig", "swiftc", "esbuild", "link", "lld-link"
         };
         bool matched = false;
         for (size_t i = 0; i < sizeof(k_wrapped_tools) / sizeof(k_wrapped_tools[0]); ++i) {
