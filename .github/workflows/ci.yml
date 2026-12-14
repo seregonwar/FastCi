@@ -354,6 +354,29 @@ jobs:
           cmake -S . -B build-win -DFASTCI_ASM=ON -DFASTCI_TESTS=ON
           cmake --build build-win --config Release --parallel
 
+      - name: CMake linker-launcher smoke (MSVC link.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $inst = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $inst) { throw 'Visual Studio C++ tools not found' }
+          $vcvars = Join-Path $inst 'VC\Auxiliary\Build\vcvars64.bat'
+          $root = Join-Path $env:RUNNER_TEMP 'fastci-launcher-smoke'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          $cmake = @(
+            'cmake_minimum_required(VERSION 3.21)',
+            'project(fastci_launcher_smoke C)',
+            'add_executable(app main.c)'
+          )
+          Set-Content -Path (Join-Path $root 'CMakeLists.txt') -Value $cmake -Encoding ascii
+          Set-Content -Path (Join-Path $root 'main.c') -Value 'int main(void) { return 0; }' -Encoding ascii
+          $bin = (Resolve-Path 'build-win/Release/fastci.exe').Path -replace '\\','/'
+          $cmd = "call `"$vcvars`" >nul && cd /d `"$root`" && cmake -S . -B build -G `"NMake Makefiles`" -DCMAKE_C_COMPILER=cl -DCMAKE_C_COMPILER_LAUNCHER=$bin -DCMAKE_C_LINKER_LAUNCHER=$bin && cmake --build build"
+          cmd /c $cmd
+          if (-not (Test-Path (Join-Path $root 'build/app.exe'))) { throw 'CMake linker-launcher smoke did not produce app.exe' }
+
       - name: Test, Benchmark & Dogfood (Windows)
         timeout-minutes: 20
         shell: pwsh
