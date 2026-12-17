@@ -1491,7 +1491,6 @@ static void test_preprocessed_computed_include_cache(void) {
 }
 
 /* ---- 8b. Link cache (`CMAKE_<LANG>_LINKER_LAUNCHER`) end-to-end (POSIX) ---- */
-#if !defined(FCI_OS_WINDOWS)
 static bool link_test_run(const char *const *argv, size_t argc) {
     fci_proc_spec_t spec;
     memset(&spec, 0, sizeof(spec));
@@ -1505,6 +1504,7 @@ static bool link_test_run(const char *const *argv, size_t argc) {
     return ok;
 }
 
+#if !defined(FCI_OS_WINDOWS)
 static bool link_test_exit(const char *const *argv, size_t argc, int *code) {
     fci_proc_spec_t spec;
     memset(&spec, 0, sizeof(spec));
@@ -1602,6 +1602,52 @@ static void test_link_cache(void) {
     (void)fci_remove_tree(root, NULL);
 #endif
 }
+
+#if defined(FCI_OS_WINDOWS) && !defined(_MSC_VER)
+/* MinGW/clang64 shared-library link caching: both the DLL and the
+ * --out-implib side output must be restored on a cache hit. */
+static void test_link_cache_mingw_dll_implib(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    char dll[FCI_MAX_PATH], implib[FCI_MAX_PATH];
+    char impl_arg[FCI_MAX_PATH + 32U];
+    (void)snprintf(root, sizeof(root), ".fastci_t_mingwlink_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir,   sizeof(cdir),   root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src,    sizeof(src),    root, "foo.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj,    sizeof(obj),    root, "foo.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dll,    sizeof(dll),    root, "foo.dll"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(implib, sizeof(implib), root, "libfoo.dll.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "__declspec(dllexport) int fci_link_foo(void) { return 7; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    const char *cc = FASTCI_TEST_CC;
+    const char *compile_argv[6] = {cc, "-O2", "-c", src, "-o", obj};
+    EXPECT_TRUE(link_test_run(compile_argv, 6U));
+
+    (void)snprintf(impl_arg, sizeof(impl_arg), "-Wl,--out-implib,%s", implib);
+    const char *link_argv[6] = {cc, "-shared", obj, "-o", dll, impl_arg};
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 6U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(fci_file_exists(dll) && fci_file_exists(implib));
+
+    EXPECT_EQ_U64(fci_remove_file(dll), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(implib), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 6U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(dll) && fci_file_exists(implib));
+
+    (void)fci_remove_tree(root, NULL);
+}
+#endif
 
 /* ---- 8f. Link cache must hash libraries resolved by -L plus -l (POSIX) ---- */
 static void test_link_cache_library(void) {
@@ -15827,6 +15873,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ccache_mj_side_output);
     RUN_TEST(test_preprocessed_computed_include_cache);
     RUN_TEST(test_link_cache);
+#if defined(FCI_OS_WINDOWS) && !defined(_MSC_VER)
+    RUN_TEST(test_link_cache_mingw_dll_implib);
+#endif
     RUN_TEST(test_link_cache_library);
     RUN_TEST(test_link_filelist_not_cached);
     RUN_TEST(test_link_sanitizer_not_cached);
