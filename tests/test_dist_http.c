@@ -1060,10 +1060,30 @@ typedef struct {
     uint64_t               job_id;
     bool                   do_complete;
     int                    status;
+    fci_mutex_t           *mu;
+    fci_cond_t            *cv;
+    bool                   started;
 } lp_trigger_arg_t;
+
+static void lp_wait_started(lp_trigger_arg_t *a) {
+    if (a->mu == NULL) return;
+    fci_mutex_lock(a->mu);
+    for (unsigned i = 0U; i < 500U && !a->started; ++i) {
+        (void)fci_cond_timedwait(a->cv, a->mu, 10U);
+    }
+    fci_mutex_unlock(a->mu);
+}
 
 static void lp_trigger_thread(void *arg) {
     lp_trigger_arg_t *a = (lp_trigger_arg_t *)arg;
+    /* Signal readiness before the test starts its long-poll timer, so slow
+     * ASan thread startup is not mistaken for a slow server wake-up. */
+    if (a->mu != NULL) {
+        fci_mutex_lock(a->mu);
+        a->started = true;
+        if (a->cv != NULL) fci_cond_broadcast(a->cv);
+        fci_mutex_unlock(a->mu);
+    }
     fci_sleep_ms(35U);
     if (!a->do_complete) {
         a->status = submit_job(&a->client, &a->job, 30000U, &a->job_id);
@@ -1089,14 +1109,21 @@ static void test_dist_long_poll_and_query_validation(void) {
     EXPECT_STATUS(call_http(&c, "GET", "/dist/jobs/next?worker_id=w1&extra=1", NULL, &resp), 400);
     free(resp);
 
+    fci_mutex_t *lp_mu = fci_mutex_create();
+    fci_cond_t  *lp_cv = fci_cond_create();
+    EXPECT_TRUE(lp_mu != NULL && lp_cv != NULL);
+
     /* 1. Long-poll /dist/jobs/next wakes promptly when a job is submitted */
     lp_trigger_arg_t sub;
     memset(&sub, 0, sizeof(sub));
     EXPECT_TRUE(make_client(&f, "test-token-0123456789", &sub.client));
     fill_job_strings(&sub.job, 777U);
     sub.do_complete = false;
+    sub.mu          = lp_mu;
+    sub.cv          = lp_cv;
     fci_thread_t *th1 = fci_thread_create(lp_trigger_thread, &sub);
     EXPECT_TRUE(th1 != NULL);
+    lp_wait_started(&sub);
 
     uint64_t t0 = fci_now_ns();
     resp = NULL;
@@ -1124,8 +1151,11 @@ static void test_dist_long_poll_and_query_validation(void) {
     fin.job         = sub.job;
     fin.job_id      = sub.job_id;
     fin.do_complete = true;
+    fin.mu          = lp_mu;
+    fin.cv          = lp_cv;
     fci_thread_t *th2 = fci_thread_create(lp_trigger_thread, &fin);
     EXPECT_TRUE(th2 != NULL);
+    lp_wait_started(&fin);
 
     char lp_get[96];
     (void)snprintf(lp_get, sizeof(lp_get), "/dist/jobs/%llu?wait_ms=500",
@@ -1141,6 +1171,8 @@ static void test_dist_long_poll_and_query_validation(void) {
     EXPECT_TRUE(get_ms < 450ULL);
     free(resp);
 
+    fci_cond_destroy(lp_cv);
+    fci_mutex_destroy(lp_mu);
     stop_service(&f);
 }
 
