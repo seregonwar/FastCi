@@ -198,7 +198,7 @@ jobs:
           cmake --build build-fuzz -j "$(nproc)"
           for tgt in fuzz_manifest fuzz_statcache fuzz_dep_scan fuzz_http_route fuzz_dist_http; do
             echo "=== libFuzzer smoke: ${tgt} ==="
-            "./build-fuzz/${tgt}" -max_total_time=2 -print_final_stats=1
+            "./build-fuzz/${tgt}" -max_total_time=10 -print_final_stats=1
           done
 
       - name: Dogfood pipeline (cold + warm CAS)
