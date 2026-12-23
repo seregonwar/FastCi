@@ -401,7 +401,7 @@ jobs:
           }
           & $env:FASTCI_BIN doctor --json | Out-Null
           $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          cmd /c "call `"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" >nul && ctest --test-dir build-win -C Release --timeout 300 --output-on-failure"
+          cmd /c "call `"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" >nul && ctest --test-dir build-win -C Release --timeout 300 --output-on-failure && build-win\Release\fastci_mutations.exe --seed random"
           & $env:FASTCI_BIN bench --size-mb 8
           & $env:FASTCI_BIN run fastci.json --report report-cold.json
           Remove-Item -Recurse -Force .fastci-dogfood
@@ -449,6 +449,7 @@ jobs:
           cmake --build build-mingw --parallel
           ctest --test-dir build-mingw --timeout 300 --output-on-failure
           ./build-mingw/fastci.exe version
+          ./build-mingw/fastci_mutations.exe --seed random
 
   action-smoke:
     name: Action Smoke Test (${{ matrix.os }})
