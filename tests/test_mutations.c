@@ -703,7 +703,8 @@ static mut_result_t cat_rust_cargo(mut_ctx_t *c) {
         !mut_work_path(c, run_direct, sizeof(run_direct), "out2/fci_mut_rust" MUT_EXE_EXT)) goto done;
     if (fci_mkdir_p(outdir, NULL) != FCI_OK) goto done;
     const char *source =
-        "fn main() { println!(\"{}\", env!(\"CARGO_PKG_DESCRIPTION\")); }\n";
+        "fn main() { println!(\"{}\", env\n"
+        "    /* gap */ !(\"CARGO_PKG_DESCRIPTION\")); }\n";
     if (!mut_write_text(src, source, 0644U)) goto done;
 
     (void)snprintf(text, sizeof(text), "mutA%u", base);

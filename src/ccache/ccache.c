@@ -3880,8 +3880,8 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
         fci_blake3_update(&h, edig.bytes, 32U);
     }
     fci_blake3_update(&h, dres.combined_digest.bytes, 32U);
-    const bool env_ok = !dres.rust_env_opaque;
-    if (env_ok) {
+    const bool rust_deps_ok = !dres.rust_env_opaque;
+    if (rust_deps_ok) {
         fci_str_list_sort(&dres.rust_env_names);
         hash_str(&h, "rust_env_deps_v1");
         for (size_t i = 0U; i < dres.rust_env_names.count; ++i) {
@@ -3894,7 +3894,7 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
         }
     }
     fci_dep_scan_result_free(&dres);
-    if (!env_ok || !rustc_hash_dep_native_libs(&h, sc, dep_dirs, dep_dir_count)) {
+    if (!rust_deps_ok || !rustc_hash_dep_native_libs(&h, sc, dep_dirs, dep_dir_count)) {
         if (sc != NULL) {
             (void)fci_statcache_flush(sc, NULL);
             fci_statcache_close(sc);

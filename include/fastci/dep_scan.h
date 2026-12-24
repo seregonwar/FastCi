@@ -43,8 +43,9 @@ typedef struct {
     bool           computed_opaque;
     bool           computed_macro_defined;
     /* Rust compile-time environment reads: env!("NAME") / option_env!("NAME").
-     * Names are sorted and hashed by the caller; opaque means an operand could
-     * not be read as a literal, so the caller must not cache. */
+     * Names are sorted and hashed by the caller; opaque means an env! operand or
+     * include/include_str/include_bytes! path could not be read as a literal, so
+     * the caller must not cache. */
     fci_str_list_t rust_env_names;
     bool           rust_env_opaque;
     fci_str_list_t resolved_files;   /* optional sorted list of resolved files (caller frees) */
