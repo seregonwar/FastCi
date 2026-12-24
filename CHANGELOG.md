@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- Rust dependency scanning is now token-based: `env!`/`option_env!`, `include!`/`include_str!`/`include_bytes!`, `mod` declarations and `#[path = "..."]` attributes separated by newlines, comments or other whitespace are recognized. Previously the line-based scanner missed e.g. `env\n!("NAME")`, `include_str\n!("data.txt")` or `mod\nutil;`, so a changed variable or included file could return a stale cached executable. Non-literal include/env operands now make the compile uncached.
+
 ## [0.4.2] - 2026-12-13
 
 ### Fixed

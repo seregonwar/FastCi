@@ -5968,6 +5968,103 @@ static void test_multilang_dep_scanner(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Rust tokenization must see module/include/env macros separated by newlines,
+ * comments or attributes; strings and comments must not create phantom deps. */
+static void test_rust_multiline_dep_tokens(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rustml_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    struct { const char *rel; const char *body; } files[] = {
+        {"rs/main.rs",
+         "/* env!(\"FAKE_BLOCK\") */\n"
+         "// env!(\"FAKE_LINE\")\n"
+         "const FAKE: &str = \"env!(\\\"FAKE_STRING\\\")\";\n"
+         "#[path =\n"
+         " \"alt.rs\"]\n"
+         "mod\n"
+         "    alt;\n"
+         "mod\n"
+         "    util;\n"
+         "static D: &str = include_str /* gap */\n"
+         "    !(\"data.txt\");\n"
+         "const E: &str = env\n"
+         "    !(\"FASTCI_RUST_MULTILINE_ENV\");\n"
+         "fn main() {}\n"},
+        {"rs/alt.rs",  "pub fn alt() -> u32 { 1 }\n"},
+        {"rs/util.rs", "pub fn util() -> u32 { 1 }\n"},
+        {"rs/data.txt", "data-v1\n"}
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); ++i) {
+        char fp[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(fp, sizeof(fp), root, files[i].rel), FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(fp, files[i].body, strlen(files[i].body),
+                                            0644U, &err), FCI_OK);
+    }
+
+    const char *entries[1] = {"rs/main.rs"};
+    const char *rs_dirs[1] = {"rs"};
+    fci_dep_scan_result_t r0, r1, r2, r3;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, entries, 1U, rs_dirs, 1U,
+                               NULL, false, &r0, &err), FCI_OK);
+    EXPECT_EQ_U64(r0.files_scanned, 4U);
+    EXPECT_EQ_U64(r0.rust_env_names.count, 1U);
+    EXPECT_TRUE(r0.rust_env_names.count == 1U &&
+                strcmp(r0.rust_env_names.paths[0], "FASTCI_RUST_MULTILINE_ENV") == 0);
+    EXPECT_TRUE(!r0.rust_env_opaque);
+
+    char p[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(p, sizeof(p), root, "rs/data.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(p, "data-v2\n", 8U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, entries, 1U, rs_dirs, 1U,
+                               NULL, false, &r1, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&r0.combined_digest, &r1.combined_digest));
+
+    EXPECT_EQ_U64(fci_path_join(p, sizeof(p), root, "rs/util.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(p, "pub fn util() -> u32 { 2 }\n", 27U,
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, entries, 1U, rs_dirs, 1U,
+                               NULL, false, &r2, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+
+    EXPECT_EQ_U64(fci_path_join(p, sizeof(p), root, "rs/alt.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(p, "pub fn alt() -> u32 { 2 }\n", 26U,
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, entries, 1U, rs_dirs, 1U,
+                               NULL, false, &r3, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&r2.combined_digest, &r3.combined_digest));
+    fci_dep_scan_result_free(&r0);
+    fci_dep_scan_result_free(&r1);
+    fci_dep_scan_result_free(&r2);
+    fci_dep_scan_result_free(&r3);
+
+    char opaque_rs[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(opaque_rs, sizeof(opaque_rs), root, "rs/opaque.rs"), FCI_OK);
+    const char *opaque_src =
+        "const E: &str = env!(concat!(\"FASTCI\", \"_OPAQUE\"));\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(opaque_rs, opaque_src, strlen(opaque_src),
+                                        0644U, &err), FCI_OK);
+    const char *opaque_entries[1] = {"rs/opaque.rs"};
+    fci_dep_scan_result_t ro;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, opaque_entries, 1U, rs_dirs, 1U,
+                               NULL, false, &ro, &err), FCI_OK);
+    EXPECT_TRUE(ro.rust_env_opaque);
+    fci_dep_scan_result_free(&ro);
+
+    const char *opaque_inc_src =
+        "const I: &str = include_str!(concat!(\"data\", \".txt\"));\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(opaque_rs, opaque_inc_src, strlen(opaque_inc_src),
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, opaque_entries, 1U, rs_dirs, 1U,
+                               NULL, false, &ro, &err), FCI_OK);
+    EXPECT_TRUE(ro.rust_env_opaque);
+    fci_dep_scan_result_free(&ro);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 11. Scheduler direct-spawn shell bypass + persistent statcache + scan_deps ---- */
 static void test_direct_spawn_and_statcache_sched(void) {
     char root[FCI_MAX_PATH], rs_main[FCI_MAX_PATH], rs_mod[FCI_MAX_PATH];
@@ -9819,7 +9916,7 @@ static void test_rust_cargo_env_not_stale(void) {
     fci_err_clear(&err);
     const char *text =
         "fn main() { println!(\"{}:{}\", env!(\"CARGO_PKG_DESCRIPTION\"), "
-        "env!(\"FASTCI_RUST_ENV_PROBE\")); }\n";
+        "env\n!(\"FASTCI_RUST_ENV_PROBE\")); }\n";
     EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
 
     test_env_slot_t saved[2] = {{"CARGO_PKG_DESCRIPTION", false, NULL},
@@ -15930,6 +16027,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_statcache_cross_process_flush);
     RUN_TEST(test_atomic_write_cross_process);
     RUN_TEST(test_multilang_dep_scanner);
+    RUN_TEST(test_rust_multiline_dep_tokens);
     RUN_TEST(test_direct_spawn_and_statcache_sched);
 #if defined(FCI_OS_WINDOWS)
     RUN_TEST(test_windows_child_path_resolution);
