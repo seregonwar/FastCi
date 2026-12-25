@@ -6465,6 +6465,138 @@ static void test_statcache_v2_tamper_and_critical_inputs(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* A same-tick rewrite yields identical size/mtime/ctime/inode. FAST must not
+ * trust such metadata for buffered hashes or manifest record verification;
+ * recent files must verify the stored sample MAC or rehash. */
+static void test_statcache_recent_fast_guards(void) {
+    char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], fpath[FCI_MAX_PATH];
+    char fpath2[FCI_MAX_PATH], fpath3[FCI_MAX_PATH], fpath4[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_scfast_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(sc_path, sizeof(sc_path), root, "sc.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fpath,   sizeof(fpath),   root, "buf.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fpath2,  sizeof(fpath2),  root, "mac.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fpath3,  sizeof(fpath3),  root, "rec.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fpath4,  sizeof(fpath4),  root, "recok.bin"), FCI_OK);
+
+    uint8_t payload_a[64];
+    uint8_t payload_b[64];
+    for (size_t i = 0U; i < sizeof(payload_a); ++i) {
+        payload_a[i] = (uint8_t)((i * 17U + 3U) & 0xFFU);
+        payload_b[i] = payload_a[i];
+    }
+    payload_b[7U] ^= 0x5AU;
+    fci_digest_t da, db;
+    fci_blake3(payload_a, sizeof(payload_a), &da);
+    fci_blake3(payload_b, sizeof(payload_b), &db);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_write_file_atomic(fpath, payload_a, sizeof(payload_a), 0644U, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(fpath2, payload_a, sizeof(payload_a), 0644U, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(fpath3, payload_b, sizeof(payload_b), 0644U, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(fpath4, payload_b, sizeof(payload_b), 0644U, &err),
+                  FCI_OK);
+
+    fci_statcache_t *sc = fci_statcache_open(sc_path);
+    EXPECT_TRUE(sc != NULL);
+    fci_statcache_set_verify(sc, FCI_STATCACHE_FAST);
+
+    /* 1. Fast buffer hit after a cold miss: a same-tick rewrite must not reuse
+     * the old digest even when the captured metadata tuple is identical. */
+    uint8_t *fdata = NULL;
+    size_t   flen  = 0U;
+    fci_stat_t fmeta;
+    memset(&fmeta, 0, sizeof(fmeta));
+    EXPECT_EQ_U64(fci_read_file_meta(fpath, 1024U, &fdata, &flen, &fmeta, &err), FCI_OK);
+    EXPECT_TRUE(fdata != NULL && flen == sizeof(payload_a) && fmeta.exists);
+    fci_digest_t got1, got2;
+    bool hit = true;
+    if (fdata != NULL && flen == sizeof(payload_a)) {
+        fci_statcache_hash_buffer_ex(sc, fpath, fdata, flen, &fmeta, &got1, &hit);
+        EXPECT_TRUE(!hit);
+        EXPECT_TRUE(fci_digest_eq(&got1, &da));
+
+        hit = true;
+        fci_statcache_hash_buffer_ex(sc, fpath, payload_b, sizeof(payload_b), &fmeta,
+                                     &got2, &hit);
+        EXPECT_TRUE(!hit);
+        EXPECT_TRUE(fci_digest_eq(&got2, &db));
+    }
+    free(fdata);
+
+    /* 2. Recent FAST hit with a stored sample MAC verifies the buffer; changed
+     * bytes with identical metadata are caught and rehashed. */
+    fci_statcache_set_verify(sc, FCI_STATCACHE_SAMPLE);
+    fdata = NULL;
+    flen  = 0U;
+    memset(&fmeta, 0, sizeof(fmeta));
+    EXPECT_EQ_U64(fci_read_file_meta(fpath2, 1024U, &fdata, &flen, &fmeta, &err), FCI_OK);
+    if (fdata != NULL && flen == sizeof(payload_a)) {
+        hit = true;
+        fci_statcache_hash_buffer_ex(sc, fpath2, fdata, flen, &fmeta, &got1, &hit);
+        EXPECT_TRUE(!hit);
+        EXPECT_TRUE(fci_digest_eq(&got1, &da));
+        fci_statcache_set_verify(sc, FCI_STATCACHE_FAST);
+        hit = false;
+        fci_statcache_hash_buffer_ex(sc, fpath2, fdata, flen, &fmeta, &got1, &hit);
+        EXPECT_TRUE(hit);
+        EXPECT_TRUE(fci_digest_eq(&got1, &da));
+        hit = true;
+        fci_statcache_hash_buffer_ex(sc, fpath2, payload_b, sizeof(payload_b), &fmeta,
+                                     &got2, &hit);
+        EXPECT_TRUE(!hit);
+        EXPECT_TRUE(fci_digest_eq(&got2, &db));
+    }
+    free(fdata);
+
+    /* 3. Manifest-style record verification in FAST mode must fail for a recent
+     * record without a MAC, even when the metadata tuple matches exactly. */
+    fci_stat_t st3;
+    memset(&st3, 0, sizeof(st3));
+    EXPECT_EQ_U64(fci_stat_exact(fpath3, &st3), FCI_OK);
+    EXPECT_TRUE(st3.exists && st3.size == sizeof(payload_b));
+    fci_statcache_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.size      = st3.size;
+    rec.mtime_ns  = st3.mtime_ns;
+    rec.ctime_ns  = st3.ctime_ns;
+    rec.inode_id  = st3.inode_id;
+    rec.change_id = st3.change_id;
+    rec.flags     = 2U; /* EXACT_META, no HAS_MAC */
+    rec.digest    = da; /* stale digest from the same-tick earlier contents */
+    uint8_t skey[FCI_BLAKE3_OUT_LEN];
+    memset(skey, 0x5A, sizeof(skey));
+    EXPECT_TRUE(!fci_statcache_verify_record(fpath3, skey, FCI_STATCACHE_FAST, &rec));
+
+    /* 4. A recent record with a valid sample MAC still verifies in FAST mode. */
+    fci_statcache_t *sc2 = fci_statcache_open(NULL);
+    EXPECT_TRUE(sc2 != NULL);
+    fci_statcache_set_verify(sc2, FCI_STATCACHE_SAMPLE);
+    fdata = NULL;
+    flen  = 0U;
+    memset(&fmeta, 0, sizeof(fmeta));
+    EXPECT_EQ_U64(fci_read_file_meta(fpath4, 1024U, &fdata, &flen, &fmeta, &err), FCI_OK);
+    if (sc2 != NULL && fdata != NULL && flen == sizeof(payload_b)) {
+        hit = true;
+        fci_statcache_hash_buffer_ex(sc2, fpath4, fdata, flen, &fmeta, &got1, &hit);
+        EXPECT_TRUE(!hit);
+        fci_statcache_record_t rec4;
+        EXPECT_TRUE(fci_statcache_get_record(sc2, fpath4, &rec4));
+        uint8_t key4[FCI_BLAKE3_OUT_LEN];
+        fci_statcache_get_sample_key(sc2, key4);
+        EXPECT_TRUE(fci_statcache_verify_record(fpath4, key4, FCI_STATCACHE_FAST, &rec4));
+    }
+    free(fdata);
+    fci_statcache_close(sc2);
+    fci_statcache_close(sc);
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 14. Remote CAS `file://` backend across isolated ephemeral runners + read-only ---- */
 static void test_remote_cas_file_backend(void) {
     char root[FCI_MAX_PATH], remote_dir[FCI_MAX_PATH], remote_url[FCI_MAX_PATH + 16U];
@@ -16039,6 +16171,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_job_timeout_background_children);
     RUN_TEST(test_multilang_wrap_cache);
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);
+    RUN_TEST(test_statcache_recent_fast_guards);
     RUN_TEST(test_remote_cas_file_backend);
     RUN_TEST(test_remote_cas_blob_integrity_and_parallel);
     RUN_TEST(test_remote_cas_http_server_and_integrity);
