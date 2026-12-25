@@ -124,6 +124,19 @@ static bool sc_mac_eq(const uint8_t a[SC_MAC_LEN], const uint8_t b[SC_MAC_LEN]) 
     return diff == 0U;
 }
 
+/* Files written twice within one filesystem clock tick can keep an identical
+ * (size, mtime, ctime, inode, change_id) tuple; ccache refuses its metadata-only
+ * fast path for freshly created headers for the same race. Treat recently
+ * timestamped files conservatively on every FAST verification path. */
+static bool sc_meta_is_recent(const fci_stat_t *fst) {
+    if (fst == NULL) {
+        return true;
+    }
+    int64_t now_ns = fci_wall_time_ms() * 1000000LL;
+    int64_t newest = (fst->mtime_ns > fst->ctime_ns) ? fst->mtime_ns : fst->ctime_ns;
+    return newest <= 0 || newest > now_ns || (now_ns - newest) < 2000000000LL;
+}
+
 static uint64_t sc_secret_interior_offset(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
                                           const char *path, size_t path_len,
                                           uint64_t file_size, int64_t mtime_ns) {
@@ -815,17 +828,9 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
                             fst.identity_exact;
 
             if (verify == FCI_STATCACHE_FAST && exact_ok) {
-                /* ctime is only as fine-grained as the filesystem clock. A file
-                 * written twice within the same tick can keep identical
-                 * size/mtime/ctime; ccache handles this by refusing its fast
-                 * path for freshly created headers (the same race). For recent
-                 * files, verify the stored head/mid/tail MAC before trusting
-                 * metadata alone; older files keep the zero-I/O fast path. */
-                int64_t now_ns  = fci_wall_time_ms() * 1000000LL;
-                int64_t newest  = (fst.mtime_ns > fst.ctime_ns) ? fst.mtime_ns : fst.ctime_ns;
-                bool    recent  = (newest <= 0 || newest > now_ns ||
-                                   (now_ns - newest) < 2000000000LL);
-                if (!recent) {
+                /* Recent files must verify the stored head/mid/tail MAC before
+                 * trusting metadata alone; older files keep the zero-I/O fast path. */
+                if (!sc_meta_is_recent(&fst)) {
                     *out = slot->digest;
                     sc->hits++;
                     fci_mutex_unlock(sc->mu);
@@ -1078,13 +1083,46 @@ void fci_statcache_hash_buffer_ex(fci_statcache_t *sc,
                         fst.identity_exact;
 
         if (verify == FCI_STATCACHE_FAST && exact_ok) {
-            *out = slot->digest;
-            sc->hits++;
-            fci_mutex_unlock(sc->mu);
-            if (hit_out != NULL) {
-                *hit_out = true;
+            if (!sc_meta_is_recent(&fst)) {
+                *out = slot->digest;
+                sc->hits++;
+                fci_mutex_unlock(sc->mu);
+                if (hit_out != NULL) {
+                    *hit_out = true;
+                }
+                return;
             }
-            return;
+            if ((slot->flags & SC_FLAG_HAS_MAC) != 0U) {
+                uint8_t      exp_mac[SC_MAC_LEN];
+                fci_digest_t cand = slot->digest;
+                memcpy(exp_mac, slot->sample_mac, sizeof(exp_mac));
+                fci_mutex_unlock(sc->mu);
+
+                uint8_t got_mac[SC_MAC_LEN];
+                sc_sample_buf_mac(cur_key, file_path, plen_sz, fst.mtime_ns,
+                                  data, len, got_mac);
+                if (sc_mac_eq(got_mac, exp_mac)) {
+                    fci_mutex_lock(sc->mu);
+                    sc->hits++;
+                    sc->verified_hits++;
+                    fci_mutex_unlock(sc->mu);
+                    *out = cand;
+                    if (hit_out != NULL) {
+                        *hit_out = true;
+                    }
+                    return;
+                }
+                fci_mutex_lock(sc->mu);
+                sc->misses++;
+                sc->tamper_detected++;
+                fci_mutex_unlock(sc->mu);
+                memcpy(sample_mac, got_mac, sizeof(sample_mac));
+                sample_flags = SC_FLAG_HAS_MAC;
+                goto do_hash;
+            }
+            /* Recent file without a stored MAC: rehash instead of trusting
+             * metadata that can be identical across same-tick rewrites. The
+             * mutex is still held and falls through to the miss path below. */
         }
         if (verify == FCI_STATCACHE_SAMPLE && meta_ok &&
             (slot->flags & SC_FLAG_HAS_MAC) != 0U) {
@@ -1270,11 +1308,17 @@ bool fci_statcache_verify_record(const char *file_path,
             !fst.exists || fst.is_dir || !fst.identity_exact) {
             return false;
         }
-        return fst.size == rec->size &&
-               fst.mtime_ns == rec->mtime_ns &&
-               fst.ctime_ns == rec->ctime_ns &&
-               fst.inode_id == rec->inode_id &&
-               fst.change_id == rec->change_id;
+        if (fst.size != rec->size ||
+            fst.mtime_ns != rec->mtime_ns ||
+            fst.ctime_ns != rec->ctime_ns ||
+            fst.inode_id != rec->inode_id ||
+            fst.change_id != rec->change_id) {
+            return false;
+        }
+        if (!sc_meta_is_recent(&fst)) {
+            return true;
+        }
+        /* Recent FAST record: fall through and verify the stored sample MAC. */
     }
 
     if (sample_key == NULL || (rec->flags & SC_FLAG_HAS_MAC) == 0U) {
