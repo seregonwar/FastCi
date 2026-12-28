@@ -13636,20 +13636,106 @@ static void test_dep_scan_audit_regressions(void) {
 
     /* 3. Python multi-import: from pkg import a, b, c */
     char py_main[FCI_MAX_PATH], py_a[FCI_MAX_PATH], py_b[FCI_MAX_PATH], py_c[FCI_MAX_PATH];
+    char py_init[FCI_MAX_PATH];
     EXPECT_EQ_U64(fci_path_join(py_main, sizeof(py_main), root, "app.py"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(py_a,    sizeof(py_a),    root, "pkg/a.py"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(py_b,    sizeof(py_b),    root, "pkg/b.py"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(py_c,    sizeof(py_c),    root, "pkg/c.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_init, sizeof(py_init), root, "pkg/__init__.py"), FCI_OK);
     const char *py_body = "from pkg import a, b, c\n";
     EXPECT_EQ_U64(fci_write_file_atomic(py_main, py_body, strlen(py_body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_init, "PKG = 1\n", 8U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(py_a, "A = 1\n", 6U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(py_b, "B = 2\n", 6U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(py_c, "C = 3\n", 6U, 0644U, &err), FCI_OK);
     const char *py_ent[1] = {"app.py"};
     fci_dep_scan_result_t pyr;
     EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, py_ent, 1U, NULL, 0U, NULL, false, &pyr, &err), FCI_OK);
-    EXPECT_EQ_U64(pyr.files_scanned, 4U);
+    EXPECT_EQ_U64(pyr.files_scanned, 5U);
     fci_dep_scan_result_free(&pyr);
+
+    /* 3b. Python parenthesized and backslash-continued imports */
+    char py_multi[FCI_MAX_PATH], py_d[FCI_MAX_PATH], py_e[FCI_MAX_PATH];
+    char py_f[FCI_MAX_PATH], py_g[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(py_multi, sizeof(py_multi), root, "multi.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_d,     sizeof(py_d),     root, "pkg/d.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_e,     sizeof(py_e),     root, "pkg/e.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_f,     sizeof(py_f),     root, "pkg/f.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_g,     sizeof(py_g),     root, "pkg/g.py"), FCI_OK);
+    const char *py_multi_body =
+        "from pkg import (\n"
+        "    a,\n"
+        "    b as bb,  # alias with comment\n"
+        "\n"
+        "    c,\n"
+        ")\n"
+        "from pkg import d, \\\n"
+        "    e\n"
+        "import pkg.f, \\\n"
+        "    pkg.g\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(py_multi, py_multi_body, strlen(py_multi_body),
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_d, "D = 4\n", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_e, "E = 5\n", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_f, "F = 6\n", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_g, "G = 7\n", 6U, 0644U, &err), FCI_OK);
+    const char *py_multi_ent[1] = {"multi.py"};
+    fci_dep_scan_result_t pm1, pm2;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, py_multi_ent, 1U, NULL, 0U,
+                               NULL, false, &pm1, &err), FCI_OK);
+    EXPECT_EQ_U64(pm1.files_scanned, 9U);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_e, "E = 55\n", 7U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, py_multi_ent, 1U, NULL, 0U,
+                               NULL, false, &pm2, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&pm1.combined_digest, &pm2.combined_digest));
+    fci_dep_scan_result_free(&pm1);
+    fci_dep_scan_result_free(&pm2);
+
+    /* 3c. Dotted imports must hash parent package __init__.py files, and
+     * relative imports must resolve the package init and imported submodule. */
+    char py_dotted[FCI_MAX_PATH], py_rel[FCI_MAX_PATH], py_relsub[FCI_MAX_PATH];
+    char py_sub_init[FCI_MAX_PATH], py_sub_c[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(py_dotted,  sizeof(py_dotted),  root, "dotted.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_rel,     sizeof(py_rel),     root, "pkg/rel.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_relsub,  sizeof(py_relsub),  root, "pkg/relsub.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_sub_init, sizeof(py_sub_init), root, "pkg/sub/__init__.py"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(py_sub_c,   sizeof(py_sub_c),   root, "pkg/sub/c.py"), FCI_OK);
+    const char *py_dotted_body = "import pkg.a\n";
+    const char *py_rel_body    = "from . import a\n";
+    const char *py_relsub_body = "from .sub import c\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(py_dotted, py_dotted_body, strlen(py_dotted_body),
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_rel, py_rel_body, strlen(py_rel_body),
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_relsub, py_relsub_body, strlen(py_relsub_body),
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_sub_init, "SUB = 1\n", 8U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_sub_c, "SC = 1\n", 7U, 0644U, &err), FCI_OK);
+    const char *py_dotted_ent[1] = {"dotted.py"};
+    fci_dep_scan_result_t pd1, pd2;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, py_dotted_ent, 1U, NULL, 0U,
+                               NULL, false, &pd1, &err), FCI_OK);
+    EXPECT_EQ_U64(pd1.files_scanned, 3U);
+    EXPECT_EQ_U64(fci_write_file_atomic(py_init, "PKG = 2\n", 8U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, py_dotted_ent, 1U, NULL, 0U,
+                               NULL, false, &pd2, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&pd1.combined_digest, &pd2.combined_digest));
+    fci_dep_scan_result_free(&pd1);
+    fci_dep_scan_result_free(&pd2);
+
+    const char *py_rel_ent[1] = {"pkg/rel.py"};
+    fci_dep_scan_result_t pr;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, py_rel_ent, 1U, NULL, 0U,
+                               NULL, false, &pr, &err), FCI_OK);
+    EXPECT_EQ_U64(pr.files_scanned, 3U);
+    fci_dep_scan_result_free(&pr);
+
+    const char *py_relsub_ent[1] = {"pkg/relsub.py"};
+    fci_dep_scan_result_t prs;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, py_relsub_ent, 1U, NULL, 0U,
+                               NULL, false, &prs, &err), FCI_OK);
+    EXPECT_EQ_U64(prs.files_scanned, 4U);
+    fci_dep_scan_result_free(&prs);
 
     /* 4. JS multi-line import { ... } from './dep.js' */
     char js_main[FCI_MAX_PATH], js_dep[FCI_MAX_PATH];

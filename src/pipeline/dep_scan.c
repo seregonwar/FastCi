@@ -3323,6 +3323,20 @@ static bool try_resolve_py_mod(const char *base_dir, const char *mod_slash, path
     return false;
 }
 
+static void enqueue_python_package_inits(const char *base_dir, const char *mod_slash,
+                                         path_queue_t *queue) {
+    if (base_dir == NULL || mod_slash == NULL || mod_slash[0] == '\0') return;
+    size_t len = strlen(mod_slash);
+    for (size_t i = 0U; i < len; ++i) {
+        if (mod_slash[i] != '/') continue;
+        char rel[1056];
+        int  n = snprintf(rel, sizeof(rel), "%.*s/__init__.py", (int)i, mod_slash);
+        if (n > 0 && (size_t)n < sizeof(rel)) {
+            (void)try_enqueue_file(base_dir, rel, queue);
+        }
+    }
+}
+
 static void resolve_python_module(const char *cur_dir, size_t leading_dots,
                                   const char *dotted_mod, const char *imported_sym,
                                   const char *workspace_root,
@@ -3346,18 +3360,20 @@ static void resolve_python_module(const char *cur_dir, size_t leading_dots,
             dir_of_path(base, parent, sizeof(parent));
             (void)snprintf(base, sizeof(base), "%s", parent);
         }
-        bool found = false;
+        bool found = try_enqueue_file(base, "__init__.py", queue);
         if (mlen > 0) {
-            found = try_resolve_py_mod(base, slash_mod, queue);
+            if (try_resolve_py_mod(base, slash_mod, queue)) found = true;
+            enqueue_python_package_inits(base, slash_mod, queue);
         }
-        if (!found && imported_sym != NULL && imported_sym[0] != '\0') {
+        if (imported_sym != NULL && imported_sym[0] != '\0') {
             char combined[1024];
             if (mlen > 0) {
                 (void)snprintf(combined, sizeof(combined), "%s/%s", slash_mod, imported_sym);
             } else {
                 (void)snprintf(combined, sizeof(combined), "%s", imported_sym);
             }
-            found = try_resolve_py_mod(base, combined, queue);
+            if (try_resolve_py_mod(base, combined, queue)) found = true;
+            enqueue_python_package_inits(base, combined, queue);
         }
         if (!found) {
             (*unresolved_sys)++;
@@ -3371,16 +3387,17 @@ static void resolve_python_module(const char *cur_dir, size_t leading_dots,
 
     bool found = false;
     if (try_resolve_py_mod(cur_dir, slash_mod, queue)) found = true;
+    enqueue_python_package_inits(cur_dir, slash_mod, queue);
     for (size_t i = 0; i < search_dir_count; ++i) {
         char base[FCI_MAX_PATH];
-        if (resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base)) &&
-            try_resolve_py_mod(base, slash_mod, queue)) {
-            found = true;
+        if (resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base))) {
+            if (try_resolve_py_mod(base, slash_mod, queue)) found = true;
+            enqueue_python_package_inits(base, slash_mod, queue);
         }
     }
-    if (workspace_root != NULL && workspace_root[0] != '\0' &&
-        try_resolve_py_mod(workspace_root, slash_mod, queue)) {
-        found = true;
+    if (workspace_root != NULL && workspace_root[0] != '\0') {
+        if (try_resolve_py_mod(workspace_root, slash_mod, queue)) found = true;
+        enqueue_python_package_inits(workspace_root, slash_mod, queue);
     }
 
     /* `from pkg import name` may import a submodule pkg/name.py even when
@@ -3390,17 +3407,18 @@ static void resolve_python_module(const char *cur_dir, size_t leading_dots,
         int  n = snprintf(combined, sizeof(combined), "%s/%s", slash_mod, imported_sym);
         if (n > 0 && (size_t)n < sizeof(combined)) {
             if (try_resolve_py_mod(cur_dir, combined, queue)) found = true;
+            enqueue_python_package_inits(cur_dir, combined, queue);
             for (size_t i = 0; i < search_dir_count; ++i) {
                 char base[FCI_MAX_PATH];
                 if (resolve_search_base(search_dirs[i], workspace_root, base,
-                                        sizeof(base)) &&
-                    try_resolve_py_mod(base, combined, queue)) {
-                    found = true;
+                                        sizeof(base))) {
+                    if (try_resolve_py_mod(base, combined, queue)) found = true;
+                    enqueue_python_package_inits(base, combined, queue);
                 }
             }
-            if (workspace_root != NULL && workspace_root[0] != '\0' &&
-                try_resolve_py_mod(workspace_root, combined, queue)) {
-                found = true;
+            if (workspace_root != NULL && workspace_root[0] != '\0') {
+                if (try_resolve_py_mod(workspace_root, combined, queue)) found = true;
+                enqueue_python_package_inits(workspace_root, combined, queue);
             }
         }
     }
@@ -3410,128 +3428,214 @@ static void resolve_python_module(const char *cur_dir, size_t leading_dots,
 }
 
 /* Scan Python sources: `import a.b` and `from .pkg import sym` */
+static bool py_is_ws(uint8_t c) {
+    return c == (uint8_t)' ' || c == (uint8_t)'\t' ||
+           c == (uint8_t)'\r' || c == (uint8_t)'\n';
+}
+
+/* Parse a complete Python import statement after comment stripping and
+ * backslash/parenthesized line joining. */
+static void py_parse_import_stmt(const char *stmt, size_t slen,
+                                 const char *cur_dir,
+                                 const char *workspace_root,
+                                 const char *const *search_dirs, size_t search_dir_count,
+                                 path_queue_t *queue, size_t *unresolved_sys) {
+    const uint8_t *s = (const uint8_t *)stmt;
+    size_t         k = 0U;
+    while (k < slen && py_is_ws(s[k])) k++;
+
+    if (k + 4U <= slen && memcmp(s + k, "from", 4U) == 0 &&
+        (k + 4U == slen || s[k + 4U] == (uint8_t)' ' ||
+         s[k + 4U] == (uint8_t)'\t')) {
+        k += 4U;
+        while (k < slen && py_is_ws(s[k])) k++;
+        size_t dots = 0U;
+        while (k < slen && s[k] == (uint8_t)'.') {
+            dots++;
+            k++;
+        }
+        size_t m0 = k;
+        while (k < slen && (is_ident_char(s[k]) || s[k] == (uint8_t)'.')) k++;
+        size_t mlen = k - m0;
+        char   mod[256];
+        if (mlen < sizeof(mod)) {
+            memcpy(mod, s + m0, mlen);
+            mod[mlen] = '\0';
+        } else {
+            mod[0] = '\0';
+        }
+        while (k < slen && py_is_ws(s[k])) k++;
+
+        if (!(k + 6U <= slen && memcmp(s + k, "import", 6U) == 0 &&
+              (k + 6U == slen || py_is_ws(s[k + 6U]) ||
+               s[k + 6U] == (uint8_t)'('))) {
+            resolve_python_module(cur_dir, dots, mod, NULL, workspace_root,
+                                  search_dirs, search_dir_count, queue, unresolved_sys);
+            return;
+        }
+        k += 6U;
+        bool resolved_any = false;
+        while (k < slen) {
+            while (k < slen &&
+                   (py_is_ws(s[k]) || s[k] == (uint8_t)'(' || s[k] == (uint8_t)')' ||
+                    s[k] == (uint8_t)',')) {
+                k++;
+            }
+            if (k >= slen || s[k] == (uint8_t)';') break;
+            if (s[k] == (uint8_t)'*') {
+                resolve_python_module(cur_dir, dots, mod, NULL, workspace_root,
+                                      search_dirs, search_dir_count, queue,
+                                      unresolved_sys);
+                resolved_any = true;
+                k++;
+                continue;
+            }
+            if (!is_ident_char(s[k])) {
+                k++;
+                continue;
+            }
+            size_t s0 = k;
+            while (k < slen && is_ident_char(s[k])) k++;
+            size_t sl = k - s0;
+            if (sl > 0U && sl < 128U) {
+                char sym[128];
+                memcpy(sym, s + s0, sl);
+                sym[sl] = '\0';
+                resolve_python_module(cur_dir, dots, mod, sym, workspace_root,
+                                      search_dirs, search_dir_count, queue,
+                                      unresolved_sys);
+                resolved_any = true;
+            }
+            while (k < slen && py_is_ws(s[k])) k++;
+            if (k + 2U <= slen && memcmp(s + k, "as", 2U) == 0 &&
+                (k + 2U == slen || !is_ident_char(s[k + 2U]))) {
+                k += 2U;
+                while (k < slen && py_is_ws(s[k])) k++;
+                while (k < slen && is_ident_char(s[k])) k++;
+            }
+        }
+        if (!resolved_any) {
+            resolve_python_module(cur_dir, dots, mod, NULL, workspace_root,
+                                  search_dirs, search_dir_count, queue, unresolved_sys);
+        }
+        return;
+    }
+
+    if (k + 6U <= slen && memcmp(s + k, "import", 6U) == 0 &&
+        (k + 6U == slen || s[k + 6U] == (uint8_t)' ' ||
+         s[k + 6U] == (uint8_t)'\t')) {
+        k += 6U;
+        while (k < slen) {
+            while (k < slen &&
+                   (py_is_ws(s[k]) || s[k] == (uint8_t)',')) {
+                k++;
+            }
+            if (k >= slen || s[k] == (uint8_t)';') break;
+            size_t m0 = k;
+            while (k < slen && (is_ident_char(s[k]) || s[k] == (uint8_t)'.')) k++;
+            size_t mlen = k - m0;
+            if (mlen > 0U && mlen < 256U) {
+                char mod[256];
+                memcpy(mod, s + m0, mlen);
+                mod[mlen] = '\0';
+                resolve_python_module(cur_dir, 0U, mod, NULL, workspace_root,
+                                      search_dirs, search_dir_count, queue,
+                                      unresolved_sys);
+            }
+            while (k < slen && py_is_ws(s[k])) k++;
+            if (k + 2U <= slen && memcmp(s + k, "as", 2U) == 0 &&
+                (k + 2U == slen || !is_ident_char(s[k + 2U]))) {
+                k += 2U;
+                while (k < slen && py_is_ws(s[k])) k++;
+                while (k < slen && is_ident_char(s[k])) k++;
+            } else if (k < slen && s[k] != (uint8_t)',' && s[k] != (uint8_t)';') {
+                k++;
+            }
+        }
+    }
+}
+
+/* Scan Python sources: `import a.b`, `from .pkg import sym`, including
+ * parenthesized/bracketed lists and backslash line continuations. */
 static void scan_python_buffer(const uint8_t *buf, size_t len,
                                const char *current_file,
                                const char *workspace_root,
                                const char *const *search_dirs, size_t search_dir_count,
                                path_queue_t *queue,
                                size_t *unresolved_sys) {
-    char cur_dir[FCI_MAX_PATH];
+    char   cur_dir[FCI_MAX_PATH];
     dir_of_path(current_file, cur_dir, sizeof(cur_dir));
-    size_t pos = 0;
+    size_t pos = 0U;
 
     while (pos < len) {
         size_t         nl_off   = fci_find_byte(buf + pos, len - pos, '\n');
         size_t         line_end = pos + nl_off;
         size_t         line_len = nl_off;
         const uint8_t *line     = buf + pos;
-
-        if (line_len > 0 && line[line_len - 1U] == '\r') {
+        if (line_len > 0U && line[line_len - 1U] == (uint8_t)'\r') {
             line_len--;
         }
 
         size_t hash = fci_find_byte(line, line_len, '#');
         size_t clen = (hash < line_len) ? hash : line_len;
+        size_t k    = 0U;
+        while (k < clen && (line[k] == (uint8_t)' ' || line[k] == (uint8_t)'\t')) k++;
 
-        size_t k = 0;
-        while (k < clen && (line[k] == ' ' || line[k] == '\t')) {
-            k++;
+        bool is_from = (k + 5U <= clen && memcmp(line + k, "from", 4U) == 0 &&
+                        (line[k + 4U] == (uint8_t)' ' || line[k + 4U] == (uint8_t)'\t'));
+        bool is_imp  = (k + 7U <= clen && memcmp(line + k, "import", 6U) == 0 &&
+                        (line[k + 6U] == (uint8_t)' ' || line[k + 6U] == (uint8_t)'\t'));
+        if (!is_from && !is_imp) {
+            pos = (line_end < len) ? (line_end + 1U) : len;
+            continue;
         }
 
-        if (k + 5U <= clen && memcmp(line + k, "from", 4U) == 0 &&
-            (line[k + 4U] == ' ' || line[k + 4U] == '\t')) {
-            k += 4U;
-            while (k < clen && (line[k] == ' ' || line[k] == '\t')) {
-                k++;
+        char     stmt[16384];
+        size_t   slen  = 0U;
+        unsigned depth = 0U;
+        size_t   cur   = pos;
+        for (;;) {
+            size_t         e    = fci_find_byte(buf + cur, len - cur, '\n');
+            size_t         lend = cur + e;
+            size_t         llen = e;
+            const uint8_t *lp   = buf + cur;
+            if (llen > 0U && lp[llen - 1U] == (uint8_t)'\r') llen--;
+
+            size_t lhash = fci_find_byte(lp, llen, '#');
+            size_t code_len = (lhash < llen) ? lhash : llen;
+            size_t trimmed  = code_len;
+            while (trimmed > 0U &&
+                   (lp[trimmed - 1U] == (uint8_t)' ' || lp[trimmed - 1U] == (uint8_t)'\t')) {
+                trimmed--;
             }
-            size_t dots = 0;
-            while (k < clen && line[k] == '.') {
-                dots++;
-                k++;
+            bool cont = (trimmed > 0U && lp[trimmed - 1U] == (uint8_t)'\\');
+            if (cont) code_len = trimmed - 1U;
+
+            for (size_t i = 0U; i < code_len; ++i) {
+                uint8_t ch = lp[i];
+                if (ch == (uint8_t)'(' || ch == (uint8_t)'[' || ch == (uint8_t)'{') {
+                    depth++;
+                } else if ((ch == (uint8_t)')' || ch == (uint8_t)']' ||
+                            ch == (uint8_t)'}') && depth > 0U) {
+                    depth--;
+                }
+                if (slen + 1U < sizeof(stmt)) {
+                    stmt[slen++] = (char)ch;
+                }
             }
-            size_t m0 = k;
-            while (k < clen && (is_ident_char(line[k]) || line[k] == '.')) {
-                k++;
-            }
-            size_t mlen = k - m0;
-            char   mod[256];
-            if (mlen < sizeof(mod)) {
-                memcpy(mod, line + m0, mlen);
-                mod[mlen] = '\0';
-            } else {
-                mod[0] = '\0';
+            if (slen + 1U < sizeof(stmt)) {
+                stmt[slen++] = ' ';
+            } else if (slen > 0U) {
+                stmt[slen - 1U] = ' ';
             }
 
-            while (k < clen && (line[k] == ' ' || line[k] == '\t')) {
-                k++;
-            }
-            bool resolved_any = false;
-            if (k + 6U <= clen && memcmp(line + k, "import", 6U) == 0 &&
-                (k + 6U == clen || line[k + 6U] == ' ' || line[k + 6U] == '\t' ||
-                 line[k + 6U] == '(')) {
-                k += 6U;
-                while (k < clen) {
-                    while (k < clen && (line[k] == ' ' || line[k] == '\t' ||
-                                        line[k] == '(' || line[k] == ',')) {
-                        k++;
-                    }
-                    if (k >= clen || line[k] == ')' || line[k] == '\\') {
-                        break;
-                    }
-                    size_t s0 = k;
-                    while (k < clen && is_ident_char(line[k])) {
-                        k++;
-                    }
-                    size_t sl = k - s0;
-                    if (sl > 0 && sl < 128U) {
-                        char sym[128];
-                        memcpy(sym, line + s0, sl);
-                        sym[sl] = '\0';
-                        resolve_python_module(cur_dir, dots, mod, sym, workspace_root,
-                                              search_dirs, search_dir_count, queue, unresolved_sys);
-                        resolved_any = true;
-                    }
-                    /* Skip optional `as alias` until next comma */
-                    size_t comma = fci_find_byte(line + k, clen - k, ',');
-                    if (comma >= clen - k) {
-                        break;
-                    }
-                    k += comma + 1U;
-                }
-            }
-            if (!resolved_any) {
-                resolve_python_module(cur_dir, dots, mod, NULL, workspace_root,
-                                      search_dirs, search_dir_count, queue, unresolved_sys);
-            }
-        } else if (k + 7U <= clen && memcmp(line + k, "import", 6U) == 0 &&
-                   (line[k + 6U] == ' ' || line[k + 6U] == '\t')) {
-            k += 6U;
-            while (k < clen) {
-                while (k < clen && (line[k] == ' ' || line[k] == '\t' || line[k] == ',')) {
-                    k++;
-                }
-                size_t m0 = k;
-                while (k < clen && (is_ident_char(line[k]) || line[k] == '.')) {
-                    k++;
-                }
-                size_t mlen = k - m0;
-                if (mlen > 0 && mlen < 256U) {
-                    char mod[256];
-                    memcpy(mod, line + m0, mlen);
-                    mod[mlen] = '\0';
-                    resolve_python_module(cur_dir, 0U, mod, NULL, workspace_root,
-                                          search_dirs, search_dir_count, queue, unresolved_sys);
-                }
-                /* Skip optional `as alias` until next comma */
-                size_t comma = fci_find_byte(line + k, clen - k, ',');
-                if (comma >= clen - k) {
-                    break;
-                }
-                k += comma + 1U;
-            }
+            cur = (lend < len) ? (lend + 1U) : len;
+            if ((!cont && depth == 0U) || cur >= len) break;
         }
-
-        pos = (line_end < len) ? (line_end + 1U) : len;
+        stmt[slen] = '\0';
+        py_parse_import_stmt(stmt, slen, cur_dir, workspace_root,
+                             search_dirs, search_dir_count, queue, unresolved_sys);
+        pos = cur;
     }
 }
 
