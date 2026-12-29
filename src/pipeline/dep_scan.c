@@ -3681,8 +3681,23 @@ static void resolve_js_spec(const char *spec, const char *cur_dir,
 static bool extract_quoted_after(const uint8_t *line, size_t start, size_t len,
                                  char *out, size_t out_cap) {
     size_t p = start;
-    while (p < len && (line[p] == ' ' || line[p] == '\t' || line[p] == '(')) {
-        p++;
+    for (;;) {
+        while (p < len && (line[p] == ' ' || line[p] == '\t' || line[p] == '(')) {
+            p++;
+        }
+        if (p + 1U < len && line[p] == '/' && line[p + 1U] == '*') {
+            p += 2U;
+            while (p + 1U < len &&
+                   !(line[p] == '*' && line[p + 1U] == '/')) {
+                p++;
+            }
+            if (p + 1U >= len) {
+                return false; /* block comment continues on a later line */
+            }
+            p += 2U;
+            continue;
+        }
+        break;
     }
     if (p >= len || (line[p] != '\'' && line[p] != '"')) {
         return false;
@@ -3837,6 +3852,7 @@ static void scan_js_buffer(const uint8_t *buf, size_t len,
     dir_of_path(current_file, cur_dir, sizeof(cur_dir));
     bool   in_block_comment = false;
     bool   in_import_export = false;
+    bool   expect_spec       = false;
     size_t pos              = 0;
 
     while (pos < len) {
@@ -3858,20 +3874,34 @@ static void scan_js_buffer(const uint8_t *buf, size_t len,
             }
 
             char spec[512];
-            bool starts_imp =
-                (k + 6U <= clen && memcmp(line + k, "import", 6U) == 0 &&
-                 (k + 6U == clen || line[k + 6U] == ' ' || line[k + 6U] == '\t' ||
-                  line[k + 6U] == '\'' || line[k + 6U] == '"' || line[k + 6U] == '{' ||
-                  line[k + 6U] == '*')) ||
-                (k + 6U <= clen && memcmp(line + k, "export", 6U) == 0 &&
-                 (k + 6U < clen && (line[k + 6U] == ' ' || line[k + 6U] == '\t' ||
-                  line[k + 6U] == '{' || line[k + 6U] == '*')));
+            bool starts_import = (k + 6U <= clen && memcmp(line + k, "import", 6U) == 0 &&
+                                  (k + 6U == clen || line[k + 6U] == ' ' ||
+                                   line[k + 6U] == '\t' || line[k + 6U] == '\'' ||
+                                   line[k + 6U] == '"' || line[k + 6U] == '{' ||
+                                   line[k + 6U] == '*'));
+            bool starts_export = (k + 6U <= clen && memcmp(line + k, "export", 6U) == 0 &&
+                                  (k + 6U < clen && (line[k + 6U] == ' ' ||
+                                   line[k + 6U] == '\t' || line[k + 6U] == '{' ||
+                                   line[k + 6U] == '*')));
+            bool starts_imp = starts_import || starts_export;
 
-            /* `import '...'`, single-line or multi-line `import/export { ... } from '...'` */
-            if (starts_imp || in_import_export) {
-                bool extracted = false;
+            /* `import/export ... from '...'` possibly split across lines/comments */
+            if (expect_spec && !starts_imp) {
+                if (extract_quoted_after(line, 0U, clen, spec, sizeof(spec))) {
+                    resolve_js_spec(spec, cur_dir, workspace_root,
+                                    search_dirs, search_dir_count, queue, unresolved_sys);
+                    expect_spec       = false;
+                    in_import_export  = false;
+                } else if (fci_find_byte(line + k, clen - k, ';') < clen - k) {
+                    expect_spec       = false;
+                    in_import_export  = false;
+                }
+            } else if (starts_imp || in_import_export) {
+                expect_spec = false;
+                bool   extracted = false;
+                bool   saw_from  = false;
                 size_t search_start = starts_imp ? (k + 6U) : k;
-                if (starts_imp && memcmp(line + k, "import", 6U) == 0 &&
+                if (starts_import &&
                     extract_quoted_after(line, k + 6U, clen, spec, sizeof(spec))) {
                     extracted = true;
                 } else {
@@ -3879,7 +3909,9 @@ static void scan_js_buffer(const uint8_t *buf, size_t len,
                         if (memcmp(line + p, "from", 4U) == 0 &&
                             (p == 0 || !is_ident_char(line[p - 1U])) &&
                             (p + 4U == clen || !is_ident_char(line[p + 4U]))) {
-                            if (extract_quoted_after(line, p + 4U, clen, spec, sizeof(spec))) {
+                            saw_from = true;
+                            if (extract_quoted_after(line, p + 4U, clen,
+                                                     spec, sizeof(spec))) {
                                 extracted = true;
                             }
                             break;
@@ -3890,11 +3922,25 @@ static void scan_js_buffer(const uint8_t *buf, size_t len,
                     resolve_js_spec(spec, cur_dir, workspace_root,
                                     search_dirs, search_dir_count, queue, unresolved_sys);
                     in_import_export = false;
+                    expect_spec      = false;
                 } else if (starts_imp) {
-                    /* Track multi-line `import { ... } from '...'` / `export { ... } from '...'` */
                     bool has_lbrace = (fci_find_byte(line + k, clen - k, '{') < clen - k);
+                    bool has_star   = (fci_find_byte(line + k, clen - k, '*') < clen - k);
                     bool has_semi   = (fci_find_byte(line + k, clen - k, ';') < clen - k);
-                    in_import_export = has_lbrace && !has_semi;
+                    if (saw_from && !has_semi) {
+                        /* `import x from` / `export ... from` with specifier on next line */
+                        expect_spec      = true;
+                        in_import_export = false;
+                    } else if (starts_import) {
+                        /* `import x`, `import { ... }`, `import * as ...` spanning lines */
+                        in_import_export = !has_semi;
+                    } else {
+                        in_import_export = !has_semi && (has_lbrace || has_star);
+                    }
+                } else if (saw_from &&
+                           fci_find_byte(line + k, clen - k, ';') >= clen - k) {
+                    expect_spec      = true;
+                    in_import_export = false;
                 } else if (fci_find_byte(line + k, clen - k, ';') < clen - k) {
                     in_import_export = false;
                 }
