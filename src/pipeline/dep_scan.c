@@ -3697,6 +3697,135 @@ static bool extract_quoted_after(const uint8_t *line, size_t start, size_t len,
     return true;
 }
 
+static bool js_ident_char(uint8_t c) {
+    return (c >= (uint8_t)'A' && c <= (uint8_t)'Z') ||
+           (c >= (uint8_t)'a' && c <= (uint8_t)'z') ||
+           (c >= (uint8_t)'0' && c <= (uint8_t)'9') ||
+           c == (uint8_t)'_' || c == (uint8_t)'$' || c >= 0x80U;
+}
+
+static void js_skip_ws_comments(const uint8_t *buf, size_t len, size_t *pos) {
+    size_t p = *pos;
+    for (;;) {
+        while (p < len &&
+               (buf[p] == (uint8_t)' ' || buf[p] == (uint8_t)'\t' ||
+                buf[p] == (uint8_t)'\r' || buf[p] == (uint8_t)'\n' ||
+                buf[p] == (uint8_t)'\f' || buf[p] == (uint8_t)'\v')) {
+            p++;
+        }
+        if (p + 1U < len && buf[p] == (uint8_t)'/' && buf[p + 1U] == (uint8_t)'/') {
+            p += 2U;
+            while (p < len && buf[p] != (uint8_t)'\n') p++;
+            continue;
+        }
+        if (p + 1U < len && buf[p] == (uint8_t)'/' && buf[p + 1U] == (uint8_t)'*') {
+            p += 2U;
+            while (p + 1U < len &&
+                   !(buf[p] == (uint8_t)'*' && buf[p + 1U] == (uint8_t)'/')) {
+                p++;
+            }
+            p = (p + 1U < len) ? (p + 2U) : len;
+            continue;
+        }
+        break;
+    }
+    *pos = p;
+}
+
+static bool js_read_spec_string(const uint8_t *buf, size_t len, size_t *pos,
+                                char *out, size_t cap) {
+    if (*pos >= len) return false;
+    uint8_t q = buf[*pos];
+    if (q != (uint8_t)'\'' && q != (uint8_t)'"' && q != (uint8_t)'`') return false;
+    size_t p = *pos + 1U;
+    size_t o = 0U;
+    while (p < len) {
+        uint8_t c = buf[p++];
+        if (c == q) {
+            out[o] = '\0';
+            *pos = p;
+            return true;
+        }
+        if (q == (uint8_t)'`' && c == (uint8_t)'$' &&
+            p < len && buf[p] == (uint8_t)'{') {
+            return false; /* dynamic template expression */
+        }
+        if (c == (uint8_t)'\\') {
+            if (p >= len) return false;
+            uint8_t e = buf[p++];
+            if (e == (uint8_t)'\\' || e == (uint8_t)'/' || e == (uint8_t)'\'' ||
+                e == (uint8_t)'"' || e == (uint8_t)'`') {
+                c = e;
+            } else if (e == (uint8_t)'n') {
+                c = (uint8_t)'\n';
+            } else if (e == (uint8_t)'r') {
+                c = (uint8_t)'\r';
+            } else if (e == (uint8_t)'t') {
+                c = (uint8_t)'\t';
+            } else {
+                return false;
+            }
+        }
+        if (c == 0U || o + 1U >= cap) return false;
+        out[o++] = (char)c;
+    }
+    return false;
+}
+
+/* Resolve static string specifiers of require(...) and dynamic import(...),
+ * including multiline calls and comments between tokens. */
+static void scan_js_module_calls(const uint8_t *buf, size_t len,
+                                 const char *cur_dir,
+                                 const char *workspace_root,
+                                 const char *const *search_dirs, size_t search_dir_count,
+                                 path_queue_t *queue, size_t *unresolved_sys) {
+    size_t p = 0U;
+    while (p < len) {
+        js_skip_ws_comments(buf, len, &p);
+        if (p >= len) break;
+        uint8_t c = buf[p];
+        if (c == (uint8_t)'\'' || c == (uint8_t)'"' || c == (uint8_t)'`') {
+            size_t q = p + 1U;
+            while (q < len) {
+                if (buf[q] == (uint8_t)'\\') {
+                    q += 2U;
+                    continue;
+                }
+                if (buf[q] == c) {
+                    q++;
+                    break;
+                }
+                q++;
+            }
+            p = q;
+            continue;
+        }
+        if (!js_ident_char(c)) {
+            p++;
+            continue;
+        }
+        size_t s0 = p;
+        while (p < len && js_ident_char(buf[p])) p++;
+        size_t sl = p - s0;
+        bool is_call = (sl == 7U && memcmp(buf + s0, "require", 7U) == 0) ||
+                       (sl == 6U && memcmp(buf + s0, "import", 6U) == 0);
+        if (!is_call) continue;
+        size_t q = p;
+        js_skip_ws_comments(buf, len, &q);
+        if (q >= len || buf[q] != (uint8_t)'(') continue;
+        q++;
+        js_skip_ws_comments(buf, len, &q);
+        if (q >= len) continue;
+        char   spec[512];
+        size_t q2 = q;
+        if (js_read_spec_string(buf, len, &q2, spec, sizeof(spec))) {
+            resolve_js_spec(spec, cur_dir, workspace_root,
+                            search_dirs, search_dir_count, queue, unresolved_sys);
+            p = q2;
+        }
+    }
+}
+
 /* Scan JS / TypeScript sources: import ... from '...', export ... from '...', require('...') */
 static void scan_js_buffer(const uint8_t *buf, size_t len,
                            const char *current_file,
@@ -3771,30 +3900,15 @@ static void scan_js_buffer(const uint8_t *buf, size_t len,
                 }
             }
 
-            /* `require('...')` or dynamic `import('...')` anywhere on line */
-            size_t scan = 0;
-            while (scan < clen) {
-                size_t lp = fci_find_byte(line + scan, clen - scan, '(');
-                if (lp >= clen - scan) {
-                    break;
-                }
-                size_t lpos = scan + lp;
-                bool is_req =
-                    (lpos >= 7U && memcmp(line + lpos - 7U, "require", 7U) == 0 &&
-                     (lpos == 7U || !is_ident_char(line[lpos - 8U]))) ||
-                    (lpos >= 6U && memcmp(line + lpos - 6U, "import", 6U) == 0 &&
-                     (lpos == 6U || !is_ident_char(line[lpos - 7U])));
-                if (is_req && extract_quoted_after(line, lpos + 1U, clen, spec, sizeof(spec))) {
-                    resolve_js_spec(spec, cur_dir, workspace_root,
-                                    search_dirs, search_dir_count, queue, unresolved_sys);
-                }
-                scan = lpos + 1U;
-            }
+            /* Static imports are handled above; dynamic import()/require() calls
+             * (including multiline calls/comments) are scanned across the whole buffer. */
         }
 
         update_c_comments_ex(line, line_len, &in_block_comment, true);
         pos = (line_end < len) ? (line_end + 1U) : len;
     }
+    scan_js_module_calls(buf, len, cur_dir, workspace_root,
+                         search_dirs, search_dir_count, queue, unresolved_sys);
 }
 
 /* Scan Java / Kotlin sources: `import [static] a.b.ClassName;` */

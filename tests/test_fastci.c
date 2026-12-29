@@ -13754,6 +13754,42 @@ static void test_dep_scan_audit_regressions(void) {
     EXPECT_EQ_U64(jsr.files_scanned, 2U);
     fci_dep_scan_result_free(&jsr);
 
+    /* 4b. JS multiline dynamic import()/require() and comments between tokens */
+    char js_dyn[FCI_MAX_PATH], js_req_dep[FCI_MAX_PATH], js_dyn_dep[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(js_dyn,     sizeof(js_dyn),     root, "dyn.js"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(js_req_dep, sizeof(js_req_dep), root, "req_dep.js"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(js_dyn_dep, sizeof(js_dyn_dep), root, "dyn_dep.js"), FCI_OK);
+    const char *js_dyn_body =
+        "/* import('./ghost.js') */\n"
+        "const a = require\n"
+        "  ( /* gap */ './req_dep.js' );\n"
+        "const c = require('./dep.js');\n"
+        "async function f() {\n"
+        "  const b = await import(\n"
+        "    `./dyn_dep.js`\n"
+        "  );\n"
+        "  return a.V + b.V + c.alpha;\n"
+        "}\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(js_dyn, js_dyn_body, strlen(js_dyn_body),
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(js_req_dep, "export const V = 1;\n",
+                                        strlen("export const V = 1;\n"), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(js_dyn_dep, "export const V = 2;\n",
+                                        strlen("export const V = 2;\n"), 0644U, &err), FCI_OK);
+    const char *js_dyn_ent[1] = {"dyn.js"};
+    fci_dep_scan_result_t jd1, jd2;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, js_dyn_ent, 1U, NULL, 0U,
+                               NULL, false, &jd1, &err), FCI_OK);
+    EXPECT_EQ_U64(jd1.files_scanned, 4U);
+    EXPECT_EQ_U64(jd1.unresolved_system_includes, 0U);
+    EXPECT_EQ_U64(fci_write_file_atomic(js_dyn_dep, "export const V = 9;\n",
+                                        strlen("export const V = 9;\n"), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, js_dyn_ent, 1U, NULL, 0U,
+                               NULL, false, &jd2, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&jd1.combined_digest, &jd2.combined_digest));
+    fci_dep_scan_result_free(&jd1);
+    fci_dep_scan_result_free(&jd2);
+
     /* 5. Binary #embed payload containing NUL bytes must be hashed without scanning */
     char emb_c[FCI_MAX_PATH], emb_bin[FCI_MAX_PATH];
     EXPECT_EQ_U64(fci_path_join(emb_c,   sizeof(emb_c),   root, "emb.c"), FCI_OK);
