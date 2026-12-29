@@ -16,6 +16,7 @@ option(FASTCI_ASM      "Enable architecture-specific Assembly kernels (SaRCAsm-c
 option(FASTCI_SANITIZE "Enable AddressSanitizer + UndefinedBehaviorSanitizer (native builds)" OFF)
 option(FASTCI_FUZZ     "Build Clang libFuzzer harnesses under fuzz/" OFF)
 option(FASTCI_TESTS    "Build FastCi unit and integration test suite" ON)
+option(FASTCI_BUILD_FFI "Build shared C ABI library for native FFI integrations" ON)
 option(FASTCI_SLZ_ZSTD "Enable Zstd codec inside slibz (OFF keeps zero external deps)" OFF)
 
 # ---- Auto-detect Fil-C compiler (__FILC__) ----
@@ -239,6 +240,19 @@ if(WIN32)
   else()
     set_source_files_properties(${FCI_WIN_MANIFEST_RC} PROPERTIES
       COMPILE_FLAGS "-I\"${CMAKE_CURRENT_BINARY_DIR}\"")
+  endif()
+endif()
+
+# ---- FastCi C ABI shared library (native FFI consumers) ----
+if(FASTCI_BUILD_FFI AND NOT FASTCI_FUZZ)
+  add_library(fastci_ffi SHARED src/ffi/fastci_ffi.c)
+  target_compile_definitions(fastci_ffi PRIVATE FASTCI_FFI_BUILD)
+  target_include_directories(fastci_ffi PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(fastci_ffi PRIVATE fastci_core)
+  if(MSVC)
+    target_compile_options(fastci_ffi PRIVATE /W4 /WX /GS /D_CRT_SECURE_NO_WARNINGS)
+  else()
+    target_compile_options(fastci_ffi PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wformat-security)
   endif()
 endif()
 
