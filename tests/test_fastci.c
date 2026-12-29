@@ -13754,6 +13754,27 @@ static void test_dep_scan_audit_regressions(void) {
     EXPECT_EQ_U64(jsr.files_scanned, 2U);
     fci_dep_scan_result_free(&jsr);
 
+    /* 4a. Static import/export split across lines/comments */
+    char js_split[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(js_split, sizeof(js_split), root, "split.js"), FCI_OK);
+    const char *js_split_body =
+        "import x\n"
+        "from './dep.js';\n"
+        "import y from\n"
+        "  './dep.js';\n"
+        "import z from /* gap */ './dep.js';\n"
+        "export *\n"
+        "from './dep.js';\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(js_split, js_split_body, strlen(js_split_body),
+                                        0644U, &err), FCI_OK);
+    const char *js_split_ent[1] = {"split.js"};
+    fci_dep_scan_result_t jsp;
+    EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, js_split_ent, 1U, NULL, 0U,
+                               NULL, false, &jsp, &err), FCI_OK);
+    EXPECT_EQ_U64(jsp.files_scanned, 2U);
+    EXPECT_EQ_U64(jsp.unresolved_system_includes, 0U);
+    fci_dep_scan_result_free(&jsp);
+
     /* 4b. JS multiline dynamic import()/require() and comments between tokens */
     char js_dyn[FCI_MAX_PATH], js_req_dep[FCI_MAX_PATH], js_dyn_dep[FCI_MAX_PATH];
     EXPECT_EQ_U64(fci_path_join(js_dyn,     sizeof(js_dyn),     root, "dyn.js"), FCI_OK);
