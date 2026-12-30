@@ -7,6 +7,9 @@
   <meta name="description" content="Official FastCi documentation: install FastCi, wire GitHub Actions, CMake, Ninja, or Cargo in under 2 minutes, and master its C17 + Assembly architecture." />
   <link rel="canonical" href="https://fastci.dev/docs/" />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap" />
   <link rel="stylesheet" href="../assets/style.css" />
   <script src="../assets/app.js"></script>
 </head>
@@ -102,7 +105,7 @@
 
       <div class="callout warn">
         <div class="callout-title">Early Stage Notice (Pre-v1.0.0)</div>
-        <p>FastCi is in active development (current release <code>v0.3.0</code>). CLI flags, manifest keys, and cache formats may still evolve before <code>v1.0.0</code>. Evaluate in staging or non-critical CI workflows before production rollouts.</p>
+        <p>FastCi is in active development (current release <code>v0.5.0</code>). CLI flags, manifest keys, and cache formats may still evolve before <code>v1.0.0</code>. Evaluate in staging or non-critical CI workflows before production rollouts.</p>
       </div>
 
       <h2 id="three-tiers">1. Choose Your Acceleration Tier</h2>
@@ -146,7 +149,7 @@ curl -fsSL https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/inst
 fastci doctor</code></pre>
 
       <h2 id="github-actions">3. GitHub Actions Drop-In (2 Minutes)</h2>
-      <p>The composite action <code>seregonwar/FastCi@v0.3.0</code> downloads the verified platform binary, persists the CAS via <code>actions/cache@v4</code>, wires compiler/linker launchers, and sets read-only remote cache protection on pull requests:</p>
+      <p>The composite action <code>seregonwar/FastCi@v0.5.0</code> downloads the verified platform binary, persists the CAS via <code>actions/cache@v4</code>, wires compiler/linker launchers, and sets read-only remote cache protection on pull requests:</p>
 <pre data-label=".github/workflows/ci.yml"><code>name: CI
 on: [push, pull_request]
 
@@ -160,7 +163,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: seregonwar/FastCi@v0.3.0
+      - uses: seregonwar/FastCi@v0.5.0
         with:
           enable-cmake-launcher: true
           verify-inputs: sample
@@ -194,7 +197,7 @@ fastci run -f fastci.json --trace trace.json --report report.json</code></pre>
       <ul>
         <li><strong>Zero-dependency C17 + Assembly core:</strong> No JVM, Go runtime, or Node startup tax. Sub-millisecond process launch keeps wrapper overhead tiny across hundreds of compiler invocations.</li>
         <li><strong>BLAKE3-256 + SaRCAsm SIMD kernels:</strong> AVX2, SSE4.2, and ARM64 NEON assembly routines accelerate hashing, globbing, and line/dependency scanning.</li>
-        <li><strong>Statcache v4 + Windows NTFS USN Journal:</strong> Unchanged files are skipped via <code>(mtime_ns, size, inode/file_index)</code> and NTFS USN Journal tracking instead of re-hashing every input.</li>
+        <li><strong>Statcache v5 (<code>FCS2</code>) + Windows NTFS USN Journal:</strong> Unchanged files are skipped via exact metadata identity <code>(size, mtime_ns, ctime_ns, inode_id, change_id)</code> plus a keyed BLAKE3-256 sample MAC instead of re-hashing every input.</li>
         <li><strong>Compiler-Exact Direct-Mode Cache:</strong> Captures the exact header list emitted by the real compiler (<code>-MD -MF</code> on GCC/Clang, <code>/showIncludes</code> on MSVC) into a self-contained manifest — no hand-rolled C/C++ include guessing — and skips compiler spawns entirely on warm hits.</li>
         <li><strong>Streaming slibz CAS &amp; Hardlink/Reflink Materialization:</strong> Artifacts are stored content-addressed in <code>.slz</code> format and restored with instant OS hardlinks/reflinks where supported.</li>
         <li><strong>Fil-C Memory-Safe Linux Option:</strong> First-class <a href="https://fil-c.org/" target="_blank" rel="noopener">Fil-C</a> target provides garbage-collected memory safety for all C code without changing the CLI or cache format. Note that optional hand-written assembly kernels (<code>src/asm/</code>, ~2.4k LOC per target) execute outside Fil-C; pass <code>-DFASTCI_ASM=OFF</code> for a 100% pure Fil-C binary.</li>
@@ -224,9 +227,8 @@ fastci run -f fastci.json --trace trace.json --report report.json</code></pre>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>FastCi Docs · fastci.dev · v0.3.0 (pre-v1.0.0)</span>
+      <span>FastCi Docs · fastci.dev · v0.5.0 (pre-v1.0.0)</span>
       <div class="footer-links">
-        <a href="../index.html">Home</a>
         <a href="../index.html">Home</a>
         <a href="../llms.txt">llms.txt</a>
         <a href="../llms-full.txt">llms-full.txt</a>

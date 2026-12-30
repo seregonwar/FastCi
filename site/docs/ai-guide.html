@@ -7,6 +7,9 @@
   <meta name="description" content="Machine-readable FastCi specs, strict fastci.json invariants, common LLM anti-patterns to avoid, verification loops, and prompt templates for AI coding agents." />
   <link rel="canonical" href="https://fastci.dev/docs/ai-guide.html" />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap" />
   <link rel="stylesheet" href="../assets/style.css" />
   <script src="../assets/app.js"></script>
 </head>
@@ -161,7 +164,7 @@ fastci cache stats --json</code></pre>
 <pre data-label="Prompt Template"><code>Read https://fastci.dev/llms-full.txt and https://fastci.dev/schema/fastci.schema.json.
 Analyze this repository's build system and existing CI workflows, then:
 1. Create or optimize `fastci.json` with `"$schema"`, `"verify_inputs": "sample"`, direct-spawn `"cmd"` arrays, `"toolchain_cmd"`, `"critical_inputs"`, `"scan_deps"`, realistic critical-path `"weight"`, and `"cpu_slots"` / `"mem_mb"` limits.
-2. Update `.github/workflows/ci.yml` to use `seregonwar/FastCi@v0.3.0`, Ninja + `/Z7` on Windows, and read-only remote cache on untrusted pull requests.
+2. Update `.github/workflows/ci.yml` to use `seregonwar/FastCi@v0.5.0`, Ninja + `/Z7` on Windows, and read-only remote cache on untrusted pull requests.
 3. Run `fastci validate -f fastci.json`, `fastci plan -f fastci.json`, and `fastci run -f fastci.json --dry-run` to confirm zero errors.</code></pre>
 
       <div class="docs-pager">
@@ -188,9 +191,8 @@ Analyze this repository's build system and existing CI workflows, then:
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>FastCi Docs · fastci.dev · v0.3.0 (pre-v1.0.0)</span>
+      <span>FastCi Docs · fastci.dev · v0.5.0 (pre-v1.0.0)</span>
       <div class="footer-links">
-        <a href="../index.html">Home</a>
         <a href="../index.html">Home</a>
         <a href="../llms.txt">llms.txt</a>
         <a href="../llms-full.txt">llms-full.txt</a>

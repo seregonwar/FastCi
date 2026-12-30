@@ -6,15 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
 ### Added
+- **Scheduled continuous fuzzing**: `.github/workflows/fuzz.yml` builds and runs all Clang libFuzzer harnesses weekly (or on manual dispatch with a configurable duration), caches the corpus across runs, and uploads crash artifacts and corpus snapshots on failure.
+- **Release supply-chain artifacts**: native releases now also publish an SPDX JSON SBOM, the pure-Python FFI wheel and the Rust FFI crate, generate SHA-256 checksums for every asset, and emit GitHub build-provenance and SBOM attestations (`gh attestation verify` instructions in `docs/verification.md`).
+- **v1.0 readiness roadmap**: `ROADMAP.md` and milestone `v1.0.0` track the remaining compatibility-contract, platform-parity, MSVC link-cache, packaging, verification and production-soak gates.
 - **Hardened C FFI and Python/Rust bindings**: the `fastci_ffi` shared library now exposes ABI v1 (`fastci_ffi_abi_version`, `FASTCI_FFI_ABI_VERSION 1`) with fixed-layout caller-owned result structs (`fastci_ffi_ccache_exec_ex` / `fastci_ffi_ccache_summary_ex`), `fastci_ffi_ccache_opts_init`, heap-owned JSON helpers (`fastci_ffi_ccache_exec_json` / `fastci_ffi_ccache_summary_json`) and `fastci_ffi_free`. Input validation rejects NULL/empty argv entries, oversized argc, invalid `verify_mode` and wrong `opts.struct_size` before spawning; legacy JSON buffers detect truncation instead of silently returning partial JSON (`FCI_ERR_LIMIT` with a valid minimal error object); JSON escaping is UTF-8 safe. The library hides internal symbols on Linux/macOS, embeds the UTF-8 manifest on Windows, ships in CMake install rules and native release archives, and is covered by C (`tests/test_ffi.c`), Python (`bindings/python`) and Rust (`bindings/rust/fastci-ffi`) tests.
 - **Python binding** (`bindings/python/fastci_ffi`): stdlib-only `ctypes` package with typed dataclasses, `FastCiFFI` client and module-level helpers, library auto-discovery (`FASTCI_FFI_LIBRARY`, installed `fastci` layout, system path), exception mapping and thread-safe default client.
 - **Rust binding** (`bindings/rust/fastci-ffi`): zero-dependency safe wrapper over the structured ABI with `FastCi`, `ExecOptions`, `ExecResult`, `Summary` and `Error` types.
 
 ### Changed
 - The FFI shared library is built with hidden visibility, linker export lists (ELF version script / Mach-O exported symbols), stack protector and RELRO/NX flags, and installs alongside the CLI headers. `scripts/check-version.sh` now also checks the Python and Rust package manifests.
+- Documentation now consistently refers to Statcache v5 (`FCS2`), updates the security policy/version support and verification matrix, and links the v1.0 roadmap.
 
 ### Fixed
+- The heap JSON FFI helpers now always initialize `*result_len` to 0 before validating `result_json`, matching the documented output contract even when the output pointer is NULL; covered by a C FFI regression check.
+- `version: source` in `action.yml` now installs the FFI shared library and headers (and the Windows import library), so Python/Rust discovery works for source installs; native release archives now include `include/fastci` headers and the Windows `fastci_ffi.lib` import library. Fil-C archives are explicitly documented as CLI-only.
+- Python's FFI loader now resolves explicit relative library paths to absolute paths (required by `os.add_dll_directory`) and reports `add_dll_directory` failures instead of silently ignoring them. The Python binding docs and tests now accurately cover Windows host active-code-page limitations (tracked in #178).
 - The default `FASTCI_BUILD_FFI=ON` shared library no longer breaks Linux builds: `slz`, `fastci_sjson` and `fastci_core` are compiled with position-independent code before being linked into `libfastci_ffi.so`, avoiding `relocation R_X86_64_PC32 ... recompile with -fPIC` link failures.
 - JS/TS dependency scanning now tracks static `import`/`export ... from` declarations split across lines (`import x\nfrom './dep'`, `import x from\n './dep'`, `export *\nfrom './dep'`) and skips inline block comments between `from` and the module string. Previously these valid forms were missed, so pipeline jobs using `scan_deps` could restore stale cached output after editing an imported module.
 - JS/TS dependency scanning now finds `require(...)` and dynamic `import(...)` calls across newlines, whitespace and comments (`/* ... */` / `//`), including plain template literals, while skipping calls inside strings/comments. Previously only same-line calls were detected, so changes to a dynamically imported module could restore stale cached pipeline output.

@@ -19,9 +19,18 @@ python_version="$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' \
     bindings/python/pyproject.toml | head -n 1)"
 cargo_version="$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' \
     bindings/rust/fastci-ffi/Cargo.toml | head -n 1)"
+cargo_lock_version="$(awk '
+    /^name = "fastci-ffi"$/ {
+        getline
+        if ($0 ~ /^version = "[0-9][0-9.]*"$/) {
+            gsub(/^version = "|"$/, "", $0)
+            print
+            exit
+        }
+    }' bindings/rust/fastci-ffi/Cargo.lock)"
 
 if [ -z "$cmake_version" ] || [ -z "$header_version" ] || [ -z "$action_version" ] ||
-    [ -z "$python_version" ] || [ -z "$cargo_version" ]; then
+    [ -z "$python_version" ] || [ -z "$cargo_version" ] || [ -z "$cargo_lock_version" ]; then
     echo "error: cannot read the project version from CMakeLists.txt/types.h/action.yml/bindings manifests" >&2
     exit 1
 fi
@@ -43,6 +52,11 @@ fi
 
 if [ "$cmake_version" != "$cargo_version" ]; then
     echo "error: CMake version $cmake_version != Rust crate version $cargo_version" >&2
+    exit 1
+fi
+
+if [ "$cmake_version" != "$cargo_lock_version" ]; then
+    echo "error: CMake version $cmake_version != Rust Cargo.lock version $cargo_lock_version" >&2
     exit 1
 fi
 

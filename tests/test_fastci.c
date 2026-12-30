@@ -6322,7 +6322,7 @@ static bool test_overwrite_preserve_mtime(const char *path, size_t offset, uint8
 #endif
 }
 
-/* ---- 13. Statcache v2 same-mtime/same-size tamper detection & critical_inputs ---- */
+/* ---- 13. Statcache v5 same-mtime/same-size tamper detection & critical_inputs ---- */
 static void test_statcache_v2_tamper_and_critical_inputs(void) {
     char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH], cfg[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_sc2_%llu", (unsigned long long)fci_now_ns());
@@ -6376,7 +6376,7 @@ static void test_statcache_v2_tamper_and_critical_inputs(void) {
     EXPECT_TRUE(!fci_digest_eq(&expected_orig, &expected_mut));
     EXPECT_TRUE(test_overwrite_preserve_mtime(f1, 16384U, mut_byte, fst_orig.mtime_ns));
 
-    /* Reopen statcache v2 from disk -> SAMPLE mode MUST catch the mutation! */
+    /* Reopen statcache v5 from disk -> SAMPLE mode MUST catch the mutation! */
     sc = fci_statcache_open(sc_path);
     EXPECT_TRUE(sc != NULL);
     hit = true;
@@ -14964,7 +14964,7 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
         bad_dig.digest.bytes[0] ^= 0xFFU;
         EXPECT_TRUE(!fci_statcache_verify_record(sc_files[0], skey, FCI_STATCACHE_STRICT, &bad_dig));
     }
-    /* Modify large file (> 12 KiB) in the middle sample window, keeping size identical */
+    /* Modify a large file (> 4 KiB) in the middle sample window, keeping size identical */
     {
         uint8_t *buf = NULL;
         size_t blen = 0U;

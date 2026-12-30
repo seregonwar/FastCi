@@ -1,0 +1,116 @@
+# FastCi - Copyright (c) 2026 Seregon.
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Continuous libFuzzer run: builds the Clang/ASan/UBSan harnesses and fuzzes
+# every target, persisting the corpus across runs and uploading crash artifacts
+# on failure.
+name: FastCi Fuzzing
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: 'Fuzzing seconds per target (default 180, clamped to 1-600)'
+        required: false
+        default: '180'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fastci-fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: Continuous libFuzzer (Clang + ASan/UBSan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Cache fuzz corpus
+        uses: actions/cache@v4
+        with:
+          path: fuzz-corpus
+          key: fuzz-corpus-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-
+
+      - name: Resolve fuzzing duration
+        env:
+          FUZZ_MAX_SECONDS: ${{ github.event.inputs.seconds || '180' }}
+        run: |
+          set -euo pipefail
+          RAW="${FUZZ_MAX_SECONDS:-180}"
+          if ! [[ "$RAW" =~ ^[0-9]+$ ]]; then
+            echo "Invalid seconds input '${RAW}'; falling back to 180" >&2
+            RAW=180
+          fi
+          # Cap very long digit strings before arithmetic to avoid overflow,
+          # and normalize leading zeros so bash does not treat them as octal.
+          if [ "${#RAW}" -gt 4 ]; then
+            echo "Clamping seconds input ${RAW} to 600" >&2
+            RAW=600
+          else
+            RAW="$((10#$RAW))"
+          fi
+          if [ "$RAW" -lt 1 ]; then
+            RAW=1
+          elif [ "$RAW" -gt 600 ]; then
+            echo "Clamping seconds input ${RAW} to 600" >&2
+            RAW=600
+          fi
+          echo "FUZZ_MAX_SECONDS=${RAW}" >> "$GITHUB_ENV"
+          echo "Fuzzing each target for ${RAW}s" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Configure & build Clang libFuzzer harnesses
+        run: |
+          set -euo pipefail
+          clang --version
+          cmake -S . -B build-fuzz \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_ASM_COMPILER=clang \
+            -DFASTCI_ASM=ON \
+            -DFASTCI_FUZZ=ON \
+            -DFASTCI_TESTS=OFF
+          cmake --build build-fuzz -j "$(nproc)"
+
+      - name: Run libFuzzer targets
+        run: |
+          set -euo pipefail
+          for tgt in fuzz_manifest fuzz_statcache fuzz_dep_scan fuzz_http_route fuzz_dist_http; do
+            mkdir -p "fuzz-corpus/${tgt}" "fuzz-artifacts/${tgt}"
+            echo "=== libFuzzer: ${tgt} (${FUZZ_MAX_SECONDS}s) ==="
+            "./build-fuzz/${tgt}" \
+              "fuzz-corpus/${tgt}" \
+              -max_total_time="${FUZZ_MAX_SECONDS}" \
+              -timeout=25 \
+              -print_final_stats=1 \
+              -artifact_prefix="fuzz-artifacts/${tgt}/"
+          done
+
+      - name: Upload fuzz artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts
+          path: fuzz-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload fuzz corpus on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-corpus
+          path: fuzz-corpus/
+          if-no-files-found: ignore
+          retention-days: 14

@@ -11,7 +11,8 @@ class of high-impact bug; gating tools must be green before an official release.
 | Fil-C | memory-safety violations at runtime on real builds | CI `filc-linux` x86_64/aarch64 |
 | MSVC + MinGW GCC/Clang | Windows path/PAL/compiler-specific behavior | CI `native-windows`, `native-mingw` |
 | Mutation engine | stale cache hits, side outputs, env/toolchain invalidation | `fastci_mutations --seed random` |
-| libFuzzer smoke | parser/framing crashes (manifest, statcache, dep_scan, HTTP routes, distributed HTTP head) | CI clang job |
+| libFuzzer smoke | parser/framing crashes (manifest, statcache, dep_scan, HTTP routes, distributed HTTP head) | CI clang job (10 s/target); weekly `Fuzzing` workflow in `.github/workflows/fuzz.yml` runs longer with a persisted corpus |
+| FFI ABI + bindings | C ABI layout/argument/truncation/concurrency, Python ctypes wrapper, Rust crate | `fastci_ffi_tests` (CTest), `bindings/python/tests`, `bindings/rust/fastci-ffi` in CI |
 | Upstream parity corpus | direct-vs-cached compiler contract (ccache/sccache scenarios) | `tests/upstream/parity.py` |
 | cppcheck | project-source warnings: null checks, leaks, portability | CI `static-analysis` |
 | CodeQL `security-extended` | taint, injection, memory and API misuse | `.github/workflows/codeql.yml` |
@@ -89,6 +90,50 @@ block must name the invariant it relies on and have a test for that invariant.
   dismissed after review: the path is the caller's explicit cache/build output
   or a route validated as 64-character hex, the temp suffix is generated
   internally, and `O_EXCL` plus mode 0644/0600 protects the create.
+
+## Release Supply Chain
+
+The release workflow (`.github/workflows/release.yml`) publishes verifiable
+supply-chain metadata alongside every release:
+
+- **Release assets** — native archives (which also contain the FastCi FFI
+  shared library: `libfastci_ffi.so`, `libfastci_ffi.dylib`, or
+  `fastci_ffi.dll`), the Python wheel (`fastci_ffi-*.whl`), the Rust crate
+  (`fastci-ffi-*.crate`), and `fastci-sbom.spdx.json`.
+- **`SHA256SUMS.txt`** — SHA-256 checksums for every release file in `dist`
+  (archives, wheel, crate, SBOM), sorted by basename. It is generated after the
+  artifacts are downloaded and the SBOM is produced, and excludes itself.
+- **SPDX SBOM** — an SPDX JSON SBOM of the source tree generated with
+  `anchore/sbom-action` in the `publish-release` job before checksums and
+  attestations.
+- **GitHub artifact attestations** — SLSA build provenance
+  (`actions/attest-build-provenance@v2`) and SBOM (`actions/attest-sbom@v2`,
+  predicate type `https://spdx.dev/Document/v2.3`) attestations covering all
+  release assets. They use short-lived OIDC credentials via job-scoped
+  `id-token: write` and `attestations: write` permissions; no long-lived
+  signing secrets are stored.
+
+Verify a downloaded release with the GitHub CLI (`gh`):
+
+```bash
+# 1. Verify all release assets match SHA256SUMS.txt
+#    (run in a directory containing every release asset)
+sha256sum -c SHA256SUMS.txt
+
+# 2. Verify build provenance for an asset (default predicate)
+gh attestation verify fastci-v0.5.0-linux-x86_64-native.tar.gz \
+  --repo seregonwar/FastCi
+
+# 3. Verify the SPDX SBOM attestation for an asset
+gh attestation verify fastci-v0.5.0-linux-x86_64-native.tar.gz \
+  --repo seregonwar/FastCi \
+  --predicate-type https://spdx.dev/Document/v2.3
+```
+
+The same `gh attestation verify` command works for the wheel, crate, SBOM, and
+`SHA256SUMS.txt`. A passing verification confirms the asset's digest is bound
+to this repository's release workflow; it does not assert that the code is free
+of vulnerabilities.
 
 ## Suppression policy
 

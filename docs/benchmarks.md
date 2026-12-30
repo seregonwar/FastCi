@@ -104,7 +104,7 @@ missing inline assembly under MSVC. FastCi directly eliminates each bottleneck:
 | Bottleneck on Windows CI | FastCi Optimization |
 |---|---|
 | Missing inline ASM on MSVC x64 | Dedicated **Win64 MASM64** assembly (`src/asm/x86_64_win64.asm`, SEH `PROC FRAME`) with 4x unrolled `crc32` & 2x unrolled SSE2 `find_byte` |
-| Repeated full-file hashing across runs | Persistent CRC32C-verified **`statcache.bin` v2 (`FCS2`)** (`size + mtime_ns + ctime_ns + inode_id` + optional 12 KiB CRC32C content sampling / strict `critical_inputs`) skips re-reading unchanged files safely |
+| Repeated full-file hashing across runs | Persistent **`statcache.bin` v5 (`FCS2`)** (`size + mtime_ns + ctime_ns + inode_id + change_id` + keyed BLAKE3-256 sample MAC: full coverage up to 4 KiB, 4 × 1 KiB head/mid/tail/secret-interior windows above 4 KiB, plus strict `critical_inputs`) skips re-reading unchanged files safely |
 | Slow NTFS copy + AV scan on CAS | Zero-copy **`CreateHardLinkA`** staging + **`MoveFileExA`** restore + `CopyFileA` kernel copy + `FILE_FLAG_SEQUENTIAL_SCAN` |
 | `cmd.exe /d /c` overhead per job | **Direct-spawn shell bypass** (`CreateProcessA` with `CREATE_NO_WINDOW`) for metachar-free commands, with transparent `cmd.exe` fallback for `.cmd`/`.bat` shims |
 | Real-time AV scanning on trusted runners | Explicitly **opt-in** via `fastci emit-gha --unsafe-win-defender-exclude`, always guarded by `github.event_name != 'pull_request'` so untrusted PR code is never excluded |

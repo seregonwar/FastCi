@@ -339,7 +339,7 @@ fci_status_t fci_report_write_markdown(const char *path,
                      "- **Status**: %s\n"
                      "- **Wall time**: `%.1f ms` (saved by CAS: `%.1f ms` | runner weight `%.0fx`: `%.1f ms` billed, `%.1f ms` saved)\n"
                      "- **Jobs**: `%u` passed, `%u` cached, `%u` failed, `%u` skipped\n"
-                     "- **I/O Fast Paths**: statcache `%llu` hits (`%llu` CRC32C-verified, `%llu` tamper catches) / `%llu` misses | direct spawns: `%u`\n"
+                     "- **I/O Fast Paths**: statcache `%llu` hits (`%llu` sample-verified, `%llu` tamper catches) / `%llu` misses | direct spawns: `%u`\n"
                      "- **Remote CAS**: `%llu` hits, `%llu` uploads (`%llu` B rx / `%llu` B tx, `%llu` errors)\n"
                      "- **Workers**: `%u` | **FastCi Peak RSS**: `%llu KiB` | **Runtime**: `%s`\n\n",
                      summary->success ? "PASS" : "FAIL",

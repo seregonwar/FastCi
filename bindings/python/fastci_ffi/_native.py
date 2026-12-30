@@ -95,16 +95,11 @@ class _CcacheSummary(ctypes.Structure):
 @contextlib.contextmanager
 def _dll_directory(directory: Path) -> Iterator[None]:
     if sys.platform == "win32" and hasattr(os, "add_dll_directory"):
-        handle = None
-        try:
-            handle = os.add_dll_directory(str(directory))
-        except OSError:
-            handle = None
+        handle = os.add_dll_directory(str(directory))
         try:
             yield
         finally:
-            if handle is not None:
-                handle.close()
+            handle.close()
     else:
         yield
 
@@ -158,7 +153,7 @@ def _resolve_explicit_library(library_path: object) -> Path:
         )
     if not path.is_file():
         raise FastCiFFILibraryError(f"FastCi FFI shared library not found: {path}")
-    return path
+    return path.resolve()
 
 
 def load_library(library_path: Optional[object] = None) -> Tuple[ctypes.CDLL, str]:

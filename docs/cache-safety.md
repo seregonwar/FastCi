@@ -115,17 +115,18 @@ A link may only be cached when:
 - Flags that pull implicit runtimes (`-fsanitize=*`, `-fopenmp`, PGO/coverage, `-pg`, `-static-lib*`, `-rtlib=`) force a direct link until the resolved runtimes are hashed.
 - The output basename, target OS/arch and the compiler identity/toolset are in the key; build-directory paths are not, so the cache is reusable after moving the build tree.
 
-## Statcache (`statcache.bin`, format v4)
+## Statcache (`statcache.bin`, format v5, `FCS2`)
 
 `statcache.bin` is only an accelerator; its job is to decide whether the cached BLAKE3 digest of a file is still valid.
 
-- Entries store `(size, mtime_ns, ctime_ns, inode_id, change_id)`. A hit requires exact identity plus the `EXACT_META` flag.
+- Entries store `(size, mtime_ns, ctime_ns, inode_id, change_id)` plus a 128-bit keyed BLAKE3-256 sample MAC. A hit requires exact identity plus the `EXACT_META` flag.
 - POSIX: `ctime_ns` changes on every write and cannot be set by user code.
 - Windows: the NTFS **USN** (`FSCTL_READ_FILE_USN_DATA`) is stored in `change_id`. It is monotonic per file and is not limited by the ~15.6 ms system clock tick that affects `ChangeTime`. Without a USN (FAT, some network shares), `identity_exact` is false and no metadata-only hit is trusted.
-- `fast` trusts this identity. On Windows it is upgraded to `sample` because some filesystems expose no reliable monotonic file id. `sample` additionally compares a 12 KiB head/mid/tail CRC32C sample. `strict` re-hashes the whole file with BLAKE3. The default is `sample`; NFS/SMB users should keep it or use `strict`.
+- The sample MAC uses a random 32-byte per-cache key stored in the file header. Files up to 4 KiB are hashed in full; larger files sample 1 KiB head, middle and tail windows plus a key-derived secret interior 1 KiB window. A header CRC32C covers the serialized payload on load; bad or version-mismatched files are discarded.
+- `fast` trusts this identity, but recently modified files (within 2 s) still verify the stored sample MAC before a hit. On Windows `fast` is upgraded to `sample` because some filesystems expose no reliable monotonic file id. `sample` additionally compares the keyed BLAKE3 sample MAC. `strict` re-hashes the whole file with BLAKE3. The default is `sample`; NFS/SMB users should keep it or use `strict`.
 - `critical_inputs` in a manifest always use `strict`, independent of the global mode.
 - Any change to the record layout or semantics bumps `SC_VERSION`; old entries are discarded rather than reinterpreted.
-- Regression: `test_scheduler_statcache_mtime_preserved` runs `fastci run` in three separate processes, edits an input header in place with the same size and restored mtime, and asserts the middle run re-executes (`jobs_cached=0`, new bytes) while the last run hits the new key. Disabling the ctime/USN/sample-CRC verification makes the middle run hit the old key and restore the old bytes (verified on NTFS). On WSL DrvFs the timestamp cannot be restored exactly, so the edit is detected by the mtime change; ext4 and NTFS exercise the same-mtime path.
+- Regression: `test_scheduler_statcache_mtime_preserved` runs `fastci run` in three separate processes, edits an input header in place with the same size and restored mtime, and asserts the middle run re-executes (`jobs_cached=0`, new bytes) while the last run hits the new key. Disabling the ctime/USN/sample-MAC verification makes the middle run hit the old key and restore the old bytes (verified on NTFS). On WSL DrvFs the timestamp cannot be restored exactly, so the edit is detected by the mtime change; ext4 and NTFS exercise the same-mtime path.
 
 ## Remote CAS
 

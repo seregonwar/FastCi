@@ -587,13 +587,13 @@ int fastci_ffi_ccache_exec_json(const char *cache_dir,
                                 const char *const *argv,
                                 char **result_json,
                                 size_t *result_len) {
+    if (result_len != NULL) {
+        *result_len = 0U;
+    }
     if (result_json == NULL) {
         return (int)FCI_ERR_INVAL;
     }
     *result_json = NULL;
-    if (result_len != NULL) {
-        *result_len = 0U;
-    }
     fastci_ffi_ccache_opts_t pub;
     ffi_flat_opts(&pub, cache_dir, remote_url, remote_token, remote_sign_key,
                   remote_read_only, verify_mode, verbose, disabled);
@@ -608,13 +608,13 @@ int fastci_ffi_ccache_exec_json(const char *cache_dir,
 int fastci_ffi_ccache_summary_json(const char *cache_dir,
                                    char **result_json,
                                    size_t *result_len) {
+    if (result_len != NULL) {
+        *result_len = 0U;
+    }
     if (result_json == NULL) {
         return (int)FCI_ERR_INVAL;
     }
     *result_json = NULL;
-    if (result_len != NULL) {
-        *result_len = 0U;
-    }
     fastci_ffi_ccache_summary_t result;
     int rc = fastci_ffi_ccache_summary_ex(cache_dir, &result);
     ffi_buf_t b;

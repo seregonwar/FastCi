@@ -8,15 +8,15 @@ branding:
 
 inputs:
   version:
-    description: 'FastCi release tag to install (e.g. v0.4.2, latest, or source to build from this action checkout).'
+    description: 'FastCi release tag to install (e.g. v0.5.0, latest, or source to build from this action checkout).'
     required: false
-    default: 'v0.4.2'
+    default: 'v0.5.0'
   variant:
     description: 'Binary variant: auto (native everywhere), native, or filc (memory-safe Fil-C bundle on Linux x86_64/aarch64).'
     required: false
     default: 'auto'
   cache-dir:
-    description: 'Local FastCi CAS and Statcache v2 directory (defaults to runner.temp/fastci-cache).'
+    description: 'Local FastCi CAS and Statcache v5 (`FCS2`) directory (defaults to runner.temp/fastci-cache).'
     required: false
     default: ''
   cache-enable:
@@ -28,7 +28,7 @@ inputs:
     required: false
     default: 'fastci'
   verify-inputs:
-    description: 'Statcache v2 verification mode (fast, sample, or strict).'
+    description: 'Statcache v5 (`FCS2`) verification mode (fast, sample, or strict).'
     required: false
     default: 'sample'
   remote-cache:
@@ -137,6 +137,10 @@ runs:
           cmake --build "$BUILD_DIR" -j "$JOBS"
           cp "$BUILD_DIR/fastci" "$INSTALL_DIR/fastci"
           chmod +x "$INSTALL_DIR/fastci"
+          mkdir -p "$INSTALL_DIR/lib"
+          if [ -f "$BUILD_DIR/libfastci_ffi.so" ]; then cp "$BUILD_DIR/libfastci_ffi.so" "$INSTALL_DIR/lib/"; fi
+          if [ -f "$BUILD_DIR/libfastci_ffi.dylib" ]; then cp "$BUILD_DIR/libfastci_ffi.dylib" "$INSTALL_DIR/lib/"; fi
+          cp -R "$ACTION_PATH/include" "$INSTALL_DIR/"
         else
           OS_RAW="$(uname -s)"
           ARCH_RAW="$(uname -m)"
@@ -261,6 +265,11 @@ runs:
           cmake -S $env:ACTION_PATH -B $buildDir -DFASTCI_ASM=ON -DFASTCI_TESTS=OFF
           cmake --build $buildDir --config Release --parallel
           Copy-Item (Join-Path $buildDir "Release\fastci.exe") (Join-Path $installDir "fastci.exe")
+          Copy-Item (Join-Path $buildDir "Release\fastci_ffi.dll") (Join-Path $installDir "fastci_ffi.dll")
+          if (Test-Path (Join-Path $buildDir "Release\fastci_ffi.lib")) {
+            Copy-Item (Join-Path $buildDir "Release\fastci_ffi.lib") (Join-Path $installDir "fastci_ffi.lib")
+          }
+          Copy-Item (Join-Path $env:ACTION_PATH "include") (Join-Path $installDir "include") -Recurse
         } else {
           $ver = $env:INPUT_VERSION
           if ($ver -eq "latest") {

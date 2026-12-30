@@ -7,7 +7,9 @@ and cache telemetry to native hosts and language runtimes.
 
 The ABI is versioned (`FASTCI_FFI_ABI_VERSION 1`) and designed so other
 languages can bind it with `ctypes`, `cgo`, Rust `extern`, P/Invoke, JNI/JNA or
-a C/C++ host:
+a C/C++ host. The 64-bit struct layouts are frozen with `_Static_assert`
+checks in `tests/test_ffi.c`, so layout changes require an ABI version bump
+and matching Python/Rust updates:
 
 - fixed-layout caller-owned result structs for `exec`/`summary` (no JSON
   parser needed in bindings),
@@ -32,8 +34,16 @@ cmake --install build --prefix /opt/fastci
 
 The install rule places the CLI in `bin/`, the shared library in `lib/`
 (`bin/` for Windows DLLs) and the headers in `include/fastci/`. Native release
-archives also include the shared library: Linux/macOS archives ship it under
-`lib/`, and Windows archives ship `fastci_ffi.dll` next to `fastci.exe`.
+archives also include the FFI development files: Linux/macOS archives ship
+`libfastci_ffi.so`/`libfastci_ffi.dylib` under `lib/` plus `include/fastci/`,
+and Windows archives ship `fastci_ffi.dll`, `fastci_ffi.lib` and
+`include/fastci/`. The self-contained Fil-C archives are CLI-only (their C ABI
+symbols use Fil-C's `pizlonated_` prefix and are not used by the Python/Rust
+bindings). Release runs additionally attach the pure-Python wheel
+(`fastci_ffi-*.whl`, which requires the native shared library separately), the
+Rust crate (`fastci-ffi-*.crate`), an SPDX SBOM and `SHA256SUMS.txt`; the
+workflow emits GitHub build-provenance and SBOM attestations for those assets
+(see `docs/verification.md`).
 
 The shared library hides internal symbols: only the `fastci_ffi_*` API is
 exported (ELF version script, Mach-O exported-symbols list, Windows
@@ -47,7 +57,7 @@ long-path manifest as the CLI.
 | Function | Description |
 | --- | --- |
 | `fastci_ffi_abi_version()` | Returns `FASTCI_FFI_ABI_VERSION` (currently `1`). Bindings should reject a mismatch. |
-| `fastci_ffi_version()` | FastCi version string (`"0.4.2"`), static storage. |
+| `fastci_ffi_version()` | FastCi version string (`"0.5.0"`), static storage. |
 | `fastci_ffi_default_cache_dir()` | Default cache directory (env/CWD based), static/env storage. |
 | `fastci_ffi_status_str(status)` | Human-readable text for a status code; `"unknown error"` for unknown values. |
 | `fastci_ffi_free(ptr)` | Frees memory returned by the `*_json` helpers. `NULL` is a no-op. Always free with the same loaded library. |
@@ -148,6 +158,17 @@ static strings; `default_cache_dir()` returns `getenv()`/static storage valid
 until the environment changes. Results from the `*_json` functions are
 caller-owned and must be freed with `fastci_ffi_free()` from the same library
 instance (important with separate Windows C runtimes).
+
+### Windows UTF-8 note
+
+The DLL embeds the same UTF-8 active-code-page manifest as the CLI, but Windows
+applies `activeCodePage` from the **host executable's** manifest, not from a
+loaded DLL. A Python or Rust process without a UTF-8 `activeCodePage` manifest
+keeps its ANSI code page, so FastCi's Windows core APIs can misinterpret
+non-ASCII paths, arguments or environment values passed through the FFI. Use
+ASCII paths/arguments or run the host with a UTF-8 active-code-page manifest
+until the core switches to wide Win32 APIs (tracked in issue #178). The native
+CLI and the C FFI test binary embed the manifest themselves.
 
 ## Python Bindings
 

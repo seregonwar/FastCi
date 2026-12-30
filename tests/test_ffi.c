@@ -32,6 +32,38 @@
 #  error "FASTCI_TEST_VERSION must be defined"
 #endif
 
+/* ABI v1 layout freeze: these structs are consumed directly by ctypes, Rust
+ * and other FFI bindings on 64-bit targets; changing them requires an ABI
+ * version bump and matching binding updates. */
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(fastci_ffi_ccache_opts_t) == 56U, "opts ABI v1 size");
+_Static_assert(offsetof(fastci_ffi_ccache_opts_t, struct_size) == 0U, "opts.struct_size");
+_Static_assert(offsetof(fastci_ffi_ccache_opts_t, cache_dir) == 8U, "opts.cache_dir");
+_Static_assert(offsetof(fastci_ffi_ccache_opts_t, remote_read_only) == 40U, "opts.remote_read_only");
+_Static_assert(offsetof(fastci_ffi_ccache_opts_t, verify_mode) == 44U, "opts.verify_mode");
+_Static_assert(offsetof(fastci_ffi_ccache_opts_t, verbose) == 48U, "opts.verbose");
+_Static_assert(offsetof(fastci_ffi_ccache_opts_t, disabled) == 52U, "opts.disabled");
+_Static_assert(sizeof(fastci_ffi_ccache_result_t) == 752U, "exec result ABI v1 size");
+_Static_assert(offsetof(fastci_ffi_ccache_result_t, status) == 0U, "result.status");
+_Static_assert(offsetof(fastci_ffi_ccache_result_t, exit_code) == 4U, "result.exit_code");
+_Static_assert(offsetof(fastci_ffi_ccache_result_t, cache_hit) == 8U, "result.cache_hit");
+_Static_assert(offsetof(fastci_ffi_ccache_result_t, headers_hashed) == 16U, "result.headers_hashed");
+_Static_assert(offsetof(fastci_ffi_ccache_result_t, total_ns) == 24U, "result.total_ns");
+_Static_assert(offsetof(fastci_ffi_ccache_result_t, tool_kind) == 48U, "result.tool_kind");
+_Static_assert(offsetof(fastci_ffi_ccache_result_t, key_hex) == 72U, "result.key_hex");
+_Static_assert(offsetof(fastci_ffi_ccache_result_t, reason) == 137U, "result.reason");
+_Static_assert(offsetof(fastci_ffi_ccache_result_t, error) == 201U, "result.error");
+_Static_assert(offsetof(fastci_ffi_ccache_result_t, status_text) == 713U, "result.status_text");
+_Static_assert(sizeof(fastci_ffi_reason_count_t) == 72U, "reason count ABI v1 size");
+_Static_assert(sizeof(fastci_ffi_ccache_summary_t) == 1200U, "summary ABI v1 size");
+_Static_assert(offsetof(fastci_ffi_ccache_summary_t, status) == 0U, "summary.status");
+_Static_assert(offsetof(fastci_ffi_ccache_summary_t, reason_count) == 4U, "summary.reason_count");
+_Static_assert(offsetof(fastci_ffi_ccache_summary_t, calls) == 8U, "summary.calls");
+_Static_assert(offsetof(fastci_ffi_ccache_summary_t, status_text) == 80U, "summary.status_text");
+_Static_assert(offsetof(fastci_ffi_ccache_summary_t, error) == 112U, "summary.error");
+_Static_assert(offsetof(fastci_ffi_ccache_summary_t, top_reasons) == 624U, "summary.top_reasons");
+#endif
+
 static int g_failures = 0;
 
 #define CHECK(cond)                                                              \
@@ -208,6 +240,14 @@ static void test_validation(const char *cache_dir) {
     CHECK(fastci_ffi_ccache_summary_json(cache_dir, NULL, NULL) == (int)FCI_ERR_INVAL);
     CHECK(fastci_ffi_ccache_exec_json(NULL, NULL, NULL, NULL, 0, -1, 0, 0, 1,
                                       argv_ok, NULL, NULL) == (int)FCI_ERR_INVAL);
+    size_t sentinel_len = 123U;
+    CHECK(fastci_ffi_ccache_summary_json(cache_dir, NULL, &sentinel_len) ==
+          (int)FCI_ERR_INVAL);
+    CHECK(sentinel_len == 0U);
+    sentinel_len = 123U;
+    CHECK(fastci_ffi_ccache_exec_json(NULL, NULL, NULL, NULL, 0, -1, 0, 0, 1,
+                                      argv_ok, NULL, &sentinel_len) == (int)FCI_ERR_INVAL);
+    CHECK(sentinel_len == 0U);
     char tiny[4];
     CHECK(fastci_ffi_ccache_summary(cache_dir, tiny, 0U) == (int)FCI_ERR_INVAL);
     CHECK(fastci_ffi_ccache_exec(NULL, NULL, NULL, NULL, 0, -1, 0, 0, 1, argv_ok,
@@ -416,6 +456,16 @@ static void test_compile(const char *root, const char *cache_dir) {
         fastci_ffi_free(json);
     }
     CHECK(ffi_file_nonempty(obj_path));
+
+    char exec_buf[2048];
+    memset(exec_buf, 0, sizeof exec_buf);
+    rc = fastci_ffi_ccache_exec(cache_dir, NULL, NULL, NULL, 0,
+                                (int)FASTCI_FFI_VERIFY_SAMPLE, 0, 0,
+                                compile_argc, compile_argv, exec_buf,
+                                sizeof exec_buf);
+    CHECK(rc == (int)FCI_OK);
+    CHECK(strstr(exec_buf, "\"status\":0") != NULL);
+    CHECK(strstr(exec_buf, "\"cache_hit\":true") != NULL);
 }
 
 typedef struct {

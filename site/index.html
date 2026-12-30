@@ -3,37 +3,28 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>FastCi — High-Performance CI/CD Acceleration in C17 &amp; Assembly</title>
-  <meta name="description" content="Cut CI/CD build times across Linux, macOS, and Windows with a single C17 + Assembly binary: drop-in compiler &amp; link cache, critical-path DAG engine, signed Remote CAS, distributed workers, and Fil-C memory-safe builds." />
+  <title>FastCi — Compiler cache and pipeline runner for CI</title>
+  <meta name="description" content="One native binary that caches compiles and links, runs build pipelines and shares results across Linux, macOS and Windows CI runners." />
   <link rel="canonical" href="https://fastci.dev/" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://fastci.dev/" />
-  <meta property="og:title" content="FastCi — Bare-Metal CI/CD Acceleration" />
-  <meta property="og:description" content="Strict C17 + Assembly compiler cache, critical-path DAG runner, signed Remote CAS, and Fil-C memory-safe builds for Linux, macOS, and Windows." />
+  <meta property="og:title" content="FastCi — Compiler cache and pipeline runner for CI" />
+  <meta property="og:description" content="One native binary that caches compiles and links, runs build pipelines and shares results across Linux, macOS and Windows CI runners." />
   <meta property="og:image" content="https://fastci.dev/assets/social-preview.svg" />
   <meta name="twitter:card" content="summary_large_image" />
   <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap" />
   <link rel="stylesheet" href="./assets/style.css" />
   <script src="./assets/app.js"></script>
 </head>
 <body>
-  <header class="site-nav">
-    <div class="nav-inner">
-      <div class="nav-left">
-        <a class="brand" href="./index.html">
-          <img src="./assets/logo.svg" alt="FastCi logo" width="24" height="24" />
-          <span>FastCi</span>
-        </a>
-        <nav class="nav-links" aria-label="Primary">
-          <a href="./docs/index.html">Docs</a>
-          <a href="#benchmarks">Benchmarks</a>
-          <a href="#security">Security</a>
-          <a href="./docs/performance-playbook.html">Playbook</a>
-          <a href="./docs/ai-guide.html">AI Toolkit</a>
-          <a href="./docs/cli-reference.html">CLI</a>
-        </nav>
-      </div>
-      <div class="nav-actions">
+<header class="site-nav"><div class="nav-inner"><div class="nav-left">
+<button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">&#9776;</button>
+<a class="brand" href="./index.html"><img src="./assets/logo.svg" alt="" width="24" height="24" /><span>FastCi</span></a>
+<nav class="nav-links" aria-label="Primary"><a href="#how-it-works">How it works</a><a href="#correctness">Correctness</a><a href="#benchmarks">Benchmarks</a><a href="#security">Security</a><a href="#ai-toolkit">AI toolkit</a><a href="./docs/index.html">Docs</a><a href="./docs/cli-reference.html">CLI</a></nav></div>
+<div class="nav-actions">
         <a class="nav-pill-btn" href="./llms.txt" title="Machine-readable index for LLMs">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
           <span>llms.txt</span>
@@ -46,445 +37,119 @@
         <a class="icon-btn" href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener" aria-label="GitHub repository" title="GitHub">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.02 11.02 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
         </a>
-      </div>
-    </div>
-  </header>
+      </div></div></header>
+<main>
+<section class="band hero"><div class="wrap">
+  <div>
+    <h1>Stop compiling the same code twice</h1>
+    <p class="lead">FastCi is one small native binary that remembers every compile and link your CI has done, on Linux, macOS and Windows. Keep your build system. Add two lines.</p>
+    <div class="acts"><a class="btn btn-dark" href="./docs/index.html">Get started</a><a class="btn" href="https://github.com/seregonwar/FastCi">View on GitHub</a></div>
+    <div class="tabs" data-tabs="install"><div class="tool-tabs" role="tablist" aria-label="Install"><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="gha" aria-selected="true">GitHub Actions</button><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="unix" aria-selected="false">Linux and macOS</button><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="win" aria-selected="false">Windows</button></div><div class="tab-pane active" data-pane-group="install" data-pane="gha"><pre data-label=".github/workflows/ci.yml"><code>- uses: seregonwar/FastCi@v0.5.0
+  with:
+    enable-cmake-launcher: 'true'</code></pre></div><div class="tab-pane" data-pane-group="install" data-pane="unix"><pre data-label="Shell, checks SHA-256"><code>curl -fsSL https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.sh | sh</code></pre></div><div class="tab-pane" data-pane-group="install" data-pane="win"><pre data-label="PowerShell, checks SHA-256"><code>irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1 | iex</code></pre></div></div>
+  </div>
+  <div class="mark" aria-hidden="true">
+    <svg viewBox="-60 0 900 640" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <linearGradient id="t" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3A3530"/><stop offset=".5" stop-color="#1C1A18"/></linearGradient>
+        <linearGradient id="k" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FF9474"/><stop offset="1" stop-color="#F56C46"/></linearGradient>
+        <linearGradient id="w" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFBF3"/><stop offset="1" stop-color="#EFE3CF"/></linearGradient>
+      </defs>
+      <!-- streams of finished objects feeding the mark -->
+      <g fill="#E5633C"><path d="M-40 92H420L372 150H-90Z"/><path d="M60 196H380L332 254H10Z"/><path d="M-60 300H360L312 358H-110Z"/><path d="M90 404H340L292 462H40Z"/><path d="M-20 508H380L332 566H-70Z"/></g>
+      <g fill="#FF805D"><path d="M190 92H420L372 150H142Z"/><path d="M250 300H360L312 358H202Z"/><path d="M200 508H380L332 566H152Z"/></g>
+      <g fill="#FAF4E9"><path d="M96 104H150L120 138H66Z"/><path d="M176 208H230L200 242H146Z"/><path d="M60 312H114L84 346H30Z"/><path d="M150 312H204L174 346H120Z"/><path d="M190 416H244L214 450H160Z"/><path d="M110 520H164L134 554H80Z"/></g>
+      <!-- the logo as a slab, lit from the top left -->
+      <path d="M356 640L300 584V120L356 64H900V640Z" fill="#A93210"/>
+      <rect x="284" y="28" width="580" height="580" rx="100" fill="#0E0C0B"/>
+      <rect x="284" y="16" width="580" height="580" rx="100" fill="url(#t)"/>
+      <path d="M288 116A96 96 0 0 1 384 20H764" fill="none" stroke="#6B6157" stroke-width="5" stroke-linecap="round"/>
+      <g transform="translate(284 16) scale(6.0417)">
+        <path d="M36 20H86L70 38H29Z" fill="#0E0C0B"/><path d="M27 44H68L52 62H38L31 80H13Z" fill="#0E0C0B"/>
+        <path d="M36 18H86L70 36H29Z" fill="url(#k)"/><path d="M27 42H68L52 60H38L31 78H13Z" fill="url(#w)"/>
+      </g>
+    </svg>
+  </div>
+</div></section>
 
-  <main class="page-wrap">
-    <!-- Product Hero (Same Editorial Language as /docs/) -->
-    <section class="hero-banner" aria-label="FastCi overview">
-      <div>
-        <a class="release-pill" href="https://github.com/seregonwar/FastCi/releases" target="_blank" rel="noopener">
-          v0.3.0 · C17 + Assembly · Fil-C Memory-Safe Builds &#8599;
-        </a>
-        <h1>CI/CD acceleration at bare-metal speed.</h1>
-        <p>
-          One zero-dependency C17 + Assembly binary that drops into CMake, Ninja, Cargo, and GitHub Actions to accelerate compilation, schedule critical-path DAG pipelines, and share cryptographically verified caches across Linux, macOS, and Windows.
-        </p>
-        <div class="hero-actions">
-          <a class="btn btn-dark" href="./docs/index.html">Get Started</a>
-          <a class="btn" href="./docs/performance-playbook.html">Read Documentation</a>
-          <a class="btn" href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener">GitHub &#8599;</a>
-        </div>
+<section class="band ink facts" aria-label="Key results"><div class="wrap figs">
+  <div><b>9&times;</b><span>faster Linux kernel rebuild with a full cache: 10.2 s instead of 91.5 s</span></div>
+  <div><b>+5%</b><span>cost of the first kernel build, while the cache is empty. ccache adds 39%</span></div>
+  <div><b>6.9&times;</b><span>faster Windows rebuild with MSVC, 32 files: 0.33 s instead of 2.28 s</span></div>
+</div></section>
 
-        <div class="hero-install" data-tabs="hero-install">
-          <div class="tool-tabs" role="tablist" aria-label="Quick install">
-            <button type="button" class="tool-tab" role="tab" data-tab-group="hero-install" data-tab="unix" aria-selected="true">Linux / macOS</button>
-            <button type="button" class="tool-tab" role="tab" data-tab-group="hero-install" data-tab="win" aria-selected="false">Windows</button>
-            <button type="button" class="tool-tab" role="tab" data-tab-group="hero-install" data-tab="gha" aria-selected="false">GitHub Action</button>
-          </div>
-          <div class="tab-pane active" data-pane-group="hero-install" data-pane="unix">
-<pre data-label="Shell (SHA-256 verified)"><code>curl -fsSL https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.sh | sh</code></pre>
-          </div>
-          <div class="tab-pane" data-pane-group="hero-install" data-pane="win">
-<pre data-label="PowerShell (MSVC + MASM64)"><code>irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1 | iex</code></pre>
-          </div>
-          <div class="tab-pane" data-pane-group="hero-install" data-pane="gha">
-<pre data-label=".github/workflows/ci.yml"><code>- uses: seregonwar/FastCi@v0.3.0
-  with: { enable-cmake-launcher: true, verify-inputs: sample }</code></pre>
-          </div>
-        </div>
-      </div>
+<section class="band" id="how-it-works"><div class="wrap">
+  <div class="intro"><h2>Change one file, rebuild only what it touches</h2><p>FastCi identifies every step by the content of its inputs. If it has seen that content before, it hands back the stored result.</p></div>
+  <div class="bench">
+    <div class="tools"><p>A small C project. Click a file to edit it, click again to undo.</p><button type="button" id="fresh">Use a fresh runner</button><button type="button" id="wipe">Empty the cache</button></div>
+    <div class="graph" id="graph"><svg aria-hidden="true"></svg><div class="col files"></div><div class="col objs"></div><div class="col link"></div><div class="col last"></div></div>
+    <p class="out" id="out" role="status"></p>
+  </div>
+</div></section>
 
-      <div class="hero-art" aria-hidden="true">
-        <svg viewBox="0 0 480 296" fill="none" xmlns="http://www.w3.org/2000/svg">
-          <!-- Dotted engineering blueprint frame -->
-          <rect x="16" y="16" width="448" height="264" rx="14" stroke="#D8CCC0" stroke-dasharray="4 4"/>
-          <rect x="12" y="12" width="8" height="8" fill="#FFFFFF" stroke="#B8AA9C"/>
-          <rect x="460" y="12" width="8" height="8" fill="#FFFFFF" stroke="#B8AA9C"/>
-          <rect x="12" y="276" width="8" height="8" fill="#FFFFFF" stroke="#B8AA9C"/>
-          <rect x="460" y="276" width="8" height="8" fill="#FFFFFF" stroke="#B8AA9C"/>
+<section class="band cream" id="correctness"><div class="wrap">
+  <div class="intro"><h2>In 1,800 test builds, FastCi never returned a wrong object</h2><p>Our fuzzer adds, moves, shadows and deletes headers between builds, then compares each cached object with what the compiler really produces.</p></div>
+  <div class="fig">
+    <div class="fighead"><p id="figcap">Each dot is one build. The ones that stand out got the wrong object from the cache.</p>
+      <div class="seg" role="group" aria-label="Compiler"><button type="button" aria-pressed="true" data-counts="0,63,84">MSVC cl</button><button type="button" aria-pressed="false" data-counts="0,17,40">clang-cl</button><button type="button" aria-pressed="false" data-counts="0,18,42">clang</button><button type="button" aria-pressed="false" data-counts="0,18,42">gcc</button></div></div>
+    <div class="dots" aria-live="polite"><div class="f"><div class="cap"><b>0</b><span>wrong of 450<br><strong>FastCi</strong></span></div><svg viewBox="0 0 300 216" aria-hidden="true"></svg></div><div class="c"><div class="cap"><b>63</b><span>wrong of 450<br><strong>ccache</strong></span></div><svg viewBox="0 0 300 216" aria-hidden="true"></svg></div><div class="s"><div class="cap"><b>84</b><span>wrong of 450<br><strong>sccache</strong></span></div><svg viewBox="0 0 300 216" aria-hidden="true"></svg></div></div>
+    <p class="note">The counts are measured; where the marked dots sit is not. Builds generated on Windows 11, every cache at default settings: ccache 4.14.3, sccache 0.20.1. <a href="https://github.com/seregonwar/FastCi/blob/main/tools/cachefuzz/README.md">Run it yourself</a></p>
+  </div>
+</div></section>
 
-          <!-- Left Card: Build & Pipeline Inputs -->
-          <rect x="34" y="40" width="188" height="216" rx="10" fill="#FFFFFF" stroke="#D5D9E0"/>
-          <path d="M34 50C34 44.477 38.477 40 44 40H212C217.523 40 222 44.477 222 50V66H34V50Z" fill="#F5F6F8"/>
-          <line x1="34" y1="66" x2="222" y2="66" stroke="#E5E7EB"/>
-          <circle cx="48" cy="53" r="3" fill="#CBD5E1"/>
-          <circle cx="58" cy="53" r="3" fill="#CBD5E1"/>
-          <circle cx="68" cy="53" r="3" fill="#CBD5E1"/>
-          <text x="82" y="57" fill="#475467" font-family="ui-monospace, Menlo, monospace" font-size="10">fastci.json / cc</text>
+<section class="band"><div class="wrap">
+  <div class="intro"><h2>Start small, add more when you need it</h2></div>
+  <div class="ways"><article><h3>Compiler cache</h3><p>Put <code>fastci</code> in front of your compiler. C, C++, Rust, Zig and Swift builds reuse any object that has already been built, and Linux, macOS and MinGW links are cached too.</p><a class="more" href="./docs/compiler-and-remote-cache.html">Set up the cache</a></article><article><h3>Pipeline runner</h3><p>Describe build, test and package jobs in <code>fastci.json</code>. FastCi runs the longest path first, respects memory limits and skips every job whose inputs are unchanged.</p><a class="more" href="./docs/manifest-reference.html">Write a manifest</a></article><article><h3>Shared cache and workers</h3><p>Run <code>fastci remote-serve</code> so every runner shares one cache, then add worker machines when compiling is still the bottleneck.</p><a class="more" href="./docs/compiler-and-remote-cache.html#remote-cas">Host it yourself</a></article></div>
+  <p class="early"><strong>Early stage.</strong> FastCi is at v0.5.0. Flags and cache formats can still change before v1.0.0, so try it on non-critical pipelines first. <a href="https://github.com/seregonwar/FastCi/blob/main/CHANGELOG.md">Changelog</a></p>
+</div></section>
 
-          <rect x="50" y="82" width="72" height="26" rx="6" fill="#F3F6FC" stroke="#C7D7F2"/>
-          <text x="61" y="98" fill="#1E3A8A" font-family="ui-monospace, Menlo, monospace" font-size="10">codegen</text>
+<section class="band cream" id="benchmarks"><div class="wrap">
+  <div class="intro"><h2>Real projects, byte-for-byte identical</h2><p>The first build costs almost nothing extra and later builds mostly disappear. ccache is still quicker than FastCi on full-cache kernel and curl builds.</p></div>
+  <div class="projects"><section><h3>Linux kernel 6.12.6</h3><div class="bars"><h4>Empty cache</h4><div class="bar"><span>No cache</span><i style="--w:71.95%"></i><b>91.48 s</b></div><div class="bar fast"><span>FastCi</span><i style="--w:75.60%"></i><b>96.12 s</b></div><div class="bar"><span>ccache</span><i style="--w:100.00%"></i><b>127.15 s</b></div><div class="bar"><span>sccache</span><i style="--w:0%"></i><b>build fails</b></div></div><div class="bars"><h4>Full cache</h4><div class="bar fast"><span>FastCi</span><i style="--w:100.00%"></i><b>10.16 s</b></div><div class="bar"><span>ccache</span><i style="--w:83.86%"></i><b>8.52 s</b></div><div class="bar"><span>sccache</span><i style="--w:0%"></i><b>build fails</b></div></div></section><section><h3>SQLite 3.47.2</h3><div class="bars"><h4>Empty cache</h4><div class="bar"><span>No cache</span><i style="--w:99.81%"></i><b>21.32 s</b></div><div class="bar fast"><span>FastCi</span><i style="--w:99.16%"></i><b>21.18 s</b></div><div class="bar"><span>ccache</span><i style="--w:100.00%"></i><b>21.36 s</b></div><div class="bar"><span>sccache</span><i style="--w:99.58%"></i><b>21.27 s</b></div></div><div class="bars"><h4>Full cache</h4><div class="bar fast"><span>FastCi</span><i style="--w:75.00%"></i><b>0.03 s</b></div><div class="bar"><span>ccache</span><i style="--w:75.00%"></i><b>0.03 s</b></div><div class="bar"><span>sccache</span><i style="--w:100.00%"></i><b>0.04 s</b></div></div></section><section><h3>zstd 1.5.6</h3><div class="bars"><h4>Empty cache</h4><div class="bar"><span>No cache</span><i style="--w:98.60%"></i><b>19.70 s</b></div><div class="bar fast"><span>FastCi</span><i style="--w:98.00%"></i><b>19.58 s</b></div><div class="bar"><span>ccache</span><i style="--w:98.75%"></i><b>19.73 s</b></div><div class="bar"><span>sccache</span><i style="--w:100.00%"></i><b>19.98 s</b></div></div><div class="bars"><h4>Full cache</h4><div class="bar fast"><span>FastCi</span><i style="--w:75.28%"></i><b>0.67 s</b></div><div class="bar"><span>ccache</span><i style="--w:78.65%"></i><b>0.70 s</b></div><div class="bar"><span>sccache</span><i style="--w:100.00%"></i><b>0.89 s</b></div></div></section><section><h3>curl 8.11.1</h3><div class="bars"><h4>Empty cache</h4><div class="bar"><span>No cache</span><i style="--w:73.79%"></i><b>6.84 s</b></div><div class="bar fast"><span>FastCi</span><i style="--w:77.45%"></i><b>7.18 s</b></div><div class="bar"><span>ccache</span><i style="--w:95.36%"></i><b>8.84 s</b></div><div class="bar"><span>sccache</span><i style="--w:100.00%"></i><b>9.27 s</b></div></div><div class="bars"><h4>Full cache</h4><div class="bar fast"><span>FastCi</span><i style="--w:80.39%"></i><b>0.41 s</b></div><div class="bar"><span>ccache</span><i style="--w:66.67%"></i><b>0.34 s</b></div><div class="bar"><span>sccache</span><i style="--w:100.00%"></i><b>0.51 s</b></div></div></section></div>
+  <p class="note">Median of 3 runs on ubuntu-24.04, 4 vCPU, GCC 13.3, ccache 4.9.1, sccache 0.7.7, commit b8cf0c4. Kernel is tinyconfig plus core subsystems. Every object matched uncached gcc by SHA-256. <a href="https://github.com/seregonwar/FastCi/blob/main/docs/benchmarks.md">Method</a></p>
+</div></section>
 
-          <rect x="134" y="82" width="72" height="26" rx="6" fill="#F1F8F4" stroke="#BFE3CE"/>
-          <text x="155" y="98" fill="#166534" font-family="ui-monospace, Menlo, monospace" font-size="10">lint</text>
+<section class="band ink" id="quick-start"><div class="wrap split">
+  <div><h2>Running in about two minutes</h2><p style="margin-top:16px">Pick your build tool. Run <code>fastci stats</code> afterwards to see what was reused and what could not be cached.</p></div>
+  <div class="tabs" data-tabs="quick"><div class="tool-tabs" role="tablist" aria-label="Build tool"><button type="button" class="tool-tab" role="tab" data-tab-group="quick" data-tab="gha" aria-selected="true">GitHub Actions</button><button type="button" class="tool-tab" role="tab" data-tab-group="quick" data-tab="cmake" aria-selected="false">CMake</button><button type="button" class="tool-tab" role="tab" data-tab-group="quick" data-tab="cargo" aria-selected="false">Cargo</button><button type="button" class="tool-tab" role="tab" data-tab-group="quick" data-tab="dag" aria-selected="false">Pipeline</button></div><div class="tab-pane active" data-pane-group="quick" data-pane="gha"><pre data-label=".github/workflows/ci.yml"><code>- uses: actions/checkout@v4
+- uses: seregonwar/FastCi@v0.5.0
+  with:
+    enable-cmake-launcher: 'true'
+    enable-rustc-wrapper: 'true'
+    verify-inputs: sample
+- run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+- run: cmake --build build --parallel
+- run: fastci stats
+  if: always()</code></pre><p class="pane-note">The action restores the cache with <code>actions/cache@v4</code> and keeps the remote cache read-only on pull requests.</p></div><div class="tab-pane" data-pane-group="quick" data-pane="cmake"><pre data-label="Terminal"><code>cmake -S . -B build -G Ninja \
+  -DCMAKE_C_COMPILER_LAUNCHER=fastci \
+  -DCMAKE_CXX_COMPILER_LAUNCHER=fastci \
+  -DCMAKE_C_LINKER_LAUNCHER=fastci \
+  -DCMAKE_CXX_LINKER_LAUNCHER=fastci
+cmake --build build --parallel
+fastci stats</code></pre><p class="pane-note">On MSVC, build with <code>/Z7</code> instead of <code>/Zi</code>. MSVC link steps run normally and are not cached yet.</p></div><div class="tab-pane" data-pane-group="quick" data-pane="cargo"><pre data-label="Terminal"><code>export RUSTC_WRAPPER=fastci
+cargo build --release
+fastci stats</code></pre><p class="pane-note">Reads of <code>env!</code> and included files count as inputs, so changing one is a miss, not a stale binary.</p></div><div class="tab-pane" data-pane-group="quick" data-pane="dag"><pre data-label="Terminal"><code>fastci init
+fastci validate -f fastci.json
+fastci plan -f fastci.json
+fastci run -f fastci.json --trace trace.json</code></pre><p class="pane-note"><code>init</code> detects your build system and writes a starter <code>fastci.json</code>. Open the trace in Perfetto.</p></div></div>
+</div></section>
 
-          <path d="M86 108V126H128V138" stroke="#98A2B3" stroke-width="1.3"/>
-          <path d="M170 108V126H128" stroke="#98A2B3" stroke-width="1.3"/>
+<section class="band"><div class="wrap split">
+  <div><h2>Every runner you pay for</h2><p style="margin-top:16px">Windows minutes are billed at 2&times; and macOS at 10&times;, so that is where skipped work saves the most. This is FastCi running its own 12-job pipeline.</p></div>
+  <div><div class="table-wrap"><table class="num"><thead><tr><th>12-job pipeline</th><th>Cold</th><th>Warm</th><th>Speedup</th></tr></thead><tbody><tr><td><strong>Linux x64, GCC</strong></td><td>14.6 ms</td><td class='hit'>2.0 ms</td><td>7.3&times;</td></tr><tr><td><strong>Linux ARM64, GCC</strong></td><td>16.9 ms</td><td class='hit'>1.9 ms</td><td>8.7&times;</td></tr><tr><td><strong>macOS ARM64, Apple Clang</strong></td><td>45.5 ms</td><td class='hit'>7.0 ms</td><td>6.5&times;</td></tr><tr><td><strong>Linux x64, Fil-C</strong></td><td>87.0 ms</td><td class='hit'>7.0 ms</td><td>12.5&times;</td></tr><tr><td><strong>Linux ARM64, Fil-C</strong></td><td>136.9 ms</td><td class='hit'>12.0 ms</td><td>11.4&times;</td></tr><tr><td><strong>Windows x64, MSVC</strong></td><td>359.7 ms</td><td class='hit'>46.2 ms</td><td>7.8&times;</td></tr></tbody></table></div><p class="note">Main branch at 89199f4, 30 December 2026, GitHub-hosted runners. <a href="https://github.com/seregonwar/FastCi/tree/bench-data">Latest run</a></p></div>
+</div></section>
 
-          <rect x="64" y="138" width="128" height="30" rx="6" fill="#FCF5EF" stroke="#F0C7B5"/>
-          <text x="76" y="157" fill="#9A3412" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="600">compile (w=120)</text>
+<section class="band cream"><div class="wrap split">
+  <div><h2>Ten language families</h2><p style="margin-top:16px">Compilers are cached directly. Everything else runs as a pipeline job, with imports scanned so a job reruns when a dependency changes.</p></div>
+  <div class="table-wrap"><table><thead><tr><th>Language</th><th>What gets cached</th></tr></thead><tbody><tr><td><strong>C, C++, Objective-C, CUDA</strong></td><td>gcc, clang, cl.exe, clang-cl</td></tr><tr><td><strong>Rust</strong></td><td>rustc through RUSTC_WRAPPER</td></tr><tr><td><strong>Zig</strong></td><td>zig cc, build-obj, build-lib, build-exe</td></tr><tr><td><strong>Swift</strong></td><td>swiftc</td></tr><tr><td><strong>Assembly</strong></td><td>gcc and clang .s and .S</td></tr><tr><td><strong>JavaScript, TypeScript</strong></td><td>esbuild; other tools as pipeline jobs</td></tr><tr><td><strong>Go</strong></td><td>Pipeline jobs</td></tr><tr><td><strong>Python</strong></td><td>Pipeline jobs</td></tr><tr><td><strong>Java, Kotlin</strong></td><td>Pipeline jobs</td></tr><tr><td><strong>C#, .NET</strong></td><td>Pipeline jobs</td></tr></tbody></table></div>
+</div></section>
 
-          <line x1="128" y1="168" x2="128" y2="188" stroke="#98A2B3" stroke-width="1.3"/>
-          <rect x="64" y="188" width="128" height="26" rx="6" fill="#F8F9FB" stroke="#D0D5DD"/>
-          <text x="79" y="205" fill="#344054" font-family="ui-monospace, Menlo, monospace" font-size="9.5">4-way SIMD MAC</text>
+<section class="band" id="security"><div class="wrap">
+  <div class="intro"><h2>Safe to share between branches and forks</h2></div>
+  <div class="sec"><div><h3>Inputs are checked by content</h3><p>Size and timestamp are not enough. The default mode also authenticates a keyed BLAKE3 sample of each file, and <code>strict</code> hashes every byte.</p></div><div><h3>Forks can read, not write</h3><p>Read and write tokens are separate, and the action makes the shared cache read-only on pull requests. Every download is checked against its BLAKE3-256 digest.</p></div><div><h3>Memory-safe builds on Linux</h3><p>All the C code also compiles under Fil-C. The optional assembly kernels sit outside that guarantee, so pass <code>-DFASTCI_ASM=OFF</code> to leave them out.</p></div><div><h3>Workers are sandboxed</h3><p>Distributed compile jobs run under bubblewrap and resource limits on Linux, or Job Objects on Windows. If a worker fails, the build falls back to your machine.</p></div></div>
+</div></section>
 
-          <text x="50" y="240" fill="#667085" font-family="ui-monospace, Menlo, monospace" font-size="9.5">Linux · macOS · Windows</text>
-
-          <!-- Connector Arrow -->
-          <path d="M222 148H260" stroke="#1C1A18" stroke-width="1.5" stroke-dasharray="3 3"/>
-          <polygon points="258,143 266,148 258,153" fill="#1C1A18"/>
-
-          <!-- Right Card: FastCi Core with Official Logo -->
-          <rect x="268" y="40" width="178" height="216" rx="10" fill="#FFFFFF" stroke="#1C1A18" stroke-width="1.25"/>
-          <rect x="284" y="56" width="32" height="32" rx="6" fill="#1C1A18"/>
-          <path d="M296 62H312.7L307.3 68H293.7Z" fill="#FF805D"/>
-          <path d="M293 70H306.7L301.3 76H296.7L294.3 82H288.3Z" fill="#FAF4E9"/>
-          <text x="325" y="70" fill="#111315" font-family="Inter, sans-serif" font-size="13" font-weight="600">FastCi Core</text>
-          <text x="325" y="84" fill="#667085" font-family="ui-monospace, Menlo, monospace" font-size="9.5">C17 + ASM / Fil-C</text>
-
-          <line x1="284" y1="102" x2="430" y2="102" stroke="#E5E7EB"/>
-
-          <rect x="284" y="114" width="146" height="24" rx="5" fill="#F8F9FB" stroke="#E5E7EB"/>
-          <text x="293" y="129" fill="#344054" font-family="ui-monospace, Menlo, monospace" font-size="9.5">Keyed BLAKE3 CAS</text>
-
-          <rect x="284" y="146" width="146" height="24" rx="5" fill="#F8F9FB" stroke="#E5E7EB"/>
-          <text x="293" y="161" fill="#344054" font-family="ui-monospace, Menlo, monospace" font-size="9.5">Direct-Mode CC / LD</text>
-
-          <rect x="284" y="178" width="146" height="24" rx="5" fill="#F8F9FB" stroke="#E5E7EB"/>
-          <text x="293" y="193" fill="#344054" font-family="ui-monospace, Menlo, monospace" font-size="9.5">Signed Remote + Dist</text>
-
-          <text x="284" y="224" fill="#15803D" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="600">&#10003; 2.1 ms DAG · 99.8 ms CC</text>
-          <text x="284" y="240" fill="#667085" font-family="ui-monospace, Menlo, monospace" font-size="9">6.4–16.9 &mu;s statcache hot</text>
-        </svg>
-      </div>
-    </section>
-
-    <!-- Verified Engineering Metrics Strip -->
-    <section class="metrics-strip" aria-label="Verified benchmark highlights">
-      <div class="metric-card">
-        <div class="metric-val accent">99.8 ms</div>
-        <div class="metric-label">Linux CMake + Ninja warm hit</div>
-        <div class="metric-sub">Faster than ccache (114.2 ms) &amp; sccache (148.0 ms)</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-val accent">324.7 ms</div>
-        <div class="metric-label">Windows MSVC warm rebuild</div>
-        <div class="metric-sub">4.4&times; faster than sccache (1434 ms) with /Z7</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-val">6.4–16.9 &mu;s</div>
-        <div class="metric-label">Hot statcache lookup</div>
-        <div class="metric-sub">4-way SIMD keyed BLAKE3-256 sample MAC</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-val">0 runtimes</div>
-        <div class="metric-label">Single native C17 + ASM binary</div>
-        <div class="metric-sub">AVX2 / NEON / MASM64 + memory-safe Fil-C builds</div>
-      </div>
-    </section>
-
-    <!-- Core Capabilities (2x2 Editorial Architecture Grid) -->
-    <section class="landing-section compact-top" aria-label="Core capabilities">
-      <div class="sec-head">
-        <h2>Built to accelerate existing CI — not replace it</h2>
-        <p>Start with a two-line compiler cache in GitHub Actions, then layer critical-path DAG scheduling, signed Remote CAS, and distributed workers as your repository grows.</p>
-      </div>
-
-      <div class="pillar-grid-2">
-        <div class="pillar-card blue">
-          <div>
-            <span class="pillar-eyebrow">Tier 1 · Zero Rewrite</span>
-            <h3>Drop-In Compiler &amp; Link Cache</h3>
-            <p>Wire <code>CMAKE_*_LAUNCHER=fastci</code> or <code>RUSTC_WRAPPER=fastci</code> across C, C++, ASM, Rust, Zig, and Swift. Direct-mode include manifests skip the preprocessor completely on cache hits, and MSVC <code>/Z7</code> + NTFS USN journal unlock massive savings on Windows runners.</p>
-            <a class="btn" href="./docs/compiler-and-remote-cache.html">Configure compiler cache</a>
-          </div>
-        </div>
-
-        <div class="pillar-card warm">
-          <div>
-            <span class="pillar-eyebrow">Tier 2 · Orchestration</span>
-            <h3>Critical-Path DAG Pipeline Engine</h3>
-            <p>Define polyglot build, test, and package graphs in <code>fastci.json</code> with critical-path priority weights, memory-aware slot reservation, direct-spawn <code>cmd</code> arrays (no <code>sh</code>/<code>cmd.exe</code> overhead), 10-language SIMD dependency scanning, and Chrome Trace profiling.</p>
-            <a class="btn" href="./docs/manifest-reference.html">Explore fastci.json</a>
-          </div>
-        </div>
-
-        <div class="pillar-card neutral">
-          <div>
-            <span class="pillar-eyebrow">Tier 3 · Scale Out</span>
-            <h3>Signed Remote CAS &amp; Distributed Workers</h3>
-            <p>Share content-addressed blobs over HTTP/1.1 Keep-Alive with <code>fastci remote-serve</code> and offload compilation across worker fleets via <code>dist-serve</code> + <code>dist-worker</code>. Split read/write RBAC tokens, keyed BLAKE3 action MACs, and <code>bwrap</code>/Job Object sandboxing keep shared caches isolated.</p>
-            <a class="btn" href="./docs/compiler-and-remote-cache.html#remote-cas">Deploy Remote &amp; Dist</a>
-          </div>
-        </div>
-
-        <div class="pillar-card green">
-          <div>
-            <span class="pillar-eyebrow">Human + AI Ready</span>
-            <h3>Machine-Readable Specs &amp; Docs</h3>
-            <p>Every CLI flag and manifest field is published alongside <code>llms.txt</code>, a single-file <code>llms-full.txt</code> corpus, and a strict JSON Schema Draft 2020-12. Coding assistants validate every change deterministically via <code>fastci validate &amp;&amp; fastci plan</code>.</p>
-            <a class="btn" href="./docs/ai-guide.html">Connect AI assistants</a>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Measured Performance Section -->
-    <section class="landing-section" id="benchmarks">
-      <div class="sec-head">
-        <h2>Measured performance across 6 CI targets</h2>
-        <p>
-          Continuously benchmarked on GitHub-hosted runners and published directly to the <code>bench-data</code> branch. Specifically tuned to slash <strong>2&times; Windows</strong> and <strong>10&times; macOS</strong> runner billing minutes.
-        </p>
-      </div>
-
-      <div class="bench-grid">
-        <div class="table-wrap" style="margin:0;">
-          <table>
-            <thead>
-              <tr>
-                <th>Real-World Warm Rebuild</th>
-                <th>FastCi</th>
-                <th>ccache</th>
-                <th>sccache</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Linux x86_64</strong> · CMake + Ninja (GCC)</td>
-                <td class="metric-fast">99.8 ms</td>
-                <td>114.2 ms</td>
-                <td>148.0 ms</td>
-              </tr>
-              <tr>
-                <td><strong>Windows x64</strong> · CMake + Ninja (MSVC)</td>
-                <td class="metric-fast">324.7 ms</td>
-                <td>454.8 ms</td>
-                <td>1434 ms</td>
-              </tr>
-              <tr>
-                <td><strong>Cargo / Rust</strong> · Linux x86_64</td>
-                <td class="metric-fast">81.0 ms</td>
-                <td>&mdash;</td>
-                <td>129.6 ms</td>
-              </tr>
-              <tr>
-                <td><strong>Linux Fil-C</strong> · Memory-safe C + SaRCAsm</td>
-                <td class="metric-fast">127.5 ms</td>
-                <td>&mdash;</td>
-                <td>&mdash;</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <div class="chart-frame">
-          <img class="theme-img-light" src="https://raw.githubusercontent.com/seregonwar/FastCi/bench-data/svg/real-builds-light.svg" alt="FastCi real builds benchmark comparison (light)" loading="lazy" />
-          <img class="theme-img-dark" src="https://raw.githubusercontent.com/seregonwar/FastCi/bench-data/svg/real-builds-dark.svg" alt="FastCi real builds benchmark comparison (dark)" loading="lazy" />
-        </div>
-      </div>
-
-      <div class="table-wrap" style="margin-top: 20px;">
-        <table>
-          <thead>
-            <tr>
-              <th>Real-World Open-Source Builds (GCC 13.3 · SHA-256 Verified)</th>
-              <th>FastCi Cold / Warm</th>
-              <th>ccache 4.9.1 Cold / Warm</th>
-              <th>sccache 0.7.7 Cold / Warm</th>
-              <th>Bit-for-Bit Parity</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><strong>Linux kernel 6.12.6</strong> &middot; 872 <code>.o</code> (<code>vmlinux</code>, 94.17s base)</td>
-              <td class="metric-fast">98.55s (+4.7%) / 10.35s (9.1&times;)</td>
-              <td>132.07s (+40.2%) / 8.74s (10.8&times;)</td>
-              <td>error (exit 2)</td>
-              <td class="metric-fast">EXACT / EXACT</td>
-            </tr>
-            <tr>
-              <td><strong>SQLite 3.47.2</strong> &middot; 2 <code>.o</code> (21.62s base)</td>
-              <td class="metric-fast">21.57s (-0.3%) / 0.03s (826.5&times;)</td>
-              <td>21.80s (+0.8%) / 0.03s (729.1&times;)</td>
-              <td>21.94s (+1.5%) / 0.04s (607.3&times;)</td>
-              <td class="metric-fast">EXACT / EXACT</td>
-            </tr>
-            <tr>
-              <td><strong>zstd 1.5.6</strong> &middot; 74 <code>.o</code> (25.63s base)</td>
-              <td class="metric-fast">25.81s (+0.7%) / 0.61s (42.0&times;)</td>
-              <td>25.64s (+0.0%) / 0.69s (36.9&times;)</td>
-              <td>25.82s (+0.8%) / 0.87s (29.5&times;)</td>
-              <td class="metric-fast">EXACT / EXACT</td>
-            </tr>
-            <tr>
-              <td><strong>curl 8.11.1</strong> &middot; 215 <code>.o</code> (6.94s base)</td>
-              <td class="metric-fast">7.24s (+4.4%) / 0.56s (12.4&times;)</td>
-              <td>8.97s (+29.2%) / 0.35s (19.7&times;)</td>
-              <td>9.40s (+35.4%) / 0.51s (13.6&times;)</td>
-              <td class="metric-fast">EXACT / EXACT</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-
-      <div class="table-wrap" style="margin-top: 20px;">
-        <table>
-          <thead>
-            <tr>
-              <th>CI Target (Latest <code>bench-data</code>)</th>
-              <th>Cold Pipeline</th>
-              <th>Warm Pipeline (CAS Hit)</th>
-              <th>Hot Statcache (4-way SIMD MAC)</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><strong>Linux ARM64</strong> · GCC (NEON)</td>
-              <td>9.99 ms</td>
-              <td class="metric-fast">1.29 ms</td>
-              <td>6.40 &mu;s</td>
-            </tr>
-            <tr>
-              <td><strong>Linux x86_64</strong> · GCC (AVX2)</td>
-              <td>15.16 ms</td>
-              <td class="metric-fast">2.11 ms</td>
-              <td>7.79 &mu;s</td>
-            </tr>
-            <tr>
-              <td><strong>macOS ARM64</strong> · Apple Clang (NEON)</td>
-              <td>33.07 ms</td>
-              <td class="metric-fast">4.89 ms</td>
-              <td>11.92 &mu;s</td>
-            </tr>
-            <tr>
-              <td><strong>Linux x86_64</strong> · Fil-C (Memory-Safe)</td>
-              <td>96.95 ms</td>
-              <td class="metric-fast">10.44 ms</td>
-              <td>17.67 &mu;s</td>
-            </tr>
-            <tr>
-              <td><strong>Linux ARM64</strong> · Fil-C (Memory-Safe)</td>
-              <td>144.05 ms</td>
-              <td class="metric-fast">13.63 ms</td>
-              <td>13.76 &mu;s</td>
-            </tr>
-            <tr>
-              <td><strong>Windows x64</strong> · MSVC + MASM64</td>
-              <td>405.09 ms</td>
-              <td class="metric-fast">26.45 ms</td>
-              <td>16.88 &mu;s</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <!-- Security & Architectural Integrity Section -->
-    <section class="landing-section" id="security">
-      <div class="sec-head">
-        <h2>Hardened by design — transparent about trust boundaries</h2>
-        <p>
-          Cache poisoning is worse than a crash. FastCi pairs cryptographic content verification with strict path safety, memory-safe Fil-C builds, and explicit PR isolation controls.
-        </p>
-      </div>
-
-      <div class="security-grid">
-        <div class="security-card">
-          <span class="sec-tag">Statcache v4</span>
-          <h3>Keyed BLAKE3-256 Sample MAC</h3>
-          <p><code>--verify-inputs sample</code> authenticates head, mid, and tail blocks with a per-cache CSPRNG-keyed 4-way SIMD BLAKE3 MAC (plus <code>critical_inputs</code> and <code>strict</code> mode for full-file hashing).</p>
-        </div>
-        <div class="security-card">
-          <span class="sec-tag">Remote CAS</span>
-          <h3>Split RBAC &amp; Signed Manifests</h3>
-          <p>Separate <code>FASTCI_REMOTE_READ_TOKEN</code> and <code>FASTCI_REMOTE_TOKEN</code> env credentials enforce read-only PR access (avoiding <code>ps</code> token exposure) while keyed <code>X-FastCi-Action-Mac</code> headers authenticate action manifests before download.</p>
-        </div>
-        <div class="security-card">
-          <span class="sec-tag">Memory Safety</span>
-          <h3>Fil-C + Hardened Native Builds</h3>
-          <p>Compiles all C code under Fil-C (garbage-collected pointer-capability C) and passes ASan, UBSan, TSan, CodeQL, and mutation test suites. Note: the optional ~2.4k LOC/target assembly kernels execute outside Fil-C — build with <code>-DFASTCI_ASM=OFF</code> for 100% pure Fil-C memory safety.</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- Quick Start & Workflow Section -->
-    <section class="landing-section" id="cli-quickstart">
-      <div class="sec-head">
-        <h2>Up and running in two minutes</h2>
-        <p>
-          Pick the workflow that matches your stack. Full guides live in the <a href="./docs/index.html">Documentation Hub</a> and <a href="./docs/performance-playbook.html">Performance Playbook</a>.
-        </p>
-      </div>
-
-      <div class="split-grid">
-        <div data-tabs="flow">
-          <div class="tool-tabs" role="tablist" aria-label="Build workflows">
-            <button type="button" class="tool-tab" role="tab" data-tab-group="flow" data-tab="gha" aria-selected="true">GitHub Actions</button>
-            <button type="button" class="tool-tab" role="tab" data-tab-group="flow" data-tab="cmake" aria-selected="false">CMake + Ninja</button>
-            <button type="button" class="tool-tab" role="tab" data-tab-group="flow" data-tab="cargo" aria-selected="false">Cargo / Rust</button>
-            <button type="button" class="tool-tab" role="tab" data-tab-group="flow" data-tab="dag" aria-selected="false">DAG Runner</button>
-          </div>
-
-          <div class="tab-pane active" data-pane-group="flow" data-pane="gha">
-            <ol class="step-list">
-              <li>Add <code>seregonwar/FastCi@v0.3.0</code> after <code>actions/checkout@v4</code> on Ubuntu, macOS, or Windows runners.</li>
-              <li>Enable <code>enable-cmake-launcher</code> or <code>enable-rustc-wrapper</code>; <code>actions/cache@v4</code> and read-only PR protection wire automatically.</li>
-              <li>Run <code>fastci stats</code> with <code>if: always()</code> to confirm hit rate and flag uncacheable options (like MSVC <code>/Zi</code>).</li>
-            </ol>
-          </div>
-          <div class="tab-pane" data-pane-group="flow" data-pane="cmake">
-            <ol class="step-list">
-              <li>Install <code>fastci</code> locally and confirm SIMD hardware support with <code>fastci doctor</code>.</li>
-              <li>Export <code>CMAKE_C/CXX_COMPILER_LAUNCHER=fastci</code> and <code>CMAKE_C/CXX_LINKER_LAUNCHER=fastci</code>.</li>
-              <li>Configure with <code>-G Ninja</code> (and <code>/Z7</code> on MSVC) and inspect cache hits with <code>fastci stats</code>.</li>
-            </ol>
-          </div>
-          <div class="tab-pane" data-pane-group="flow" data-pane="cargo">
-            <ol class="step-list">
-              <li>Install <code>fastci</code> and point <code>FASTCI_CACHE_DIR</code> to a fast local volume.</li>
-              <li>Export <code>RUSTC_WRAPPER=fastci</code> with <code>FASTCI_VERIFY_INPUTS=sample</code>.</li>
-              <li>Run <code>cargo build --release</code> and inspect hits with <code>fastci cache stats --json</code>.</li>
-            </ol>
-          </div>
-          <div class="tab-pane" data-pane-group="flow" data-pane="dag">
-            <ol class="step-list">
-              <li>Scaffold a starter pipeline with <code>fastci init</code> or attach the JSON Schema to <code>fastci.json</code>.</li>
-              <li>Verify syntax and critical-path order with <code>fastci validate</code> and <code>fastci plan</code>.</li>
-              <li>Run <code>fastci run --trace trace.json --report report.json</code> and profile in Perfetto UI.</li>
-            </ol>
-          </div>
-        </div>
-
-        <div class="code-stack">
-<pre data-label="Verify toolchain &amp; run pipeline"><code>fastci doctor
-fastci init
-fastci validate -f fastci.json &amp;&amp; fastci plan -f fastci.json
-fastci run -f fastci.json --trace trace.json
-fastci stats</code></pre>
-<pre data-label="fastci.json (minimal critical-path job)"><code>{
-  "$schema": "https://fastci.dev/schema/fastci.schema.json",
-  "name": "my-service",
-  "verify_inputs": "sample",
-  "jobs": [
-    {
-      "id": "build",
-      "cmd": ["cmake", "--build", "build", "--parallel"],
-      "toolchain_cmd": ["cc", "--version"],
-      "critical_inputs": ["CMakeLists.txt"],
-      "scan_deps": ["src/main.c"],
-      "include_dirs": ["include"],
-      "outputs": ["build/app"],
-      "weight": 100
-    }
-  ]
-}</code></pre>
-        </div>
-      </div>
-    </section>
-
-    <!-- AI Toolkit Section -->
-    <section class="landing-section" id="ai-toolkit" data-tabs="ai">
-      <div class="sec-head">
-        <h2>Ground your AI coding assistant on exact specs</h2>
-        <p>
-          Point GitHub Copilot, Claude Code, Cursor, or Codex to <code>fastci.dev/llms-full.txt</code> and the strict JSON Schema so assistants emit cache-sound manifests instead of guessing keys. Read the <a href="./docs/ai-guide.html">AI Authoring Guide</a>.
-        </p>
-      </div>
-
-      <div class="tool-tabs" role="tablist" aria-label="AI coding tools">
+<section class="band ink ai" id="ai-toolkit" data-tabs="ai"><div class="wrap split"><div><h2>Your coding assistant can read the docs too</h2><p>Point it at <code>llms-full.txt</code> and the JSON Schema, and it writes manifests with real keys. <code>fastci validate</code> catches the rest.</p><a class="more" href="./docs/ai-guide.html">AI agent guide</a></div><div><div class="tool-tabs" role="tablist" aria-label="AI coding tools">
         <button type="button" class="tool-tab" role="tab" data-tab-group="ai" data-tab="copilot" aria-selected="true">GitHub Copilot</button>
         <button type="button" class="tool-tab" role="tab" data-tab-group="ai" data-tab="claude" aria-selected="false">Claude Code</button>
         <button type="button" class="tool-tab" role="tab" data-tab-group="ai" data-tab="cursor" aria-selected="false">Cursor / Codex</button>
@@ -497,7 +162,7 @@ fastci stats</code></pre>
 - Authoritative spec: https://fastci.dev/llms-full.txt
 - Manifest schema: https://fastci.dev/schema/fastci.schema.json
 - Prefer direct-spawn `"cmd": [...]` over `"shell"`, put lockfiles/build files in `"critical_inputs"`, and declare `"toolchain_cmd"`.
-- On Windows CMake builds, use `-G Ninja` with `/Z7` (never `/Zi`) and `seregonwar/FastCi@v0.3.0`.
+- On Windows CMake builds, use `-G Ninja` with `/Z7` (never `/Zi`) and `seregonwar/FastCi@v0.5.0`.
 - Keep Remote CAS read-only on untrusted PRs (`FASTCI_REMOTE_READ_ONLY=1`).
 - Always verify edits with: `fastci validate -f fastci.json &amp;&amp; fastci plan -f fastci.json`.</code></pre>
       </div>
@@ -532,75 +197,101 @@ curl -fsSL https://fastci.dev/llms.txt
 # Complete single-file technical reference (~20 KB, zero HTML)
 curl -fsSL https://fastci.dev/llms-full.txt</code></pre>
       </div>
-    </section>
+    </div></div></section>
 
-    <!-- Documentation Directory -->
-    <section class="landing-section">
-      <div class="sec-head">
-        <h2>Documentation &amp; references</h2>
-        <p>Every guide shares this same layout, search index (<code>/</code> or <code>Ctrl+K</code>), and light/dark theme.</p>
-      </div>
+<section class="band"><div class="wrap"><div class="intro"><h2>Documentation</h2></div><div class="doclist"><a href="./docs/index.html"><strong>Getting started</strong><span>Install, wire up GitHub Actions, choose how far to go.</span></a><a href="./docs/performance-playbook.html"><strong>Performance playbook</strong><span>Pipeline design, Windows and macOS runner costs, traces.</span></a><a href="./docs/manifest-reference.html"><strong>Manifest reference</strong><span>Every key in fastci.json, with recipes per language.</span></a><a href="./docs/compiler-and-remote-cache.html"><strong>Compiler and remote cache</strong><span>Direct mode, the shared cache server, worker fleets.</span></a><a href="./docs/cli-reference.html"><strong>CLI reference</strong><span>Subcommands, exit codes and FASTCI_ variables.</span></a><a href="./docs/ai-guide.html"><strong>AI agent guide</strong><span>Rules and a validation loop for coding assistants.</span></a></div></div></section>
 
-      <div class="resource-grid">
-        <a class="resource-item" href="./docs/index.html">
-          <strong>Getting Started &amp; Architecture</strong>
-          <span>Install FastCi, wire GitHub Actions in 2 minutes, and pick your acceleration tier.</span>
-        </a>
-        <a class="resource-item" href="./docs/performance-playbook.html">
-          <strong>High-Performance CI Playbook</strong>
-          <span>DAG concurrency, direct-spawn cmd, MSVC /Z7, Windows 2&times; &amp; macOS 10&times; cost cutting, Chrome tracing.</span>
-        </a>
-        <a class="resource-item" href="./docs/manifest-reference.html">
-          <strong>Manifest Reference (fastci.json)</strong>
-          <span>Complete verified schema, variable expansion, hardened globs, matrix builds, and language recipes.</span>
-        </a>
-        <a class="resource-item" href="./docs/compiler-and-remote-cache.html">
-          <strong>Compiler, Remote CAS &amp; Dist</strong>
-          <span>Direct-mode manifests, HTTP/1.1 Keep-Alive CAS, RBAC + MAC auth, and sandboxed worker fleets.</span>
-        </a>
-        <a class="resource-item" href="./docs/cli-reference.html">
-          <strong>CLI &amp; Env Variables</strong>
-          <span>All 18 subcommands, exit codes, and FASTCI_* variables verified directly against src/main.c.</span>
-        </a>
-        <a class="resource-item" href="./docs/ai-guide.html">
-          <strong>AI &amp; Coding Agent Guide</strong>
-          <span>Hard invariants, anti-hallucination rules, and deterministic validation loops for LLMs.</span>
-        </a>
-      </div>
-    </section>
+<section class="band end"><div class="wrap"><h2>Free software, GPL-3.0-only</h2><p>Source, checksums, benchmarks and security scans are all public. No contributor agreement to sign.</p><div class="acts"><a class="btn btn-dark" href="./docs/index.html">Get started</a><a class="btn" href="https://github.com/seregonwar/FastCi">View on GitHub</a><a class="btn" href="https://ko-fi.com/seregon">Support on Ko-fi</a></div></div></section>
+</main>
+<footer class="site-footer"><div class="footer-inner"><span>&copy; 2026 Seregon. FastCi v0.5.0, GPL-3.0-only</span><div class="footer-links">
+<a href="./docs/index.html">Docs</a><a href="./llms.txt">llms.txt</a><a href="./llms-full.txt">llms-full.txt</a><a href="./schema/fastci.schema.json">Schema</a><a href="https://github.com/seregonwar/FastCi">GitHub</a><a href="https://github.com/seregonwar/FastCi/blob/main/LICENSE">License</a><a href="https://github.com/seregonwar/FastCi/blob/main/SECURITY.md">Report a vulnerability</a><a href="https://ko-fi.com/seregon">Ko-fi</a><a href="https://paypal.me/seregonwar">PayPal</a><a href="https://www.seregonwar.com/donations">Donations</a></div></div></footer>
+<script>
+{
+  // Fixed shuffle, so a compiler always shows the same picture.
+  const order = [...Array(450).keys()];
+  let seed = 7;
+  for (let i = 449; i > 0; i--) { seed = seed * 48271 % 2147483647; const j = Math.floor(seed / 2147483647 * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+  const panels = document.querySelectorAll('.dots > div');
+  panels.forEach(p => { p.querySelector('svg').innerHTML = order.map((_, i) => `<circle cx="${6 + i % 25 * 12}" cy="${6 + Math.floor(i / 25) * 12}" r="4.2"/>`).join(''); });
+  const show = b => {
+    document.querySelectorAll('.seg button').forEach(x => x.setAttribute('aria-pressed', x === b));
+    b.dataset.counts.split(',').forEach((n, k) => {
+      const bad = new Set(order.slice(0, +n));
+      panels[k].querySelector('b').textContent = n;
+      panels[k].querySelectorAll('circle').forEach((c, i) => c.classList.toggle('x', bad.has(i)));
+    });
+  };
+  document.querySelectorAll('.seg button').forEach(b => b.addEventListener('click', () => show(b)));
+  show(document.querySelector('.seg button'));
+}
+</script>
+<script>
+{
+  // A real content-addressed cache in miniature: a step runs only if its key was never seen.
+  const uses = { 'main.o': ['main.c', 'util.h', 'config.h'], 'parser.o': ['parser.c', 'util.h'], 'cache.o': ['cache.c', 'config.h'], 'net.o': ['net.c'], 'app': ['main.o', 'parser.o', 'cache.o', 'net.o'], 'test': ['app'] };
+  const steps = Object.keys(uses);
+  const files = ['main.c', 'util.h', 'parser.c', 'config.h', 'cache.c', 'net.c'];
+  const edited = new Set();
+  const seen = new Set();
+  const key = n => uses[n] ? n + '(' + uses[n].map(key).join() + ')' : n + (edited.has(n) ? "'" : '');
+  const $ = q => document.querySelector(q);
+  const graph = $('#graph'), out = $('#out'), svg = graph.querySelector('svg');
+  const node = n => graph.querySelector(`[data-n="${n}"]`);
 
-    <!-- Open Source Licensing & Support -->
-    <section class="landing-section">
-      <div class="license-banner">
-        <div>
-          <h2>Free &amp; open source under GPL-3.0-only</h2>
-          <p>
-            FastCi is licensed exclusively under <strong>GPL-3.0-only</strong> with no Contributor License Agreement (CLA) required. Source, release checksums, benchmarks, and security scans are public on GitHub.
-          </p>
-        </div>
-        <div class="license-actions">
-          <a class="btn btn-dark" href="./docs/index.html">Start Reading Docs</a>
-          <a class="btn" href="https://github.com/seregonwar/FastCi/blob/main/LICENSE" target="_blank" rel="noopener">GPL-3.0 License &#8599;</a>
-          <a class="btn" href="https://ko-fi.com/seregon" target="_blank" rel="noopener">Sponsor on Ko-fi &#8599;</a>
-        </div>
-      </div>
-    </section>
-  </main>
+  $('.files').innerHTML = files.map(f => `<button type="button" class="node" data-n="${f}" aria-pressed="false">${f}<small>unchanged</small></button>`).join('');
+  const step = n => `<div class="node" data-n="${n}">${n}<small></small></div>`;
+  $('.objs').innerHTML = steps.slice(0, 4).map(step).join('');
+  $('.link').innerHTML = step('app');
+  $('.last').innerHTML = step('test');
 
-  <footer class="site-footer">
-    <div class="footer-inner">
-      <span>Copyright &copy; 2026 Seregon · FastCi (fastci.dev) · v0.3.0 (pre-v1.0.0) · GPL-3.0-only</span>
-      <div class="footer-links">
-        <a href="./docs/index.html">Docs</a>
-        <a href="./llms.txt">llms.txt</a>
-        <a href="./llms-full.txt">llms-full.txt</a>
-        <a href="./schema/fastci.schema.json">Schema</a>
-        <a href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://ko-fi.com/seregon" target="_blank" rel="noopener">Ko-fi</a>
-        <a href="https://paypal.me/seregonwar" target="_blank" rel="noopener">PayPal</a>
-        <a href="https://www.seregonwar.com/donations" target="_blank" rel="noopener">Donations</a>
-      </div>
-    </div>
-  </footer>
+  const draw = () => {
+    const g = graph.getBoundingClientRect();
+    svg.innerHTML = steps.flatMap(s => uses[s].map(u => {
+      const a = node(u).getBoundingClientRect(), b = node(s).getBoundingClientRect();
+      const stacked = Math.abs(a.left - b.left) < 4;
+      const x1 = (stacked ? a.left + a.width / 2 : a.right) - g.left, y1 = (stacked ? a.bottom : a.top + a.height / 2) - g.top;
+      const x2 = (stacked ? b.left + b.width / 2 : b.left) - g.left, y2 = (stacked ? b.top : b.top + b.height / 2) - g.top;
+      const m = (x1 + x2) / 2;
+      const hot = node(s).classList.contains('run') && (node(u).classList.contains('run') || node(u).classList.contains('edited'));
+      return `<path class="${hot ? 'hot' : ''}" d="M${x1} ${y1}C${m} ${y1} ${m} ${y2} ${x2} ${y2}"/>`;
+    })).join('');
+  };
+  const set = (n, cls, text) => { const e = node(n); e.className = 'node ' + cls; e.querySelector('small').textContent = text; };
+
+  let turn = 0;
+  const still = matchMedia('(prefers-reduced-motion: reduce)');
+  const build = async why => {
+    const mine = ++turn;
+    // Decide first, so a click during the animation cannot corrupt the cache.
+    const plan = steps.map(s => { const k = key(s), hit = seen.has(k); seen.add(k); return [s, hit]; });
+    files.forEach(f => { set(f, edited.has(f) ? 'edited' : '', edited.has(f) ? 'edited' : 'unchanged'); node(f).setAttribute('aria-pressed', edited.has(f)); });
+    steps.forEach(s => set(s, 'wait', 'waiting'));
+    const ran = plan.filter(p => !p[1]).length;
+    out.textContent = `${why} ${ran ? `${ran} of ${steps.length} steps ran, ${steps.length - ran} came from the cache.` : 'Nothing ran. All 6 steps came from the cache.'}`;
+    for (const wave of [plan.slice(0, 4), plan.slice(4, 5), plan.slice(5)]) {
+      if (!still.matches) await new Promise(r => setTimeout(r, 260));
+      if (mine !== turn) return;
+      wave.forEach(([s, hit]) => set(s, hit ? 'reuse' : 'run', hit ? 'from cache' : s === 'app' ? 'linked' : s === 'test' ? 'ran' : 'compiled'));
+      draw();
+    }
+  };
+  $('.files').addEventListener('click', e => {
+    const f = e.target.closest('button')?.dataset.n;
+    if (!f) return;
+    const undo = edited.delete(f);
+    if (!undo) edited.add(f);
+    build(undo ? `You restored ${f}.` : `You edited ${f}.`);
+  });
+  $('#fresh').addEventListener('click', () => build('New machine, no build folder, same cache.'));
+  $('#wipe').addEventListener('click', () => { seen.clear(); build('The cache was empty.'); });
+  const ro = new ResizeObserver(draw);
+  ro.observe(graph);
+
+  steps.forEach(s => seen.add(key(s)));
+  edited.add('parser.c');
+  build('You edited parser.c.');
+}
+</script>
+
 </body>
 </html>
