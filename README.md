@@ -50,7 +50,7 @@ FastCi is a standalone, minimal-resource execution engine written in strict **C1
 Works out of the box on `ubuntu-latest`, `macos-latest`, and `windows-latest` with `SHA256SUMS.txt` verification and `actions/cache@v4` wiring:
 
 ```yaml
-- uses: seregonwar/FastCi@v0.4.2
+- uses: seregonwar/FastCi@v0.5.0
   with:
     enable-cmake-launcher: 'true'   # exports CMAKE_C/CXX_COMPILER_LAUNCHER=fastci
     enable-rustc-wrapper: 'true'    # exports RUSTC_WRAPPER=fastci
@@ -232,7 +232,7 @@ Additional correctness guarantees:
 
 [`tools/cachefuzz`](tools/cachefuzz/README.md) generates random include trees from a seed. Between builds it changes, shadows, deletes, renames and moves headers, changes `#embed` data, and creates or deletes `__has_include` targets. Each build is compiled once without a cache and once through each cache, and the objects are compared byte for byte. A **wrong hit** is a cache hit whose object is not the one the compiler produces.
 
-Measured on Windows 11 with `--scenarios 50 --steps 8 --seed 1`, which gives 450 builds per compiler. Toolchains: MSVC 19.44, clang/clang-cl 20.1.0 and MSYS2 gcc 16.2.0. Caches, all with default settings: FastCi at the commit that last updated these tables, ccache 4.14.3 (MSYS2) and sccache 0.20.1.
+Measured on Windows 11 with `--scenarios 50 --steps 8 --seed 1`, which gives 450 builds per compiler. Toolchains: MSVC 19.44, clang/clang-cl 20.5.0 and MSYS2 gcc 16.2.0. Caches, all with default settings: FastCi at the commit that last updated these tables, ccache 4.14.3 (MSYS2) and sccache 0.20.1.
 
 | Compiler | FastCi wrong hits | ccache wrong hits | sccache wrong hits |
 | --- | --- | --- | --- |
@@ -400,7 +400,7 @@ Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds 
 | Guide | Topics Covered |
 | --- | --- |
 | [FastCi Web Docs & Playbook](https://fastci.dev/docs/performance-playbook.html) | High-performance CI playbook, DAG design, Windows 2&times;/macOS 10&times; cost reduction, and AI authoring guide |
-| [`docs/github-actions.md`](docs/github-actions.md) | `seregonwar/FastCi@v0.4.2` Action inputs/outputs and CMake, Cargo, Gradle & DAG recipes |
+| [`docs/github-actions.md`](docs/github-actions.md) | `seregonwar/FastCi@v0.5.0` Action inputs/outputs and CMake, Cargo, Gradle & DAG recipes |
 | [`docs/ffi.md`](docs/ffi.md) | C ABI reference, Python (`ctypes`) and Rust bindings, ownership/truncation/thread-safety guarantees |
 | [`docs/remote-cache.md`](docs/remote-cache.md) | `fastci remote-serve`, Keep-Alive HTTP/1.1, Caddy/Nginx TLS setup, metrics & PR isolation |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Continuous benchmark methodology, comparative build results & local reproduction |

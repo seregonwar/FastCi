@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://fastci.dev/schema/fastci.schema.json",
   "title": "FastCi Pipeline Manifest (fastci.json)",
-  "description": "Strict schema for FastCi v0.3.0 DAG pipeline manifests. Verified against src/pipeline/manifest.c and include/fastci/types.h.",
+  "description": "Strict schema for FastCi v0.5.0 DAG pipeline manifests. Verified against src/pipeline/manifest.c and include/fastci/types.h.",
   "type": "object",
   "required": ["jobs"],
   "additionalProperties": false,
@@ -18,7 +18,7 @@
     },
     "version": {
       "type": "string",
-      "description": "Pipeline schema/project version string (e.g. \"1\" or \"0.3.0\")."
+      "description": "Pipeline schema/project version string (e.g. \"1\" or \"0.5.0\")."
     },
     "cache_dir": {
       "type": "string",

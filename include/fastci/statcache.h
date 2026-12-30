@@ -13,9 +13,12 @@
 typedef struct fci_statcache fci_statcache_t;
 
 /* Verification strength for cached stat->BLAKE3 entries:
- *   FAST   : matches (size, mtime_ns, ctime_ns, inode_id) in a single stat() call.
- *   SAMPLE : checks metadata AND hardware CRC32C of head/mid/tail slices (up to 12 KiB)
- *            to catch same-size + same-mtime in-place modifications.
+ *   FAST   : matches (size, mtime_ns, ctime_ns, inode_id, change_id) in a single
+ *            stat() call; recently modified files verify the stored sample MAC
+ *            or re-hash before a metadata-only hit.
+ *   SAMPLE : checks metadata AND a 128-bit keyed BLAKE3-256 sample MAC (full
+ *            coverage up to 4 KiB; above that, 1 KiB head/middle/tail plus a
+ *            1 KiB keyed interior window) to catch same-size/same-mtime edits.
  *   STRICT : always computes full BLAKE3-256 (0% trust on filesystem metadata).
  */
 typedef enum {

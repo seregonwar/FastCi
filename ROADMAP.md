@@ -49,27 +49,27 @@ Implemented and exercised in CI:
 
 ## v1.0.0 Readiness Checklist
 
-- [ ] **Freeze and version compatibility contracts**: document and test
+- [ ] **Freeze and version compatibility contracts** (issue #171): document and test
   compatibility/migration rules for the manifest schema, CAS/action cache
   layout, remote CAS layout, statcache format (`FCS2` v5), distributed `FCIA`
   archives and FFI C ABI v1. Unsupported old formats must be rejected or
   migrated explicitly, never reinterpreted silently.
-- [ ] **MSVC `link.exe` link cache**: fingerprint the MSVC CRT, import libraries
+- [ ] **MSVC `link.exe` link cache** (issue #172): fingerprint the MSVC CRT, import libraries
   and default library set so MSVC link steps can be cached safely rather than
   passed through.
-- [ ] **Package registry distribution**: publish Python wheels (PyPI), the Rust
+- [ ] **Package registry distribution** (issue #173): publish Python wheels (PyPI), the Rust
   crate (crates.io), Homebrew formula/tap, winget/Scoop manifests and other
   registry packages from the release pipeline, with signed packages and
   install/upgrade documentation.
-- [ ] **Platform, sanitizer and fuzzing parity**: add or explicitly decide on
+- [ ] **Platform, sanitizer and fuzzing parity** (issues #174, #175): add or explicitly decide on
   Windows ASan support, macOS `x86_64` and Windows `arm64` target support,
   broaden mutation and upstream-parity runs across all supported toolchains,
   and extend fuzzing beyond the weekly run (longer/soak fuzz runs and expanded
   corpora).
-- [ ] **Production soak**: sustained multi-repository/CI workload runs covering
+- [ ] **Production soak** (issue #176): sustained multi-repository/CI workload runs covering
   cache hit correctness, concurrency, GC and remote-CAS behavior, with
   documented resource/latency limits.
-- [ ] **External security review**: independent review of parsers, archive
+- [ ] **External security review** (issue #176): independent review of parsers, archive
   extraction, HTTP framing, path validation and cache trust boundaries, with all
   high/critical findings resolved or explicitly accepted.
 - [ ] **Release readiness**: finalize the v1.0.0 compatibility matrix, migration

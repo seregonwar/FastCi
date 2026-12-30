@@ -103,7 +103,7 @@ class FastCiFFI:
         return self._abi_version
 
     def version(self) -> str:
-        """FastCi version string reported by the library (e.g. ``"0.4.2"``)."""
+        """FastCi version string reported by the library (e.g. ``"0.5.0"``)."""
         return self._native.version()
 
     def default_cache_dir(self) -> str:

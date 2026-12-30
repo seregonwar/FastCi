@@ -36,6 +36,10 @@ The install rule places the CLI in `bin/`, the shared library in `lib/`
 (`bin/` for Windows DLLs) and the headers in `include/fastci/`. Native release
 archives also include the shared library: Linux/macOS archives ship it under
 `lib/`, and Windows archives ship `fastci_ffi.dll` next to `fastci.exe`.
+Release runs additionally attach the pure-Python wheel
+(`fastci_ffi-*.whl`), the Rust crate (`fastci-ffi-*.crate`), an SPDX SBOM and
+`SHA256SUMS.txt`; the workflow emits GitHub build-provenance and SBOM
+attestations for those assets (see `docs/verification.md`).
 
 The shared library hides internal symbols: only the `fastci_ffi_*` API is
 exported (ELF version script, Mach-O exported-symbols list, Windows

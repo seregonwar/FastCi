@@ -31,7 +31,7 @@ FastCi is engineered as a hardened C17 + Assembly CI/CD execution engine designe
 
 ### 5. Supply Chain & Release Verification
 - Every GitHub Release publishes `SHA256SUMS.txt`. Both the `seregonwar/FastCi` GitHub Action (pinned to a release tag) and the official installer scripts (`scripts/install.sh`, `scripts/install.ps1`) verify SHA-256 checksums before unpacking or executing binaries.
-- Release automation publishes an SPDX-formatted SBOM and GitHub artifact attestations (build provenance) for the release artifacts, so consumers can inspect dependencies and verify provenance with `gh attestation verify`.
+- Release automation publishes an SPDX-formatted SBOM, the Python FFI wheel and Rust FFI crate, and GitHub artifact attestations (build provenance and SBOM predicates) for the release artifacts, so consumers can inspect dependencies and verify provenance with `gh attestation verify`.
 
 ## Reporting a Vulnerability
 

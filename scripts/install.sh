@@ -2,7 +2,7 @@
 # FastCi cross-platform installer for Linux (x86_64/aarch64) & macOS (arm64).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.sh | sh
-#   curl -fsSL ... | sh -s -- --version v0.1.0 --variant filc --prefix ~/.local/bin
+#   curl -fsSL ... | sh -s -- --version v0.5.0 --variant filc --prefix ~/.local/bin
 # Copyright (c) 2026 Seregon.
 # SPDX-License-Identifier: GPL-3.0-only
 set -eu
@@ -20,7 +20,7 @@ while [ $# -gt 0 ]; do
     -h|--help)
       echo "FastCi installer"
       echo "  --version <tag|latest>     Release version (default: latest)"
-      echo "  --variant <native|filc>    Binary variant (default: native; filc on Linux)"
+      echo "  --variant <native|filc>    Binary variant (default: native; filc is Linux-only)"
       echo "  --prefix <dir>             Installation directory (default: ~/.local/bin or /usr/local/bin)"
       exit 0
       ;;

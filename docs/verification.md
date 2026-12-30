@@ -11,7 +11,8 @@ class of high-impact bug; gating tools must be green before an official release.
 | Fil-C | memory-safety violations at runtime on real builds | CI `filc-linux` x86_64/aarch64 |
 | MSVC + MinGW GCC/Clang | Windows path/PAL/compiler-specific behavior | CI `native-windows`, `native-mingw` |
 | Mutation engine | stale cache hits, side outputs, env/toolchain invalidation | `fastci_mutations --seed random` |
-| libFuzzer smoke | parser/framing crashes (manifest, statcache, dep_scan, HTTP routes, distributed HTTP head) | CI clang job |
+| libFuzzer smoke | parser/framing crashes (manifest, statcache, dep_scan, HTTP routes, distributed HTTP head) | CI clang job (10 s/target); weekly `Fuzzing` workflow in `.github/workflows/fuzz.yml` runs longer with a persisted corpus |
+| FFI ABI + bindings | C ABI layout/argument/truncation/concurrency, Python ctypes wrapper, Rust crate | `fastci_ffi_tests` (CTest), `bindings/python/tests`, `bindings/rust/fastci-ffi` in CI |
 | Upstream parity corpus | direct-vs-cached compiler contract (ccache/sccache scenarios) | `tests/upstream/parity.py` |
 | cppcheck | project-source warnings: null checks, leaks, portability | CI `static-analysis` |
 | CodeQL `security-extended` | taint, injection, memory and API misuse | `.github/workflows/codeql.yml` |
@@ -120,11 +121,11 @@ Verify a downloaded release with the GitHub CLI (`gh`):
 sha256sum -c SHA256SUMS.txt
 
 # 2. Verify build provenance for an asset (default predicate)
-gh attestation verify fastci-v0.4.2-linux-x86_64-native.tar.gz \
+gh attestation verify fastci-v0.5.0-linux-x86_64-native.tar.gz \
   --repo seregonwar/FastCi
 
 # 3. Verify the SPDX SBOM attestation for an asset
-gh attestation verify fastci-v0.4.2-linux-x86_64-native.tar.gz \
+gh attestation verify fastci-v0.5.0-linux-x86_64-native.tar.gz \
   --repo seregonwar/FastCi \
   --predicate-type https://spdx.dev/Document/v2.3
 ```

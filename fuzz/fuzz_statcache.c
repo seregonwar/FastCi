@@ -1,4 +1,4 @@
-/* FastCi - libFuzzer harness for Statcache v2 (FCS2) binary loader.
+/* FastCi - libFuzzer harness for Statcache v5 (FCS2 magic) binary loader.
  * Copyright (c) 2026 Seregon.
  * SPDX-License-Identifier: GPL-3.0-only
  */

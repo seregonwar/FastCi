@@ -55,7 +55,7 @@
     <section class="hero-banner" aria-label="FastCi overview">
       <div>
         <a class="release-pill" href="https://github.com/seregonwar/FastCi/releases" target="_blank" rel="noopener">
-          v0.3.0 · C17 + Assembly · Fil-C Memory-Safe Builds &#8599;
+          v0.5.0 · C17 + Assembly · Fil-C Memory-Safe Builds &#8599;
         </a>
         <h1>CI/CD acceleration at bare-metal speed.</h1>
         <p>
@@ -80,7 +80,7 @@
 <pre data-label="PowerShell (MSVC + MASM64)"><code>irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1 | iex</code></pre>
           </div>
           <div class="tab-pane" data-pane-group="hero-install" data-pane="gha">
-<pre data-label=".github/workflows/ci.yml"><code>- uses: seregonwar/FastCi@v0.3.0
+<pre data-label=".github/workflows/ci.yml"><code>- uses: seregonwar/FastCi@v0.5.0
   with: { enable-cmake-launcher: true, verify-inputs: sample }</code></pre>
           </div>
         </div>
@@ -420,7 +420,7 @@
 
           <div class="tab-pane active" data-pane-group="flow" data-pane="gha">
             <ol class="step-list">
-              <li>Add <code>seregonwar/FastCi@v0.3.0</code> after <code>actions/checkout@v4</code> on Ubuntu, macOS, or Windows runners.</li>
+              <li>Add <code>seregonwar/FastCi@v0.5.0</code> after <code>actions/checkout@v4</code> on Ubuntu, macOS, or Windows runners.</li>
               <li>Enable <code>enable-cmake-launcher</code> or <code>enable-rustc-wrapper</code>; <code>actions/cache@v4</code> and read-only PR protection wire automatically.</li>
               <li>Run <code>fastci stats</code> with <code>if: always()</code> to confirm hit rate and flag uncacheable options (like MSVC <code>/Zi</code>).</li>
             </ol>
@@ -497,7 +497,7 @@ fastci stats</code></pre>
 - Authoritative spec: https://fastci.dev/llms-full.txt
 - Manifest schema: https://fastci.dev/schema/fastci.schema.json
 - Prefer direct-spawn `"cmd": [...]` over `"shell"`, put lockfiles/build files in `"critical_inputs"`, and declare `"toolchain_cmd"`.
-- On Windows CMake builds, use `-G Ninja` with `/Z7` (never `/Zi`) and `seregonwar/FastCi@v0.3.0`.
+- On Windows CMake builds, use `-G Ninja` with `/Z7` (never `/Zi`) and `seregonwar/FastCi@v0.5.0`.
 - Keep Remote CAS read-only on untrusted PRs (`FASTCI_REMOTE_READ_ONLY=1`).
 - Always verify edits with: `fastci validate -f fastci.json &amp;&amp; fastci plan -f fastci.json`.</code></pre>
       </div>
@@ -589,7 +589,7 @@ curl -fsSL https://fastci.dev/llms-full.txt</code></pre>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>Copyright &copy; 2026 Seregon · FastCi (fastci.dev) · v0.3.0 (pre-v1.0.0) · GPL-3.0-only</span>
+      <span>Copyright &copy; 2026 Seregon · FastCi (fastci.dev) · v0.5.0 (pre-v1.0.0) · GPL-3.0-only</span>
       <div class="footer-links">
         <a href="./docs/index.html">Docs</a>
         <a href="./llms.txt">llms.txt</a>

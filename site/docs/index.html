@@ -102,7 +102,7 @@
 
       <div class="callout warn">
         <div class="callout-title">Early Stage Notice (Pre-v1.0.0)</div>
-        <p>FastCi is in active development (current release <code>v0.3.0</code>). CLI flags, manifest keys, and cache formats may still evolve before <code>v1.0.0</code>. Evaluate in staging or non-critical CI workflows before production rollouts.</p>
+        <p>FastCi is in active development (current release <code>v0.5.0</code>). CLI flags, manifest keys, and cache formats may still evolve before <code>v1.0.0</code>. Evaluate in staging or non-critical CI workflows before production rollouts.</p>
       </div>
 
       <h2 id="three-tiers">1. Choose Your Acceleration Tier</h2>
@@ -146,7 +146,7 @@ curl -fsSL https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/inst
 fastci doctor</code></pre>
 
       <h2 id="github-actions">3. GitHub Actions Drop-In (2 Minutes)</h2>
-      <p>The composite action <code>seregonwar/FastCi@v0.3.0</code> downloads the verified platform binary, persists the CAS via <code>actions/cache@v4</code>, wires compiler/linker launchers, and sets read-only remote cache protection on pull requests:</p>
+      <p>The composite action <code>seregonwar/FastCi@v0.5.0</code> downloads the verified platform binary, persists the CAS via <code>actions/cache@v4</code>, wires compiler/linker launchers, and sets read-only remote cache protection on pull requests:</p>
 <pre data-label=".github/workflows/ci.yml"><code>name: CI
 on: [push, pull_request]
 
@@ -160,7 +160,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: seregonwar/FastCi@v0.3.0
+      - uses: seregonwar/FastCi@v0.5.0
         with:
           enable-cmake-launcher: true
           verify-inputs: sample
@@ -224,7 +224,7 @@ fastci run -f fastci.json --trace trace.json --report report.json</code></pre>
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>FastCi Docs · fastci.dev · v0.3.0 (pre-v1.0.0)</span>
+      <span>FastCi Docs · fastci.dev · v0.5.0 (pre-v1.0.0)</span>
       <div class="footer-links">
         <a href="../index.html">Home</a>
         <a href="../index.html">Home</a>
