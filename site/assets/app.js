@@ -182,11 +182,16 @@
   /* 6. Mobile Sidebar & Scroll TOC Spy */
   function initMobileMenu() {
     var btn = document.querySelector("[data-menu-toggle]");
-    var sidebar = document.querySelector(".docs-sidebar");
+    var sidebar = document.querySelector(".docs-sidebar") || document.querySelector(".nav-links");
     if (!btn || !sidebar) return;
     btn.addEventListener("click", function () {
       var open = sidebar.classList.toggle("open");
       btn.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    sidebar.addEventListener("click", function (e) {
+      if (!e.target.closest("a")) return;
+      sidebar.classList.remove("open");
+      btn.setAttribute("aria-expanded", "false");
     });
   }
 
