@@ -7,7 +7,9 @@ and cache telemetry to native hosts and language runtimes.
 
 The ABI is versioned (`FASTCI_FFI_ABI_VERSION 1`) and designed so other
 languages can bind it with `ctypes`, `cgo`, Rust `extern`, P/Invoke, JNI/JNA or
-a C/C++ host:
+a C/C++ host. The 64-bit struct layouts are frozen with `_Static_assert`
+checks in `tests/test_ffi.c`, so layout changes require an ABI version bump
+and matching Python/Rust updates:
 
 - fixed-layout caller-owned result structs for `exec`/`summary` (no JSON
   parser needed in bindings),
@@ -47,7 +49,7 @@ long-path manifest as the CLI.
 | Function | Description |
 | --- | --- |
 | `fastci_ffi_abi_version()` | Returns `FASTCI_FFI_ABI_VERSION` (currently `1`). Bindings should reject a mismatch. |
-| `fastci_ffi_version()` | FastCi version string (`"0.4.2"`), static storage. |
+| `fastci_ffi_version()` | FastCi version string (`"0.5.0"`), static storage. |
 | `fastci_ffi_default_cache_dir()` | Default cache directory (env/CWD based), static/env storage. |
 | `fastci_ffi_status_str(status)` | Human-readable text for a status code; `"unknown error"` for unknown values. |
 | `fastci_ffi_free(ptr)` | Frees memory returned by the `*_json` helpers. `NULL` is a no-op. Always free with the same loaded library. |
