@@ -86,6 +86,7 @@ cmake --build build --parallel
 
 > **MSVC link steps** are transparent pass-throughs (not cached): the MSVC CRT/import-library set is not fingerprinted yet. The compiler cache for `cl.exe` works normally, and the link cache covers GCC, Clang and MinGW.
 
+```bash
 # Drop-in compiler cache for Rust / Cargo
 RUSTC_WRAPPER=fastci cargo build --release
 
@@ -187,7 +188,7 @@ Measured on GitHub-hosted `ubuntu-24.04` (4 vCPU, GCC 13.3.0, `ccache 4.9.1`, `s
 flowchart TD
   CI["GitHub Actions · GitLab CI · LocalCI"]
   CI --> Entry["fastci run (DAG)  /  fastci wrap (Compiler Cache)"]
-  Entry --> Scan["Statcache v2 (FCS2) + SIMD Dep Scanner → BLAKE3-256 Action Key"]
+  Entry --> Scan["Statcache v5 (FCS2) + SIMD Dep Scanner → BLAKE3-256 Action Key"]
   Scan --> Local["Local CAS (.slz + Hardlink / Atomic Move)"]
   Local <--> Remote["Remote CAS (HTTP/1.1 Keep-Alive · HTTPS · file://)"]
   Local -->|Hit| Out["Zero-Copy Restore + Stdout/Stderr Replay"]
@@ -209,14 +210,14 @@ Built under `-Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion` (MSVC `/W4 
 
 **Hardware kernels & Fil-C scope**: 7-round **BLAKE3** SIMD (`SSE2`/`NEON`), 4x unrolled hardware **CRC32C** (`32 B/iter`), 2x unrolled SIMD/SWAR **`find_byte`**, and 128-bit **`mix64`**. In Fil-C builds, memory safety covers **all C code** (including vendored `sJson` and `slibz`), **not** the optional hand-written assembly kernels (`src/asm/`, ~2.4k LOC linked per target / ~7.3k LOC across all architectures). Pass `-DFASTCI_ASM=OFF` to build a 100% pure Fil-C memory-safe binary using the portable C fallback kernels. Note also that hashing/CRC32C is only a small fraction of end-to-end compile wall-clock time; real-world end-to-end benchmarks (Linux kernel, SQLite, zstd, curl) with bit-for-bit output parity against `ccache` and `sccache` are tracked under `benchmarks/`.
 
-### Cache Correctness (Statcache v4 `FCS2`)
+### Cache Correctness (Statcache v5 `FCS2`)
 
-FastCi never blindly trusts `(mtime, size)` alone. `statcache.bin` v4 records `(size, mtime_ns, ctime_ns, inode_id, change_id)` alongside a hardware **CRC32C 12 KiB head/mid/tail content sample** to detect in-place edits that preserve both file size and timestamp. `change_id` is the NTFS USN on Windows (monotonic per write, immune to the ~15.6 ms clock-tick granularity of the change time) and 0 on POSIX, where `ctime_ns` already changes on every write.
+FastCi never blindly trusts `(mtime, size)` alone. `statcache.bin` format v5 (`FCS2`) records `(size, mtime_ns, ctime_ns, inode_id, change_id)` alongside a 128-bit **keyed BLAKE3-256 sample MAC** (random per-cache 32-byte key stored in the header) to detect in-place edits that preserve both file size and timestamp. Files up to 4 KiB are covered in full; larger files sample 1 KiB head, middle, and tail windows plus a key-derived secret interior window. Recently modified files (within 2 s) never take the metadata-only `fast` path: they verify the stored sample MAC or re-hash. `change_id` is the NTFS USN on Windows (monotonic per write, immune to the ~15.6 ms clock-tick granularity of the change time) and 0 on POSIX, where `ctime_ns` already changes on every write.
 
 | Mode (`--verify-inputs` / `FASTCI_VERIFY_INPUTS`) | Behavior | Best For |
 | --- | --- | --- |
-| `fast` | Exact file identity: `(size, mtime_ns, ctime_ns, inode_id, change_id)`; on Windows upgraded to `sample` because some filesystems expose no reliable monotonic file id | Trusted local filesystems (NTFS, ext4, APFS) |
-| `sample` *(default)* | Identity + hardware CRC32C 12 KiB head/mid/tail sampling | Everyday CI, NFS/SMB shares & developer builds |
+| `fast` | Exact file identity: `(size, mtime_ns, ctime_ns, inode_id, change_id)`; recently modified files verify the sample MAC; on Windows upgraded to `sample` because some filesystems expose no reliable monotonic file id | Trusted local filesystems (NTFS, ext4, APFS) |
+| `sample` *(default)* | Identity + keyed BLAKE3-256 sample MAC (full coverage up to 4 KiB; 4 × 1 KiB head/mid/tail/secret-interior windows above 4 KiB) | Everyday CI, NFS/SMB shares & developer builds |
 | `strict` | Full **BLAKE3-256** re-hash of every input | Release builds & high-assurance pipelines |
 
 Additional correctness guarantees:
@@ -264,7 +265,7 @@ Share build outputs and compiler-cache entries across ephemeral GitHub Actions, 
 | Windows CI Bottleneck | FastCi Solution |
 | --- | --- |
 | No inline ASM on MSVC x64 | Dedicated **MASM64** kernels (`src/asm/x86_64_win64.asm`, SEH `PROC FRAME`) |
-| Repeated full-file hashing on NTFS | Persistent **`statcache.bin` v4** with NTFS USN identity + hardware CRC32C sampling |
+| Repeated full-file hashing on NTFS | Persistent **`statcache.bin` v5 (`FCS2`)** with NTFS USN identity + keyed BLAKE3-256 sample MAC |
 | Heavy NTFS copy & AV I/O churn | Zero-copy **`CreateHardLinkA`** staging + **`MoveFileExA`** restore + `FILE_FLAG_SEQUENTIAL_SCAN` |
 | `cmd.exe /d /c` process spawn tax | **Direct-spawn** `CreateProcessA` (`CREATE_NO_WINDOW`) for metachar-free commands, with automatic `.cmd`/`.bat` fallback |
 | Windows Defender exclusions | **Off by default** — opt-in via `fastci emit-gha --unsafe-win-defender-exclude`, always gated by `github.event_name != 'pull_request'` |
@@ -388,7 +389,7 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds (`-DFASTCI_SANITIZE=ON`), and 4 continuous libFuzzer targets (`-DFASTCI_FUZZ=ON`). See [`SECURITY.md`](SECURITY.md) for the full threat model and vulnerability reporting policy.
+Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds (`-DFASTCI_SANITIZE=ON`), and 5 libFuzzer targets (`-DFASTCI_FUZZ=ON`) exercised by CI smoke runs plus a weekly scheduled continuous fuzzing workflow. See [`SECURITY.md`](SECURITY.md) for the full threat model and vulnerability reporting policy.
 
 ---
 
@@ -406,6 +407,7 @@ Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds 
 | [`docs/cache-safety.md`](docs/cache-safety.md) | Cache-key invariants, statcache/remote-CAS trust model and the PR checklist for cache changes |
 | [`docs/verification.md`](docs/verification.md) | Hardening matrix: sanitizers, Fil-C, CodeQL, cppcheck, TSan, Safe C adoption rules and release gates |
 | [`SECURITY.md`](SECURITY.md) | Memory safety, path-traversal defense, cache integrity, Defender policy & reporting |
+| [`ROADMAP.md`](ROADMAP.md) | Current baseline, v0.5.0 additions and v1.0.0 readiness checklist |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history and feature changelog |
 | [`LICENSE`](LICENSE) | GNU General Public License v3.0 (`GPL-3.0-only`) |
 

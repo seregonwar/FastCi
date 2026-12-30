@@ -28,7 +28,7 @@
       "type": "string",
       "enum": ["fast", "sample", "strict"],
       "default": "sample",
-      "description": "Default Statcache v4 verification mode. 'fast' trusts metadata + USN; 'sample' adds 12 KiB CRC32C edge sampling; 'strict' hashes full inputs with BLAKE3-256."
+      "description": "Default Statcache v5 (FCS2) verification mode. 'fast' trusts exact metadata + USN (recently modified files verify the sample MAC); 'sample' adds a keyed BLAKE3-256 sample MAC (full file up to 4 KiB, or 4 x 1 KiB head/mid/tail/secret-interior windows); 'strict' hashes full inputs with BLAKE3-256."
     },
     "remote_cache": {
       "type": "string",

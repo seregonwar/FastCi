@@ -14,7 +14,7 @@ FastCi integrates into existing GitHub Actions workflows with a single step — 
 By default, the Action:
 1. Downloads the matching prebuilt FastCi release binary (or builds from source when `version: source`) and verifies its SHA-256 digest against `SHA256SUMS.txt`.
 2. Prepends `fastci` to `GITHUB_PATH` and exports `FASTCI_CACHE_DIR`.
-3. Restores and saves the local CAS + Statcache v2 directory via `actions/cache@v4`.
+3. Restores and saves the local CAS + Statcache v5 (`FCS2`) directory via `actions/cache@v4`.
 4. Optionally configures `CMAKE_C_COMPILER_LAUNCHER`, `CMAKE_CXX_COMPILER_LAUNCHER`, `RUSTC_WRAPPER`, and Remote CAS environment variables.
 
 ---
@@ -25,10 +25,10 @@ By default, the Action:
 | --- | --- | --- |
 | `version` | `v0.4.2` | Release tag to install (e.g. `v0.4.2`, `latest`, or `source`). |
 | `variant` | `auto` | Binary variant: `auto` (`native` everywhere), `native`, or `filc` (memory-safe Fil-C bundle on Linux `x86_64`/`aarch64`). |
-| `cache-dir` | `${{ runner.temp }}/fastci-cache` | Local CAS + Statcache v2 storage directory (exported as `FASTCI_CACHE_DIR`). |
+| `cache-dir` | `${{ runner.temp }}/fastci-cache` | Local CAS + Statcache v5 (`FCS2`) storage directory (exported as `FASTCI_CACHE_DIR`). |
 | `cache-enable` | `true` | Automatically restore/save `cache-dir` with `actions/cache@v4`. |
 | `cache-key-prefix` | `fastci` | Prefix for the `actions/cache` key. |
-| `verify-inputs` | `sample` | Statcache v2 verification mode (`fast`, `sample`, or `strict`), exported as `FASTCI_VERIFY_INPUTS`. |
+| `verify-inputs` | `sample` | Statcache v5 (`FCS2`) verification mode (`fast`, `sample`, or `strict`), exported as `FASTCI_VERIFY_INPUTS`. |
 | `remote-cache` | `""` | Optional Remote CAS URL (`http://`, `https://`, or `file://`), exported as `FASTCI_REMOTE_CACHE`. |
 | `remote-token` | `""` | Optional Bearer token for Remote CAS, exported as `FASTCI_REMOTE_TOKEN` (always pass via `${{ secrets.* }}`). |
 | `remote-read-only` | `""` | Force read-only Remote CAS (`true`/`false`). When empty, automatically sets `FASTCI_REMOTE_READ_ONLY=1` on `pull_request` events! |

@@ -84,7 +84,7 @@
       <ul>
         <li><strong>Supported compilers:</strong> GCC, Clang, MSVC <code>cl.exe</code>, <code>clang-cl</code>, Fil-C, <code>rustc</code>, <code>zig</code>, <code>swiftc</code>, <code>nasm</code>, <code>yasm</code>, <code>as</code>, <code>ml64</code>.</li>
         <li><strong>Supported linkers:</strong> <code>ld</code>, <code>lld</code>, <code>gold</code>, <code>link.exe</code>, <code>ar</code>, <code>llvm-ar</code>, <code>lib.exe</code>.</li>
-        <li><strong>Direct-Mode Manifest:</strong> On the first compile, FastCi parses compiler depfiles (<code>-MD</code> / <code>/showIncludes</code>) and records every header path and hash. On subsequent builds, FastCi verifies headers in-process via Statcache v4 / NTFS USN and restores the cached <code>.o</code>/<code>.obj</code> <strong>without ever spawning the compiler or preprocessor</strong>.</li>
+        <li><strong>Direct-Mode Manifest:</strong> On the first compile, FastCi parses compiler depfiles (<code>-MD</code> / <code>/showIncludes</code>) and records every header path and hash. On subsequent builds, FastCi verifies headers in-process via Statcache v5 (<code>FCS2</code>) / NTFS USN and restores the cached <code>.o</code>/<code>.obj</code> <strong>without ever spawning the compiler or preprocessor</strong>.</li>
         <li><strong>Preprocessor Cache:</strong> Set <code>FASTCI_PP_CACHE=1</code> on Windows/MSVC to cache preprocessed output when direct mode misses.</li>
       </ul>
 

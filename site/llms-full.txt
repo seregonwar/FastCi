@@ -22,7 +22,7 @@ Three complementary acceleration layers:
    - Memory-aware, slot-aware critical-path scheduler (`cpu_slots`, `mem_mb`, `weight`).
    - Direct-spawn process execution (`CreateProcessA` on Windows, `posix_spawn` on Unix) when using `cmd` arrays.
    - Local Content-Addressable Storage (CAS) with `.slz` (LZ4 / store / Zstd) archives and NTFS/POSIX hardlink staging.
-   - Statcache v4 (`statcache.bin`, `FCS2` format) with NTFS USN journal validation on Windows and 12 KiB CRC32C edge sampling (`verify_inputs: "sample"`).
+   - Statcache v5 (`statcache.bin`, `FCS2` format) with NTFS USN validation on Windows and a keyed BLAKE3-256 sample MAC (`verify_inputs: "sample"`; full coverage up to 4 KiB, 4 x 1 KiB head/mid/tail/secret-interior windows above 4 KiB).
    - SIMD-accelerated 10-language transitive dependency scanner (`scan_deps`).
 3. **Remote CAS & Sandboxed Distributed Compilation**:
    - `fastci remote-serve`: multi-threaded HTTP/1.1 Keep-Alive CAS server with Bearer auth, disk quota LRU eviction, and `--read-only` mode.
@@ -179,7 +179,7 @@ Available in `id`, `name`, `cwd`, `cmd`, `shell`, `toolchain_cmd`, `needs`, `inp
 ### Rule 4: Cut Windows (2x) and macOS (10x) Runner Costs
 - Use Ninja (`-G Ninja`) with CMake on Windows instead of MSBuild/Visual Studio generator to unlock full parallelism + `CMAKE_C/CXX_COMPILER_LAUNCHER=fastci`.
 - Point `FASTCI_CACHE_DIR` to a short local path on the same NTFS volume as the workspace (`C:\fc` or `%RUNNER_TEMP%\fastci-cache`) so FastCi uses zero-copy NTFS hardlinks and USN journal validation.
-- Keep `verify_inputs: "sample"` (default) for CI builds (12 KiB CRC32C edge sampling + USN/inode metadata check); switch to `"strict"` only for release signing/reproducibility audits.
+- Keep `verify_inputs: "sample"` (default) for CI builds (keyed BLAKE3-256 sample MAC + exact metadata/USN check); switch to `"strict"` only for release signing/reproducibility audits.
 - On MSVC, avoid `/Zi` (shared `vc140.pdb` lock prevents per-TU compiler caching); prefer `/Z7` (embedded debug info) in CI builds so every `.obj` is 100% cacheable!
 - On macOS (10x GitHub Actions minute multiplier), enable Remote CAS (`fastci remote-serve`) + `enable-cmake-launcher: true` or `enable-rustc-wrapper: true` so PR builds hit warm cache in seconds.
 

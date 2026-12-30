@@ -16,7 +16,7 @@ inputs:
     required: false
     default: 'auto'
   cache-dir:
-    description: 'Local FastCi CAS and Statcache v2 directory (defaults to runner.temp/fastci-cache).'
+    description: 'Local FastCi CAS and Statcache v5 (`FCS2`) directory (defaults to runner.temp/fastci-cache).'
     required: false
     default: ''
   cache-enable:
@@ -28,7 +28,7 @@ inputs:
     required: false
     default: 'fastci'
   verify-inputs:
-    description: 'Statcache v2 verification mode (fast, sample, or strict).'
+    description: 'Statcache v5 (`FCS2`) verification mode (fast, sample, or strict).'
     required: false
     default: 'sample'
   remote-cache:
