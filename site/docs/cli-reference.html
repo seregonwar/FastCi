@@ -7,6 +7,9 @@
   <meta name="description" content="Complete reference for all 18 FastCi CLI subcommands, global flags, FASTCI_* environment variables, and GitHub Action inputs verified against src/main.c and action.yml." />
   <link rel="canonical" href="https://fastci.dev/docs/cli-reference.html" />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap" />
   <link rel="stylesheet" href="../assets/style.css" />
   <script src="../assets/app.js"></script>
 </head>
@@ -137,7 +140,7 @@
             <tr><th>Input</th><th>Default</th><th>Description</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>version</code></td><td><code>latest</code></td><td>FastCi release tag to install (e.g. <code>v0.5.0</code>).</td></tr>
+            <tr><td><code>version</code></td><td><code>v0.5.0</code></td><td>FastCi release tag to install (e.g. <code>v0.5.0</code>).</td></tr>
             <tr><td><code>variant</code></td><td><code>native</code></td><td><code>native</code> or <code>filc</code> (Linux x86_64 memory-safe Fil-C build).</td></tr>
             <tr><td><code>cache-dir</code></td><td><code>.fastci-cache</code></td><td>Path persisted with <code>actions/cache@v4</code>.</td></tr>
             <tr><td><code>cache-key-prefix</code></td><td><code>fastci</code></td><td>Prefix for GitHub Actions cache keys.</td></tr>
@@ -174,7 +177,6 @@
     <div class="footer-inner">
       <span>FastCi Docs · fastci.dev · v0.5.0 (pre-v1.0.0)</span>
       <div class="footer-links">
-        <a href="../index.html">Home</a>
         <a href="../index.html">Home</a>
         <a href="../llms.txt">llms.txt</a>
         <a href="../llms-full.txt">llms-full.txt</a>
