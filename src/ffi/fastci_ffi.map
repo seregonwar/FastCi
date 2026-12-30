@@ -1,6 +1,7 @@
 {
   global:
     fastci_ffi_*;
+    pizlonated_fastci_ffi_*;
   local:
     *;
 };
