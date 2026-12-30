@@ -245,6 +245,10 @@ endif()
 
 # ---- FastCi C ABI shared library (native FFI consumers) ----
 if(FASTCI_BUILD_FFI AND NOT FASTCI_FUZZ)
+  # The FFI shared library links the static libraries; their objects must be PIC.
+  if(NOT MSVC)
+    set_target_properties(slz fastci_sjson fastci_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  endif()
   add_library(fastci_ffi SHARED src/ffi/fastci_ffi.c)
   target_compile_definitions(fastci_ffi PRIVATE FASTCI_FFI_BUILD)
   target_include_directories(fastci_ffi PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
