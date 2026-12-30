@@ -34,12 +34,16 @@ cmake --install build --prefix /opt/fastci
 
 The install rule places the CLI in `bin/`, the shared library in `lib/`
 (`bin/` for Windows DLLs) and the headers in `include/fastci/`. Native release
-archives also include the shared library: Linux/macOS archives ship it under
-`lib/`, and Windows archives ship `fastci_ffi.dll` next to `fastci.exe`.
-Release runs additionally attach the pure-Python wheel
-(`fastci_ffi-*.whl`), the Rust crate (`fastci-ffi-*.crate`), an SPDX SBOM and
-`SHA256SUMS.txt`; the workflow emits GitHub build-provenance and SBOM
-attestations for those assets (see `docs/verification.md`).
+archives also include the FFI development files: Linux/macOS archives ship
+`libfastci_ffi.so`/`libfastci_ffi.dylib` under `lib/` plus `include/fastci/`,
+and Windows archives ship `fastci_ffi.dll`, `fastci_ffi.lib` and
+`include/fastci/`. The self-contained Fil-C archives are CLI-only (their C ABI
+symbols use Fil-C's `pizlonated_` prefix and are not used by the Python/Rust
+bindings). Release runs additionally attach the pure-Python wheel
+(`fastci_ffi-*.whl`, which requires the native shared library separately), the
+Rust crate (`fastci-ffi-*.crate`), an SPDX SBOM and `SHA256SUMS.txt`; the
+workflow emits GitHub build-provenance and SBOM attestations for those assets
+(see `docs/verification.md`).
 
 The shared library hides internal symbols: only the `fastci_ffi_*` API is
 exported (ELF version script, Mach-O exported-symbols list, Windows
@@ -154,6 +158,17 @@ static strings; `default_cache_dir()` returns `getenv()`/static storage valid
 until the environment changes. Results from the `*_json` functions are
 caller-owned and must be freed with `fastci_ffi_free()` from the same library
 instance (important with separate Windows C runtimes).
+
+### Windows UTF-8 note
+
+The DLL embeds the same UTF-8 active-code-page manifest as the CLI, but Windows
+applies `activeCodePage` from the **host executable's** manifest, not from a
+loaded DLL. A Python or Rust process without a UTF-8 `activeCodePage` manifest
+keeps its ANSI code page, so FastCi's Windows core APIs can misinterpret
+non-ASCII paths, arguments or environment values passed through the FFI. Use
+ASCII paths/arguments or run the host with a UTF-8 active-code-page manifest
+until the core switches to wide Win32 APIs (tracked in issue #178). The native
+CLI and the C FFI test binary embed the manifest themselves.
 
 ## Python Bindings
 

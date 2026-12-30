@@ -240,6 +240,14 @@ static void test_validation(const char *cache_dir) {
     CHECK(fastci_ffi_ccache_summary_json(cache_dir, NULL, NULL) == (int)FCI_ERR_INVAL);
     CHECK(fastci_ffi_ccache_exec_json(NULL, NULL, NULL, NULL, 0, -1, 0, 0, 1,
                                       argv_ok, NULL, NULL) == (int)FCI_ERR_INVAL);
+    size_t sentinel_len = 123U;
+    CHECK(fastci_ffi_ccache_summary_json(cache_dir, NULL, &sentinel_len) ==
+          (int)FCI_ERR_INVAL);
+    CHECK(sentinel_len == 0U);
+    sentinel_len = 123U;
+    CHECK(fastci_ffi_ccache_exec_json(NULL, NULL, NULL, NULL, 0, -1, 0, 0, 1,
+                                      argv_ok, NULL, &sentinel_len) == (int)FCI_ERR_INVAL);
+    CHECK(sentinel_len == 0U);
     char tiny[4];
     CHECK(fastci_ffi_ccache_summary(cache_dir, tiny, 0U) == (int)FCI_ERR_INVAL);
     CHECK(fastci_ffi_ccache_exec(NULL, NULL, NULL, NULL, 0, -1, 0, 0, 1, argv_ok,
@@ -448,6 +456,16 @@ static void test_compile(const char *root, const char *cache_dir) {
         fastci_ffi_free(json);
     }
     CHECK(ffi_file_nonempty(obj_path));
+
+    char exec_buf[2048];
+    memset(exec_buf, 0, sizeof exec_buf);
+    rc = fastci_ffi_ccache_exec(cache_dir, NULL, NULL, NULL, 0,
+                                (int)FASTCI_FFI_VERIFY_SAMPLE, 0, 0,
+                                compile_argc, compile_argv, exec_buf,
+                                sizeof exec_buf);
+    CHECK(rc == (int)FCI_OK);
+    CHECK(strstr(exec_buf, "\"status\":0") != NULL);
+    CHECK(strstr(exec_buf, "\"cache_hit\":true") != NULL);
 }
 
 typedef struct {

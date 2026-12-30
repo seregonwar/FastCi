@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
@@ -21,6 +22,7 @@ from fastci_ffi import (
     VerifyMode,
     load,
 )
+from fastci_ffi import _native
 
 
 def _shell_argv(exit_code: int) -> list[str]:
@@ -58,7 +60,16 @@ class FastCiFFITests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls._old_stats = os.environ.get("FASTCI_STATS")
+        os.environ["FASTCI_STATS"] = "1"
         cls.client = FastCiFFI()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._old_stats is None:
+            os.environ.pop("FASTCI_STATS", None)
+        else:
+            os.environ["FASTCI_STATS"] = cls._old_stats
 
     def test_metadata(self) -> None:
         self.assertEqual(self.client.abi_version, 1)
@@ -84,6 +95,37 @@ class FastCiFFITests(unittest.TestCase):
     def test_library_not_found(self) -> None:
         with self.assertRaises(FastCiFFILibraryError):
             load("/definitely/not/a/real/libfastci_ffi.so")
+
+    def test_relative_library_path(self) -> None:
+        library = self.client.library_path
+        if not os.path.isabs(library) or not os.path.isfile(library):
+            self.skipTest("library was found via system loader, no path to relativize")
+        relative = os.path.relpath(library)
+        client = FastCiFFI(relative)
+        self.assertEqual(client.version(), self.client.version())
+        self.assertTrue(os.path.isabs(client.library_path))
+
+    def test_abi_struct_layout(self) -> None:
+        if ctypes.sizeof(ctypes.c_void_p) != 8:
+            self.skipTest("ABI layout assertions cover 64-bit targets")
+        self.assertEqual(ctypes.sizeof(_native._CcacheOptions), 56)
+        self.assertEqual(_native._CcacheOptions.cache_dir.offset, 8)
+        self.assertEqual(_native._CcacheOptions.remote_read_only.offset, 40)
+        self.assertEqual(_native._CcacheOptions.verify_mode.offset, 44)
+        self.assertEqual(ctypes.sizeof(_native._CcacheResult), 752)
+        self.assertEqual(_native._CcacheResult.cache_hit.offset, 8)
+        self.assertEqual(_native._CcacheResult.headers_hashed.offset, 16)
+        self.assertEqual(_native._CcacheResult.tool_kind.offset, 48)
+        self.assertEqual(_native._CcacheResult.key_hex.offset, 72)
+        self.assertEqual(_native._CcacheResult.reason.offset, 137)
+        self.assertEqual(_native._CcacheResult.error.offset, 201)
+        self.assertEqual(_native._CcacheResult.status_text.offset, 713)
+        self.assertEqual(ctypes.sizeof(_native._ReasonCount), 72)
+        self.assertEqual(ctypes.sizeof(_native._CcacheSummary), 1200)
+        self.assertEqual(_native._CcacheSummary.calls.offset, 8)
+        self.assertEqual(_native._CcacheSummary.status_text.offset, 80)
+        self.assertEqual(_native._CcacheSummary.error.offset, 112)
+        self.assertEqual(_native._CcacheSummary.top_reasons.offset, 624)
 
     def test_argument_validation(self) -> None:
         with self.assertRaises(FastCiFFIArgumentError):
@@ -171,11 +213,19 @@ class FastCiFFITests(unittest.TestCase):
             self.assertEqual(raw["calls"], 0)
 
     def test_unicode_cache_dir(self) -> None:
+        if sys.platform == "win32":
+            acp = ctypes.windll.kernel32.GetACP()
+            if acp != 65001:
+                self.skipTest(
+                    "host process active code page is not UTF-8; the DLL manifest "
+                    "cannot override the host executable's ACP (see docs/ffi.md)"
+                )
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "caché_测试"
             cache.mkdir()
             result = self.client.ccache_exec(_shell_argv(0), cache_dir=cache)
             self.assertEqual(result.status, 0)
+            self.assertTrue((cache / "stats.log").is_file())
             summary = self.client.ccache_summary(cache)
             self.assertGreaterEqual(summary.calls, 1)
 

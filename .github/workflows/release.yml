@@ -116,8 +116,9 @@ jobs:
 
           VER="${{ steps.ver.outputs.tag }}"
           ASSET="fastci-${VER}-${{ matrix.id }}.tar.gz"
-          mkdir -p dist stage/lib
+          mkdir -p dist stage/lib stage/include
           cp build/fastci LICENSE README.md stage/
+          cp -R include/fastci stage/include/
           if [ -f build/libfastci_ffi.so ]; then
             cp build/libfastci_ffi.so stage/lib/
           elif [ -f build/libfastci_ffi.dylib ]; then
@@ -129,7 +130,7 @@ jobs:
           chmod +x stage/fastci
           stage/fastci version
           stage/fastci doctor --json > /dev/null
-          tar -C stage -czf "dist/${ASSET}" fastci lib LICENSE README.md
+          tar -C stage -czf "dist/${ASSET}" fastci lib include LICENSE README.md
 
       - name: Build, test & package self-contained Fil-C bundle (Linux)
         if: matrix.variant == 'filc'
@@ -216,8 +217,9 @@ jobs:
 
           $ver = "${{ steps.ver.outputs.tag }}"
           $asset = "fastci-$ver-${{ matrix.id }}.zip"
-          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
-          Copy-Item build-win\Release\fastci.exe, build-win\Release\fastci_ffi.dll, LICENSE, README.md stage\
+          New-Item -ItemType Directory -Force -Path dist, stage, stage\include | Out-Null
+          Copy-Item build-win\Release\fastci.exe, build-win\Release\fastci_ffi.dll, build-win\Release\fastci_ffi.lib, LICENSE, README.md stage\
+          Copy-Item include\fastci stage\include\ -Recurse
           & .\stage\fastci.exe version
           & .\stage\fastci.exe doctor --json | Out-Null
           Compress-Archive -Path stage\* -DestinationPath "dist\$asset" -Force
@@ -376,13 +378,13 @@ jobs:
           \`\`\`
 
           ### Release Assets
-          - \`fastci-${TAG}-linux-x86_64-native.tar.gz\` — Linux x86_64 (GCC + Assembly kernels, includes \`libfastci_ffi.so\` FastCi FFI library)
-          - \`fastci-${TAG}-linux-aarch64-native.tar.gz\` — Linux ARM64 (GCC + Assembly kernels, includes \`libfastci_ffi.so\` FastCi FFI library)
-          - \`fastci-${TAG}-linux-x86_64-filc.tar.gz\` — Linux x86_64 self-contained **Fil-C** memory-safe bundle (+ SaRCAsm)
-          - \`fastci-${TAG}-linux-aarch64-filc.tar.gz\` — Linux ARM64 self-contained **Fil-C** memory-safe bundle (+ SaRCAsm)
-          - \`fastci-${TAG}-macos-arm64-native.tar.gz\` — macOS Apple Silicon (Clang + Mach-O ARM64 Assembly, includes \`libfastci_ffi.dylib\` FastCi FFI library)
-          - \`fastci-${TAG}-windows-x86_64-native.zip\` — Windows x64 (MSVC + MASM64 SEH Assembly, includes \`fastci_ffi.dll\` FastCi FFI library)
-          - \`fastci_ffi-*.whl\` — Python FFI bindings wheel (pure Python, loads the native FastCi FFI library)
+          - \`fastci-${TAG}-linux-x86_64-native.tar.gz\` - Linux x86_64 (GCC + Assembly kernels, includes \`lib/libfastci_ffi.so\` and \`include/fastci\` FFI headers)
+          - \`fastci-${TAG}-linux-aarch64-native.tar.gz\` - Linux ARM64 (GCC + Assembly kernels, includes \`lib/libfastci_ffi.so\` and \`include/fastci\` FFI headers)
+          - \`fastci-${TAG}-linux-x86_64-filc.tar.gz\` - Linux x86_64 self-contained **Fil-C** memory-safe bundle (+ SaRCAsm)
+          - \`fastci-${TAG}-linux-aarch64-filc.tar.gz\` - Linux ARM64 self-contained **Fil-C** memory-safe bundle (+ SaRCAsm)
+          - \`fastci-${TAG}-macos-arm64-native.tar.gz\` - macOS Apple Silicon (Clang + Mach-O ARM64 Assembly, includes \`lib/libfastci_ffi.dylib\` and \`include/fastci\` FFI headers)
+          - \`fastci-${TAG}-windows-x86_64-native.zip\` - Windows x64 (MSVC + MASM64 SEH Assembly, includes \`fastci_ffi.dll\`, \`fastci_ffi.lib\` and \`include/fastci\` FFI headers)
+          - \`fastci_ffi-*.whl\` - Python FFI bindings wheel (pure Python, loads the native FastCi FFI library)
           - \`fastci-ffi-*.crate\` — Rust FFI bindings crate
           - \`fastci-sbom.spdx.json\` — SPDX JSON software bill of materials for the source tree
           - \`SHA256SUMS.txt\` — SHA-256 checksums for every release asset, verified automatically by \`action.yml\` and installers

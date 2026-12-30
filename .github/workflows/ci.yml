@@ -240,6 +240,15 @@ jobs:
       - name: Verify version metadata consistency
         run: bash scripts/check-version.sh
 
+      - name: Verify FFI-disabled build
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-noffi \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFASTCI_BUILD_FFI=OFF \
+            -DFASTCI_TESTS=OFF
+          cmake --build build-noffi -j "$(nproc)" --target fastci
+
       - name: Install cppcheck
         run: |
           set -euo pipefail
@@ -528,6 +537,9 @@ jobs:
           set -euo pipefail
           fastci version
           fastci doctor --json > /dev/null
+          fastci_dir="$(dirname "$(command -v fastci)")"
+          test -f "$fastci_dir/lib/libfastci_ffi.so" || test -f "$fastci_dir/lib/libfastci_ffi.dylib" || test -f "$fastci_dir/fastci_ffi.dll"
+          test -d "$fastci_dir/include/fastci"
           test -n "$FASTCI_CACHE_DIR"
           test -n "$CMAKE_C_COMPILER_LAUNCHER"
           test -n "$RUSTC_WRAPPER"

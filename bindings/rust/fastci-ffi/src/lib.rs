@@ -548,3 +548,20 @@ impl FastCi {
         })
     }
 }
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use std::mem::size_of;
+
+    #[test]
+    fn abi_v1_64bit_struct_sizes() {
+        if size_of::<usize>() != 8 {
+            return;
+        }
+        assert_eq!(size_of::<RawOptions>(), 56);
+        assert_eq!(size_of::<RawResult>(), 752);
+        assert_eq!(size_of::<RawReasonCount>(), 72);
+        assert_eq!(size_of::<RawSummary>(), 1200);
+    }
+}
