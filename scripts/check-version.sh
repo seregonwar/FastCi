@@ -15,9 +15,14 @@ header_version="$(sed -n 's/^#define FCI_VERSION_STRING "\([0-9][0-9.]*\)"$/\1/p
     include/fastci/types.h | head -n 1)"
 action_version="$(sed -n "s/^[[:space:]]*default: 'v\([0-9][0-9.]*\)'\$/\1/p" \
     action.yml | head -n 1)"
+python_version="$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' \
+    bindings/python/pyproject.toml | head -n 1)"
+cargo_version="$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' \
+    bindings/rust/fastci-ffi/Cargo.toml | head -n 1)"
 
-if [ -z "$cmake_version" ] || [ -z "$header_version" ] || [ -z "$action_version" ]; then
-    echo "error: cannot read the project version from CMakeLists.txt/types.h/action.yml" >&2
+if [ -z "$cmake_version" ] || [ -z "$header_version" ] || [ -z "$action_version" ] ||
+    [ -z "$python_version" ] || [ -z "$cargo_version" ]; then
+    echo "error: cannot read the project version from CMakeLists.txt/types.h/action.yml/bindings manifests" >&2
     exit 1
 fi
 
@@ -28,6 +33,16 @@ fi
 
 if [ "$cmake_version" != "$action_version" ]; then
     echo "error: CMake version $cmake_version != action.yml default v$action_version" >&2
+    exit 1
+fi
+
+if [ "$cmake_version" != "$python_version" ]; then
+    echo "error: CMake version $cmake_version != Python package version $python_version" >&2
+    exit 1
+fi
+
+if [ "$cmake_version" != "$cargo_version" ]; then
+    echo "error: CMake version $cmake_version != Rust crate version $cargo_version" >&2
     exit 1
 fi
 

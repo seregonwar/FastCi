@@ -245,18 +245,39 @@ endif()
 
 # ---- FastCi C ABI shared library (native FFI consumers) ----
 if(FASTCI_BUILD_FFI AND NOT FASTCI_FUZZ)
-  # The FFI shared library links the static libraries; their objects must be PIC.
+  # The FFI shared library links the static libraries; their objects must be PIC
+  # and hide internal symbols so only FASTCI_FFI_API is exported.
   if(NOT MSVC)
-    set_target_properties(slz fastci_sjson fastci_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    set_target_properties(slz fastci_sjson fastci_core PROPERTIES
+      POSITION_INDEPENDENT_CODE ON
+      C_VISIBILITY_PRESET hidden)
   endif()
-  add_library(fastci_ffi SHARED src/ffi/fastci_ffi.c)
+  add_library(fastci_ffi SHARED src/ffi/fastci_ffi.c ${FCI_WIN_MANIFEST_RC})
+  set_target_properties(fastci_ffi PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON)
   target_compile_definitions(fastci_ffi PRIVATE FASTCI_FFI_BUILD)
   target_include_directories(fastci_ffi PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(fastci_ffi PRIVATE fastci_core)
+  # Hide Assembly/static-library symbols that C visibility flags cannot cover.
+  if(APPLE)
+    target_link_options(fastci_ffi PRIVATE
+      "-Wl,-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/src/ffi/fastci_ffi.exports")
+  elseif(UNIX)
+    target_link_options(fastci_ffi PRIVATE
+      "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/ffi/fastci_ffi.map")
+  endif()
   if(MSVC)
     target_compile_options(fastci_ffi PRIVATE /W4 /WX /GS /D_CRT_SECURE_NO_WARNINGS)
+    target_link_options(fastci_ffi PRIVATE /DYNAMICBASE /NXCOMPAT /MANIFEST:NO)
   else()
     target_compile_options(fastci_ffi PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Wformat=2 -Wformat-security)
+    if(NOT FASTCI_IS_FILC)
+      target_compile_options(fastci_ffi PRIVATE -fstack-protector-strong)
+      if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT FASTCI_SANITIZE)
+        target_link_options(fastci_ffi PRIVATE -Wl,-z,relro,-z,now)
+      endif()
+    endif()
   endif()
 endif()
 
@@ -357,6 +378,29 @@ if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
     target_compile_options(fastci_dist_worker_tests PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
   endif()
   add_test(NAME fastci_dist_worker COMMAND fastci_dist_worker_tests)
+
+  # C ABI shared-library contract tests (only when the FFI target is built).
+  if(TARGET fastci_ffi)
+    add_executable(fastci_ffi_tests tests/test_ffi.c ${FCI_WIN_MANIFEST_RC})
+    target_link_libraries(fastci_ffi_tests PRIVATE fastci_ffi)
+    if(NOT WIN32 AND TARGET Threads::Threads)
+      target_link_libraries(fastci_ffi_tests PRIVATE Threads::Threads)
+    endif()
+    target_compile_definitions(fastci_ffi_tests PRIVATE
+      FASTCI_TEST_CC="${CMAKE_C_COMPILER}"
+      FASTCI_TEST_VERSION="${PROJECT_VERSION}")
+    if(MSVC)
+      target_compile_options(fastci_ffi_tests PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+      target_link_options(fastci_ffi_tests PRIVATE /MANIFEST:NO)
+    else()
+      target_compile_options(fastci_ffi_tests PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+      if(FASTCI_SANITIZE AND NOT FASTCI_IS_FILC)
+        target_compile_options(fastci_ffi_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -g)
+        target_link_options(fastci_ffi_tests PRIVATE -fsanitize=address,undefined)
+      endif()
+    endif()
+    add_test(NAME fastci_ffi COMMAND fastci_ffi_tests)
+  endif()
 endif()
 
 # ---- libFuzzer Harnesses (Clang + ASan/UBSan) ----
@@ -376,5 +420,11 @@ endif()
 include(GNUInstallDirs)
 if(NOT FASTCI_FUZZ)
   install(TARGETS fastci RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+if(TARGET fastci_ffi)
+  install(TARGETS fastci_ffi
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 endif()
 install(DIRECTORY include/fastci DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

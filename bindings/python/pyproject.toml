@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fastci-ffi"
+version = "0.4.2"
+description = "Python bindings for the FastCi compiler-cache C ABI"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "GPL-3.0-only" }
+authors = [{ name = "Seregon" }]
+keywords = ["fastci", "ccache", "compiler-cache", "ffi"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+]
+
+[project.urls]
+Homepage = "https://github.com/seregonwar/FastCi"
+Repository = "https://github.com/seregonwar/FastCi"
+
+[tool.setuptools]
+packages = ["fastci_ffi"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+fastci_ffi = ["py.typed"]

@@ -169,6 +169,22 @@ jobs:
           ctest --test-dir build-native --timeout 300 --output-on-failure
           ./build-native/fastci bench --size-mb 8
 
+      - name: Python FFI binding tests
+        if: matrix.cc == 'gcc' && matrix.arch == 'x86_64' && matrix.sanitize == 'OFF'
+        env:
+          PYTHONPATH: bindings/python
+          FASTCI_FFI_LIBRARY: ${{ github.workspace }}/build-native/libfastci_ffi.so
+          FASTCI_TEST_CC: gcc
+        run: python3 -m unittest discover -s bindings/python/tests -v
+
+      - name: Rust FFI binding tests
+        if: matrix.cc == 'gcc' && matrix.arch == 'x86_64' && matrix.sanitize == 'OFF'
+        env:
+          FASTCI_FFI_LIB_DIR: ${{ github.workspace }}/build-native
+          LD_LIBRARY_PATH: ${{ github.workspace }}/build-native
+          FASTCI_TEST_CC: gcc
+        run: cargo test --manifest-path bindings/rust/fastci-ffi/Cargo.toml --locked --verbose
+
       - name: Randomized cache mutation fuzz
         if: matrix.cc == 'gcc' && matrix.arch == 'x86_64' && matrix.sanitize == 'OFF'
         run: |
@@ -316,6 +332,13 @@ jobs:
           set -euo pipefail
           python3 tests/upstream/parity.py --fastci ./build-mac/fastci --cc clang
 
+      - name: Python FFI binding tests (macOS)
+        env:
+          PYTHONPATH: bindings/python
+          FASTCI_FFI_LIBRARY: ${{ github.workspace }}/build-mac/libfastci_ffi.dylib
+          FASTCI_TEST_CC: clang
+        run: python3 -m unittest discover -s bindings/python/tests -v
+
       - name: Build & Test (ASan + UBSan)
         run: |
           set -euo pipefail
@@ -385,6 +408,26 @@ jobs:
           Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile "$env:RUNNER_TEMP\rustup-init.exe"
           & "$env:RUNNER_TEMP\rustup-init.exe" -y --profile minimal --default-toolchain stable
           "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Python FFI binding tests (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PYTHONPATH = "bindings\python"
+          $env:FASTCI_FFI_LIBRARY = (Resolve-Path "build-win\Release\fastci_ffi.dll").Path
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "call `"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" >nul && python -m unittest discover -s bindings\python\tests -v"
+
+      - name: Rust FFI binding tests (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:FASTCI_FFI_LIB_DIR = (Resolve-Path "build-win\Release").Path
+          $env:PATH = (Resolve-Path "build-win\Release").Path + ";" + $env:PATH
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "call `"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" >nul && cargo test --manifest-path bindings/rust/fastci-ffi/Cargo.toml --locked --verbose"
 
       - name: Test, Benchmark & Dogfood (Windows)
         timeout-minutes: 20

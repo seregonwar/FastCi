@@ -92,7 +92,25 @@ RUSTC_WRAPPER=fastci cargo build --release
 # Or auto-generate and run a FastCi DAG pipeline for any repository
 fastci init
 fastci run fastci.json --verify-inputs sample --summary summary.md
+```
 
+### 4. Native FFI, Python & Rust Bindings
+
+FastCi also ships an optional C ABI shared library (`fastci_ffi`, built by default with `FASTCI_BUILD_FFI=ON`) exposing the compiler cache and statistics to native hosts and language runtimes. A stdlib-only Python package (`bindings/python`) and a zero-dependency Rust crate (`bindings/rust/fastci-ffi`) are included, along with C ABI contract tests.
+
+```python
+from fastci_ffi import FastCiFFI, VerifyMode
+
+client = FastCiFFI()  # or FastCiFFI("/path/to/libfastci_ffi.so")
+result = client.ccache_exec(
+    ["cc", "-c", "hello.c", "-o", "hello.o"],
+    cache_dir=".fastci/cache",
+    verify_mode=VerifyMode.SAMPLE,
+)
+print(result.cache_hit, result.exit_code)
+```
+
+Set `FASTCI_FFI_LIBRARY` (or use an installed `fastci` layout) and see [`docs/ffi.md`](docs/ffi.md) for the C ABI reference, hardening guarantees and Rust usage.
 
 ---
 
@@ -382,6 +400,7 @@ Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds 
 | --- | --- |
 | [FastCi Web Docs & Playbook](https://fastci.dev/docs/performance-playbook.html) | High-performance CI playbook, DAG design, Windows 2&times;/macOS 10&times; cost reduction, and AI authoring guide |
 | [`docs/github-actions.md`](docs/github-actions.md) | `seregonwar/FastCi@v0.4.2` Action inputs/outputs and CMake, Cargo, Gradle & DAG recipes |
+| [`docs/ffi.md`](docs/ffi.md) | C ABI reference, Python (`ctypes`) and Rust bindings, ownership/truncation/thread-safety guarantees |
 | [`docs/remote-cache.md`](docs/remote-cache.md) | `fastci remote-serve`, Keep-Alive HTTP/1.1, Caddy/Nginx TLS setup, metrics & PR isolation |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Continuous benchmark methodology, comparative build results & local reproduction |
 | [`docs/cache-safety.md`](docs/cache-safety.md) | Cache-key invariants, statcache/remote-CAS trust model and the PR checklist for cache changes |
