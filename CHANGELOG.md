@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Hardened C FFI and Python/Rust bindings**: the `fastci_ffi` shared library now exposes ABI v1 (`fastci_ffi_abi_version`, `FASTCI_FFI_ABI_VERSION 1`) with fixed-layout caller-owned result structs (`fastci_ffi_ccache_exec_ex` / `fastci_ffi_ccache_summary_ex`), `fastci_ffi_ccache_opts_init`, heap-owned JSON helpers (`fastci_ffi_ccache_exec_json` / `fastci_ffi_ccache_summary_json`) and `fastci_ffi_free`. Input validation rejects NULL/empty argv entries, oversized argc, invalid `verify_mode` and wrong `opts.struct_size` before spawning; legacy JSON buffers detect truncation instead of silently returning partial JSON (`FCI_ERR_LIMIT` with a valid minimal error object); JSON escaping is UTF-8 safe. The library hides internal symbols on Linux/macOS, embeds the UTF-8 manifest on Windows, ships in CMake install rules and native release archives, and is covered by C (`tests/test_ffi.c`), Python (`bindings/python`) and Rust (`bindings/rust/fastci-ffi`) tests.
+- **Python binding** (`bindings/python/fastci_ffi`): stdlib-only `ctypes` package with typed dataclasses, `FastCiFFI` client and module-level helpers, library auto-discovery (`FASTCI_FFI_LIBRARY`, installed `fastci` layout, system path), exception mapping and thread-safe default client.
+- **Rust binding** (`bindings/rust/fastci-ffi`): zero-dependency safe wrapper over the structured ABI with `FastCi`, `ExecOptions`, `ExecResult`, `Summary` and `Error` types.
+
+### Changed
+- The FFI shared library is built with hidden visibility, linker export lists (ELF version script / Mach-O exported symbols), stack protector and RELRO/NX flags, and installs alongside the CLI headers. `scripts/check-version.sh` now also checks the Python and Rust package manifests.
+
 ### Fixed
 - The default `FASTCI_BUILD_FFI=ON` shared library no longer breaks Linux builds: `slz`, `fastci_sjson` and `fastci_core` are compiled with position-independent code before being linked into `libfastci_ffi.so`, avoiding `relocation R_X86_64_PC32 ... recompile with -fPIC` link failures.
 - JS/TS dependency scanning now tracks static `import`/`export ... from` declarations split across lines (`import x\nfrom './dep'`, `import x from\n './dep'`, `export *\nfrom './dep'`) and skips inline block comments between `from` and the module string. Previously these valid forms were missed, so pipeline jobs using `scan_deps` could restore stale cached output after editing an imported module.

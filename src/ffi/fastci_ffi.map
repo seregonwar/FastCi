@@ -1,0 +1,6 @@
+{
+  global:
+    fastci_ffi_*;
+  local:
+    *;
+};

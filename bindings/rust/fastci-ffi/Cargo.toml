@@ -1,0 +1,12 @@
+[package]
+name = "fastci-ffi"
+version = "0.4.2"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Safe Rust bindings for the FastCi compiler-cache C ABI"
+repository = "https://github.com/seregonwar/FastCi"
+links = "fastci_ffi"
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
