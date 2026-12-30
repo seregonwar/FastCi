@@ -721,6 +721,10 @@ button.node:hover { border-color: var(--brand); }
 .site-footer { background: #1C1A18; color: #A99E8F; border: 0; }
 .site-footer a { color: #D8CEBF; }
 .site-footer a:hover { color: #FF9A7D; }
+@media (max-width: 960px) {
+  .nav-pill-btn { display: none; }
+  .nav-links a { padding-inline: 7px; }
+}
 @media (max-width: 900px) {
   .hero .wrap, .projects, .sec { grid-template-columns: minmax(0, 1fr); }
   .mark { min-height: 0; height: 300px; order: -1; }
