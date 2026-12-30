@@ -217,10 +217,53 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  package-bindings:
+    name: Package Python & Rust Bindings
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Python wheel
+        run: |
+          set -euo pipefail
+          python3 -m pip wheel --no-deps --wheel-dir bindings-dist ./bindings/python
+          ls -l bindings-dist
+
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Package Rust crate
+        run: |
+          set -euo pipefail
+          cargo package --no-verify --allow-dirty \
+            --manifest-path bindings/rust/fastci-ffi/Cargo.toml \
+            --target-dir bindings-dist/target
+          cp bindings-dist/target/package/fastci-ffi-*.crate bindings-dist/
+          rm -rf bindings-dist/target
+          ls -l bindings-dist
+
+      - name: Upload bindings artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bindings
+          path: bindings-dist/*
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release & SHA256SUMS
-    needs: build-assets
+    needs: [build-assets, package-bindings]
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -234,19 +277,47 @@ jobs:
           fi
           bash scripts/check-version.sh "$TAG"
 
-      - name: Download all release archives
+      - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: dist
           merge-multiple: true
 
+      - name: Generate SPDX JSON SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: dist/fastci-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
       - name: Generate SHA256SUMS.txt
         run: |
           set -euo pipefail
           cd dist
-          sha256sum fastci-* | sort -k2 > SHA256SUMS.txt
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+            | LC_ALL=C sort \
+            | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/fastci-*
+            dist/fastci_ffi-*.whl
+            dist/SHA256SUMS.txt
+
+      - name: Attest SBOM
+        uses: actions/attest-sbom@v2
+        with:
+          subject-path: |
+            dist/fastci-*
+            dist/fastci_ffi-*.whl
+            dist/SHA256SUMS.txt
+          sbom-path: dist/fastci-sbom.spdx.json
 
       - name: Create or update GitHub Release
         env:
@@ -286,13 +357,23 @@ jobs:
           \`\`\`
 
           ### Release Assets
-          - \`fastci-${TAG}-linux-x86_64-native.tar.gz\` — Linux x86_64 (GCC + Assembly kernels)
-          - \`fastci-${TAG}-linux-aarch64-native.tar.gz\` — Linux ARM64 (GCC + Assembly kernels)
+          - \`fastci-${TAG}-linux-x86_64-native.tar.gz\` — Linux x86_64 (GCC + Assembly kernels, includes \`libfastci_ffi.so\` FastCi FFI library)
+          - \`fastci-${TAG}-linux-aarch64-native.tar.gz\` — Linux ARM64 (GCC + Assembly kernels, includes \`libfastci_ffi.so\` FastCi FFI library)
           - \`fastci-${TAG}-linux-x86_64-filc.tar.gz\` — Linux x86_64 self-contained **Fil-C** memory-safe bundle (+ SaRCAsm)
           - \`fastci-${TAG}-linux-aarch64-filc.tar.gz\` — Linux ARM64 self-contained **Fil-C** memory-safe bundle (+ SaRCAsm)
-          - \`fastci-${TAG}-macos-arm64-native.tar.gz\` — macOS Apple Silicon (Clang + Mach-O ARM64 Assembly)
-          - \`fastci-${TAG}-windows-x86_64-native.zip\` — Windows x64 (MSVC + MASM64 SEH Assembly)
-          - \`SHA256SUMS.txt\` — SHA-256 checksums verified automatically by \`action.yml\` and installers
+          - \`fastci-${TAG}-macos-arm64-native.tar.gz\` — macOS Apple Silicon (Clang + Mach-O ARM64 Assembly, includes \`libfastci_ffi.dylib\` FastCi FFI library)
+          - \`fastci-${TAG}-windows-x86_64-native.zip\` — Windows x64 (MSVC + MASM64 SEH Assembly, includes \`fastci_ffi.dll\` FastCi FFI library)
+          - \`fastci_ffi-*.whl\` — Python FFI bindings wheel (pure Python, loads the native FastCi FFI library)
+          - \`fastci-ffi-*.crate\` — Rust FFI bindings crate
+          - \`fastci-sbom.spdx.json\` — SPDX JSON software bill of materials for the source tree
+          - \`SHA256SUMS.txt\` — SHA-256 checksums for every release asset, verified automatically by \`action.yml\` and installers
+
+          ### Supply-Chain Verification
+          Every release asset is covered by GitHub artifact attestations (SLSA build provenance and SPDX SBOM). Verify with the GitHub CLI:
+
+          \`\`\`bash
+          gh attestation verify fastci-${TAG}-linux-x86_64-native.tar.gz --repo seregonwar/FastCi
+          \`\`\`
 
           See [CHANGELOG.md](https://github.com/seregonwar/FastCi/blob/${TAG}/CHANGELOG.md) for the full list of changes.
           EOF
