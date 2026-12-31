@@ -5308,8 +5308,8 @@ static void test_compile_cache_missing_blob(void) {
 /* ---- 9f. Link cache: cross-process linkers vs concurrent GC ----
  * Four processes link distinct objects through `fastci <cc> obj -o exe` into
  * one shared cache while `fastci cache gc` loops; every executable is run so a
- * stale/partial hit changes the exit code. MSVC link caching is not supported
- * (try_exec_link() rejects is_msvc), so those jobs skip this test. */
+ * stale/partial hit changes the exit code. This GCC-style driver invocation is
+ * POSIX/MinGW-only; MSVC link caching is covered by test_msvc_link_cache_*. */
 typedef struct {
     const char *cache_dir;
     const char *obj;
@@ -5573,9 +5573,8 @@ static void test_link_cache_missing_blob(void) {
 }
 
 #if defined(_MSC_VER)
-/* MSVC link caching is intentionally not implemented (try_exec_link rejects
- * is_msvc): the wrapper must stay a transparent pass-through, never report a
- * hit/miss, and still produce a working executable. */
+/* MSVC compile-side PDB and object-output side effects still bail directly;
+ * link caching for link.exe / lld-link / cl link mode is covered above. */
 #if defined(FCI_OS_WINDOWS)
 /* /Zi + /Fd emit a sidecar PDB whose path is build-directory specific. The
  * wrapper intentionally bails (no cache): each invocation must run cl, and the
@@ -5760,94 +5759,860 @@ static void test_msvc_fo_directory_cached(void) {
 }
 #endif
 
-static void test_msvc_link_passthrough_not_cached(void) {
 #if defined(FASTCI_TEST_BIN)
-    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
-    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], exe[FCI_MAX_PATH], stats[FCI_MAX_PATH];
+static bool msvc_link_test_run(const char *const *argv, size_t argc, int *code) {
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = argc;
+    spec.timeout_ms       = 180000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ok = (fci_proc_run(&spec, &res, NULL) == FCI_OK && !res.timed_out);
+    if (!ok) {
+        cc_stress_dump_failure("MSVC link test", &res);
+    }
+    if (ok && code != NULL) *code = res.exit_code;
+    fci_proc_result_free(&res);
+    return ok;
+}
+
+static bool msvc_link_test_tool_available(const char *tool) {
+    const char *argv[1] = {tool};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 1U;
+    spec.timeout_ms       = 30000U;
+    spec.max_output_bytes = 65536U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    bool ok = (fci_proc_run(&spec, &res, NULL) == FCI_OK && !res.timed_out &&
+               (res.stdout_len > 0U || res.stderr_len > 0U));
+    fci_proc_result_free(&res);
+    return ok;
+}
+
+static bool msvc_link_test_compile(const char *src, const char *obj) {
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    if (fn <= 0 || (size_t)fn >= sizeof(fo)) return false;
+    const char *argv[5] = {FASTCI_TEST_CC, "/nologo", "/c", src, fo};
+    int code = -1;
+    return msvc_link_test_run(argv, 5U, &code) && code == 0;
+}
+
+static bool msvc_link_test_compile_bigobj(const char *src, const char *obj) {
+    char fo[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
+    if (fn <= 0 || (size_t)fn >= sizeof(fo)) return false;
+    const char *argv[6] = {FASTCI_TEST_CC, "/nologo", "/bigobj", "/c", src, fo};
+    int code = -1;
+    return msvc_link_test_run(argv, 6U, &code) && code == 0;
+}
+
+static bool msvc_link_test_lib(const char *lib_path, const char *obj) {
+    char outarg[FCI_MAX_PATH + 8U];
+    int  fn = snprintf(outarg, sizeof(outarg), "/OUT:%s", lib_path);
+    if (fn <= 0 || (size_t)fn >= sizeof(outarg)) return false;
+    const char *argv[4] = {"lib", "/nologo", outarg, obj};
+    int code = -1;
+    return msvc_link_test_run(argv, 4U, &code) && code == 0;
+}
+
+static bool msvc_link_test_exit(const char *exe, int expect) {
+    const char *argv[1] = {exe};
+    int code = -1;
+    return msvc_link_test_run(argv, 1U, &code) && code == expect;
+}
+
+static bool msvc_link_test_copy(const char *src, const char *dst) {
+    fci_err_t err;
+    fci_err_clear(&err);
+    return fci_copy_file(src, dst, &err) == FCI_OK;
+}
+
+static bool msvc_link_test_same_file(const char *a, const char *b) {
+    uint8_t *da = NULL, *db = NULL;
+    size_t   la = 0U, lb = 0U;
+    bool oka = (fci_read_file(a, 64U * 1024U * 1024U, &da, &la, NULL) == FCI_OK);
+    bool okb = (fci_read_file(b, 64U * 1024U * 1024U, &db, &lb, NULL) == FCI_OK);
+    bool eq = oka && okb && da != NULL && db != NULL && la == lb &&
+              (la == 0U || memcmp(da, db, la) == 0);
+    free(da);
+    free(db);
+    return eq;
+}
+
+static bool msvc_link_test_filename(char *out, size_t cap, const char *spec,
+                                    const char *path) {
+    int n = snprintf(out, cap, spec, path);
+    return n > 0 && (size_t)n < cap;
+}
+#endif
+
+/* Direct link.exe / lld-link link steps are cached: miss -> hit restores the
+ * executable byte-for-byte, object changes invalidate, and `fastci link.exe`
+ * works as a direct launcher too. */
+static void test_msvc_link_cache_direct(void) {
+#if defined(FASTCI_TEST_BIN)
+    if (!msvc_link_test_tool_available("link")) return;
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH], cache2[FCI_MAX_PATH];
+    char cache3[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], exe[FCI_MAX_PATH], exe2[FCI_MAX_PATH];
+    char exe3[FCI_MAX_PATH];
+    char outarg[FCI_MAX_PATH + 16U], outarg2[FCI_MAX_PATH + 16U], outarg3[FCI_MAX_PATH + 16U];
     EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
     char rel[96];
     (void)snprintf(rel, sizeof(rel), ".fastci_t_msvcl_%llu", (unsigned long long)fci_now_ns());
     EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache2, sizeof(cache2), root, "cache2"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache3, sizeof(cache3), root, "cache3"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "unit.exe"), FCI_OK);
-    EXPECT_EQ_U64(fci_path_join(stats, sizeof(stats), cache, "stats.log"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe2, sizeof(exe2), root, "unit2.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe3, sizeof(exe3), root, "unit3.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text1 = "int main(void) { return 7; }\n";
+    const char *text2 = "int main(void) { return 9; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text1, strlen(text1), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(src, obj));
+    EXPECT_TRUE(msvc_link_test_filename(outarg, sizeof(outarg), "/OUT:%s", exe));
+    EXPECT_TRUE(msvc_link_test_filename(outarg2, sizeof(outarg2), "/OUT:%s", exe2));
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    const char *largv[5] = {"link", "/nologo", "/INCREMENTAL:NO", outarg, obj};
+    fci_ccache_stats_t st1, st2, st3, st4;
+
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, largv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit && fci_file_exists(exe));
+    EXPECT_TRUE(msvc_link_test_exit(exe, 7));
+    char eq_copy[FCI_MAX_PATH], eq_orig[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(eq_orig, sizeof(eq_orig), root, "unit.orig.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(eq_copy, sizeof(eq_copy), root, "unit.hit.exe"), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_copy(exe, eq_orig));
+
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, largv, 5U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && st2.cache_hit && fci_file_exists(exe));
+    EXPECT_TRUE(msvc_link_test_exit(exe, 7));
+    EXPECT_TRUE(msvc_link_test_same_file(eq_orig, exe));
+
+    /* Recompiling the object changes its bytes -> link miss and new behavior. */
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text2, strlen(text2), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(src, obj));
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, largv, 5U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && !st3.cache_hit && fci_file_exists(exe));
+    EXPECT_TRUE(msvc_link_test_exit(exe, 9));
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, largv, 5U, &st4, &err), FCI_OK);
+    EXPECT_TRUE(st4.cacheable && st4.cache_hit && fci_file_exists(exe));
+    EXPECT_TRUE(msvc_link_test_exit(exe, 9));
+
+    /* Direct `fastci link.exe ...` launcher path, using FASTCI_CACHE_DIR. */
+    fci_env_kv_t env[1] = {{"FASTCI_CACHE_DIR", cache2}};
+    const char *dargv[6] = {FASTCI_TEST_BIN, "link.exe", "/nologo", "/INCREMENTAL:NO",
+                            outarg2, obj};
+    fci_proc_spec_t spec;
+    fci_proc_result_t res;
+    for (unsigned i = 0U; i < 2U; ++i) {
+        (void)fci_remove_file(exe2);
+        memset(&spec, 0, sizeof(spec));
+        spec.argv             = dargv;
+        spec.argc             = 6U;
+        spec.cwd              = root;
+        spec.env              = env;
+        spec.env_count        = 1U;
+        spec.timeout_ms       = 180000U;
+        spec.max_output_bytes = 1024U * 1024U;
+        memset(&res, 0, sizeof(res));
+        bool ran = (fci_proc_run(&spec, &res, &err) == FCI_OK && res.exit_code == 0);
+        if (!ran) cc_stress_dump_failure("fastci link.exe", &res);
+        fci_proc_result_free(&res);
+        EXPECT_TRUE(ran);
+        EXPECT_TRUE(fci_file_exists(exe2));
+        EXPECT_TRUE(msvc_link_test_exit(exe2, 9));
+    }
+    fci_ccache_summary_t sum;
+    memset(&sum, 0, sizeof(sum));
+    EXPECT_EQ_U64(fci_ccache_summary(cache2, &sum, &err), FCI_OK);
+    EXPECT_TRUE(sum.hits >= 1U && sum.misses >= 1U);
+
+    /* `fastci wrap --cache-dir ... -- link ...` child invocation. */
+    EXPECT_TRUE(msvc_link_test_filename(outarg3, sizeof(outarg3), "/OUT:%s", exe3));
+    const char *wargv[10] = {FASTCI_TEST_BIN, "wrap", "--cache-dir", cache3, "--",
+                             "link", "/nologo", "/INCREMENTAL:NO", outarg3, obj};
+    for (unsigned i = 0U; i < 2U; ++i) {
+        (void)fci_remove_file(exe3);
+        memset(&spec, 0, sizeof(spec));
+        spec.argv             = wargv;
+        spec.argc             = 10U;
+        spec.cwd              = root;
+        spec.timeout_ms       = 180000U;
+        spec.max_output_bytes = 1024U * 1024U;
+        memset(&res, 0, sizeof(res));
+        bool ran = (fci_proc_run(&spec, &res, &err) == FCI_OK && res.exit_code == 0);
+        if (!ran) cc_stress_dump_failure("fastci wrap link", &res);
+        fci_proc_result_free(&res);
+        EXPECT_TRUE(ran);
+        EXPECT_TRUE(fci_file_exists(exe3));
+        EXPECT_TRUE(msvc_link_test_exit(exe3, 9));
+    }
+    memset(&sum, 0, sizeof(sum));
+    EXPECT_EQ_U64(fci_ccache_summary(cache3, &sum, &err), FCI_OK);
+    EXPECT_TRUE(sum.hits >= 1U && sum.misses >= 1U);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* cl.exe link mode (`cl obj /Fe:out [/link ...]`) is cached through the same key. */
+static void test_msvc_cl_link_mode_cached(void) {
+#if defined(FASTCI_TEST_BIN)
+    if (!msvc_link_test_tool_available("cl")) return;
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], exe[FCI_MAX_PATH], exe2[FCI_MAX_PATH];
+    char fe[FCI_MAX_PATH + 16U], fe2[FCI_MAX_PATH + 16U];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvccllink_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "unit.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe2, sizeof(exe2), root, "unit2.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text1 = "int main(void) { return 5; }\n";
+    const char *text2 = "int main(void) { return 8; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text1, strlen(text1), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(src, obj));
+    EXPECT_TRUE(msvc_link_test_filename(fe, sizeof(fe), "/Fe:%s", exe));
+    EXPECT_TRUE(msvc_link_test_filename(fe2, sizeof(fe2), "/Fe:%s", exe2));
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    const char *largv[6] = {"cl", "/nologo", obj, fe, "/link", "/INCREMENTAL:NO"};
+    fci_ccache_stats_t st1, st2, st3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, largv, 6U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit && fci_file_exists(exe));
+    EXPECT_TRUE(msvc_link_test_exit(exe, 5));
+
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, largv, 6U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && st2.cache_hit && fci_file_exists(exe));
+    EXPECT_TRUE(msvc_link_test_exit(exe, 5));
+
+    /* Plain /Fe form without /link is cached as well. */
+    const char *plain[4] = {"cl", "/nologo", obj, fe2};
+    fci_ccache_stats_t sp1, sp2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, plain, 4U, &sp1, &err), FCI_OK);
+    EXPECT_EQ_U64(sp1.exit_code, 0);
+    EXPECT_TRUE(sp1.cacheable && !sp1.cache_hit && fci_file_exists(exe2));
+    EXPECT_TRUE(msvc_link_test_exit(exe2, 5));
+    EXPECT_EQ_U64(fci_remove_file(exe2), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, plain, 4U, &sp2, &err), FCI_OK);
+    EXPECT_TRUE(sp2.cacheable && sp2.cache_hit && fci_file_exists(exe2));
+
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text2, strlen(text2), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(src, obj));
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, largv, 6U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && !st3.cache_hit && fci_file_exists(exe));
+    EXPECT_TRUE(msvc_link_test_exit(exe, 8));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* DLL links cache optional import library/export outputs; a no-export DLL
+ * (no .lib/.exp created) still hits and restores the DLL. */
+static void test_msvc_link_cache_dll_implib(void) {
+#if defined(FASTCI_TEST_BIN)
+    if (!msvc_link_test_tool_available("link")) return;
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char foo_src[FCI_MAX_PATH], foo_obj[FCI_MAX_PATH], dll[FCI_MAX_PATH];
+    char lib[FCI_MAX_PATH], exp[FCI_MAX_PATH], dll_orig[FCI_MAX_PATH];
+    char lib_orig[FCI_MAX_PATH], exp_orig[FCI_MAX_PATH];
+    char noexp_src[FCI_MAX_PATH], noexp_obj[FCI_MAX_PATH], noexp_dll[FCI_MAX_PATH];
+    char noexp_lib[FCI_MAX_PATH], noexp_exp[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvcdll_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(foo_src, sizeof(foo_src), root, "foo.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(foo_obj, sizeof(foo_obj), root, "foo.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dll, sizeof(dll), root, "foo.dll"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lib, sizeof(lib), root, "foo_custom.lib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exp, sizeof(exp), root, "foo_custom.exp"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dll_orig, sizeof(dll_orig), root, "foo.orig.dll"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lib_orig, sizeof(lib_orig), root, "foo.orig.lib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exp_orig, sizeof(exp_orig), root, "foo.orig.exp"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(noexp_src, sizeof(noexp_src), root, "noexp.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(noexp_obj, sizeof(noexp_obj), root, "noexp.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(noexp_dll, sizeof(noexp_dll), root, "noexp.dll"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(noexp_lib, sizeof(noexp_lib), root, "noexp.lib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(noexp_exp, sizeof(noexp_exp), root, "noexp.exp"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *ft = "__declspec(dllexport) int fci_dll_fn(void) { return 3; }\n";
+    const char *nt = "int fci_noexp_fn(void) { return 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(foo_src, ft, strlen(ft), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(noexp_src, nt, strlen(nt), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(foo_src, foo_obj));
+    EXPECT_TRUE(msvc_link_test_compile(noexp_src, noexp_obj));
+
+    char outarg[FCI_MAX_PATH + 16U], impurg[FCI_MAX_PATH + 16U];
+    EXPECT_TRUE(msvc_link_test_filename(outarg, sizeof(outarg), "/OUT:%s", dll));
+    EXPECT_TRUE(msvc_link_test_filename(impurg, sizeof(impurg), "/IMPLIB:%s", lib));
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    const char *dll_argv[8] = {"link", "/nologo", "/DLL", "/INCREMENTAL:NO",
+                               outarg, impurg, "/NOENTRY", foo_obj};
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, dll_argv, 8U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(fci_file_exists(dll) && fci_file_exists(lib) && fci_file_exists(exp));
+    EXPECT_TRUE(msvc_link_test_copy(dll, dll_orig));
+    EXPECT_TRUE(msvc_link_test_copy(lib, lib_orig));
+    EXPECT_TRUE(msvc_link_test_copy(exp, exp_orig));
+
+    (void)fci_remove_file(dll);
+    (void)fci_remove_file(lib);
+    (void)fci_remove_file(exp);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, dll_argv, 8U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && st2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(dll) && fci_file_exists(lib) && fci_file_exists(exp));
+    EXPECT_TRUE(msvc_link_test_same_file(dll_orig, dll));
+    EXPECT_TRUE(msvc_link_test_same_file(lib_orig, lib));
+    EXPECT_TRUE(msvc_link_test_same_file(exp_orig, exp));
+
+    EXPECT_TRUE(msvc_link_test_filename(outarg, sizeof(outarg), "/OUT:%s", noexp_dll));
+    const char *noexp_argv[7] = {"link", "/nologo", "/DLL", "/NOENTRY",
+                                 "/INCREMENTAL:NO", outarg, noexp_obj};
+    fci_ccache_stats_t sn1, sn2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, noexp_argv, 7U, &sn1, &err), FCI_OK);
+    EXPECT_EQ_U64(sn1.exit_code, 0);
+    EXPECT_TRUE(sn1.cacheable && !sn1.cache_hit && fci_file_exists(noexp_dll));
+    EXPECT_TRUE(!fci_file_exists(noexp_lib) && !fci_file_exists(noexp_exp));
+    EXPECT_EQ_U64(fci_remove_file(noexp_dll), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, noexp_argv, 7U, &sn2, &err), FCI_OK);
+    EXPECT_EQ_U64(sn2.exit_code, 0);
+    EXPECT_TRUE(sn2.cacheable && sn2.cache_hit && fci_file_exists(noexp_dll));
+    EXPECT_TRUE(!fci_file_exists(noexp_lib) && !fci_file_exists(noexp_exp));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* .drectve /DEFAULTLIB from an object is followed into the fixture library;
+ * mutating that library in place invalidates the cached link. */
+static void test_msvc_link_cache_drectve_defaultlib(void) {
+#if defined(FASTCI_TEST_BIN)
+    if (!msvc_link_test_tool_available("link") || !msvc_link_test_tool_available("lib")) return;
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH], libdir[FCI_MAX_PATH];
+    char main_src[FCI_MAX_PATH], main_obj[FCI_MAX_PATH];
+    char dep_src[FCI_MAX_PATH], dep_obj[FCI_MAX_PATH];
+    char dep2_src[FCI_MAX_PATH], dep2_obj[FCI_MAX_PATH];
+    char libpath[FCI_MAX_PATH], app[FCI_MAX_PATH], outarg[FCI_MAX_PATH + 16U];
+    char libarg[FCI_MAX_PATH + 16U];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvcdir_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(libdir, sizeof(libdir), root, "lib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), root, "dep.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_obj, sizeof(dep_obj), root, "dep.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep2_src, sizeof(dep2_src), root, "dep2.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep2_obj, sizeof(dep2_obj), root, "dep2.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(libpath, sizeof(libpath), libdir, "fcimutlib.lib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(libdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *main_text =
+        "#pragma comment(lib, \"fcimutlib\")\n"
+        "int fci_dep(void);\n"
+        "int main(void) { return fci_dep(); }\n";
+    const char *dep_a = "int fci_dep(void) { return 5; }\n";
+    const char *dep_b = "int fci_dep(void) { return 6; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_text, strlen(main_text), 0644U, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep_a, strlen(dep_a), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(dep2_src, dep_b, strlen(dep_b), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(main_src, main_obj));
+    EXPECT_TRUE(msvc_link_test_compile(dep_src, dep_obj));
+    EXPECT_TRUE(msvc_link_test_compile(dep2_src, dep2_obj));
+    EXPECT_TRUE(msvc_link_test_lib(libpath, dep_obj));
+
+    EXPECT_TRUE(msvc_link_test_filename(outarg, sizeof(outarg), "/OUT:%s", app));
+    EXPECT_TRUE(msvc_link_test_filename(libarg, sizeof(libarg), "/LIBPATH:%s", libdir));
+    const char *largv[6] = {"link", "/nologo", "/INCREMENTAL:NO", outarg, libarg, main_obj};
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st1, st2, st3, st4;
+
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, largv, 6U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit && fci_file_exists(app));
+    EXPECT_TRUE(msvc_link_test_exit(app, 5));
+
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, largv, 6U, &st2, &err), FCI_OK);
+    EXPECT_TRUE(st2.cacheable && st2.cache_hit && msvc_link_test_exit(app, 5));
+
+    /* Replace the library blob in place (same path, same command line). */
+    EXPECT_TRUE(msvc_link_test_lib(libpath, dep2_obj));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, largv, 6U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && !st3.cache_hit && fci_file_exists(app));
+    EXPECT_TRUE(msvc_link_test_exit(app, 6));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, largv, 6U, &st4, &err), FCI_OK);
+    EXPECT_TRUE(st4.cacheable && st4.cache_hit && msvc_link_test_exit(app, 6));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* /LIBPATH and LIB environment changes invalidate the link key, and restoring
+ * the earlier search path hits the original entry. */
+static void test_msvc_link_cache_libpath_and_lib_env(void) {
+#if defined(FASTCI_TEST_BIN)
+    if (!msvc_link_test_tool_available("link") || !msvc_link_test_tool_available("lib")) return;
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char lib1[FCI_MAX_PATH], lib2[FCI_MAX_PATH];
+    char main_src[FCI_MAX_PATH], main_obj[FCI_MAX_PATH];
+    char dep_src[FCI_MAX_PATH], dep_obj[FCI_MAX_PATH];
+    char l1[FCI_MAX_PATH], l2[FCI_MAX_PATH], app[FCI_MAX_PATH], app_env[FCI_MAX_PATH];
+    char outarg[FCI_MAX_PATH + 16U], outenv[FCI_MAX_PATH + 16U];
+    char lparg1[FCI_MAX_PATH + 16U], lparg2[FCI_MAX_PATH + 16U];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvclibpath_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lib1, sizeof(lib1), root, "lib1"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lib2, sizeof(lib2), root, "lib2"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), root, "dep.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_obj, sizeof(dep_obj), root, "dep.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(l1, sizeof(l1), lib1, "fci_lp.lib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(l2, sizeof(l2), lib2, "fci_lp.lib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app_env, sizeof(app_env), root, "app_env.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(lib1, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(lib2, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *main_text =
+        "#pragma comment(lib, \"fci_lp\")\n"
+        "int fci_lp_dep(void);\n"
+        "int main(void) { return fci_lp_dep(); }\n";
+    const char *dep_1 = "int fci_lp_dep(void) { return 11; }\n";
+    const char *dep_2 = "int fci_lp_dep(void) { return 22; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_text, strlen(main_text), 0644U, &err),
+                  FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(main_src, main_obj));
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep_1, strlen(dep_1), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(dep_src, dep_obj));
+    EXPECT_TRUE(msvc_link_test_lib(l1, dep_obj));
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep_2, strlen(dep_2), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(dep_src, dep_obj));
+    EXPECT_TRUE(msvc_link_test_lib(l2, dep_obj));
+
+    EXPECT_TRUE(msvc_link_test_filename(outarg, sizeof(outarg), "/OUT:%s", app));
+    EXPECT_TRUE(msvc_link_test_filename(lparg1, sizeof(lparg1), "/LIBPATH:%s", lib1));
+    EXPECT_TRUE(msvc_link_test_filename(lparg2, sizeof(lparg2), "/LIBPATH:%s", lib2));
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+
+    const char *lp1[6] = {"link", "/nologo", "/INCREMENTAL:NO", outarg, lparg1, main_obj};
+    const char *lp2[6] = {"link", "/nologo", "/INCREMENTAL:NO", outarg, lparg2, main_obj};
+    fci_ccache_stats_t st1, st2, st3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, lp1, 6U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit && msvc_link_test_exit(app, 11));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, lp1, 6U, &st2, &err), FCI_OK);
+    EXPECT_TRUE(st2.cacheable && st2.cache_hit && msvc_link_test_exit(app, 11));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, lp2, 6U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && !st3.cache_hit && msvc_link_test_exit(app, 22));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, lp1, 6U, &st3, &err), FCI_OK);
+    EXPECT_TRUE(st3.cacheable && st3.cache_hit && msvc_link_test_exit(app, 11));
+
+    /* LIB env path change (no /LIBPATH on the command line). */
+    test_env_slot_t slot[1];
+    slot[0].name = "LIB";
+    test_env_save_all(slot, 1U);
+    const char *orig = (slot[0].was_set && slot[0].orig_val != NULL) ? slot[0].orig_val : "";
+    char env_a[16384], env_b[16384];
+    int  na = snprintf(env_a, sizeof(env_a), "%s%s%s", orig, orig[0] != '\0' ? ";" : "", lib1);
+    int  nb = snprintf(env_b, sizeof(env_b), "%s%s%s", orig, orig[0] != '\0' ? ";" : "", lib2);
+    EXPECT_TRUE(na > 0 && (size_t)na < sizeof(env_a));
+    EXPECT_TRUE(nb > 0 && (size_t)nb < sizeof(env_b));
+    EXPECT_TRUE(msvc_link_test_filename(outenv, sizeof(outenv), "/OUT:%s", app_env));
+    const char *env_argv[5] = {"link", "/nologo", "/INCREMENTAL:NO", outenv, main_obj};
+    fci_ccache_stats_t se1, se2, se3;
+    test_env_set_var("LIB", env_a);
+    EXPECT_EQ_U64(fci_remove_file(app_env), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, env_argv, 5U, &se1, &err), FCI_OK);
+    EXPECT_EQ_U64(se1.exit_code, 0);
+    EXPECT_TRUE(se1.cacheable && !se1.cache_hit && msvc_link_test_exit(app_env, 11));
+    EXPECT_EQ_U64(fci_remove_file(app_env), FCI_OK);
+    test_env_set_var("LIB", env_b);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, env_argv, 5U, &se2, &err), FCI_OK);
+    EXPECT_EQ_U64(se2.exit_code, 0);
+    EXPECT_TRUE(se2.cacheable && !se2.cache_hit && msvc_link_test_exit(app_env, 22));
+    EXPECT_EQ_U64(fci_remove_file(app_env), FCI_OK);
+    test_env_set_var("LIB", env_a);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, env_argv, 5U, &se3, &err), FCI_OK);
+    EXPECT_TRUE(se3.cacheable && se3.cache_hit && msvc_link_test_exit(app_env, 11));
+    test_env_restore_all(slot, 1U);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* @response files are expanded for the key but executed verbatim; editing the
+ * response file changes the key. */
+static void test_msvc_link_cache_response_file(void) {
+#if defined(FASTCI_TEST_BIN)
+    if (!msvc_link_test_tool_available("link")) return;
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], exe[FCI_MAX_PATH], rsp[FCI_MAX_PATH];
+    char rsp_arg[FCI_MAX_PATH + 4U];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvcrsp_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "unit.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rsp, sizeof(rsp), root, "link.rsp"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int main(void) { return 13; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(src, obj));
+    char body[FCI_MAX_PATH * 3U];
+    int  b1 = snprintf(body, sizeof(body),
+                       "/nologo /INCREMENTAL:NO /OUT:\"%s\" \"%s\"\n", exe, obj);
+    EXPECT_TRUE(b1 > 0 && (size_t)b1 < sizeof(body));
+    EXPECT_EQ_U64(fci_write_file_atomic(rsp, body, (size_t)b1, 0644U, &err), FCI_OK);
+    int ra = snprintf(rsp_arg, sizeof(rsp_arg), "@%s", rsp);
+    EXPECT_TRUE(ra > 0 && (size_t)ra < sizeof(rsp_arg));
+
+    const char *argv[2] = {"link", rsp_arg};
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st1, st2, st3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 2U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit && msvc_link_test_exit(exe, 13));
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 2U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && st2.cache_hit && msvc_link_test_exit(exe, 13));
+
+    int b2 = snprintf(body, sizeof(body),
+                      "/nologo /INCREMENTAL:NO /OPT:REF /OUT:\"%s\" \"%s\"\n", exe, obj);
+    EXPECT_TRUE(b2 > 0 && (size_t)b2 < sizeof(body));
+    EXPECT_EQ_U64(fci_write_file_atomic(rsp, body, (size_t)b2, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 2U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && !st3.cache_hit && msvc_link_test_exit(exe, 13));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* PDB and manifest side outputs are cached and restored; the debug PDB path is
+ * part of the key so changing it cannot serve a stale debug binary. */
+static void test_msvc_link_cache_side_outputs(void) {
+#if defined(FASTCI_TEST_BIN)
+    if (!msvc_link_test_tool_available("link")) return;
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], exe[FCI_MAX_PATH], pdb[FCI_MAX_PATH];
+    char pdb2[FCI_MAX_PATH], man_exe[FCI_MAX_PATH], man[FCI_MAX_PATH];
+    char exe_orig[FCI_MAX_PATH], pdb_orig[FCI_MAX_PATH], man_orig[FCI_MAX_PATH], man_exe_orig[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvcside_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "app.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(pdb, sizeof(pdb), root, "app.pdb"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(pdb2, sizeof(pdb2), root, "other.pdb"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(man_exe, sizeof(man_exe), root, "man.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(man, sizeof(man), root, "man.exe.manifest"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe_orig, sizeof(exe_orig), root, "app.orig.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(pdb_orig, sizeof(pdb_orig), root, "app.orig.pdb"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(man_orig, sizeof(man_orig), root, "man.orig.manifest"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(man_exe_orig, sizeof(man_exe_orig), root, "man.orig.exe"), FCI_OK);
     EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
 
     fci_err_t err;
     fci_err_clear(&err);
     const char *text = "int main(void) { return 0; }\n";
     EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(src, obj));
 
-    char fo[FCI_MAX_PATH + 8U];
-    int  fn = snprintf(fo, sizeof(fo), "/Fo%s", obj);
-    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fo));
-    const char *cargv[5] = {FASTCI_TEST_CC, "/nologo", "/c", src, fo};
-    fci_proc_spec_t spec;
-    memset(&spec, 0, sizeof(spec));
-    spec.argv             = cargv;
-    spec.argc             = 5U;
-    spec.timeout_ms       = 120000U;
-    spec.max_output_bytes = 1024U * 1024U;
-    fci_proc_result_t res;
-    memset(&res, 0, sizeof(res));
-    EXPECT_TRUE(fci_proc_run(&spec, &res, &err) == FCI_OK && res.exit_code == 0);
-    fci_proc_result_free(&res);
+    char outarg[FCI_MAX_PATH + 16U], pdbarg[FCI_MAX_PATH + 16U], pdbarg2[FCI_MAX_PATH + 16U];
+    EXPECT_TRUE(msvc_link_test_filename(outarg, sizeof(outarg), "/OUT:%s", exe));
+    EXPECT_TRUE(msvc_link_test_filename(pdbarg, sizeof(pdbarg), "/PDB:%s", pdb));
+    EXPECT_TRUE(msvc_link_test_filename(pdbarg2, sizeof(pdbarg2), "/PDB:%s", pdb2));
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    const char *dargv[7] = {"link", "/nologo", "/DEBUG", "/INCREMENTAL:NO",
+                            outarg, pdbarg, obj};
+    fci_ccache_stats_t st1, st2, st3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, dargv, 7U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(fci_file_exists(exe) && fci_file_exists(pdb));
+    EXPECT_TRUE(msvc_link_test_copy(exe, exe_orig));
+    EXPECT_TRUE(msvc_link_test_copy(pdb, pdb_orig));
 
-    char fe[FCI_MAX_PATH + 8U];
-    fn = snprintf(fe, sizeof(fe), "/Fe:%s", exe);
-    EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fe));
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(pdb), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, dargv, 7U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && st2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(exe) && fci_file_exists(pdb));
+    EXPECT_TRUE(msvc_link_test_same_file(exe_orig, exe));
+    EXPECT_TRUE(msvc_link_test_same_file(pdb_orig, pdb));
 
+    /* Same executable path with a different PDB path embeds a different path. */
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(pdb), FCI_OK);
+    const char *dargv2[7] = {"link", "/nologo", "/DEBUG", "/INCREMENTAL:NO",
+                             outarg, pdbarg2, obj};
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, dargv2, 7U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && !st3.cache_hit && fci_file_exists(pdb2));
+
+    EXPECT_TRUE(msvc_link_test_filename(outarg, sizeof(outarg), "/OUT:%s", man_exe));
+    const char *margv[6] = {"link", "/nologo", "/MANIFEST", "/INCREMENTAL:NO",
+                            outarg, obj};
+    fci_ccache_stats_t sm1, sm2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, margv, 6U, &sm1, &err), FCI_OK);
+    EXPECT_EQ_U64(sm1.exit_code, 0);
+    EXPECT_TRUE(sm1.cacheable && !sm1.cache_hit);
+    EXPECT_TRUE(fci_file_exists(man_exe) && fci_file_exists(man));
+    EXPECT_TRUE(msvc_link_test_copy(man_exe, man_exe_orig));
+    EXPECT_TRUE(msvc_link_test_copy(man, man_orig));
+    EXPECT_EQ_U64(fci_remove_file(man_exe), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(man), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, margv, 6U, &sm2, &err), FCI_OK);
+    EXPECT_EQ_U64(sm2.exit_code, 0);
+    EXPECT_TRUE(sm2.cacheable && sm2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(man_exe) && fci_file_exists(man));
+    EXPECT_TRUE(msvc_link_test_same_file(man_exe_orig, man_exe));
+    EXPECT_TRUE(msvc_link_test_same_file(man_orig, man));
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* Unsupported options, incremental links and unresolved default libraries are
+ * transparent pass-throughs: no stale hit is served on a repeat run. */
+static void test_msvc_link_cache_fallback_not_stale(void) {
+#if defined(FASTCI_TEST_BIN)
+    if (!msvc_link_test_tool_available("link")) return;
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], missing_src[FCI_MAX_PATH], missing_obj[FCI_MAX_PATH];
+    char map_exe[FCI_MAX_PATH], map_file[FCI_MAX_PATH];
+    char inc_exe[FCI_MAX_PATH], inc_ilk[FCI_MAX_PATH];
+    char fast_exe[FCI_MAX_PATH], fast_pdb[FCI_MAX_PATH];
+    char unk_exe[FCI_MAX_PATH], missing_exe[FCI_MAX_PATH];
+    char out[FCI_MAX_PATH + 16U];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvcfallback_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing_src, sizeof(missing_src), root, "missing.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing_obj, sizeof(missing_obj), root, "missing.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(map_exe, sizeof(map_exe), root, "map.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(map_file, sizeof(map_file), root, "map.map"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(inc_exe, sizeof(inc_exe), root, "inc.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(inc_ilk, sizeof(inc_ilk), root, "inc.ilk"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fast_exe, sizeof(fast_exe), root, "fast.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fast_pdb, sizeof(fast_pdb), root, "fast.pdb"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(unk_exe, sizeof(unk_exe), root, "unk.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing_exe, sizeof(missing_exe), root, "missing.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int main(void) { return 0; }\n";
+    const char *missing_text =
+        "#pragma comment(lib, \"fci_missing_lib\")\n"
+        "int fci_missing_fn(void);\n"
+        "int main(void) { return fci_missing_fn(); }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(missing_src, missing_text, strlen(missing_text), 0644U,
+                                        &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile(src, obj));
+    EXPECT_TRUE(msvc_link_test_compile(missing_src, missing_obj));
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+
+    /* /MAP creates a side output not modeled -> direct both times. */
+    EXPECT_TRUE(msvc_link_test_filename(out, sizeof(out), "/OUT:%s", map_exe));
+    const char *map_argv[6] = {"link", "/nologo", "/MAP", "/INCREMENTAL:NO", out, obj};
+    fci_ccache_stats_t st;
     for (unsigned i = 0U; i < 2U; ++i) {
-        (void)fci_remove_file(exe);
-        const char *largv[9] = {FASTCI_TEST_BIN, "wrap", "--cache-dir", cache, "--",
-                                FASTCI_TEST_CC, "/nologo", obj, fe};
-        memset(&spec, 0, sizeof(spec));
-        spec.argv             = largv;
-        spec.argc             = 9U;
-        spec.timeout_ms       = 120000U;
-        spec.max_output_bytes = 1024U * 1024U;
-        memset(&res, 0, sizeof(res));
-        bool linked = fci_proc_run(&spec, &res, &err) == FCI_OK && res.exit_code == 0;
-        if (!linked) {
-            cc_stress_dump_failure("MSVC passthrough link", &res);
-        }
-        fci_proc_result_free(&res);
-        EXPECT_TRUE(linked);
-        EXPECT_TRUE(fci_file_exists(exe));
-
-        const char *rargv[1] = {exe};
-        memset(&spec, 0, sizeof(spec));
-        spec.argv             = rargv;
-        spec.argc             = 1U;
-        spec.timeout_ms       = 120000U;
-        memset(&res, 0, sizeof(res));
-        EXPECT_TRUE(fci_proc_run(&spec, &res, &err) == FCI_OK && res.exit_code == 0);
-        fci_proc_result_free(&res);
+        (void)fci_remove_file(map_exe);
+        (void)fci_remove_file(map_file);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, map_argv, 6U, &st, &err), FCI_OK);
+        EXPECT_EQ_U64(st.exit_code, 0);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+        EXPECT_TRUE(fci_file_exists(map_exe) && fci_file_exists(map_file));
     }
 
-    uint8_t *data = NULL;
-    size_t   len  = 0U;
-    EXPECT_EQ_U64(fci_read_file(stats, 64U * 1024U, &data, &len, &err), FCI_OK);
-    EXPECT_TRUE(data != NULL && len > 0U);
-    if (data != NULL) {
-        char *log = (char *)malloc(len + 1U);
-        EXPECT_TRUE(log != NULL);
-        if (log != NULL) {
-            memcpy(log, data, len);
-            log[len] = '\0';
-            unsigned direct = 0U;
-            for (const char *p = log; (p = strstr(p, "\tdirect\t")) != NULL; ++p) {
-                direct++;
-            }
-            EXPECT_TRUE(direct >= 2U);
-            EXPECT_TRUE(strstr(log, "\thit\t") == NULL);
-            EXPECT_TRUE(strstr(log, "\tmiss\t") == NULL);
-            free(log);
-        }
+    /* Bare /INCREMENTAL produces an .ilk and is never cached. */
+    EXPECT_TRUE(msvc_link_test_filename(out, sizeof(out), "/OUT:%s", inc_exe));
+    const char *inc_argv[5] = {"link", "/nologo", "/INCREMENTAL", out, obj};
+    for (unsigned i = 0U; i < 2U; ++i) {
+        (void)fci_remove_file(inc_exe);
+        (void)fci_remove_file(inc_ilk);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, inc_argv, 5U, &st, &err), FCI_OK);
+        EXPECT_EQ_U64(st.exit_code, 0);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+        EXPECT_TRUE(fci_file_exists(inc_exe) && fci_file_exists(inc_ilk));
     }
-    free(data);
+
+    /* /DEBUG:FASTLINK side outputs are not modeled. */
+    EXPECT_TRUE(msvc_link_test_filename(out, sizeof(out), "/OUT:%s", fast_exe));
+    const char *fast_argv[6] = {"link", "/nologo", "/DEBUG:FASTLINK", "/INCREMENTAL:NO",
+                                out, obj};
+    for (unsigned i = 0U; i < 2U; ++i) {
+        (void)fci_remove_file(fast_exe);
+        (void)fci_remove_file(fast_pdb);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, fast_argv, 6U, &st, &err), FCI_OK);
+        EXPECT_EQ_U64(st.exit_code, 0);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+        EXPECT_TRUE(fci_file_exists(fast_exe) && fci_file_exists(fast_pdb));
+    }
+
+    /* Unknown option: link succeeds with a warning, but is run every time. */
+    EXPECT_TRUE(msvc_link_test_filename(out, sizeof(out), "/OUT:%s", unk_exe));
+    const char *unk_argv[6] = {"link", "/nologo", "/INCREMENTAL:NO", out, "/FOOFLAG", obj};
+    for (unsigned i = 0U; i < 2U; ++i) {
+        (void)fci_remove_file(unk_exe);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, unk_argv, 6U, &st, &err), FCI_OK);
+        EXPECT_EQ_U64(st.exit_code, 0);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+        EXPECT_TRUE(fci_file_exists(unk_exe));
+    }
+
+    /* Unresolved .drectve default library falls back; link fails cleanly. */
+    EXPECT_TRUE(msvc_link_test_filename(out, sizeof(out), "/OUT:%s", missing_exe));
+    const char *miss_argv[5] = {"link", "/nologo", "/INCREMENTAL:NO", out, missing_obj};
+    for (unsigned i = 0U; i < 2U; ++i) {
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, miss_argv, 5U, &st, &err), FCI_OK);
+        EXPECT_TRUE(st.exit_code != 0);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* /bigobj objects are parsed for .drectve and link cache normally. */
+static void test_msvc_link_cache_bigobj(void) {
+#if defined(FASTCI_TEST_BIN)
+    if (!msvc_link_test_tool_available("link")) return;
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH], obj[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+    char outarg[FCI_MAX_PATH + 16U];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_msvcbig_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "big.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "big.obj"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(exe, sizeof(exe), root, "big.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int main(void) { return 17; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(msvc_link_test_compile_bigobj(src, obj));
+    EXPECT_TRUE(msvc_link_test_filename(outarg, sizeof(outarg), "/OUT:%s", exe));
+    const char *argv[5] = {"link", "/nologo", "/INCREMENTAL:NO", outarg, obj};
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit && msvc_link_test_exit(exe, 17));
+    EXPECT_EQ_U64(fci_remove_file(exe), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st2, &err), FCI_OK);
+    EXPECT_TRUE(st2.exit_code == 0 && st2.cacheable && st2.cache_hit &&
+                msvc_link_test_exit(exe, 17));
 
     (void)fci_remove_tree(root, NULL);
 #endif
@@ -17373,9 +18138,15 @@ int main(int argc, char **argv) {
     RUN_TEST(test_link_cache_cross_process_gc);
     RUN_TEST(test_link_cache_missing_blob);
 #if defined(_MSC_VER)
-    RUN_TEST(test_msvc_link_passthrough_not_cached);
-#endif
-#if defined(_MSC_VER)
+    RUN_TEST(test_msvc_link_cache_direct);
+    RUN_TEST(test_msvc_cl_link_mode_cached);
+    RUN_TEST(test_msvc_link_cache_dll_implib);
+    RUN_TEST(test_msvc_link_cache_drectve_defaultlib);
+    RUN_TEST(test_msvc_link_cache_libpath_and_lib_env);
+    RUN_TEST(test_msvc_link_cache_response_file);
+    RUN_TEST(test_msvc_link_cache_side_outputs);
+    RUN_TEST(test_msvc_link_cache_fallback_not_stale);
+    RUN_TEST(test_msvc_link_cache_bigobj);
     RUN_TEST(test_msvc_pdb_side_output_passthrough);
     RUN_TEST(test_msvc_fd_without_zi_cached);
     RUN_TEST(test_msvc_fo_directory_cached);
