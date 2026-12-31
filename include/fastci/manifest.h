@@ -8,6 +8,7 @@
 #include "fastci/arena.h"
 #include "fastci/dep_scan.h"
 #include "fastci/err.h"
+#include "fastci/hooks.h"
 #include "fastci/os.h"
 #include "fastci/statcache.h"
 #include "fastci/types.h"
@@ -36,8 +37,12 @@ typedef struct {
     const char **scan_c_deps;   /* optional entry files for transitive dep hashing (scan_deps/scan_c_deps) */
     size_t       scan_c_deps_count;
     fci_lang_t   scan_deps_lang;/* language for transitive dependency scanner (default AUTO) */
+    const char  *lang_name;     /* raw expanded 'lang' token (default "auto") */
     const char **include_dirs;  /* include/module search dirs for dependency scanning */
     size_t       include_dirs_count;
+
+    const fci_hook_def_t *dep_hook;      /* optional external dependency scanner hook */
+    const char           *dep_hook_name; /* hook name (diagnostics/policy) */
 
     bool                   has_verify_inputs;
     fci_statcache_verify_t verify_inputs; /* per-job override: fast | sample | strict */
@@ -71,6 +76,9 @@ typedef struct {
     uint64_t      max_ram_mb;
     fci_env_kv_t *global_env;
     size_t        global_env_count;
+
+    fci_hook_def_t *hooks;     /* top-level "hooks" registry (arena-owned) */
+    size_t          hook_count;
 
     fci_job_t    *jobs;
     size_t        job_count;
