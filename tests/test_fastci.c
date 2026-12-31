@@ -14562,7 +14562,6 @@ static void test_walk_restore_dir(const char *dir, bool locked) {
 #endif
 }
 
-#if !defined(FCI_OS_WINDOWS)
 static bool test_walk_make_deep_tree(const char *dir) {
     char path[FCI_MAX_PATH];
     int  n = snprintf(path, sizeof(path), "%s", dir);
@@ -14591,18 +14590,13 @@ static bool test_walk_make_deep_tree(const char *dir) {
     fci_err_clear(&err);
     return fci_write_file_atomic(leaf, "x", 1U, 0644U, &err) == FCI_OK;
 }
-#endif
 
 static bool test_walk_make_unwalkable(const char *dir, bool *locked_out) {
     *locked_out = test_walk_lock_dir(dir);
     if (*locked_out) {
         return true;
     }
-#if defined(FCI_OS_WINDOWS)
-    return false; /* Windows uses ACL denial; avoid deep-recursion stack pressure. */
-#else
     return test_walk_make_deep_tree(dir);
-#endif
 }
 
 static void test_walk_files_strict_and_tolerant(void) {
