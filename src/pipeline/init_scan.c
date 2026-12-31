@@ -45,7 +45,7 @@ static char *iscan_strndup(const char *s, size_t n) {
     return p;
 }
 
-static char *iscan_fmt(const char *fmt, ...) {
+static FCI_PRINTF(1, 2) char *iscan_fmt(const char *fmt, ...) {
     va_list ap;
     va_list ap2;
     va_start(ap, fmt);
