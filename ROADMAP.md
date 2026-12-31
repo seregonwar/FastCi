@@ -66,12 +66,12 @@ Implemented and exercised in CI:
   broaden mutation and upstream-parity runs across all supported toolchains,
   and extend fuzzing beyond the weekly run (longer/soak fuzz runs and expanded
   corpora).
-- [ ] **Windows UTF-8 / wide-path support for DLL hosts** (issue #178):
-  Windows core file/process/environment APIs currently rely on the ANSI code
-  page. Host executables without a UTF-8 `activeCodePage` manifest (for example
-  normal Python/Rust processes) cannot reliably pass non-ASCII paths through the
-  FFI. Move path/env handling to wide Win32 APIs or explicit UTF-8/UTF-16
-  conversions and add Unicode Python/Rust FFI tests on Windows.
+- [x] **Windows UTF-8 / wide-path support for DLL hosts** (issue #178):
+  core file/process/environment APIs convert UTF-8 to UTF-16 at the Win32
+  boundary and call wide APIs, so host executables without a UTF-8
+  `activeCodePage` manifest (normal Python/Rust processes) handle non-ASCII
+  paths through the FFI. Covered by Unicode Python/Rust FFI tests on Windows
+  and mutation category `wide_fs_paths`.
 - [ ] **Production soak** (issue #176): sustained multi-repository/CI workload runs covering
   cache hit correctness, concurrency, GC and remote-CAS behavior, with
   documented resource/latency limits.

@@ -20,6 +20,7 @@
 
 #if defined(FCI_OS_WINDOWS)
 #  include <windows.h>
+#  include "../core/win_wide.h"
 static volatile LONG64 g_cas_seq = 1;
 static uint64_t cas_next_seq(void) {
     return (uint64_t)InterlockedIncrement64(&g_cas_seq);
@@ -51,14 +52,12 @@ static void cas_touch_mtime_known(const char *path, int64_t known_mtime_ns) {
         }
     }
 #if defined(FCI_OS_WINDOWS)
-    char lbuf[FCI_MAX_PATH + 8U];
-    const char *p = fci_path_long(path, lbuf, sizeof(lbuf));
     FILETIME now_ft;
     GetSystemTimeAsFileTime(&now_ft);
     if (known_mtime_ns <= 0) {
         /* Throttle LRU touch: skip writing mtime if the blob was touched < 60s ago. */
         WIN32_FILE_ATTRIBUTE_DATA fad;
-        if (GetFileAttributesExA(p, GetFileExInfoStandard, &fad)) {
+        if (fci_win_file_attrs_ex(path, &fad)) {
             ULARGE_INTEGER mt, now_u;
             mt.LowPart     = fad.ftLastWriteTime.dwLowDateTime;
             mt.HighPart    = fad.ftLastWriteTime.dwHighDateTime;
@@ -70,9 +69,9 @@ static void cas_touch_mtime_known(const char *path, int64_t known_mtime_ns) {
             }
         }
     }
-    HANDLE h = CreateFileA(p, FILE_WRITE_ATTRIBUTES,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = fci_win_open_file(path, FILE_WRITE_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     if (h != INVALID_HANDLE_VALUE) {
         (void)SetFileTime(h, NULL, NULL, &now_ft);
         CloseHandle(h);
@@ -1127,20 +1126,30 @@ static void cas_cleanup_stale_tmp_dirs(const char *tmp_root, fci_cas_stats_t *ou
     fci_str_list_t dirs;
     memset(&dirs, 0, sizeof(dirs));
 #if defined(FCI_OS_WINDOWS)
-    char pattern[FCI_MAX_PATH + 8U];
-    if (fci_path_join(pattern, sizeof(pattern), tmp_root, "*") != FCI_OK) return;
-    char lpat[FCI_MAX_PATH + 8U];
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(fci_path_long(pattern, lpat, sizeof(lpat)), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            const char *name = fd.cFileName;
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-                (strncmp(name, "st_", 3U) == 0 || strncmp(name, "ex_", 3U) == 0)) {
-                (void)fci_str_list_push(&dirs, name);
+    {
+        char pattern[FCI_MAX_PATH + 8U];
+        if (fci_path_join(pattern, sizeof(pattern), tmp_root, "*") == FCI_OK) {
+            fci_win_wstr_t wpat;
+            if (fci_win_wpath_from_utf8(pattern, &wpat)) {
+                WIN32_FIND_DATAW fd;
+                HANDLE h = FindFirstFileW(wpat.ptr, &fd);
+                fci_win_wstr_free(&wpat);
+                if (h != INVALID_HANDLE_VALUE) {
+                    do {
+                        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+                            (wcsncmp(fd.cFileName, L"st_", 3U) == 0 ||
+                             wcsncmp(fd.cFileName, L"ex_", 3U) == 0)) {
+                            char *name = fci_win_wide_to_utf8(fd.cFileName);
+                            if (name != NULL) {
+                                (void)fci_str_list_push(&dirs, name);
+                                free(name);
+                            }
+                        }
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
             }
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
+        }
     }
 #else
     DIR *dp = opendir(tmp_root);

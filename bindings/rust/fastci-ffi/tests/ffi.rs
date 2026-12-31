@@ -62,7 +62,7 @@ fn find_compiler() -> Option<String> {
     }
     let paths = std::env::var_os("PATH")?;
     #[cfg(windows)]
-    let names = ["cc", "gcc", "clang", "cl.exe"];
+    let names = ["cl.exe", "cl", "cc", "gcc", "clang"];
     #[cfg(not(windows))]
     let names = ["cc", "gcc", "clang"];
     for dir in std::env::split_paths(&paths) {
@@ -263,4 +263,85 @@ fn concurrent_calls_are_safe() {
     }
     let summary = fastci.summary(Some(cache.as_ref())).expect("summary");
     assert!(summary.calls >= 12);
+}
+
+#[test]
+fn unicode_cache_dir_and_compile_paths() {
+    let fastci = FastCi::new().expect("ABI");
+    // TempDir itself is created by the host (Rust) with non-ASCII characters,
+    // exercising both host-created and FastCi-created Unicode directories.
+    let temp = TempDir::new("unicode_測試_😀");
+    let cache = temp.path().join("nested_測試").join("cache_測試");
+    let mut opts = ExecOptions::default();
+    opts.cache_dir = Some(cache.clone());
+    let first = fastci.exec(&shell_argv(0), &opts).expect("unicode exec");
+    assert_eq!(first.status, 0, "{}", first.error);
+    assert_eq!(first.exit_code, 0, "{}", first.error);
+    assert!(cache.join("stats.log").is_file());
+    let second = fastci.exec(&shell_argv(0), &opts).expect("unicode exec 2");
+    assert_eq!(second.status, 0, "{}", second.error);
+    let summary = fastci
+        .summary(Some(&cache))
+        .expect("unicode summary");
+    assert_eq!(summary.status, 0);
+    assert!(summary.calls >= 2);
+
+    let Some(compiler) = find_compiler() else {
+        return;
+    };
+    if cfg!(windows) && !is_msvc(&compiler) {
+        // MinGW/ANSI-argv compilers cannot open Unicode argv paths.
+        return;
+    }
+    let src_dir = temp.path().join("src_測試");
+    let obj_dir = temp.path().join("obj_測試");
+    std::fs::create_dir_all(&src_dir).expect("unicode src dir");
+    std::fs::create_dir_all(&obj_dir).expect("unicode obj dir");
+    let source = src_dir.join("unit_測試.c");
+    std::fs::write(
+        &source,
+        "int fastci_ffi_rust_unicode_unit(int x) { return x * 11 + 5; }\n",
+    )
+    .expect("write unicode source");
+    let output = if is_msvc(&compiler) {
+        obj_dir.join("unit_測試.obj")
+    } else {
+        obj_dir.join("unit_測試.o")
+    };
+    let argv = if is_msvc(&compiler) {
+        vec![
+            compiler.clone(),
+            "/nologo".to_string(),
+            "/c".to_string(),
+            source.to_string_lossy().into_owned(),
+            format!("/Fo{}", output.to_string_lossy()),
+        ]
+    } else {
+        vec![
+            compiler,
+            "-c".to_string(),
+            source.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            output.to_string_lossy().into_owned(),
+        ]
+    };
+    let mut compile_opts = ExecOptions::default();
+    compile_opts.cache_dir = Some(cache.clone());
+    compile_opts.verify_mode = VerifyMode::Sample;
+    let miss = fastci
+        .exec(&argv, &compile_opts)
+        .expect("unicode compile miss");
+    assert_eq!(miss.status, 0, "{}", miss.error);
+    assert_eq!(miss.exit_code, 0, "{}", miss.error);
+    assert!(miss.cacheable);
+    assert!(!miss.cache_hit);
+    assert!(output.is_file());
+    std::fs::remove_file(&output).expect("remove unicode output");
+    let hit = fastci
+        .exec(&argv, &compile_opts)
+        .expect("unicode compile hit");
+    assert_eq!(hit.status, 0, "{}", hit.error);
+    assert_eq!(hit.exit_code, 0, "{}", hit.error);
+    assert!(hit.cache_hit);
+    assert!(output.is_file());
 }

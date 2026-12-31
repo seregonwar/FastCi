@@ -16,6 +16,7 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  include "win_wide.h"
 #else
 #  include <errno.h>
 #  include <fcntl.h>
@@ -657,12 +658,10 @@ fci_status_t fci_blake3_file(const char *path, fci_digest_t *out, uint64_t *byte
     uint64_t total = 0;
 
 #if defined(FCI_OS_WINDOWS)
-    char wbuf[FCI_MAX_PATH + 8U];
-    path = fci_path_long(path, wbuf, sizeof(wbuf));
-    HANDLE h = CreateFileA(path, GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    HANDLE h = fci_win_open_file(path, GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN);
     if (h == INVALID_HANDLE_VALUE) {
         return fci_err_set(err, FCI_ERR_IO, "cannot open file for hashing: %s", path);
     }
