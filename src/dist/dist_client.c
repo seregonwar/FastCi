@@ -787,7 +787,9 @@ static fci_status_t dc_pack_archive(const char *lang, const char *root_dir,
         return dst;
     }
     if (scan.has_computed_include || scan.has_import_directive ||
-        scan.has_asm_file_directive || scan.has_time_macros) {
+        scan.has_asm_file_directive || scan.has_time_macros ||
+        scan.has_opaque_dep || scan.rust_env_opaque ||
+        scan.rust_env_names.count > 0U) {
         fci_dep_scan_result_free(&scan);
         return fci_err_set(err, FCI_ERR_UNSUP,
                            "dist client: unsupported directive for archive mode");
