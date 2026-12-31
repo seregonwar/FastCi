@@ -109,13 +109,40 @@ void         fci_str_list_sort(fci_str_list_t *list);
 
 /* Collects regular files under root. With skip_vcs, symlinks and well-known
  * build/cache directories (.git, .fastci, target, node_modules, ...) are skipped;
- * set FASTCI_WALK_CACHE_DIRS=1 to include them again. */
+ * set FASTCI_WALK_CACHE_DIRS=1 to include them again. A non-directory root
+ * yields a single empty relative entry; a missing root returns FCI_ERR_NOTFOUND.
+ *
+ * fci_walk_files() and fci_walk_files_ex() are the legacy tolerant walkers:
+ * unreadable/unenumerable child directories and stat/readdir failures are
+ * skipped so the caller gets whatever portion of the tree is accessible.
+ * Use them only for best-effort cleanup, GC sweeps, reporting or probes where a
+ * partial list is acceptable. Correctness-critical callers (dependency
+ * discovery, input hashing/cache keys, manifest/archive packing, cache restore)
+ * must use fci_walk_files_strict() instead. */
 fci_status_t fci_walk_files(const char *root, bool skip_vcs, fci_str_list_t *out, fci_err_t *err);
 
-/* Extended directory walker. When follow_links is true, follows symlinks and
- * Windows junctions with ancestor cycle detection (returns FCI_ERR_LIMIT on cycles). */
+/* Extended tolerant directory walker. When follow_links is true, follows
+ * symlinks and Windows junctions with ancestor cycle detection (returns
+ * FCI_ERR_LIMIT on cycles). See fci_walk_files() for the tolerant semantics. */
 fci_status_t fci_walk_files_ex(const char *root, bool skip_vcs, bool follow_links,
                                fci_str_list_t *out, fci_err_t *err);
+
+/* Strict error-propagating directory walker with the same sorting, skip and
+ * follow_links/cycle-detection semantics as fci_walk_files_ex(), but never
+ * returns a silently-truncated list:
+ *   - missing root returns FCI_ERR_NOTFOUND (non-directory root still yields
+ *     the single empty relative entry);
+ *   - POSIX opendir/readdir/stat/lstat failures (EACCES, EMFILE, EIO, ...)
+ *     return FCI_ERR_IO;
+ *   - Windows UTF-16 path conversion, FindFirstFileW, FindNextFileW (anything
+ *     other than ERROR_NO_MORE_FILES) and stat failures return FCI_ERR_IO;
+ *   - only raced disappearance of a child entry is skipped (ENOENT/ENOTDIR on
+ *     POSIX; ERROR_FILE_NOT_FOUND/ERROR_PATH_NOT_FOUND/ERROR_DIRECTORY on
+ *     Windows), and dangling symlinks/junctions retain their skip semantics;
+ *   - follow_links cycles, excessive depth and overlong paths return
+ *     FCI_ERR_LIMIT. */
+fci_status_t fci_walk_files_strict(const char *root, bool skip_vcs, bool follow_links,
+                                   fci_str_list_t *out, fci_err_t *err);
 
 /* Subprocess execution */
 typedef struct {

@@ -8048,7 +8048,7 @@ static bool cc_add_implicit_pch_files(fci_str_list_t *deps, const char *cwd) {
         memset(&files, 0, sizeof(files));
         fci_err_t err;
         fci_err_clear(&err);
-        if (fci_walk_files(cand, false, &files, &err) != FCI_OK) {
+        if (fci_walk_files_strict(cand, false, false, &files, &err) != FCI_OK) {
             fci_str_list_free(&files);
             return false;
         }

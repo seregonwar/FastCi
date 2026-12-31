@@ -1305,7 +1305,8 @@ static bool resolve_search_base(const char *dir, const char *workspace_root,
  * via visited_dirs), optionally skipping the entry file itself. */
 static void enqueue_dir_siblings(const char *dir, const char *ext, bool skip_go_tests,
                                  const char *skip_file,
-                                 dep_set_t *visited_dirs, path_queue_t *queue) {
+                                 dep_set_t *visited_dirs, path_queue_t *queue,
+                                 bool *opaque) {
     char norm_dir[FCI_MAX_PATH];
     normalize_path(dir, norm_dir, sizeof(norm_dir));
     if (norm_dir[0] == '\0' || !fci_is_dir(norm_dir)) {
@@ -1324,7 +1325,9 @@ static void enqueue_dir_siblings(const char *dir, const char *ext, bool skip_go_
 
     fci_str_list_t files;
     memset(&files, 0, sizeof(files));
-    if (fci_walk_files(norm_dir, false, &files, NULL) != FCI_OK) {
+    if (fci_walk_files_strict(norm_dir, false, false, &files, NULL) != FCI_OK) {
+        if (opaque != NULL) *opaque = true;
+        fci_str_list_free(&files);
         return;
     }
     for (size_t i = 0; i < files.count; ++i) {
@@ -3351,7 +3354,7 @@ static void resolve_go_import(const char *pkg, bool include_tests,
                               const char *workspace_root,
                               const char *const *search_dirs, size_t search_dir_count,
                               dep_set_t *visited_dirs, path_queue_t *queue,
-                              size_t *unresolved_sys) {
+                              size_t *unresolved_sys, bool *opaque) {
     char cand[FCI_MAX_PATH];
     bool found = false;
 
@@ -3361,7 +3364,8 @@ static void resolve_go_import(const char *pkg, bool include_tests,
         if (workspace_root != NULL && workspace_root[0] != '\0') {
             if (fci_path_join(cand, sizeof(cand), workspace_root, sub) == FCI_OK &&
                 fci_is_dir(cand)) {
-                enqueue_dir_siblings(cand, ".go", !include_tests, NULL, visited_dirs, queue);
+                enqueue_dir_siblings(cand, ".go", !include_tests, NULL, visited_dirs, queue,
+                                     opaque);
                 found = true;
                 break;
             }
@@ -3371,7 +3375,8 @@ static void resolve_go_import(const char *pkg, bool include_tests,
             if (resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base)) &&
                 fci_path_join(cand, sizeof(cand), base, sub) == FCI_OK &&
                 fci_is_dir(cand)) {
-                enqueue_dir_siblings(cand, ".go", !include_tests, NULL, visited_dirs, queue);
+                enqueue_dir_siblings(cand, ".go", !include_tests, NULL, visited_dirs, queue,
+                                     opaque);
                 found = true;
             }
         }
@@ -3518,7 +3523,7 @@ static void scan_go_imports(const uint8_t *buf, size_t len,
                     if (go_read_string_literal(buf, len, &p, path, sizeof(path), &opq)) {
                         resolve_go_import(path, include_tests, workspace_root,
                                           search_dirs, search_dir_count,
-                                          visited_dirs, queue, unresolved_sys);
+                                          visited_dirs, queue, unresolved_sys, opaque);
                     } else {
                         if (opq && opaque != NULL) *opaque = true;
                         if (p <= q0) p = q0 + 1U;
@@ -3541,7 +3546,7 @@ static void scan_go_imports(const uint8_t *buf, size_t len,
                 if (go_read_string_literal(buf, len, &p, path, sizeof(path), &opq)) {
                     resolve_go_import(path, include_tests, workspace_root,
                                       search_dirs, search_dir_count,
-                                      visited_dirs, queue, unresolved_sys);
+                                      visited_dirs, queue, unresolved_sys, opaque);
                 } else {
                     if (opq && opaque != NULL) *opaque = true;
                     if (p <= q0) p = q0 + 1U;
@@ -3617,7 +3622,7 @@ static void go_process_embed(const uint8_t *line, size_t line_len, size_t k,
             fci_is_dir(dir_path)) {
             fci_str_list_t files;
             memset(&files, 0, sizeof(files));
-            fci_status_t wst = fci_walk_files(dir_path, false, &files, NULL);
+            fci_status_t wst = fci_walk_files_strict(dir_path, false, false, &files, NULL);
             if (wst == FCI_OK) {
                 for (size_t i = 0U; i < files.count; ++i) {
                     const char *rel = files.paths[i];
@@ -3646,7 +3651,8 @@ static void scan_go_buffer(const uint8_t *buf, size_t len,
     bool is_test_file = dep_has_suffix(current_file, "_test.go");
     char cur_dir[FCI_MAX_PATH];
     dir_of_path(current_file, cur_dir, sizeof(cur_dir));
-    enqueue_dir_siblings(cur_dir, ".go", !is_test_file, current_file, visited_dirs, queue);
+    enqueue_dir_siblings(cur_dir, ".go", !is_test_file, current_file, visited_dirs, queue,
+                         opaque);
     scan_go_imports(buf, len, is_test_file, workspace_root, search_dirs,
                     search_dir_count, visited_dirs, queue, unresolved_sys, opaque);
 
@@ -5234,15 +5240,16 @@ static bool java_enqueue_class_in_base(const char *base, const char *slash,
 }
 
 static bool java_enqueue_package_in_base(const char *base, const char *slash,
-                                         path_queue_t *queue) {
+                                         path_queue_t *queue, bool *opaque) {
     char dir[FCI_MAX_PATH];
     if (fci_path_join(dir, sizeof(dir), base, slash) != FCI_OK || !fci_is_dir(dir)) {
         return false;
     }
     fci_str_list_t files;
     memset(&files, 0, sizeof(files));
-    fci_status_t wst = fci_walk_files(dir, false, &files, NULL);
+    fci_status_t wst = fci_walk_files_strict(dir, false, false, &files, NULL);
     if (wst != FCI_OK) {
+        if (opaque != NULL) *opaque = true;
         fci_str_list_free(&files);
         return false;
     }
@@ -5264,14 +5271,14 @@ static bool java_enqueue_package_in_base(const char *base, const char *slash,
 static bool java_try_roots(const char *slash, bool wildcard_pkg,
                            const char *workspace_root,
                            const char *const *search_dirs, size_t search_dir_count,
-                           path_queue_t *queue) {
+                           path_queue_t *queue, bool *opaque) {
     static const char *const k_roots[] = {"", "src/main/java", "src/main/kotlin", "src"};
     for (size_t i = 0U; i < search_dir_count; ++i) {
         char base[FCI_MAX_PATH];
         if (!resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base))) {
             continue;
         }
-        bool ok = wildcard_pkg ? java_enqueue_package_in_base(base, slash, queue)
+        bool ok = wildcard_pkg ? java_enqueue_package_in_base(base, slash, queue, opaque)
                                : java_enqueue_class_in_base(base, slash, queue);
         if (ok) return true;
     }
@@ -5283,7 +5290,7 @@ static bool java_try_roots(const char *slash, bool wildcard_pkg,
             } else if (fci_path_join(base, sizeof(base), workspace_root, k_roots[r]) != FCI_OK) {
                 continue;
             }
-            bool ok = wildcard_pkg ? java_enqueue_package_in_base(base, slash, queue)
+            bool ok = wildcard_pkg ? java_enqueue_package_in_base(base, slash, queue, opaque)
                                    : java_enqueue_class_in_base(base, slash, queue);
             if (ok) return true;
         }
@@ -5294,13 +5301,13 @@ static bool java_try_roots(const char *slash, bool wildcard_pkg,
 static bool java_resolve_class(const char *slash,
                                const char *workspace_root,
                                const char *const *search_dirs, size_t search_dir_count,
-                               path_queue_t *queue) {
+                               path_queue_t *queue, bool *opaque) {
     char prefix[512];
     int n = snprintf(prefix, sizeof(prefix), "%s", slash);
     if (n <= 0 || (size_t)n >= sizeof(prefix)) return false;
     for (;;) {
         if (java_try_roots(prefix, false, workspace_root, search_dirs,
-                           search_dir_count, queue)) {
+                           search_dir_count, queue, opaque)) {
             return true;
         }
         char *last_sl = strrchr(prefix, '/');
@@ -5423,9 +5430,9 @@ static void scan_java_buffer(const uint8_t *buf, size_t len,
                              size_t *unresolved_sys, bool *opaque) {
     char cur_dir[FCI_MAX_PATH];
     dir_of_path(current_file, cur_dir, sizeof(cur_dir));
-    enqueue_dir_siblings(cur_dir, ".java", false, current_file, visited_dirs, queue);
-    enqueue_dir_siblings(cur_dir, ".kt",   false, current_file, visited_dirs, queue);
-    enqueue_dir_siblings(cur_dir, ".kts",  false, current_file, visited_dirs, queue);
+    enqueue_dir_siblings(cur_dir, ".java", false, current_file, visited_dirs, queue, opaque);
+    enqueue_dir_siblings(cur_dir, ".kt",   false, current_file, visited_dirs, queue, opaque);
+    enqueue_dir_siblings(cur_dir, ".kts",  false, current_file, visited_dirs, queue, opaque);
 
     uint8_t *clean = dep_sanitize_java(buf, len, opaque);
     if (clean == NULL) {
@@ -5488,13 +5495,13 @@ static void scan_java_buffer(const uint8_t *buf, size_t len,
                     bool found = (wildcard && !is_static)
                                      ? (java_try_roots(slash, true, workspace_root,
                                                        search_dirs, search_dir_count,
-                                                       queue) ||
+                                                       queue, opaque) ||
                                         java_resolve_class(slash, workspace_root,
                                                            search_dirs, search_dir_count,
-                                                           queue))
+                                                           queue, opaque))
                                      : java_resolve_class(slash, workspace_root,
                                                           search_dirs, search_dir_count,
-                                                          queue);
+                                                          queue, opaque);
                     if (!found) (*unresolved_sys)++;
                 }
             }
@@ -5532,7 +5539,8 @@ static size_t csharp_parse_dotted(const uint8_t *line, size_t len, size_t *pos,
 static bool csharp_resolve_using(const char *raw,
                                  const char *workspace_root,
                                  const char *const *search_dirs, size_t search_dir_count,
-                                 dep_set_t *visited_dirs, path_queue_t *queue) {
+                                 dep_set_t *visited_dirs, path_queue_t *queue,
+                                 bool *opaque) {
     char slash[400];
     size_t raw_len = strlen(raw);
     if (raw_len == 0U || raw_len >= sizeof(slash)) return false;
@@ -5555,7 +5563,7 @@ static bool csharp_resolve_using(const char *raw,
                 found = true;
             } else if (fci_path_join(cand, sizeof(cand), base, slash) == FCI_OK &&
                        fci_is_dir(cand)) {
-                enqueue_dir_siblings(cand, ".cs", false, NULL, visited_dirs, queue);
+                enqueue_dir_siblings(cand, ".cs", false, NULL, visited_dirs, queue, opaque);
                 found = true;
             }
         }
@@ -5565,7 +5573,7 @@ static bool csharp_resolve_using(const char *raw,
                 found = true;
             } else if (fci_path_join(cand, sizeof(cand), workspace_root, slash) == FCI_OK &&
                        fci_is_dir(cand)) {
-                enqueue_dir_siblings(cand, ".cs", false, NULL, visited_dirs, queue);
+                enqueue_dir_siblings(cand, ".cs", false, NULL, visited_dirs, queue, opaque);
                 found = true;
             }
         }
@@ -5586,10 +5594,10 @@ static void scan_csharp_buffer(const uint8_t *buf, size_t len,
                                const char *workspace_root,
                                const char *const *search_dirs, size_t search_dir_count,
                                dep_set_t *visited_dirs, path_queue_t *queue,
-                               size_t *unresolved_sys) {
+                               size_t *unresolved_sys, bool *opaque) {
     char cur_dir[FCI_MAX_PATH];
     dir_of_path(current_file, cur_dir, sizeof(cur_dir));
-    enqueue_dir_siblings(cur_dir, ".cs", false, current_file, visited_dirs, queue);
+    enqueue_dir_siblings(cur_dir, ".cs", false, current_file, visited_dirs, queue, opaque);
 
     bool   in_block_comment = false;
     size_t pos              = 0;
@@ -5639,7 +5647,7 @@ static void scan_csharp_buffer(const uint8_t *buf, size_t len,
                 }
                 if (q < clen && line[q] == ';') {
                     if (!csharp_resolve_using(raw, workspace_root, search_dirs,
-                                              search_dir_count, visited_dirs, queue)) {
+                                              search_dir_count, visited_dirs, queue, opaque)) {
                         (*unresolved_sys)++;
                     }
                     k = q + 1U;
@@ -5839,7 +5847,7 @@ static void scan_swift_buffer(const uint8_t *buf, size_t len,
     };
     char cur_dir[FCI_MAX_PATH];
     dir_of_path(current_file, cur_dir, sizeof(cur_dir));
-    enqueue_dir_siblings(cur_dir, ".swift", false, current_file, visited_dirs, queue);
+    enqueue_dir_siblings(cur_dir, ".swift", false, current_file, visited_dirs, queue, opaque);
 
     uint8_t *clean = dep_sanitize_swift(buf, len, opaque);
     if (clean == NULL) {
@@ -5911,7 +5919,8 @@ static void scan_swift_buffer(const uint8_t *buf, size_t len,
                     if (resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base)) &&
                         fci_path_join(cand, sizeof(cand), base, mod) == FCI_OK &&
                         fci_is_dir(cand)) {
-                        enqueue_dir_siblings(cand, ".swift", false, NULL, visited_dirs, queue);
+                        enqueue_dir_siblings(cand, ".swift", false, NULL, visited_dirs, queue,
+                                             opaque);
                         found = true;
                     }
                 }
@@ -5921,7 +5930,8 @@ static void scan_swift_buffer(const uint8_t *buf, size_t len,
                     (void)snprintf(src_mod, sizeof(src_mod), "Sources/%s", mod);
                     if (fci_path_join(cand, sizeof(cand), workspace_root, src_mod) == FCI_OK &&
                         fci_is_dir(cand)) {
-                        enqueue_dir_siblings(cand, ".swift", false, NULL, visited_dirs, queue);
+                        enqueue_dir_siblings(cand, ".swift", false, NULL, visited_dirs, queue,
+                                             opaque);
                         found = true;
                     }
                 }
@@ -6113,7 +6123,7 @@ static fci_status_t dep_hash_implicit_gch(fci_statcache_t *sc, const char *path,
     if (st.is_dir) {
         fci_str_list_t files;
         memset(&files, 0, sizeof(files));
-        fci_status_t ws = fci_walk_files(gch, true, &files, err);
+        fci_status_t ws = fci_walk_files_strict(gch, true, false, &files, err);
         if (ws != FCI_OK) {
             return ws;
         }
@@ -6748,7 +6758,8 @@ fci_status_t fci_dep_scan_ex(fci_lang_t lang,
                 q.cur_lang = FCI_LANG_CSHARP;
                 scan_csharp_buffer(data, len, path, workspace_root,
                                    search_dirs, search_dir_count,
-                                   &visited_dirs, &q, &out->unresolved_system_includes);
+                                   &visited_dirs, &q, &out->unresolved_system_includes,
+                                   &out->has_opaque_dep);
                 break;
             case FCI_LANG_SWIFT:
                 q.cur_lang = FCI_LANG_SWIFT;
