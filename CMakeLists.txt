@@ -155,6 +155,7 @@ set(FASTCI_LIB_SOURCES
   src/core/os.c
   src/core/statcache.c
   src/pipeline/manifest.c
+  src/pipeline/hooks.c
   src/pipeline/dep_scan.c
   src/cas/cas.c
   src/cas/remote_cas.c
@@ -314,9 +315,22 @@ if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
   target_link_libraries(fastci_tests PRIVATE fastci_core)
   # The compiler-parity test drives the real launcher binary.
   add_dependencies(fastci_tests fastci)
+  # Configurable mock dependency-scan hook fixture for hook tests.
+  add_executable(fastci_fake_hook tests/fake_hook.c)
   target_compile_definitions(fastci_tests PRIVATE
     FASTCI_TEST_BIN="$<TARGET_FILE:fastci>"
-    FASTCI_TEST_CC="${CMAKE_C_COMPILER}")
+    FASTCI_TEST_CC="${CMAKE_C_COMPILER}"
+    FASTCI_FAKE_HOOK="$<TARGET_FILE:fastci_fake_hook>")
+  add_dependencies(fastci_tests fastci_fake_hook)
+  if(FASTCI_SANITIZE AND NOT MSVC AND NOT FASTCI_IS_FILC)
+    target_compile_options(fastci_fake_hook PRIVATE -fno-sanitize=all)
+    target_link_options(fastci_fake_hook PRIVATE -fno-sanitize=all)
+  endif()
+  if(MSVC)
+    target_compile_options(fastci_fake_hook PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
+  else()
+    target_compile_options(fastci_fake_hook PRIVATE -Wall -Wextra -Werror -Wpedantic -Wshadow -Wconversion -Wsign-conversion)
+  endif()
   if(MSVC)
     target_compile_options(fastci_tests PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
     target_link_options(fastci_tests PRIVATE /MANIFEST:NO)

@@ -99,6 +99,10 @@ fci_status_t fci_report_write_json(const char *path,
         if (r->error_msg[0] != '\0') {
             (void)json_obj_setz(jo, ja, "error", json_make_stringz(ja, r->error_msg));
         }
+        if (r->opaque_reason[0] != '\0') {
+            (void)json_obj_setz(jo, ja, "opaque_reason",
+                                json_make_stringz(ja, r->opaque_reason));
+        }
         (void)json_arr_push(jobs_arr, ja, jo);
     }
     (void)json_obj_setz(root, ja, "jobs", jobs_arr);
