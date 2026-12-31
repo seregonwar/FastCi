@@ -8,9 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
@@ -130,15 +130,17 @@ impl GhRunner for CommandGhRunner {
             .stderr
             .take()
             .ok_or_else(|| GhError::Failed("Could not read GitHub CLI errors".into()))?;
-        let stdout_thread = std::thread::spawn(move || {
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        let (stderr_tx, stderr_rx) = mpsc::channel();
+        std::thread::spawn(move || {
             let mut buffer = Vec::new();
             let _ = stdout_pipe.read_to_end(&mut buffer);
-            buffer
+            let _ = stdout_tx.send(buffer);
         });
-        let stderr_thread = std::thread::spawn(move || {
+        std::thread::spawn(move || {
             let mut buffer = Vec::new();
             let _ = stderr_pipe.read_to_end(&mut buffer);
-            buffer
+            let _ = stderr_tx.send(buffer);
         });
 
         let deadline = Instant::now() + self.timeout;
@@ -154,16 +156,14 @@ impl GhRunner for CommandGhRunner {
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         timed_out = true;
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_process_tree(&mut child);
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => {
                     wait_error = Some(error);
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
                     break;
                 }
             }
@@ -177,8 +177,16 @@ impl GhRunner for CommandGhRunner {
         if timed_out {
             return Err(GhError::Timeout);
         }
-        let stdout = stdout_thread.join().unwrap_or_default();
-        let stderr = stderr_thread.join().unwrap_or_default();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let stdout = match stdout_rx.recv_timeout(remaining) {
+            Ok(buffer) => buffer,
+            Err(_) => return Err(GhError::Timeout),
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let stderr = match stderr_rx.recv_timeout(remaining) {
+            Ok(buffer) => buffer,
+            Err(_) => return Err(GhError::Timeout),
+        };
         let status = status.expect("status set unless timed out or errored");
         if !status.success() {
             let message = String::from_utf8_lossy(&stderr).trim().to_owned();
@@ -190,6 +198,23 @@ impl GhRunner for CommandGhRunner {
         }
         Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
+}
+
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Validates a GitHub login before putting it into `gh` arguments.
@@ -315,14 +340,22 @@ fn parse_raw_job(value: &Value) -> Result<RawJob, GhError> {
 
 type JobKey = (String, String, u64);
 
+#[derive(Clone)]
+struct CacheEntry {
+    parsed: ParsedLog,
+    last_used: u64,
+}
+
 /// Client for the GitHub API endpoints the dashboard needs.
 ///
 /// Parsed job logs are cached in memory because logs of finished jobs never
-/// change. The cache is bounded so a long-running session cannot grow without
-/// limit.
+/// change. The cache is bounded (least-recently-used entries are evicted) and
+/// concurrent requests for the same job log are coalesced.
 pub struct GithubClient {
     runner: Arc<dyn GhRunner>,
-    parsed: Mutex<HashMap<JobKey, ParsedLog>>,
+    parsed: Mutex<HashMap<JobKey, CacheEntry>>,
+    cache_tick: AtomicU64,
+    in_flight: Mutex<HashMap<JobKey, Arc<Mutex<()>>>>,
     cache_capacity: usize,
 }
 
@@ -335,8 +368,40 @@ impl GithubClient {
         Self {
             runner,
             parsed: Mutex::new(HashMap::new()),
+            cache_tick: AtomicU64::new(1),
+            in_flight: Mutex::new(HashMap::new()),
             cache_capacity: cache_capacity.max(1),
         }
+    }
+
+    fn cached_log(&self, key: &JobKey) -> Option<ParsedLog> {
+        let mut cache = self.parsed.lock().expect("parsed log cache");
+        let entry = cache.get_mut(key)?;
+        entry.last_used = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+        Some(entry.parsed.clone())
+    }
+
+    fn store_log(&self, key: JobKey, parsed: ParsedLog) {
+        if !parsed.uses_fastci && parsed.saved_s.is_none() && parsed.pipelines.is_empty() && parsed.caches.is_empty() {
+            return;
+        }
+        let mut cache = self.parsed.lock().expect("parsed log cache");
+        if !cache.contains_key(&key) && cache.len() >= self.cache_capacity {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(old_key, _)| old_key.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            key,
+            CacheEntry {
+                parsed,
+                last_used: self.cache_tick.fetch_add(1, Ordering::Relaxed),
+            },
+        );
     }
 
     fn run(&self, args: &[&str], token: Option<&str>) -> Result<String, GhError> {
@@ -393,8 +458,8 @@ impl GithubClient {
                 .as_object()
                 .ok_or_else(|| protocol("accounts: entry is not an object"))?;
             let login = required_str(object, "login", "account")?.to_owned();
-            if login.is_empty() {
-                return Err(protocol("accounts: empty login"));
+            if validate_account(&login).is_err() {
+                return Err(protocol("accounts: invalid login"));
             }
             let active = required_bool(object, "active", "account")?;
             let state = required_str(object, "state", "account")?;
@@ -435,6 +500,9 @@ impl GithubClient {
                     .as_object()
                     .ok_or_else(|| protocol("repos: repository is not an object"))?;
                 let name = required_str(object, "full_name", "repo")?.to_owned();
+                if validate_repo(&name).is_err() {
+                    return Err(protocol("repos: invalid full_name"));
+                }
                 let private = required_bool(object, "private", "repo")?;
                 if seen.insert(name.clone()) {
                     repos.push(Repo { name, private });
@@ -487,6 +555,7 @@ impl GithubClient {
             .as_array()
             .ok_or_else(|| protocol("jobs: expected an array of pages"))?;
         let mut raw_jobs = Vec::new();
+        let mut seen_jobs = HashSet::new();
         for page in pages {
             let object = page
                 .as_object()
@@ -496,7 +565,10 @@ impl GithubClient {
                 .and_then(Value::as_array)
                 .ok_or_else(|| protocol("jobs: jobs missing or invalid"))?;
             for job in jobs {
-                raw_jobs.push(parse_raw_job(job)?);
+                let raw = parse_raw_job(job)?;
+                if seen_jobs.insert(raw.id) {
+                    raw_jobs.push(raw);
+                }
             }
         }
 
@@ -548,13 +620,23 @@ impl GithubClient {
             return base;
         }
         let key: JobKey = (login.to_owned(), repo.to_owned(), raw.id);
-        if let Some(parsed) = self
-            .parsed
+        if let Some(parsed) = self.cached_log(&key) {
+            return base.with_parsed(parsed);
+        }
+
+        let flight = self
+            .in_flight
             .lock()
-            .expect("parsed log cache")
-            .get(&key)
-            .cloned()
-        {
+            .expect("in-flight log map")
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let _flight_guard = flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(parsed) = self.cached_log(&key) {
+            self.in_flight
+                .lock()
+                .expect("in-flight log map")
+                .remove(&key);
             return base.with_parsed(parsed);
         }
 
@@ -565,15 +647,10 @@ impl GithubClient {
             }
             other => other,
         };
-        match log_result {
+        let response = match log_result {
             Ok(log) => {
                 let parsed = parse_log(&log);
-                let mut cache = self.parsed.lock().expect("parsed log cache");
-                if cache.len() >= self.cache_capacity {
-                    cache.clear();
-                }
-                cache.insert(key, parsed.clone());
-                drop(cache);
+                self.store_log(key.clone(), parsed.clone());
                 base.with_parsed(parsed)
             }
             Err(error) => {
@@ -589,7 +666,10 @@ impl GithubClient {
                     ..base
                 }
             }
-        }
+        };
+        self.in_flight.lock().expect("in-flight log map").remove(&key);
+        drop(_flight_guard);
+        response
     }
 }
 
@@ -731,6 +811,7 @@ mod tests {
             "{\"hosts\":[]}",
             "{\"hosts\":{\"github.com\":[{\"login\":\"a\"}]}}",
             "{\"hosts\":{\"github.com\":[{\"login\":\"a\",\"active\":\"yes\",\"state\":\"ok\"}]}}",
+            "{\"hosts\":{\"github.com\":[{\"login\":\"bad login\",\"active\":true,\"state\":\"success\"}]}}",
         ] {
             let (client, _) = mock(move |_, _| Ok(bad.to_owned()), 16);
             assert!(
@@ -886,6 +967,8 @@ mod tests {
             "[1]",
             "[[null]]",
             "[[{\"full_name\":\"a/b\"}]]",
+            "[[{\"full_name\":\"a/..\",\"private\":false}]]",
+            "[[{\"full_name\":\"bad owner/repo\",\"private\":false}]]",
             "[[{\"full_name\":\"a/b\",\"private\":\"yes\"}]]",
         ] {
             let (client, _) = mock(
@@ -1015,7 +1098,8 @@ mod tests {
                         {"jobs": [
                             job_json(103, "running", "in_progress", None),
                             job_json(104, "gone", "completed", Some("failure")),
-                            job_json(105, "colored", "completed", Some("success"))
+                            job_json(105, "colored", "completed", Some("success")),
+                            job_json(101, "build duplicate", "completed", Some("success"))
                         ]}
                     ])
                     .to_string());
@@ -1217,6 +1301,122 @@ mod tests {
     }
 
     #[test]
+    fn parsed_log_cache_evicts_least_recently_used_and_coalesces_fetches() {
+        // Capacity 2: jobs 1, 2, 3 -> job 1 should be evicted; job 3 stays hot.
+        let (client, calls) = mock(
+            |args, token| {
+                let cmd = join(args);
+                if cmd.starts_with("auth token") {
+                    return Ok("token-of-one".into());
+                }
+                assert_eq!(token, Some("token-of-one"));
+                if let Some(rest) = args[1].strip_prefix("repos/owner/repo/actions/runs/") {
+                    let run_id: u64 = rest.parse().unwrap();
+                    return Ok(run_json(run_id).to_string());
+                }
+                if args[1] == "--paginate" {
+                    // jobs endpoint embeds the run id in the path at args[3]
+                    let run_id = args[3]
+                        .split("/actions/runs/")
+                        .nth(1)
+                        .unwrap()
+                        .split('/')
+                        .next()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap();
+                    return Ok(serde_json::json!([{"jobs": [
+                        job_json(run_id * 10, "build", "completed", Some("success"))
+                    ]}])
+                    .to_string());
+                }
+                if let Some(job_id) = args[1]
+                    .split("/actions/jobs/")
+                    .nth(1)
+                    .and_then(|rest| rest.strip_suffix("/logs"))
+                {
+                    let job_num: u64 = job_id.parse().unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                    return Ok(format!(
+                        "{T}FastCi [job-{job_num}] PASS | wall=1.0ms saved=2.0ms | ok=1 cached=0 failed=0 skipped=0"
+                    ));
+                }
+                panic!("unexpected {args:?}");
+            },
+            2,
+        );
+        // Sequential fetches with capacity 2: 1, 2, 3, then 1 again (miss), 3 (hit).
+        client.run_detail("one", "owner/repo", 1).unwrap();
+        client.run_detail("one", "owner/repo", 2).unwrap();
+        client.run_detail("one", "owner/repo", 3).unwrap();
+        client.run_detail("one", "owner/repo", 1).unwrap();
+        let third = client.run_detail("one", "owner/repo", 3).unwrap();
+        assert_eq!(third.jobs[0].pipelines[0].name, "job-30");
+        let log_counts = |job_id: &str| {
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(args, _)| args.iter().any(|a| a.ends_with(&format!("/{job_id}/logs"))))
+                .count()
+        };
+        assert_eq!(log_counts("10"), 2, "least recently used entry was evicted");
+        assert_eq!(log_counts("20"), 1, "middle entry was fetched once");
+        assert_eq!(log_counts("30"), 1, "last entry stayed cached");
+
+        // Concurrent callers for the same job log coalesce into one gh call.
+        let (client, calls) = mock(
+            |args, _| {
+                let cmd = join(args);
+                if cmd.starts_with("auth token") {
+                    return Ok("token-of-one".into());
+                }
+                if args[1] == "repos/owner/repo/actions/runs/1" {
+                    return Ok(run_json(1).to_string());
+                }
+                if args[1] == "--paginate" {
+                    return Ok(serde_json::json!([{"jobs": [
+                        job_json(11, "build", "completed", Some("success"))
+                    ]}])
+                    .to_string());
+                }
+                if args[1].ends_with("/11/logs") {
+                    std::thread::sleep(Duration::from_millis(80));
+                    return Ok(format!(
+                        "{T}FastCi [coalesced] PASS | wall=1.0ms saved=2.0ms | ok=1 cached=0 failed=0 skipped=0"
+                    ));
+                }
+                panic!("unexpected {args:?}");
+            },
+            16,
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let client_a = client.clone();
+        let client_b = client.clone();
+        let barrier_a = barrier.clone();
+        let barrier_b = barrier.clone();
+        let handle_a = std::thread::spawn(move || {
+            barrier_a.wait();
+            client_a.run_detail("one", "owner/repo", 1).unwrap()
+        });
+        let handle_b = std::thread::spawn(move || {
+            barrier_b.wait();
+            client_b.run_detail("one", "owner/repo", 1).unwrap()
+        });
+        let a = handle_a.join().unwrap();
+        let b = handle_b.join().unwrap();
+        assert_eq!(a.jobs[0].pipelines[0].name, "coalesced");
+        assert_eq!(b.jobs[0].pipelines[0].name, "coalesced");
+        let log_calls = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(args, _)| args.iter().any(|a| a.ends_with("/11/logs")))
+            .count();
+        assert_eq!(log_calls, 1, "concurrent requests must share one log fetch");
+    }
+
+    #[test]
     fn command_runner_reports_missing_program_and_timeout() {
         let missing = CommandGhRunner::with_program(
             "fastci-dashboard-definitely-not-installed-xyz",
@@ -1237,6 +1437,20 @@ mod tests {
         let slow_args = ["5"];
         let started = Instant::now();
         assert_eq!(slow.run(&slow_args, None).unwrap_err(), GhError::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        // A shell that spawns a child inheriting the output pipes must still
+        // time out promptly instead of blocking on the reader threads.
+        #[cfg(windows)]
+        let shell = CommandGhRunner::with_program("cmd", Duration::from_millis(150));
+        #[cfg(windows)]
+        let shell_args = ["/C", "ping -n 6 127.0.0.1 > nul"];
+        #[cfg(not(windows))]
+        let shell = CommandGhRunner::with_program("sh", Duration::from_millis(150));
+        #[cfg(not(windows))]
+        let shell_args = ["-c", "sleep 5"];
+        let started = Instant::now();
+        assert_eq!(shell.run(&shell_args, None).unwrap_err(), GhError::Timeout);
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

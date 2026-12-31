@@ -440,6 +440,8 @@ impl DashboardState {
         }
         self.epoch += 1;
         self.selected_run = Some(id);
+        self.runs_loading_more = false;
+        self.runs_more_error = None;
         self.clear_detail();
         Some(self.epoch)
     }
@@ -887,6 +889,44 @@ mod tests {
             }),
         ));
         assert_eq!(state.runs.iter().map(|r| r.id).collect::<Vec<_>>(), vec![5]);
+    }
+
+    #[test]
+    fn opening_a_run_during_load_more_does_not_wedge_the_button() {
+        let mut state = loaded_state();
+        let epoch = state.select_repo("two/alpha").unwrap();
+        assert!(state.begin_runs_load(epoch, "two", "two/alpha"));
+        assert!(state.apply_runs(
+            epoch,
+            "two",
+            "two/alpha",
+            Ok(RunsPage {
+                runs: vec![run(1), run(2)],
+                more: true,
+            })
+        ));
+        let _ = state.begin_more_runs().unwrap();
+        assert!(state.runs_loading_more);
+        let open_epoch = state.open_run(1).unwrap();
+        assert!(!state.runs_loading_more);
+        assert_eq!(state.begin_detail_load(open_epoch).map(|_| ()), Some(()));
+        assert_eq!(state.back_to_runs(), None);
+        assert!(!state.runs_loading_more);
+        // Load more works again after coming back.
+        let (next_epoch, page, login, repo) =
+            state.begin_more_runs().expect("can load more again");
+        assert_eq!(page, 2);
+        assert!(state.apply_more_runs(
+            next_epoch,
+            &login,
+            &repo,
+            page,
+            Ok(RunsPage {
+                runs: vec![run(3)],
+                more: false,
+            })
+        ));
+        assert_eq!(state.runs.len(), 3);
     }
 
     #[test]

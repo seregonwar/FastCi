@@ -73,6 +73,11 @@ pub struct FilterInput {
 
 impl EventEmitter<InputChanged> for FilterInput {}
 
+fn sanitize_single_line(text: &str) -> String {
+    text.replace("\r\n", " ")
+        .replace(['\r', '\n'], " ")
+}
+
 impl FilterInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
@@ -218,8 +223,7 @@ impl FilterInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let single_line = text.replace(['\n', '\r'], " ");
-            self.replace_text_in_range(None, &single_line, window, cx);
+            self.replace_text_in_range(None, &text, window, cx);
         }
     }
 
@@ -270,6 +274,7 @@ impl FilterInput {
             return self.content.len();
         }
         line.closest_index_for_x(position.x - bounds.left())
+            .min(self.content.len())
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -317,7 +322,12 @@ impl FilterInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        let (start, end) = if range_utf16.start <= range_utf16.end {
+            (range_utf16.start, range_utf16.end)
+        } else {
+            (range_utf16.end, range_utf16.start)
+        };
+        self.offset_from_utf16(start)..self.offset_from_utf16(end)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -401,7 +411,7 @@ impl EntityInputHandler for FilterInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let new_text = new_text.replace(['\n', '\r'], " ");
+        let new_text = sanitize_single_line(new_text);
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -429,7 +439,7 @@ impl EntityInputHandler for FilterInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let new_text = new_text.replace(['\n', '\r'], " ");
+        let new_text = sanitize_single_line(new_text);
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))

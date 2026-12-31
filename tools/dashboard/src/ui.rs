@@ -20,7 +20,7 @@ use crate::text_input::FilterInput;
 use crate::theme::Palette;
 use crate::ui_fleet::render_fleet;
 
-const SETUP: &str = "- uses: seregonwar/FastCi@v0.5.0\n  with:\n    enable-cmake-launcher: 'true'\n- run: fastci stats --json   # before the build\n# ... build steps ...\n- run: fastci stats --json   # after the build\n  if: always()";
+const SETUP: &str = "- uses: seregonwar/FastCi@v0.5.0\n  with:\n    enable-cmake-launcher: 'true'\n# ... build steps ...\n- run: fastci stats --json   # after the build\n  if: always()";
 
 const NOTE_SINGLE: &str = "Only one cache snapshot in the log. Its totals cover every run that shared the cache, so this run cannot be told apart.";
 const NOTE_RESET: &str = "The cache statistics were reset during the job, so this run cannot be told apart.";
@@ -117,6 +117,7 @@ fn render_sidebar(
         .border_1()
         .border_color(color(palette.border))
         .rounded(px(6.))
+        .overflow_hidden()
         .text_size(px(14.))
         .line_height(px(20.))
         .text_color(color(palette.ink))
@@ -159,6 +160,10 @@ fn render_sidebar(
         .gap(px(10.))
         .px(px(16.))
         .py(px(14.))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_account_menu(cx)),
+        )
         .child(gpui::svg().data(LOGO).size(px(28.)).flex_shrink_0())
         .child(
             div()
@@ -909,6 +914,10 @@ fn render_main(
         .py(px(10.))
         .border_b_1()
         .border_color(color(palette.border))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_account_menu(cx)),
+        )
         .child(
             div()
                 .flex_1()
@@ -1518,7 +1527,7 @@ fn render_detail(
                 } else if run.status != "completed" {
                     "Logs can be read when a job finishes. Refresh later.".to_owned()
                 } else {
-                    "The dashboard reads the job logs. To see savings here, use fastci run, or print the cache statistics before and after the build:".to_owned()
+                    "The dashboard reads the job logs. To see savings here, use fastci run, or print the cache statistics after the build (recent FastCi actions also record the first reading automatically):".to_owned()
                 },
             )
         } else if summary.unread_count > 0 {
@@ -1537,7 +1546,7 @@ fn render_detail(
         } else {
             (
                 "No FastCi data in this run",
-                "The dashboard reads the job logs. To see savings here, use fastci run, or print the cache statistics before and after the build:".to_owned(),
+                "The dashboard reads the job logs. To see savings here, use fastci run, or print the cache statistics after the build (recent FastCi actions also record the first reading automatically):".to_owned(),
             )
         };
         let mut content = vec![paragraph(body, palette.ink2)];
@@ -2924,16 +2933,6 @@ pub(crate) fn copy_chip(
         .into_any_element()
 }
 
-fn copy_chip_static(
-    key: &'static str,
-    text: &str,
-    label: &str,
-    palette: Palette,
-    cx: &mut Context<DashboardApp>,
-) -> AnyElement {
-    copy_chip(key, text, label, palette, cx)
-}
-
 pub(crate) fn code_with_copy(
     text: &str,
     key: &str,
@@ -2968,25 +2967,6 @@ pub(crate) fn code_with_copy(
                 cx,
             )),
         )
-        .into_any_element()
-}
-
-fn message(palette: Palette, title: &str, children: Vec<AnyElement>) -> AnyElement {
-    div()
-        .p(px(20.))
-        .bg(color(palette.subtle))
-        .rounded(px(6.))
-        .flex()
-        .flex_col()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_size(px(18.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(color(palette.ink))
-                .child(title.to_owned()),
-        )
-        .children(children)
         .into_any_element()
 }
 

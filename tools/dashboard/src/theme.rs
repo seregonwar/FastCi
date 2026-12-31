@@ -153,20 +153,39 @@ fn theme_path() -> Option<PathBuf> {
 
 pub fn load_theme_override() -> Option<bool> {
     let path = theme_path()?;
+    let metadata = fs::metadata(&path).ok()?;
+    if metadata.len() > 64 {
+        return None;
+    }
     let text = fs::read_to_string(path).ok()?;
     parse_theme_override(&text)
 }
 
 /// Stores the selected theme. I/O errors are intentionally ignored: the
-/// dashboard still works when the home/config directory is read-only.
+/// dashboard still works when the home/config directory is read-only. The
+/// write goes through a temporary file in the same directory and is renamed.
 pub fn save_theme_override(dark: bool) {
     let Some(path) = theme_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
     }
-    let _ = fs::write(path, format!("{}\n", theme_name(dark)));
+    let temporary = parent.join(format!(
+        ".theme.{}.tmp",
+        std::process::id()
+    ));
+    let content = format!("{}\n", theme_name(dark));
+    if fs::write(&temporary, &content).is_ok() {
+        if fs::rename(&temporary, &path).is_ok() {
+            return;
+        }
+        let _ = fs::remove_file(&temporary);
+    }
+    let _ = fs::write(&path, content);
 }
 
 #[cfg(test)]

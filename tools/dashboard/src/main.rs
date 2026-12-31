@@ -12,7 +12,10 @@ use std::sync::Arc;
 use fastci_dashboard::app::DashboardApp;
 use fastci_dashboard::gh::{CommandGhRunner, GithubClient};
 use fastci_dashboard::{text_input, theme};
-use gpui::{px, size, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui::{
+    px, size, AppContext, Bounds, TaskExt, TitlebarOptions, WindowAppearance, WindowBounds,
+    WindowOptions,
+};
 use gpui_platform::application;
 use worker_net::{run_worker_observed, WorkerConfig, WorkerEvent, WorkerIdentity, WorkerRole};
 
@@ -334,6 +337,13 @@ fn main() {
     let client = Arc::new(GithubClient::new(Arc::new(CommandGhRunner::new())));
 
     application().run(move |cx| {
+        if let Some(dark) = theme_override {
+            cx.set_window_appearance(Some(if dark {
+                WindowAppearance::Dark
+            } else {
+                WindowAppearance::Light
+            }));
+        }
         cx.bind_keys(text_input::key_bindings());
         cx.on_window_closed(|cx, _window_id| {
             if cx.windows().is_empty() {

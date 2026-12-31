@@ -647,6 +647,7 @@ impl DashboardApp {
 
     pub fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dark = !self.is_dark(window);
+        self.account_menu_open = false;
         self.theme_override = Some(dark);
         crate::theme::save_theme_override(dark);
         cx.set_window_appearance(Some(if dark {
@@ -880,6 +881,94 @@ mod tests {
             app.close_account_menu(cx);
             assert!(!app.account_menu_open);
         });
+    }
+
+    #[gpui::test]
+    async fn renders_ci_views_and_fleet_without_panicking(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        let (client, _runner) = mock_client(false);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| DashboardApp::new(cx, client, Some(false)))
+                })
+            })
+            .await
+            .unwrap();
+        let mut visual_cx = VisualTestContext::from_window(window.into(), cx);
+        let app = window.root(&mut visual_cx).unwrap();
+
+        app.update_in(&mut visual_cx, |app, _window, cx| app.refresh(cx));
+        visual_cx.run_until_parked();
+        assert_eq!(
+            app.read_with(&visual_cx, |app, _| app.screen()),
+            Screen::ChooseProject
+        );
+
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.select_repo("octo/demo".into(), cx)
+        });
+        visual_cx.run_until_parked();
+        assert_eq!(
+            app.read_with(&visual_cx, |app, _| app.screen()),
+            Screen::Runs
+        );
+
+        app.update_in(&mut visual_cx, |app, _window, cx| app.open_run(42, cx));
+        visual_cx.run_until_parked();
+        assert_eq!(
+            app.read_with(&visual_cx, |app, _| app.screen()),
+            Screen::RunDetail
+        );
+
+        // Expanded job details, cache split bar, pipeline table and method panel.
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.toggle_job(500, cx);
+            app.toggle_method(cx);
+        });
+        visual_cx.run_until_parked();
+
+        // Fleet stopped state.
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_view(AppView::Fleet, cx)
+        });
+        visual_cx.run_until_parked();
+        assert_eq!(
+            app.read_with(&visual_cx, |app, _| app.view()),
+            AppView::Fleet
+        );
+
+        // Switching back preserves the CI detail selection.
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_view(AppView::Ci, cx)
+        });
+        visual_cx.run_until_parked();
+        assert_eq!(
+            app.read_with(&visual_cx, |app, _| app.screen()),
+            Screen::RunDetail
+        );
+
+        // Running server state with pairing card, dispatch form and job list.
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_view(AppView::Fleet, cx);
+            let identity = worker_net::ServerIdentity::generate().unwrap();
+            app.start_fleet_server_with_identity(
+                "127.0.0.1:0".parse().unwrap(),
+                identity,
+                cx,
+            );
+        });
+        assert!(app.read_with(&visual_cx, |app, _| app.fleet.is_running()));
+        // Dispatch validation error is rendered inline.
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.dispatch_fleet_job(cx);
+        });
+        assert!(app
+            .read_with(&visual_cx, |app, _| app.fleet.dispatch_error.is_some()));
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.stop_fleet_server(cx);
+        });
+        assert!(!app.read_with(&visual_cx, |app, _| app.fleet.is_running()));
     }
 
     #[gpui::test]
