@@ -86,9 +86,10 @@
       <p>FastCi supports both explicit invocation (<code>fastci wrap -- gcc ...</code> or <code>fastci cc gcc ...</code>) and implicit launcher mode (<code>fastci gcc ...</code> when set as <code>CMAKE_*_COMPILER_LAUNCHER</code> or <code>RUSTC_WRAPPER</code>).</p>
       <ul>
         <li><strong>Supported compilers:</strong> GCC, Clang, MSVC <code>cl.exe</code>, <code>clang-cl</code>, Fil-C, <code>rustc</code>, <code>zig</code>, <code>swiftc</code>, <code>nasm</code>, <code>yasm</code>, <code>as</code>, <code>ml64</code>.</li>
-        <li><strong>Supported linkers:</strong> <code>ld</code>, <code>lld</code>, <code>gold</code>, <code>ar</code>, <code>llvm-ar</code>, <code>lib.exe</code>. MSVC <code>link.exe</code> steps pass through uncached.</li>
+        <li><strong>Supported linkers:</strong> <code>ld</code>, <code>lld</code>, <code>gold</code>, <code>ar</code>, <code>llvm-ar</code>, <code>lib.exe</code>, plus safe MSVC <code>link.exe</code>/<code>lld-link.exe</code> and <code>cl.exe</code> link-mode steps cached fail-closed (unmodeled/ambiguous options fall back to direct pass-through).</li>
         <li><strong>Direct-Mode Manifest:</strong> On the first compile, FastCi parses compiler depfiles (<code>-MD</code> / <code>/showIncludes</code>) and records every header path and hash. On subsequent builds, FastCi verifies headers in-process via Statcache v5 (<code>FCS2</code>) / NTFS USN and restores the cached <code>.o</code>/<code>.obj</code> <strong>without ever spawning the compiler or preprocessor</strong>.</li>
-        <li><strong>Link Cache:</strong> GCC/Clang/MinGW link invocations are keyed on every input object, archive, library, linker script, and resolved startup/runtime file; MSVC <code>link.exe</code> passes through uncached.</li>
+        <li><strong>Link Cache:</strong> GCC/Clang/MinGW link invocations are keyed on every input object, archive, library, linker script, <code>-Wl</code>/<code>-Xlinker</code> input and resolved startup/runtime file plus linker environment; MSVC links hash input objects/resources/libraries, <code>.drectve</code> <code>/DEFAULTLIB</code> closure over CRT/SDK/static libraries, toolchain identity and linker environment, and restore DLL import-library/export, PDB and manifest side outputs.</li>
+        <li><strong>External Scanner Hooks:</strong> Unsupported languages/tools can use manifest <code>hooks</code> + job <code>dep_hook</code> (or <code>FASTCI_HOOKS_FILE</code>/<code>FASTCI_DEP_HOOK</code> for the compiler cache): shell-free direct execution, sanitized env, timeouts/output caps, strict JSON stdout, fail-closed behavior and hook/dependency key hashing (<code>docs/hooks.md</code>).</li>
       </ul>
 
 <pre data-label="CMake + Ninja (C / C++)"><code>export CMAKE_C_COMPILER_LAUNCHER=fastci
@@ -131,6 +132,13 @@ export FASTCI_REMOTE_READ_ONLY=1</code></pre>
         <p>Never allow fork Pull Requests to write to the shared Remote CAS. Set <code>FASTCI_REMOTE_READ_ONLY=1</code> (or omit <code>FASTCI_REMOTE_TOKEN</code> on write-protected servers) on <code>pull_request</code> events so attackers cannot poison artifacts used by main-branch builds.</p>
       </div>
 
+      <h3 id="redis-s3">Pluggable Redis &amp; S3-Compatible Backends</h3>
+      <ul>
+        <li><strong>Redis (<code>redis://[user[:password]@]host[:port][/prefix]</code>):</strong> RESP2 plaintext TCP with optional AUTH via URL userinfo or <code>FASTCI_REDIS_USERNAME</code>/<code>FASTCI_REDIS_PASSWORD</code>, binary-safe keys, clean nil misses. <code>rediss://</code> is rejected fail-closed (no TLS); use a trusted network/TLS tunnel.</li>
+        <li><strong>S3-compatible gateway (<code>s3://bucket[/prefix]?endpoint=http(s)://host[:port][&amp;region=REGION]</code>):</strong> path-style object mapping, optional Bearer token (<code>FASTCI_REMOTE_TOKEN</code>), native HTTP or <code>curl</code> HTTPS, clean 404 misses. AWS SigV4 is <strong>not</strong> implemented; <code>AWS_*</code> credentials are ignored and native AWS S3 will return 403. <code>FASTCI_S3_ENDPOINT</code> supplies the endpoint fallback.</li>
+        <li><code>FASTCI_REMOTE_URL</code> is an alias for <code>FASTCI_REMOTE_CACHE</code>. Both adapters use fresh per-operation connections, absolute deadlines, 16 MiB metadata / 256 MiB body caps, BLAKE3 verification and reject <code>FASTCI_REMOTE_SIGN_KEY</code> (action metadata MAC signing is unsupported).</li>
+      </ul>
+
       <h2 id="distributed">3. Distributed Compilation (<code>dist-serve</code> &amp; <code>dist-worker</code>)</h2>
       <p>For large C/C++ clean builds where even a warm cache is cold (e.g., editing a core header), FastCi's distributed mode dispatches translation units across a pool of workers over HTTP/1.1 using <code>preproc</code> (C/C++) or <strong>FCIA v1</strong> archive transport with BLAKE3 integrity verification.</p>
 
@@ -161,11 +169,23 @@ cmake --build build --parallel 32</code></pre>
 fastci stats
 fastci cache stats --json
 
-# Prune oldest artifacts down to 2 GiB
+# Rich local report (per-tool stats, heaviest entries, near-hits)
+fastci report --top 20
+fastci report --json
+
+# Export cache/CAS metrics for monitoring
+fastci metrics --format prometheus
+fastci metrics --format otel-json
+
+# Prune oldest artifacts down to 2 GiB (quarantine is preserved and reported)
 fastci cache gc --max-mb 2048
 
-# Reset everything cleanly
-fastci cache clear</code></pre>
+# Reset everything cleanly (also removes quarantine)
+fastci cache clear
+
+# Read-only workspace discovery/cacheability/impact analysis
+fastci init --json</code></pre>
+      <p>Corrupted local CAS entries are quarantined under <code>&lt;cache&gt;/quarantine/&lt;event&gt;/</code> and treated as a miss that recompiles (self-heal); GC/stats report quarantine entries/bytes outside the live budget, and <code>cache clear</code> removes them. Remote transfers enforce absolute deadlines and 16 MiB metadata / 256 MiB body limits with exclusive staging and cleanup on failure.</p>
 
       <div class="docs-pager">
         <a class="pager-card" href="./manifest-reference.html">
@@ -183,6 +203,7 @@ fastci cache clear</code></pre>
       <div class="toc-title">On this page</div>
       <a href="#direct-mode">1. Direct-Mode Cache</a>
       <a href="#remote-cas">2. Remote CAS Server</a>
+      <a href="#redis-s3">Redis &amp; S3 Backends</a>
       <a href="#distributed">3. Distributed Builds</a>
       <a href="#cache-maintenance">4. Cache Maintenance</a>
     </aside>

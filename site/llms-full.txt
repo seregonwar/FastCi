@@ -17,15 +17,18 @@ Three complementary acceleration layers:
 1. **Compiler & Link Cache (`fastci wrap` / `fastci cc`)**:
    - Works directly as `CMAKE_C_COMPILER_LAUNCHER=fastci`, `CMAKE_CXX_COMPILER_LAUNCHER=fastci`, `CMAKE_C_LINKER_LAUNCHER=fastci`, `CMAKE_CXX_LINKER_LAUNCHER=fastci`, and `RUSTC_WRAPPER=fastci`.
    - Compiler-exact direct-mode manifest cache: on a cache miss, runs the real compiler once (`-MD -MF` on GCC/Clang or `/showIncludes` on MSVC) to capture the exact compiler-resolved dependency list (including computed `#include MACRO` directives natively) without hand-rolled C/C++ include guessing; warm hits validate the manifest in sub-millisecond time with zero compiler spawns.
-   - Supports GCC, Clang, MinGW, MSVC `cl.exe`, `rustc`, `zig`, `swiftc`, `esbuild`, `@file.rsp` response files, and C/C++ link invocations (Linux/macOS/MinGW; MSVC `link.exe` passes through cleanly).
+   - Supports GCC, Clang, MinGW, MSVC `cl.exe`, `rustc`, `zig`, `swiftc`, `esbuild`, `@file.rsp` response files, and link invocations (GCC/Clang/MinGW plus fail-closed MSVC `link.exe`/`lld-link.exe`/`cl.exe` link-mode caching with `.drectve` `/DEFAULTLIB` CRT/SDK closure, linker env, `-Wl`/`-Xlinker` inputs, thin archives/ld scripts and restored side outputs; unmodeled links pass through directly).
+   - Optional external dependency scanner hooks (`docs/hooks.md`): DAG manifest top-level `hooks` + job `dep_hook`/unique `lang` binding, or compiler-cache `FASTCI_HOOKS_FILE`/`FASTCI_DEP_HOOK`; shell-free direct exec, sanitized env, workspace cwd, hard timeouts/output caps, strict JSON stdout (`dependencies` safe relative paths, `cacheable`, `digest_inputs`, `reason`), fail-closed on any error/unsafe path/malformed output, hook identity+executable+dependencies+digest inputs in keys, hook-only cached path for unsupported source languages with a single output.
 2. **Critical-Path DAG Runner (`fastci run fastci.json`)**:
    - Memory-aware, slot-aware critical-path scheduler (`cpu_slots`, `mem_mb`, `weight`).
-   - Direct-spawn process execution (`CreateProcessW` on Windows, `posix_spawn` on Unix) when using `cmd` arrays.
-   - Local Content-Addressable Storage (CAS) with `.slz` (LZ4 / store / Zstd) archives and NTFS/POSIX hardlink staging.
-   - Statcache v5 (`statcache.bin`, `FCS2` format) with NTFS USN validation on Windows and a keyed BLAKE3-256 sample MAC (`verify_inputs: "sample"`; full coverage up to 4 KiB, 4 x 1 KiB head/mid/tail/secret-interior windows above 4 KiB).
-   - SIMD-accelerated 10-language transitive dependency scanner (`scan_deps`).
+   - Direct-spawn process execution (`CreateProcessW` on Windows, `posix_spawn` on Unix) when using `cmd` arrays; Windows file/process/env APIs use UTF-16 wide paths for Unicode support.
+   - Local Content-Addressable Storage (CAS) with `.slz` (LZ4 / store / Zstd) archives and NTFS/POSIX hardlink staging; corrupted local action metadata/archives are moved to `quarantine/<event>/{meta.json,archive.slz,reason.txt}` and treated as a clean miss (self-heal), GC/stats preserve and report quarantine, `cache clear` removes it.
+   - Statcache v5 (`statcache.bin`, `FCS2` format) with NTFS USN validation on Windows and a keyed BLAKE3-256 sample MAC (`verify_inputs: "sample"`; full coverage up to 4 KiB, 4 x 1 KiB head/mid/tail/secret-interior windows above 4 KiB), strict CRC/framing/flag/NUL validation, and parent-ref checks that only reject exact `..` segments.
+   - SIMD-accelerated 10-language transitive dependency scanner (`scan_deps`) with fail-closed opaque dependency handling; strict directory walking for correctness-critical cache keys.
+   - Reporting/analysis: `fastci report` (hit/miss, per-tool stats, time saved, heaviest entries, near-hits), `fastci metrics` (deterministic Prometheus 0.0.4 / OTLP JSON), and read-only `fastci init --json` workspace discovery/cacheability/heuristic impact estimate.
 3. **Remote CAS & Sandboxed Distributed Compilation**:
-   - `fastci remote-serve`: multi-threaded HTTP/1.1 Keep-Alive CAS server with Bearer auth, disk quota LRU eviction, and `--read-only` mode.
+   - `fastci remote-serve`: multi-threaded HTTP/1.1 Keep-Alive CAS server with Bearer auth, disk quota LRU eviction, strict framing, absolute deadlines/size caps, and `--read-only` mode.
+   - Remote backends: `http://`/`https://` (Keep-Alive pooling/`curl` TLS), `file://`, plaintext RESP2 `redis://[user[:password]@]host[:port][/prefix]` (`rediss://` rejected; `FASTCI_REDIS_USERNAME`/`FASTCI_REDIS_PASSWORD` fallbacks), and path-style S3-compatible gateway `s3://bucket[/prefix]?endpoint=http(s)://host[:port][&region=REGION]` (optional Bearer token, `curl` HTTPS, no AWS SigV4, `FASTCI_S3_ENDPOINT` fallback). `FASTCI_REMOTE_URL` aliases `FASTCI_REMOTE_CACHE`. Redis/S3 adapters reject `FASTCI_REMOTE_SIGN_KEY`; all downloaded payloads are BLAKE3-verified.
    - `fastci dist-serve` + `fastci dist-worker`: distributed compilation coordinator + stateless workers supporting `preproc` mode (C/C++) and `archive` (`FCIA` v1) mode (C/C++/Rust/arbitrary builds), capability matching (`os`, `arch`, `compiler_id` plus optional `target_triple`/`sysroot_hash`; `toolchain_tag`/`toolchain_hash` fold into `compiler_id`), and strict sandboxing (`bwrap`, `setrlimit`, Windows Job Objects).
 
 ---
@@ -39,7 +42,7 @@ Exact inputs defined in `action.yml`:
 - `cache-enable`: auto restore/save `cache-dir` via `actions/cache@v4`. Default: `true`.
 - `cache-key-prefix`: prefix for `actions/cache` key. Default: `fastci`.
 - `verify-inputs`: `fast` | `sample` | `strict`. Default: `sample`.
-- `remote-cache`: optional Remote CAS URL (`http://`, `https://`, `file://`).
+- `remote-cache`: optional Remote CAS URL (`http://`, `https://`, `file://`, plaintext `redis://`, or S3-compatible gateway `s3://bucket[/prefix]?endpoint=http(s)://...` with Bearer token only and no AWS SigV4).
 - `remote-token`: optional Bearer token (always pass via `${{ secrets.* }}`; masked automatically with `::add-mask::`).
 - `remote-read-only`: `true` | `false` | `""` (empty defaults to `true` on `pull_request` and `pull_request_target`!).
 - `enable-cmake-launcher`: exports `CMAKE_C/CXX_COMPILER_LAUNCHER` and `CMAKE_C/CXX_LINKER_LAUNCHER=fastci`. Default: `false`.
@@ -76,7 +79,10 @@ jobs:
           cmake --build build --parallel
       - name: Inspect Cache Efficiency
         if: always()
-        run: fastci stats
+        run: |
+          fastci stats
+          fastci report --top 20
+          fastci metrics --format prometheus
 ```
 
 ### Recommended GitHub Actions Recipe (Rust / Cargo)
@@ -101,14 +107,15 @@ Verified against `src/pipeline/manifest.c` and `include/fastci/types.h`.
 |---|---|---|---|
 | `$schema` | string | — | Optional (`https://fastci.dev/schema/fastci.schema.json`) |
 | `name` | string | `fastci-pipeline` | Pipeline display name |
-| `version` | string | `"1"` | Pipeline version label |
+| `version` | string | `"1"` | Must be exactly `"1"` when present (absent is legacy v1; other strings/types rejected); document cap 8 MiB |
 | `cache_dir` | string | `.fastci/cache` | Local CAS & statcache path, relative to workspace root; overridden by `fastci run --cache-dir`/`--cache` (wrapper/cache commands also honor `FASTCI_CACHE_DIR`) |
 | `verify_inputs` | `"fast" \| "sample" \| "strict"` | `"sample"` | Overridden by `--verify-inputs` or `FASTCI_VERIFY_INPUTS` |
-| `remote_cache` | string | none | Remote CAS URL (`http://`, `https://`, `file://`); overridden by `--remote-cache` / `FASTCI_REMOTE_CACHE` |
+| `remote_cache` | string | none | Remote CAS URL (`http://`, `https://`, `file://`, `redis://`, `s3://bucket[/prefix]?endpoint=...`); overridden by `--remote-cache` / `FASTCI_REMOTE_CACHE` / `FASTCI_REMOTE_URL` |
 | `remote_read_only` | boolean | `false` | Read-only Remote CAS; overridden by `--remote-read-only` / `FASTCI_REMOTE_READ_ONLY=1` |
 | `workers` | integer | logical CPUs | `1..256` (values above 256 are clamped); overridden by `-j` / `--workers` |
 | `max_ram_mb` | integer | 80% of host RAM (min 512 MiB) | RAM budget in MiB (`0` = auto); overridden by `--ram` |
 | `env` | `Record<string, string \| integer \| boolean>` | `{}` | Up to 128 global env vars (hashed into cache keys) |
+| `hooks` | object | optional | External dependency scanner registry (max 64 hooks): each `{command: string[] (no shell), timeout_ms?: 1..600000 (default 10000), max_output_bytes?: 64..4194304 (default 262144), languages?: string[]}`; strict JSON fields only |
 | `jobs` | `Job[] \| Record<string, Job>` | **required** | `1..1024` jobs after matrix expansion |
 
 ### Job Object Keys
@@ -125,7 +132,8 @@ Verified against `src/pipeline/manifest.c` and `include/fastci/types.h`.
 | `critical_inputs` | `string[]` | `[]` | Up to 128 relative paths/globs ALWAYS verified with full strict BLAKE3-256 |
 | `outputs` | `string[]` | `[]` | Up to 64 relative file/directory paths archived into CAS and restored on hit |
 | `scan_deps` | `string[]` | `[]` | Up to 128 entry-point files/globs for SIMD transitive dep scan (alias: `scan_c_deps`) |
-| `lang` | string | `"auto"` | `auto \| c \| asm \| rust \| go \| zig \| python \| js \| java \| csharp \| swift` |
+| `dep_hook` | string | none | Name of a hook in top-level `hooks` for external dependency scanning; job with explicit `lang` may bind to the unique hook whose `languages` contains that token (ambiguous match is an error) |
+| `lang` | string | `"auto"` | `auto \| c \| asm \| rust \| go \| zig \| python \| js \| java \| csharp \| swift` (explicit values can bind matching hooks) |
 | `include_dirs` | `string[]` | `[]` | Up to 128 search dirs for `scan_deps` (alias: `search_dirs`) |
 | `verify_inputs` | string | pipeline default | Per-job override: `fast \| sample \| strict` |
 | `env` | `Record<string, string>` | `{}` | Up to 128 job env vars merged over pipeline `env` |
@@ -134,7 +142,7 @@ Verified against `src/pipeline/manifest.c` and `include/fastci/types.h`.
 | `retries` | integer | `0` | `0..10` retries on non-zero exit |
 | `timeout_ms` | integer | `0` | Milliseconds (`0` = unlimited) |
 | `weight` | integer | `10` | `1..1000000` critical-path priority weight |
-| `cache` | boolean | auto (`true` if `inputs`, `critical_inputs`, `outputs`, or `scan_deps` is non-empty; else `false`) | Explicit cache toggle |
+| `cache` | boolean | auto (`true` if `inputs`, `critical_inputs`, `outputs`, `scan_deps`, or `dep_hook` is present; else `false`) | Explicit cache toggle |
 | `allow_failure` | boolean | `false` | Record failure without failing the pipeline exit code |
 | `matrix` | `Record<string, string[] \| integer[]>` | none | Cartesian expansion (max 16 axes, up to 256 combinations per job); non-empty arrays |
 
@@ -148,6 +156,13 @@ Available in `id`, `name`, `cwd`, `cmd`, `shell`, `toolchain_cmd`, `needs`, `inp
 - `${env.<NAME>}` — environment variable lookup
 
 Matrix IDs: if `id` does not contain `${matrix.*}`, FastCi appends `-<value>` for each matrix axis in declaration order (e.g. `build-x86_64-debug`); if it does, the expanded expression is used as written. `needs` must reference the exact expanded IDs.
+
+### External Dependency Hook Protocol
+- A hook runs directly without a shell from the workspace root with a sanitized environment (allowlisted `PATH`/`TEMP`/`TMP`/`TMPDIR`/`HOME`/`USERPROFILE`/`SYSTEMROOT`/`WINDIR`/`SYSTEMDRIVE`/`COMSPEC`/`PATHEXT` plus `FASTCI_HOOK*` context variables and `FASTCI_CC_DISABLE=1`); nested hooks are refused via `FASTCI_HOOK_ACTIVE=1`.
+- stdout must be one strict JSON object: `{"dependencies": ["safe/rel/path", ...], "cacheable": true, "digest_inputs": ["opaque", ...], "reason": ""}`. `dependencies` is required (max 4096 safe relative literal paths; no absolute/drive/`..`/globs/empty/root paths; directories hash recursively). `cacheable` defaults true; `reason` max 255 bytes; `digest_inputs` max 256 strings of 4096 bytes.
+- Unknown/duplicate fields, wrong types, malformed/truncated JSON, non-zero exit, timeout (1..600000 ms, default 10000), output overflow (64..4194304 bytes, default 262144), spawn/missing-file/unsafe-path/hash errors all fail closed to uncacheable/opaque.
+- Hook identity (name, argv, resolved executable path+content hash, timeout, output cap, languages), dependency file contents and sorted `digest_inputs` are hashed into the job/ccache key.
+- Compiler-cache hooks: `FASTCI_HOOKS_FILE` points to `{"hooks": {...}}` (with `${workspace}` expansion), `FASTCI_DEP_HOOK` optionally selects by name (requires the file); otherwise auto-select by source extension/detected language/tool basename (ambiguous matches fail closed). Hook-only caching for unsupported source languages requires compile-only single output (`-o`/`/Fo`) and hashes source path/content.
 
 ### Glob Matching Semantics (`fci_glob_match` — Iterative O(P*S))
 - `*` matches any sequence of characters within a single path segment (does NOT cross `/`).
@@ -187,6 +202,7 @@ Matrix IDs: if `id` does not contain `${matrix.*}`, FastCi appends `-<value>` fo
 
 ### Rule 5: Inspect & Eliminate Cache Misses Scientifically
 - Run `fastci stats` (or `fastci cache stats --json`) at the end of CI jobs. It reports exact hit rate, direct-mode hits, remote hits, and itemized reasons why invocations were uncacheable (e.g. MSVC `/Zi`, unresolved computed `#include`, `-M` depfile mismatch, unsupported flag).
+- Use `fastci report [--top N] [--json]` for hit/miss/per-tool breakdowns, heaviest cache entries and near-hit candidates (read-only), and `fastci metrics [--format prometheus|otel-json]` for deterministic Prometheus 0.0.4/OTLP JSON monitoring export. `fastci init --json` analyzes an existing workspace/manifest read-only with per-step cacheability reasons and a heuristic savings estimate.
 - Generate a Chrome Trace (`fastci run fastci.json --trace trace.json`) and open it in `chrome://tracing` or https://ui.perfetto.dev to spot idle gaps, serial bottlenecks, and critical-path stragglers.
 - Run `fastci doctor --json` to check CPU SIMD features (AVX2/SSE4.2/NEON/ARM-CRC32), cache directory health, statcache version, and Remote CAS latency.
 
@@ -200,7 +216,7 @@ Matrix IDs: if `id` does not contain `${matrix.*}`, FastCi appends `-<value>` fo
 ## 5. Complete CLI Subcommand Reference (`src/main.c`)
 
 - `fastci run [-f/--file/--manifest FILE] [-w/--workspace DIR] [-j/--workers N] [--ram MB] [-t/--target ID] [--cache-dir/--cache DIR] [--no-cache] [--no-stat-cache] [--verify-inputs fast|sample|strict] [--remote-cache URL] [--remote-token TOKEN] [--remote-sign-key KEY] [--remote-read-only] [--keep-going] [--dry-run] [--report FILE] [--trace FILE] [--summary FILE] [-v/--verbose]` (auth via `FASTCI_REMOTE_TOKEN`)
-- `fastci init [--dir/-w DIR] [-o/--output fastci.json] [-f/--force]` — Auto-detects project build system and scaffolds `fastci.json`.
+- `fastci init [--dir/-w DIR] [-o/--output fastci.json] [-f/--force] [--json]` - Auto-detects build systems (CMake, Make, Meson, Ninja, Cargo, Go, Zig, Python, package.json scripts, Maven, Gradle, .NET, Swift, Xcode), classifies step cacheability with reasons and a deterministic heuristic impact estimate, and scaffolds `fastci.json`. `--json` is read-only and never writes a manifest; without `--force` an existing manifest is analyzed and left unmodified.
 - `fastci validate [-f/--file/--manifest fastci.json] [-w/--workspace DIR]` — Parses manifest, validates limits, checks DAG acyclicity.
 - `fastci plan [-f/--file/--manifest fastci.json] [-w/--workspace DIR]` — Prints topological critical-path execution plan (Rank, Job ID, Slots, RAM, CritWt, Cache, Needs).
 - `fastci wrap [--cache-dir DIR] [--remote-cache URL] [--remote-token TOKEN] [--remote-sign-key KEY] [--remote-read-only] [--dist-url URL] [--dist-token TOKEN] [--dist-cas URL] [--dist-cas-token TOKEN] [--dist-compiler-id HEX] [--dist-timeout-ms MS] [--verify-inputs fast|sample|strict] [--no-cache] [-v/--verbose] -- <tool> <args...>` — Compiler/linker cache wrapper (alias: `fastci cc`). Also works directly as `CMAKE_*_LAUNCHER` / `RUSTC_WRAPPER` without the `wrap` subcommand.
@@ -213,7 +229,9 @@ Matrix IDs: if `id` does not contain `${matrix.*}`, FastCi appends `-<value>` fo
 - `fastci hash <path...>` — Hardware-accelerated BLAKE3-256 hash of files or directories.
 - `fastci pack <out.slz> <inputs...> [--codec lz4|store|zstd] [-j/--threads N]`
 - `fastci unpack <archive> <dest_dir> [-j/--threads N]`
-- `fastci cache <stats|zero|gc|clear> [--cache-dir/--cache DIR] [--max-mb N] [--json]` (alias: `fastci stats`; `gc` default `--max-mb 512`)
+- `fastci cache <stats|zero|gc|clear> [--cache-dir/--cache DIR] [--max-mb N] [--json]` (alias: `fastci stats`; `gc` default `--max-mb 512`; GC preserves quarantine and reports `quarantined_entries`/`quarantined_bytes`; `clear` removes quarantine too)
+- `fastci report [--cache-dir/--cache DIR] [--top N] [--json]` - Read-only local cache report: hit/miss and per-tool breakdowns, estimated time saved, heaviest entries (archives/blobs/manifests), near-hit candidates (default threshold 50%, `--top` 1..1000 default 10).
+- `fastci metrics [--cache-dir/--cache DIR] [--format prometheus|otel-json]` - Read-only deterministic Prometheus 0.0.4 or OpenTelemetry OTLP JSON export of compiler-cache/CAS stats; missing/empty cache yields zero metrics; output uses LF line endings.
 - `fastci emit-gha [-f/--file/--manifest fastci.json] [-o/--out .github/workflows/fastci.yml] [--unsafe-win-defender-exclude]`
 - `fastci bench [--iters N] [--json]`
 - `fastci version`
@@ -234,11 +252,19 @@ Matrix IDs: if `id` does not contain `${matrix.*}`, FastCi appends `-<value>` fo
 - `FASTCI_WALK_CACHE_DIRS=1`: Include skipped cache/build directories during glob directory walks.
 
 ### Remote CAS
-- `FASTCI_REMOTE_CACHE`: Remote CAS base URL (`http://`, `https://`, `file://`).
-- `FASTCI_REMOTE_TOKEN`: Bearer token for Remote CAS read/write (client and `remote-serve`).
+- `FASTCI_REMOTE_CACHE`: Remote CAS base URL (`http://`, `https://`, `file://`, plaintext RESP2 `redis://[user[:password]@]host[:port][/prefix]`, or `s3://bucket[/prefix]?endpoint=http(s)://host[:port][&region=REGION]` S3-compatible gateway).
+- `FASTCI_REMOTE_URL`: Alias for `FASTCI_REMOTE_CACHE` (used when unset/empty) across `run`, `wrap`/`cc`, `doctor`, launcher and `dist-worker` CAS fallback.
+- `FASTCI_REMOTE_TOKEN`: Bearer token for Remote CAS read/write (client and `remote-serve`; HTTP/HTTPS and S3 gateway).
 - `FASTCI_REMOTE_READ_TOKEN`: Read-only bearer token accepted by `remote-serve`.
-- `FASTCI_REMOTE_SIGN_KEY`: Keyed-BLAKE3 action-metadata MAC secret (`X-FastCi-Action-Mac`); configure on server and clients to authenticate `/ac`.
+- `FASTCI_REMOTE_SIGN_KEY`: Keyed-BLAKE3 action-metadata MAC secret (`X-FastCi-Action-Mac`); configure on server and clients to authenticate `/ac` (file/HTTP backends only; rejected by Redis/S3 adapters).
 - `FASTCI_REMOTE_READ_ONLY=1`: Fetch-only mode (mandatory for untrusted PRs; `true` also accepted).
+- `FASTCI_REDIS_PASSWORD` / `FASTCI_REDIS_USERNAME`: Redis AUTH password and optional ACL username fallback when the `redis://` URL has no credentials.
+- `FASTCI_S3_ENDPOINT`: Fallback `http(s)://host[:port]` endpoint for `s3://` URLs (no AWS SigV4, Bearer token only, no endpoint base paths).
+
+### External Dependency Hooks
+- `FASTCI_HOOKS_FILE`: Path to a JSON hooks registry (`{"hooks": {...}}`) for compiler-cache hooks; `${workspace}` expands in arguments/languages.
+- `FASTCI_DEP_HOOK`: Optional hook name selection from `FASTCI_HOOKS_FILE` (setting it without the file is an error). Without it, auto-select by source extension/detected language/tool basename; ambiguous matches fail closed.
+- Hook process context: `FASTCI_HOOK=1`, `FASTCI_HOOK_ACTIVE=1`, `FASTCI_CC_DISABLE=1`, `FASTCI_HOOK_KIND` (`dep`|`ccache`), `FASTCI_HOOK_NAME`, `FASTCI_HOOK_WORKSPACE`, `FASTCI_HOOK_CWD`, optional `FASTCI_HOOK_JOB`/`FASTCI_HOOK_JOB_CWD`/`FASTCI_HOOK_LANG`/`FASTCI_HOOK_TOOL`/`FASTCI_HOOK_SOURCE`/`FASTCI_HOOK_OUTPUT`/`FASTCI_HOOK_ARGS`.
 
 ### Distributed Compilation
 - `FASTCI_DIST=0`: Disable distributed offload (enabled when scheduler URL, token, and CAS URL are configured).
@@ -270,8 +296,12 @@ When an AI coding agent creates or edits a FastCi pipeline or CI workflow, it MU
    `fastci run -f fastci.json --report fastci-report.json --trace fastci-trace.json`
 5. Verify compiler cache hit rate and eliminate uncacheable invocations:
    `fastci cache stats --json`
-6. Check environment health and SIMD acceleration:
+6. Inspect local cache breakdown/near-hits and export metrics when needed:
+   `fastci report --top 20` and `fastci metrics --format prometheus`
+7. Check environment health and SIMD acceleration:
    `fastci doctor --json`
+8. For read-only workspace/manifest analysis and heuristic savings estimate:
+   `fastci init --json`
 
 ### Common AI Hallucinations to AVOID (Real vs Invalid Keys)
 - VALID: `"shell": "..."` — INVALID: `"shell_cmd"`, `"run"`, `"script"`.

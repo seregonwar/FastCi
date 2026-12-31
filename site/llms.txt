@@ -1,11 +1,11 @@
 # FastCi
 
-> Hardened C17 + optional Assembly CI/CD acceleration engine with BLAKE3-256 content-addressable storage, Statcache v5 (FCS2), compiler-exact dependency caching, link caching, Remote CAS, and distributed compilation. Pre-v1.0.0 (`v0.5.0`), licensed exclusively under GPL-3.0-only (no CLA).
+> Hardened C17 + optional Assembly CI/CD acceleration engine with BLAKE3-256 content-addressable storage, Statcache v5 (FCS2), compiler-exact dependency caching, GCC/Clang/MinGW and safe MSVC link caching, CAS quarantine/self-heal, external dependency hooks, Prometheus/OTLP metrics, Remote CAS (including Redis and S3-compatible gateways), and distributed compilation. Pre-v1.0.0 (`v0.5.0`), licensed exclusively under GPL-3.0-only (no CLA).
 
 FastCi accelerates existing CI systems (GitHub Actions, GitLab CI, local builds) without replacing them. It operates in three complementary modes:
-1. Drop-in compiler & link cache (`CMAKE_C/CXX_COMPILER_LAUNCHER=fastci`, `CMAKE_C/CXX_LINKER_LAUNCHER=fastci`, `RUSTC_WRAPPER=fastci`, `fastci wrap -- <cmd>`).
-2. Critical-path DAG pipeline runner (`fastci run fastci.json`) with CAS output staging and 10-language SIMD dependency scanning.
-3. Remote CAS (`fastci remote-serve`) and sandboxed distributed compilation (`fastci dist-serve` + `fastci dist-worker`).
+1. Drop-in compiler & link cache (`CMAKE_C/CXX_COMPILER_LAUNCHER=fastci`, `CMAKE_C/CXX_LINKER_LAUNCHER=fastci`, `RUSTC_WRAPPER=fastci`, `fastci wrap -- <cmd>`), with optional external scanner hooks (`hooks`/`dep_hook` or `FASTCI_HOOKS_FILE`/`FASTCI_DEP_HOOK`).
+2. Critical-path DAG pipeline runner (`fastci run fastci.json`) with CAS output staging, local CAS quarantine/self-heal, 10-language SIMD dependency scanning, `fastci init --json` workspace analysis, `fastci report` and `fastci metrics` (Prometheus 0.0.4 / OTLP JSON).
+3. Remote CAS (`fastci remote-serve`, HTTP/1.1 keep-alive, `file://`, `redis://`, `s3://` gateway) and sandboxed distributed compilation (`fastci dist-serve` + `fastci dist-worker`).
 
 ## Documentation
 
@@ -15,7 +15,8 @@ FastCi accelerates existing CI systems (GitHub Actions, GitLab CI, local builds)
 - [Manifest Reference (fastci.json)](https://fastci.dev/docs/manifest-reference.html): Complete verified schema, variable expansion, glob semantics (`*`, `?`, `**`, `!exclude`), matrix expansion, and multi-language recipes.
 - [Compiler Cache, Remote CAS & Distributed Compilation](https://fastci.dev/docs/compiler-and-remote-cache.html): Direct-mode include manifests, Statcache v5 (FCS2), HTTP/1.1 Keep-Alive CAS, PR read-only isolation, `FCIA` distributed archives, `bwrap`/`rlimit`/Job Objects sandboxing.
 - [AI & Coding Agent Authoring Guide](https://fastci.dev/docs/ai-guide.html): Hard invariants, anti-patterns, mandatory validation loop, and copy-paste prompts for LLM-assisted CI authoring.
-- [CLI & Environment Variables Reference](https://fastci.dev/docs/cli-reference.html): All 18 subcommands, flags, exit codes, and `FASTCI_*` environment variables.
+- [CLI & Environment Variables Reference](https://fastci.dev/docs/cli-reference.html): All subcommands (including `init --json`, `report`, `metrics`), flags, exit codes, hooks environments, remote backends (`http`/`https`/`file`/`redis`/`s3`) and `FASTCI_*` environment variables.
+- [v1.0 contracts](https://github.com/seregonwar/FastCi/blob/main/docs/CONTRACTS.md): Frozen manifest, FCDM v3, FCS2 v5, CAS schema 1, Remote CAS protocol v1, FCIA v1 and FFI ABI v1 compatibility rules; repository docs also cover `docs/hooks.md` and `docs/reporting.md`.
 
 ## Machine-Readable Resources
 
@@ -28,5 +29,6 @@ FastCi accelerates existing CI systems (GitHub Actions, GitLab CI, local builds)
 - Every cached job MUST declare complete `"inputs"` (or `"scan_deps"`) AND exact `"outputs"`. Missing an output causes silent incomplete restores; missing an input causes stale cache hits.
 - Put lockfiles, build scripts, and toolchain configs in `"critical_inputs"` so they always undergo full strict BLAKE3-256 verification even when `verify_inputs` is `"fast"` or `"sample"`.
 - Always set `"toolchain_cmd"` (e.g. `["rustc", "-vV"]` or `["cc", "--version"]`) on jobs that do not invoke `fastci wrap`, so compiler upgrades automatically invalidate cached outputs.
+- External dependency hooks fail closed: malformed/unknown JSON, unsafe dependency paths, non-zero exits, timeouts and output overflow mark the step uncacheable/opaque rather than caching a partial graph.
 - Never allow untrusted fork PRs to write to shared Remote CAS: keep `FASTCI_REMOTE_READ_ONLY=1` (or `remote-read-only: true`) on `pull_request` / `pull_request_target` events.
-- Always run `fastci validate -f fastci.json && fastci plan -f fastci.json` after generating or modifying a manifest, and inspect `fastci stats` after a build to eliminate uncacheable invocations.
+- Always run `fastci validate -f fastci.json && fastci plan -f fastci.json` after generating or modifying a manifest, and inspect `fastci stats` / `fastci report` after a build to eliminate uncacheable invocations.

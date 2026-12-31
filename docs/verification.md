@@ -13,6 +13,7 @@ class of high-impact bug; gating tools must be green before an official release.
 | Mutation engine | stale cache hits, side outputs, env/toolchain invalidation | `fastci_mutations --seed random` |
 | libFuzzer smoke | parser/framing crashes (manifest, statcache, dep_scan, HTTP routes, distributed HTTP head) | CI clang job (10 s/target); weekly `Fuzzing` workflow in `.github/workflows/fuzz.yml` runs longer with a persisted corpus |
 | FFI ABI + bindings | C ABI layout/argument/truncation/concurrency, Python ctypes wrapper, Rust crate | `fastci_ffi_tests` (CTest), `bindings/python/tests`, `bindings/rust/fastci-ffi` in CI |
+| Contract mismatch tests | unsupported/mismatched manifest, FCDM, FCS2, CAS metadata, FCIA and FFI versions are rejected, never reinterpreted (`docs/CONTRACTS.md`) | C/FFI contract regression tests in `tests/test_fastci.c` and `tests/test_ffi.c` |
 | Upstream parity corpus | direct-vs-cached compiler contract (ccache/sccache scenarios) | `tests/upstream/parity.py` |
 | cppcheck | project-source warnings: null checks, leaks, portability | CI `static-analysis` |
 | CodeQL `security-extended` | taint, injection, memory and API misuse | `.github/workflows/codeql.yml` |
@@ -59,8 +60,10 @@ block must name the invariant it relies on and have a test for that invariant.
 |---|---|
 | False cache hit / wrong object | mutation engine, upstream parity, ASan/UBSan, distributed result hash/capability tests |
 | Cache corruption / partial output | statcache/CAS concurrency tests, GC stress, ASan/UBSan |
-| Path traversal / unsafe extraction | path safety tests, fuzzing, CodeQL |
-| Remote protocol memory corruption | framing storm + libFuzzer HTTP routes, CodeQL |
+| Path traversal / unsafe extraction | path safety tests, segment-aware `..` checks, strict directory walking, fuzzing, CodeQL |
+| POSIX TOCTOU / symlink escape / non-regular input | descriptor-anchored `openat`/`unlinkat` removal, `O_NOFOLLOW`/`fstat` regular-file checks, `flock` locks, symlink-safety tests |
+| Remote protocol memory corruption | framing storm + libFuzzer HTTP routes, absolute deadlines/size caps, CodeQL |
+| Scanner bypass / stale dependency graph | language-form regressions, opacity (`has_opaque_dep`) fail-closed tests, archive token-paste/macro scanner tests, libFuzzer `fuzz_dep_scan` |
 | Auth bypass / token misuse | remote CAS auth tests, constant-time compare, CodeQL |
 | Deadlock / hang | per-test ctest timeouts, TSan scheduler tests, worker/scheduler deadline tests |
 | Resource exhaustion | queue/body/size limits, prune stress, distributed scheduler limits |
@@ -70,7 +73,8 @@ block must name the invariant it relies on and have a test for that invariant.
 
 - Third-party submodules (`third_party/slibz`, `third_party/sJson`) are excluded
   from CodeQL analysis by `.github/codeql/codeql-config.yml`; findings there are
-  tracked upstream, not in FastCi's source.
+  tracked upstream, not in FastCi's source. CodeQL no longer blanket-excludes
+  `cpp/path-injection`, so path flows are reviewed with the rationale below.
 - FastCi is a developer tool: manifest, compiler, archive, cache and output
   paths passed on the command line or by the invoked build are the user's own
   paths. CodeQL path-injection findings on those call chains are reviewed as
@@ -103,9 +107,18 @@ supply-chain metadata alongside every release:
 - **`SHA256SUMS.txt`** — SHA-256 checksums for every release file in `dist`
   (archives, wheel, crate, SBOM), sorted by basename. It is generated after the
   artifacts are downloaded and the SBOM is produced, and excludes itself.
-- **SPDX SBOM** — an SPDX JSON SBOM of the source tree generated with
-  `anchore/sbom-action` in the `publish-release` job before checksums and
-  attestations.
+- **SPDX SBOM** - an SPDX JSON SBOM of the source tree generated with
+  `anchore/sbom-action` in a read-only, isolated job with pinned actions on a
+  clean checkout before checksums and attestations.
+- **Nightly prereleases** - the workflow also runs daily at 02:00 UTC and
+  publishes `vX.Y.Z-nightly.<date>.<run>` only when `main` has commits since
+  the latest published release (all jobs skip otherwise); `workflow_dispatch`
+  has an explicit nightly mode. Tags containing `-` are marked prerelease.
+- **Release hardening** - dispatch tags are validated in preflight and the
+  requested tag is checked out; `install.sh` copies only FastCi libraries,
+  preserves unrelated prefix files and installs headers; `install.ps1` fails
+  when `fastci version` fails; source builds through `action.yml` fail if the
+  FFI library is missing; `FASTCI_FUZZ` instruments `slz` and `fastci_sjson`.
 - **GitHub artifact attestations** — SLSA build provenance
   (`actions/attest-build-provenance@v2`) and SBOM (`actions/attest-sbom@v2`,
   predicate type `https://spdx.dev/Document/v2.3`) attestations covering all

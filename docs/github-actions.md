@@ -15,8 +15,8 @@ By default, the Action:
 1. Downloads the matching prebuilt FastCi release binary (or builds from source when `version: source`) and verifies its SHA-256 digest against `SHA256SUMS.txt`.
 2. Prepends `fastci` to `GITHUB_PATH` and exports `FASTCI_CACHE_DIR`.
 3. Restores and saves the local CAS + Statcache v5 (`FCS2`) directory via `actions/cache@v4`.
-4. Prints `fastci stats --json` once before the build. Add `- run: fastci stats --json` with `if: always()` as the last step to see the time saved in the [dashboard](dashboard.md).
-5. Optionally configures `CMAKE_C_COMPILER_LAUNCHER`, `CMAKE_CXX_COMPILER_LAUNCHER`, the CMake linker launchers, `RUSTC_WRAPPER`, and Remote CAS environment variables (safe MSVC `link.exe`/`lld-link`/`cl` link-mode steps are cached fail-closed with unsupported options falling back directly).
+4. Prints `fastci stats --json` once before the build. Add `- run: fastci stats --json` with `if: always()` as the last step to see the time saved in the [dashboard](dashboard.md); use `fastci report` for a local hit/miss/heaviest-entry/near-hit breakdown or `fastci metrics --format prometheus|otel-json` for monitoring export (see [reporting.md](reporting.md)).
+5. Optionally configures `CMAKE_C_COMPILER_LAUNCHER`, `CMAKE_CXX_COMPILER_LAUNCHER`, the CMake linker launchers, `RUSTC_WRAPPER`, and Remote CAS environment variables (safe MSVC `link.exe`/`lld-link`/`cl` link-mode steps are cached fail-closed with unsupported options falling back directly). External dependency scanner hooks can be configured in a job step with `FASTCI_HOOKS_FILE` / `FASTCI_DEP_HOOK` (ccache) or manifest `hooks` / job `dep_hook` (DAG); see [hooks.md](hooks.md).
 
 ---
 
@@ -30,7 +30,7 @@ By default, the Action:
 | `cache-enable` | `true` | Automatically restore/save `cache-dir` with `actions/cache@v4`. |
 | `cache-key-prefix` | `fastci` | Prefix for the `actions/cache` key. |
 | `verify-inputs` | `sample` | Statcache v5 (`FCS2`) verification mode (`fast`, `sample`, or `strict`), exported as `FASTCI_VERIFY_INPUTS`. |
-| `remote-cache` | `""` | Optional Remote CAS URL (`http://`, `https://`, or `file://`), exported as `FASTCI_REMOTE_CACHE`. |
+| `remote-cache` | `""` | Optional Remote CAS URL, exported as `FASTCI_REMOTE_CACHE` (`FASTCI_REMOTE_URL` is also accepted by the CLI). Schemes: `http://`, `https://`, `file://`, plaintext `redis://` (RESP2), and path-style S3-compatible gateway `s3://bucket[/prefix]?endpoint=http(s)://...` (Bearer token only, no AWS SigV4); see [remote-cache.md](remote-cache.md). |
 | `remote-token` | `""` | Optional Bearer token for Remote CAS, exported as `FASTCI_REMOTE_TOKEN` (always pass via `${{ secrets.* }}`). |
 | `remote-read-only` | `""` | Force read-only Remote CAS (`true`/`false`). When empty, automatically sets `FASTCI_REMOTE_READ_ONLY=1` on `pull_request` events! |
 | `enable-cmake-launcher` | `false` | Export `CMAKE_C_COMPILER_LAUNCHER`, `CMAKE_CXX_COMPILER_LAUNCHER`, `CMAKE_C_LINKER_LAUNCHER` and `CMAKE_CXX_LINKER_LAUNCHER` as `fastci`. |
@@ -103,5 +103,12 @@ jobs:
 
 ## Windows Runner Cost & Defender Notes
 
-- Windows runners bill at **2x** the per-minute rate of Linux. FastCi reduces Windows build time via direct-spawn shell bypass (skipping `cmd.exe`), NTFS hardlink CAS staging, `FILE_FLAG_SEQUENTIAL_SCAN`, and native **MASM64** SIMD kernels.
+- Windows runners bill at **2x** the per-minute rate of Linux. FastCi reduces Windows build time via direct-spawn shell bypass (skipping `cmd.exe`), NTFS hardlink CAS staging, `FILE_FLAG_SEQUENTIAL_SCAN`, wide UTF-16 Win32 file/process APIs for Unicode paths, fail-closed MSVC link caching, and native **MASM64** SIMD kernels.
 - FastCi **never** disables Windows Defender automatically. For trusted internal non-PR workflows only, you may opt in explicitly via `fastci emit-gha --unsafe-win-defender-exclude`, which always guards exclusions behind `github.event_name != 'pull_request'`.
+- Corrupted local CAS entries are moved to `<cache>/quarantine/` and reported as a miss (self-healed by recompiling); `fastci cache clear` removes quarantine contents along with the cache.
+
+## Release Channels and Nightly Prereleases
+
+- Tagged releases are built from the requested tag after a preflight version/tag check and publish checksums, SPDX SBOM, attestations, Python wheel and Rust crate.
+- The release workflow also runs daily at 02:00 UTC as a **change-gated nightly**: if `main` has no commits since the latest published release, every job is skipped; otherwise it publishes a unique prerelease `vX.Y.Z-nightly.<UTC-date>.<run>` (with its own tag target and assets/attestations). `workflow_dispatch` has an explicit nightly mode for testing.
+- Keep using a pinned release tag in production; `v0.5.0` remains the current stable pin in this documentation.
