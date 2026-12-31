@@ -2867,21 +2867,31 @@ static bool walk_skip_build_dir(const char *name) {
     return false;
 }
 
+/* Per-depth path scratch kept on the heap so deeply nested trees do not
+ * exhaust small Windows/MinGW thread stacks (~1 MiB). */
+typedef struct {
+    char full[FCI_MAX_PATH];
+    char full_w[FCI_MAX_PATH + 8U];
+    char next_rel[FCI_MAX_PATH];
+    char next_full[FCI_MAX_PATH];
+} walk_frame_t;
+
 static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                              bool follow_links, bool strict, uint32_t depth,
-                             walk_dir_id_t *ancestors,
+                             walk_dir_id_t *ancestors, walk_frame_t *frames,
                              fci_str_list_t *out, fci_err_t *err) {
     if (depth > 64U) {
         return fci_err_set(err, FCI_ERR_LIMIT, "directory nesting depth exceeded");
     }
-    char full[FCI_MAX_PATH];
+    walk_frame_t *fr = &frames[depth];
+    char         *full = fr->full;
     if (rel[0] == '\0') {
-        (void)snprintf(full, sizeof(full), "%s", root);
-    } else if (fci_path_join(full, sizeof(full), root, rel) != FCI_OK) {
+        (void)snprintf(full, FCI_MAX_PATH, "%s", root);
+    } else if (fci_path_join(full, FCI_MAX_PATH, root, rel) != FCI_OK) {
         return fci_err_set(err, FCI_ERR_LIMIT, "walk path too long");
     }
-    char full_w[FCI_MAX_PATH + 8U];
-    const char *full_use = fci_path_long(full, full_w, sizeof(full_w));
+    char       *full_w   = fr->full_w;
+    const char *full_use = fci_path_long(full, full_w, FCI_MAX_PATH + 8U);
 
 #if defined(FCI_OS_WINDOWS)
     fci_win_wstr_t wdir;
@@ -2941,8 +2951,8 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
             free(name);
             continue;
         }
-        char next_rel[FCI_MAX_PATH];
-        if (fci_path_join(next_rel, sizeof(next_rel), rel, name) != FCI_OK) {
+        char *next_rel = fr->next_rel;
+        if (fci_path_join(next_rel, FCI_MAX_PATH, rel, name) != FCI_OK) {
             free(name);
             FindClose(h);
             return fci_err_set(err, FCI_ERR_LIMIT, "walk rel path too long");
@@ -2952,8 +2962,8 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
         memset(&child_id, 0, sizeof(child_id));
 
         if (follow_links && (is_reparse || entry_is_dir)) {
-            char next_full[FCI_MAX_PATH];
-            if (fci_path_join(next_full, sizeof(next_full), full, name) != FCI_OK) {
+            char *next_full = fr->next_full;
+            if (fci_path_join(next_full, FCI_MAX_PATH, full, name) != FCI_OK) {
                 free(name);
                 FindClose(h);
                 return fci_err_set(err, FCI_ERR_LIMIT, "walk path too long");
@@ -3019,7 +3029,7 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                 ancestors[depth + 1U] = child_id;
             }
             fci_status_t rc = walk_rec(root, next_rel, skip_vcs, follow_links, strict,
-                                       depth + 1U, ancestors, out, err);
+                                       depth + 1U, ancestors, frames, out, err);
             if (rc != FCI_OK) {
                 FindClose(h);
                 return rc;
@@ -3079,10 +3089,10 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
         if (skip_vcs && walk_skip_build_dir(name)) {
             continue;
         }
-        char next_rel[FCI_MAX_PATH];
-        char next_full[FCI_MAX_PATH];
-        if (fci_path_join(next_rel, sizeof(next_rel), rel, name) != FCI_OK ||
-            fci_path_join(next_full, sizeof(next_full), full, name) != FCI_OK) {
+        char *next_rel  = fr->next_rel;
+        char *next_full = fr->next_full;
+        if (fci_path_join(next_rel, FCI_MAX_PATH, rel, name) != FCI_OK ||
+            fci_path_join(next_full, FCI_MAX_PATH, full, name) != FCI_OK) {
             closedir(d);
             return fci_err_set(err, FCI_ERR_LIMIT, "walk path too long");
         }
@@ -3115,7 +3125,7 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                 }
                 ancestors[depth + 1U] = child_id;
                 fci_status_t rc = walk_rec(root, next_rel, skip_vcs, true, strict,
-                                           depth + 1U, ancestors, out, err);
+                                           depth + 1U, ancestors, frames, out, err);
                 if (rc != FCI_OK) {
                     closedir(d);
                     return rc;
@@ -3143,7 +3153,7 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
             }
             if (S_ISDIR(lsb.st_mode)) {
                 fci_status_t rc = walk_rec(root, next_rel, skip_vcs, false, strict,
-                                           depth + 1U, ancestors, out, err);
+                                           depth + 1U, ancestors, frames, out, err);
                 if (rc != FCI_OK) {
                     closedir(d);
                     return rc;
@@ -3296,7 +3306,12 @@ static fci_status_t walk_files_impl(const char *root, bool skip_vcs, bool follow
         }
 #endif
     }
-    rc = walk_rec(root, "", skip_vcs, follow_links, strict, 0, ancestors, out, err);
+    walk_frame_t *frames = (walk_frame_t *)malloc(sizeof(*frames) * 66U);
+    if (frames == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "out of memory walking directory");
+    }
+    rc = walk_rec(root, "", skip_vcs, follow_links, strict, 0, ancestors, frames, out, err);
+    free(frames);
     if (rc == FCI_OK) {
         fci_str_list_sort(out);
     }
