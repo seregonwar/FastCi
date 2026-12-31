@@ -827,6 +827,73 @@ done:
 
 /* Scheduler queue-budget mutation: a job waiting almost its whole queue
  * deadline must still receive a fresh full execution budget once dispatched. */
+/* Wide child-process path/argv/cwd/env: copy the CLI into a Unicode directory
+ * and execute it through fci_proc_run with Unicode arguments and overrides. */
+static mut_result_t cat_wide_proc_spawn(mut_ctx_t *c) {
+    if (!fci_file_exists(FASTCI_TEST_BIN)) return MUT_SKIP;
+    unsigned base = mut_value(c);
+    unsigned mut  = mut_other(c, base);
+    char dir[FCI_MAX_PATH], exe[FCI_MAX_PATH], in1[FCI_MAX_PATH], in2[FCI_MAX_PATH];
+    char out1[FCI_MAX_PATH], out2[FCI_MAX_PATH], text[128];
+    if (!mut_work_path(c, dir, sizeof(dir), "wide_測試_😀") ||
+        !mut_work_path(c, exe, sizeof(exe),
+                       "wide_測試_😀/fastci_copy" MUT_EXE_EXT) ||
+        !mut_work_path(c, in1, sizeof(in1), "wide_測試_😀/in_one_測試.txt") ||
+        !mut_work_path(c, in2, sizeof(in2), "wide_測試_😀/in_two_測試.txt") ||
+        !mut_work_path(c, out1, sizeof(out1), "wide_測試_😀/out_one_測試.slz") ||
+        !mut_work_path(c, out2, sizeof(out2), "wide_測試_😀/out_two_測試.slz")) {
+        return MUT_FAIL;
+    }
+    if (fci_mkdir_p(dir, NULL) != FCI_OK ||
+        fci_copy_file(FASTCI_TEST_BIN, exe, NULL) != FCI_OK) {
+        return MUT_SKIP;
+    }
+    (void)snprintf(text, sizeof(text), "wide-base-%u\n", base);
+    if (!mut_write_text(in1, text, 0644U)) return MUT_FAIL;
+    (void)snprintf(text, sizeof(text), "wide-mut-%u\n", mut);
+    if (!mut_write_text(in2, text, 0644U)) return MUT_FAIL;
+
+    (void)snprintf(text, sizeof(text), "測試-😀-%u", base);
+    fci_env_kv_t env[1];
+    env[0].key = "FASTCI_MUT_WIDE_ENV";
+    env[0].val = text;
+    const char *argv[4] = {exe, "pack", out1, in1};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv;
+    spec.argc = 4U;
+    spec.cwd = dir;
+    spec.env = env;
+    spec.env_count = 1U;
+    spec.timeout_ms = 60000U;
+    spec.max_output_bytes = 64U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_status_t st = fci_proc_run(&spec, &res, &err);
+    int code = res.exit_code;
+    fci_proc_result_free(&res);
+    if (st != FCI_OK || code != 0 || !fci_file_exists(out1)) {
+        (void)snprintf(c->detail, sizeof(c->detail),
+                       "wide child spawn failed st=%d code=%d", (int)st, code);
+        return MUT_FAIL;
+    }
+    const char *argv2[4] = {exe, "pack", out2, in2};
+    spec.argv = argv2;
+    memset(&res, 0, sizeof(res));
+    fci_err_clear(&err);
+    st = fci_proc_run(&spec, &res, &err);
+    code = res.exit_code;
+    fci_proc_result_free(&res);
+    if (st != FCI_OK || code != 0 || !fci_file_exists(out2)) {
+        (void)snprintf(c->detail, sizeof(c->detail),
+                       "wide child spawn (mutated) failed st=%d code=%d", (int)st, code);
+        return MUT_FAIL;
+    }
+    return MUT_PASS;
+}
+
 static mut_result_t cat_dist_sched_budget(mut_ctx_t *c) {
     unsigned base = mut_value(c);
     uint32_t timeout_ms = 1000U + (uint32_t)base * 10U;
@@ -1625,6 +1692,7 @@ static const mut_category_t k_categories[] = {
     {"rust_cargo",    cat_rust_cargo},
     {"rust_option_env", cat_rust_option_env},
     {"dist_sched_budget", cat_dist_sched_budget},
+    {"wide_proc_spawn", cat_wide_proc_spawn},
     {"embed",         cat_embed},
     {"wp_include",    cat_wp_include},
     {"listing",       cat_listing},
