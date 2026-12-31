@@ -16,6 +16,7 @@
 #include "fastci/err.h"
 #include "fastci/hash.h"
 #include "fastci/manifest.h"
+#include "fastci/net.h"
 #include "fastci/os.h"
 #include "fastci/remote_cas.h"
 #include "fastci/report.h"
@@ -364,6 +365,215 @@ static void test_manifest_and_dag(void) {
     fci_err_clear(&err);
     EXPECT_EQ_U64(fci_manifest_parse_mem(k_unsafe_json, sizeof(k_unsafe_json) - 1U, ".", &p, &err),
                   FCI_ERR_UNSAFE);
+}
+
+static bool test_buf_append(char *buf, size_t cap, size_t *pos, const char *s) {
+    size_t len = strlen(s);
+    if (len >= cap - *pos) {
+        return false;
+    }
+    memcpy(buf + *pos, s, len);
+    *pos += len;
+    buf[*pos] = '\0';
+    return true;
+}
+
+/* Builds a manifest whose matrix has a large string value plus tag_count small
+ * values, and a cmd referencing ${matrix.big} ref_count times either inside one
+ * argument or across separate arguments. */
+static char *build_expansion_manifest(size_t big_len, size_t tag_count,
+                                      size_t ref_count, bool same_arg,
+                                      size_t *out_len) {
+    size_t cap = big_len + 65536U;
+    char *buf = (char *)malloc(cap);
+    if (buf == NULL) {
+        return NULL;
+    }
+    size_t pos = 0U;
+    buf[0] = '\0';
+    bool ok = test_buf_append(
+        buf, cap, &pos,
+        "{\"jobs\":[{\"id\":\"m-${matrix.tag}\",\"matrix\":{\"big\":[\"");
+    if (ok) {
+        if (pos + big_len >= cap) {
+            ok = false;
+        } else {
+            memset(buf + pos, 'A', big_len);
+            pos += big_len;
+            buf[pos] = '\0';
+        }
+    }
+    ok = ok && test_buf_append(buf, cap, &pos, "\"],\"tag\":[");
+    for (size_t i = 0U; ok && i < tag_count; ++i) {
+        char tag[32];
+        (void)snprintf(tag, sizeof(tag), "%s\"t%zu\"", i ? "," : "", i);
+        ok = test_buf_append(buf, cap, &pos, tag);
+    }
+    ok = ok && test_buf_append(buf, cap, &pos, "]},\"cmd\":[");
+    if (same_arg) {
+        ok = ok && test_buf_append(buf, cap, &pos, "\"");
+        for (size_t i = 0U; ok && i < ref_count; ++i) {
+            ok = test_buf_append(buf, cap, &pos, "${matrix.big}");
+        }
+        ok = ok && test_buf_append(buf, cap, &pos, "\"");
+    } else {
+        for (size_t i = 0U; ok && i < ref_count; ++i) {
+            ok = ok && test_buf_append(buf, cap, &pos,
+                                       i ? ",\"${matrix.big}\"" : "\"${matrix.big}\"");
+        }
+    }
+    ok = ok && test_buf_append(buf, cap, &pos, "]}]}");
+    if (!ok) {
+        free(buf);
+        return NULL;
+    }
+    if (out_len != NULL) {
+        *out_len = pos;
+    }
+    return buf;
+}
+
+/* ---- 4b. Manifest expansion budgets reject amplification with FCI_ERR_LIMIT ---- */
+static void test_manifest_expansion_limits(void) {
+    const size_t big_len = 1024U * 1024U;
+    size_t       len     = 0U;
+    fci_pipeline_t p;
+    fci_err_t      err;
+
+    /* One argument expanding to > 4 MiB must fail with the per-string limit. */
+    char *json = build_expansion_manifest(big_len, 1U, 5U, true, &len);
+    EXPECT_TRUE(json != NULL);
+    if (json != NULL) {
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_manifest_parse_mem(json, len, ".", &p, &err), FCI_ERR_LIMIT);
+        EXPECT_TRUE(strstr(err.msg, "limit") != NULL);
+        fci_pipeline_destroy(&p);
+        free(json);
+    }
+
+    /* 8 matrix combinations x 512 args x 1 MiB would have expanded to 4 GiB. */
+    json = build_expansion_manifest(big_len, 8U, 512U, false, &len);
+    EXPECT_TRUE(json != NULL);
+    if (json != NULL) {
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_manifest_parse_mem(json, len, ".", &p, &err), FCI_ERR_LIMIT);
+        EXPECT_TRUE(strstr(err.msg, "limit") != NULL);
+        fci_pipeline_destroy(&p);
+        free(json);
+    }
+}
+
+/* ---- 4c. Canonical output paths and overlap validation ---- */
+static void test_manifest_canonical_output_overlap(void) {
+    fci_pipeline_t p;
+    fci_err_t      err;
+
+    static const char k_dot_overlap[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"out/./x\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"out/x\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_dot_overlap, sizeof(k_dot_overlap) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+    fci_pipeline_destroy(&p);
+
+    static const char k_slash_overlap[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"out//x\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"out/x\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_slash_overlap, sizeof(k_slash_overlap) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+    fci_pipeline_destroy(&p);
+
+    static const char k_prefix_overlap[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"build\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"build/./sub//out.o\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_prefix_overlap, sizeof(k_prefix_overlap) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+    fci_pipeline_destroy(&p);
+
+    /* Ordered jobs may share outputs, and stored outputs use the canonical form. */
+    static const char k_ordered[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"out/./x\"]},"
+        "{\"id\":\"b\",\"needs\":[\"a\"],\"cmd\":[\"y\"],\"outputs\":[\"out//x\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_ordered, sizeof(k_ordered) - 1U, ".", &p, &err), FCI_OK);
+    EXPECT_EQ_U64(p.job_count, 2U);
+    EXPECT_STREQ(p.jobs[0].outputs[0], "out/x");
+    EXPECT_STREQ(p.jobs[1].outputs[0], "out/x");
+    fci_pipeline_destroy(&p);
+
+    /* Case-insensitive overlap on Windows/macOS, case-sensitive on POSIX. */
+    static const char k_case_paths[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"Out/X\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"out/x\"]}"
+        "]}";
+    fci_err_clear(&err);
+#if defined(FCI_OS_WINDOWS) || defined(FCI_OS_MACOS)
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_case_paths, sizeof(k_case_paths) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+#else
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_case_paths, sizeof(k_case_paths) - 1U, ".", &p, &err),
+                  FCI_OK);
+#endif
+    fci_pipeline_destroy(&p);
+}
+
+/* ---- 4d. Many-output overlap check stays fast and catches prefix overlaps ---- */
+static void test_manifest_many_outputs_overlap(void) {
+    enum { NJOBS = 128, NOUT = 32 };
+    size_t cap = 512U * 1024U;
+    char  *json = (char *)malloc(cap);
+    EXPECT_TRUE(json != NULL);
+    if (json == NULL) {
+        return;
+    }
+
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t pos = 0U;
+        bool   ok  = test_buf_append(json, cap, &pos, "{\"jobs\":[");
+        for (unsigned i = 0U; ok && i < (unsigned)NJOBS; ++i) {
+            char item[96];
+            (void)snprintf(item, sizeof(item),
+                           "%s{\"id\":\"j%03u\",\"cmd\":[\"true\"],\"outputs\":[",
+                           i ? "," : "", i);
+            ok = test_buf_append(json, cap, &pos, item);
+            for (unsigned o = 0U; ok && o < (unsigned)NOUT; ++o) {
+                if (pass == 1 && i == (unsigned)(NJOBS - 1) && o == (unsigned)(NOUT - 1)) {
+                    ok = test_buf_append(json, cap, &pos, ",\"out/j000\"");
+                } else {
+                    (void)snprintf(item, sizeof(item), "%s\"out/j%03u/f%02u.bin\"",
+                                   o ? "," : "", i, o);
+                    ok = test_buf_append(json, cap, &pos, item);
+                }
+            }
+            ok = ok && test_buf_append(json, cap, &pos, "]}");
+        }
+        ok = ok && test_buf_append(json, cap, &pos, "]}");
+        EXPECT_TRUE(ok);
+
+        fci_pipeline_t p;
+        fci_err_t      err;
+        fci_err_clear(&err);
+        fci_status_t st = fci_manifest_parse_mem(json, pos, ".", &p, &err);
+        if (pass == 0) {
+            EXPECT_EQ_U64(st, FCI_OK);
+            EXPECT_EQ_U64(p.job_count, (uint64_t)NJOBS);
+        } else {
+            EXPECT_EQ_U64(st, FCI_ERR_INVAL);
+        }
+        fci_pipeline_destroy(&p);
+    }
+    free(json);
 }
 
 /* ---- 5. ASM-accelerated C/C++ #include dep scanner ---- */
@@ -5755,6 +5965,101 @@ static void test_stats_log_rollover(void) {
 /* Two statcache instances opened before either flush both start empty. The
  * second flush must merge the first instance's entries, not overwrite them:
  * concurrent processes lose each other's hashes with last-writer-wins. */
+/* A truncated statcache record, wrong count or trailing garbage (even with a
+ * recomputed CRC) must discard the whole cache file rather than loading a
+ * partial table. */
+static void test_statcache_reject_malformed_framing(void) {
+    char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_scframe_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(sc_path, sizeof(sc_path), root, "statcache.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f1, sizeof(f1), root, "a.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f2, sizeof(f2), root, "b.bin"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *p1 = "statcache-frame-alpha-111";
+    const char *p2 = "statcache-frame-beta-222";
+    EXPECT_EQ_U64(fci_write_file_atomic(f1, p1, strlen(p1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(f2, p2, strlen(p2), 0644U, &err), FCI_OK);
+
+    fci_statcache_t *sc = fci_statcache_open(sc_path);
+    EXPECT_TRUE(sc != NULL);
+    fci_digest_t d;
+    bool hit = false;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f2, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_EQ_U64(fci_statcache_flush(sc, &err), FCI_OK);
+    fci_statcache_close(sc);
+
+    /* Baseline: valid cache hits. */
+    sc = fci_statcache_open(sc_path);
+    hit = false;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(hit);
+    fci_statcache_close(sc);
+
+    uint8_t *raw = NULL;
+    size_t   raw_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(sc_path, 1024U * 1024U, &raw, &raw_len, &err), FCI_OK);
+    EXPECT_TRUE(raw != NULL && raw_len >= 48U + 2U * 96U);
+
+    /* Wrong count fields (1 or 3 instead of 2) leave the CRC untouched and
+     * previously loaded a partial table. */
+    for (unsigned bad_count = 1U; bad_count <= 3U; bad_count += 2U) {
+        uint8_t *mut = (uint8_t *)malloc(raw_len);
+        EXPECT_TRUE(mut != NULL);
+        if (mut == NULL) {
+            free(raw);
+            return;
+        }
+        memcpy(mut, raw, raw_len);
+        mut[8]  = (uint8_t)(bad_count & 0xFFU);
+        mut[9]  = (uint8_t)((bad_count >> 8U) & 0xFFU);
+        mut[10] = 0U;
+        mut[11] = 0U;
+        EXPECT_EQ_U64(fci_write_file_atomic(sc_path, mut, raw_len, 0600U, &err), FCI_OK);
+        free(mut);
+        sc = fci_statcache_open(sc_path);
+        const char *files[2] = {f1, f2};
+        for (size_t i = 0U; i < 2U; ++i) {
+            hit = true;
+            EXPECT_EQ_U64(fci_statcache_hash_file(sc, files[i], &d, NULL, &hit, &err), FCI_OK);
+            EXPECT_TRUE(!hit);
+        }
+        fci_statcache_close(sc);
+    }
+
+    /* Trailing garbage with a valid recomputed CRC: previously accepted the
+     * original records and ignored the tail. */
+    uint8_t *tail = (uint8_t *)malloc(raw_len + 1U);
+    EXPECT_TRUE(tail != NULL);
+    if (tail == NULL) {
+        free(raw);
+        return;
+    }
+    memcpy(tail, raw, raw_len);
+    tail[raw_len] = 0xAAU;
+    uint32_t crc = fci_crc32c(tail + 16U, raw_len + 1U - 16U);
+    tail[12] = (uint8_t)(crc & 0xFFU);
+    tail[13] = (uint8_t)((crc >> 8U) & 0xFFU);
+    tail[14] = (uint8_t)((crc >> 16U) & 0xFFU);
+    tail[15] = (uint8_t)((crc >> 24U) & 0xFFU);
+    EXPECT_EQ_U64(fci_write_file_atomic(sc_path, tail, raw_len + 1U, 0600U, &err), FCI_OK);
+    free(tail);
+    free(raw);
+
+    sc = fci_statcache_open(sc_path);
+    hit = true;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    fci_statcache_close(sc);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 static void test_statcache_flush_merge(void) {
     char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], scpath[FCI_MAX_PATH];
     char f1[FCI_MAX_PATH], f2[FCI_MAX_PATH];
@@ -8888,6 +9193,508 @@ static void test_remote_cas_http_framing_security(void) {
     (void)pthread_join(sth, NULL);
 #endif
     EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- 22b. Remote CAS wall-clock deadlines & out-of-band file limits (#212) ---- */
+static bool test_rc_make_parent_dirs(const char *file_path) {
+    char dir[FCI_MAX_PATH];
+    size_t n = strlen(file_path);
+    if (n >= sizeof(dir)) return false;
+    memcpy(dir, file_path, n + 1U);
+    char *s1  = strrchr(dir, '/');
+    char *s2  = strrchr(dir, '\\');
+    char *sep = (s1 > s2) ? s1 : s2;
+    if (sep == NULL || sep == dir) return true;
+    *sep = '\0';
+    return fci_mkdir_p(dir, NULL) == FCI_OK;
+}
+
+static void test_remote_cas_file_limits(void) {
+    enum {
+        TEST_RC_MAX_META = 16 * 1024 * 1024,
+        TEST_RC_MAX_BODY = 256 * 1024 * 1024
+    };
+    char root[FCI_MAX_PATH], remote_dir[FCI_MAX_PATH], remote_url[FCI_MAX_PATH + 16U];
+    char cas_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rlim_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(remote_dir, sizeof(remote_dir), root, "remote"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_dir, sizeof(cas_dir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(remote_dir, NULL), FCI_OK);
+    (void)snprintf(remote_url, sizeof(remote_url), "file://%s", remote_dir);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cas_dir, 1U, &err), FCI_OK);
+
+    fci_remote_cas_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.url        = remote_url;
+    opts.timeout_ms = 2000U;
+    opts.read_only  = true;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&opts, &err);
+    EXPECT_TRUE(rc != NULL);
+
+    /* Oversized metadata (> 16 MiB) must be rejected before copying/reading. */
+    fci_digest_t key;
+    char         hex[65];
+    fci_blake3("oversized-meta-key", 19U, &key);
+    fci_digest_to_hex(&key, hex);
+    char meta_path[FCI_MAX_PATH + 128U];
+    (void)snprintf(meta_path, sizeof(meta_path), "%s/ac/%.2s/%s.json",
+                   remote_dir, hex, hex);
+    EXPECT_TRUE(test_rc_make_parent_dirs(meta_path));
+    {
+        FILE *fp = fci_fopen_utf8(meta_path, "wb");
+        EXPECT_TRUE(fp != NULL);
+        uint8_t *zbuf = (uint8_t *)calloc(1U, 1024U * 1024U);
+        EXPECT_TRUE(zbuf != NULL);
+        bool wrote_ok = true;
+        for (unsigned i = 0U; i < 17U; ++i) {
+            if (fwrite(zbuf, 1U, 1024U * 1024U, fp) != 1024U * 1024U) {
+                wrote_ok = false;
+                break;
+            }
+        }
+        free(zbuf);
+        EXPECT_EQ_U64(fclose(fp), 0);
+        EXPECT_TRUE(wrote_ok);
+    }
+    fci_remote_cas_stats_t before, after;
+    fci_remote_cas_stats(rc, &before);
+    uint64_t t0  = fci_now_ns();
+    bool     hit = true;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc, &cas, &key, &hit), FCI_OK);
+    uint64_t elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+    EXPECT_TRUE(!hit);
+    EXPECT_TRUE(elapsed_ms < 3000ULL);
+    fci_remote_cas_stats(rc, &after);
+    EXPECT_TRUE(after.errors > before.errors);
+
+    /* Oversized blob (> 256 MiB, sparse) must be rejected from stat alone. */
+    fci_blake3("oversized-blob-key", 19U, &key);
+    fci_digest_to_hex(&key, hex);
+    char blob_path[FCI_MAX_PATH + 128U];
+    (void)snprintf(blob_path, sizeof(blob_path), "%s/blobs/%.2s/%s.blob",
+                   remote_dir, hex, hex);
+    EXPECT_TRUE(test_rc_make_parent_dirs(blob_path));
+    bool made_sparse = false;
+#if defined(FCI_OS_WINDOWS)
+    HANDLE h = CreateFileA(blob_path, GENERIC_WRITE, 0U, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG)TEST_RC_MAX_BODY + 1LL;
+        made_sparse = (SetFilePointerEx(h, li, NULL, FILE_BEGIN) != 0);
+        if (made_sparse) made_sparse = (SetEndOfFile(h) != 0);
+        CloseHandle(h);
+    }
+#else
+    int fd = open(blob_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        made_sparse = (ftruncate(fd, (off_t)TEST_RC_MAX_BODY + 1) == 0);
+        (void)close(fd);
+    }
+#endif
+    EXPECT_TRUE(made_sparse);
+    fci_remote_cas_stats(rc, &before);
+    t0  = fci_now_ns();
+    hit = true;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas, &key, &hit), FCI_OK);
+    elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+    EXPECT_TRUE(!hit && elapsed_ms < 3000ULL);
+    fci_remote_cas_stats(rc, &after);
+    EXPECT_TRUE(after.errors > before.errors);
+
+#if !defined(FCI_OS_WINDOWS)
+    /* Symlink to /dev/zero and a FIFO must be rejected without blocking/reading. */
+    char special_path[FCI_MAX_PATH + 128U];
+    fci_blake3("symlink-zero-key", 17U, &key);
+    fci_digest_to_hex(&key, hex);
+    (void)snprintf(special_path, sizeof(special_path), "%s/blobs/%.2s/%s.blob",
+                   remote_dir, hex, hex);
+    EXPECT_TRUE(test_rc_make_parent_dirs(special_path));
+    if (symlink("/dev/zero", special_path) == 0) {
+        fci_remote_cas_stats(rc, &before);
+        t0  = fci_now_ns();
+        hit = true;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas, &key, &hit), FCI_OK);
+        elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+        EXPECT_TRUE(!hit && elapsed_ms < 2000ULL);
+        fci_remote_cas_stats(rc, &after);
+        EXPECT_TRUE(after.errors > before.errors);
+        (void)unlink(special_path);
+    }
+    fci_blake3("fifo-blob-key", 14U, &key);
+    fci_digest_to_hex(&key, hex);
+    (void)snprintf(special_path, sizeof(special_path), "%s/blobs/%.2s/%s.blob",
+                   remote_dir, hex, hex);
+    EXPECT_TRUE(test_rc_make_parent_dirs(special_path));
+    if (mkfifo(special_path, 0600) == 0) {
+        fci_remote_cas_stats(rc, &before);
+        t0  = fci_now_ns();
+        hit = true;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas, &key, &hit), FCI_OK);
+        elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+        EXPECT_TRUE(!hit && elapsed_ms < 2000ULL);
+        fci_remote_cas_stats(rc, &after);
+        EXPECT_TRUE(after.errors > before.errors);
+        (void)unlink(special_path);
+    }
+#endif
+
+    fci_remote_cas_close(rc);
+    (void)fci_remove_tree(root, NULL);
+}
+
+typedef struct {
+    uint16_t     port;
+    bool         body_mode;
+    volatile int ready;
+    bool         closed;
+    bool         saw_http;
+    uint64_t     elapsed_ms;
+} test_slowloris_arg_t;
+
+static void test_slowloris_thread(void *arg) {
+    test_slowloris_arg_t *a = (test_slowloris_arg_t *)arg;
+    char port_str[16];
+    (void)snprintf(port_str, sizeof(port_str), "%u", (unsigned)a->port);
+    fci_sock_t s = fci_sock_connect_host("127.0.0.1", port_str, 3000U);
+    if (s == FCI_INVALID_SOCK) {
+        a->ready = 1;
+        return;
+    }
+    fci_sock_set_nodelay(s);
+    char init[512];
+    int  n = 0;
+    if (a->body_mode) {
+        char hex[65];
+        memset(hex, 'a', 64U);
+        hex[64] = '\0';
+        n = snprintf(init, sizeof(init),
+                     "PUT /cas/%s HTTP/1.1\r\n"
+                     "Host: 127.0.0.1\r\n"
+                     "Content-Length: 64\r\n"
+                     "Connection: close\r\n\r\nx",
+                     hex);
+    } else {
+        n = snprintf(init, sizeof(init),
+                     "GET /healthz HTTP/1.1\r\n"
+                     "Host: 127.0.0.1\r\n"
+                     "X-Slow: ");
+    }
+    if (n <= 0 || (size_t)n >= sizeof(init) ||
+        !fci_sock_send_all(s, (const uint8_t *)init, (size_t)n)) {
+        a->ready = 1;
+        a->closed = true;
+        fci_sock_close(s);
+        return;
+    }
+    uint64_t start = fci_now_ns();
+    a->ready = 1;
+    uint64_t deadline   = start + 2500ULL * 1000000ULL;
+    uint64_t next_send  = start + 25ULL * 1000000ULL;
+    char     resp[512];
+    size_t   rpos = 0U;
+    bool     closed = false;
+    while (fci_now_ns() < deadline) {
+        uint64_t now = fci_now_ns();
+        if (now >= next_send) {
+            uint8_t ch = (uint8_t)'a';
+            if (!fci_sock_send_all(s, &ch, 1U)) {
+                closed = true;
+                break;
+            }
+            next_send = now + 25ULL * 1000000ULL;
+        }
+        uint64_t wait_until = next_send;
+        if (wait_until > deadline) wait_until = deadline;
+        uint64_t slice = fci_now_ns() + 20ULL * 1000000ULL;
+        if (slice > wait_until) slice = wait_until;
+        int w = fci_sock_wait_ready(s, false, slice);
+        if (w < 0) {
+            closed = true;
+            break;
+        }
+        if (w > 0 && rpos + 1U < sizeof(resp)) {
+            int64_t rn = 0;
+            fci_net_io_result_t rr = fci_sock_recv_some_deadline(
+                s, (uint8_t *)resp + rpos, sizeof(resp) - 1U - rpos,
+                fci_now_ns() + 100ULL * 1000000ULL, &rn);
+            if (rr == FCI_NET_IO_OK && rn > 0) {
+                rpos += (size_t)rn;
+                resp[rpos] = '\0';
+                if (strstr(resp, "HTTP/1.1 ") != NULL) a->saw_http = true;
+                if (strstr(resp, "HTTP/1.1 408") != NULL) {
+                    closed = true;
+                    break;
+                }
+            } else if (rr != FCI_NET_IO_TIMEOUT) {
+                closed = true;
+                break;
+            }
+        }
+    }
+    a->elapsed_ms = (fci_now_ns() - start) / 1000000ULL;
+    a->closed     = closed;
+    fci_sock_close(s);
+}
+
+static void test_remote_cas_http_slowloris_deadline(void) {
+    char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rslow_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(srv_dir, NULL), FCI_OK);
+
+    uint16_t       bound_port = 0U;
+    volatile int   ready      = 0;
+    test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.workers        = 2U;
+    srv_arg.opts.max_requests   = 2U; /* body-trickle PUT + /healthz */
+    srv_arg.opts.timeout_ms     = 400U;
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+#else
+    pthread_t sth;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&sth, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+    for (uint32_t w = 0U; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    test_slowloris_arg_t args[2];
+    fci_thread_t        *threads[2];
+    memset(args, 0, sizeof(args));
+    memset(threads, 0, sizeof(threads));
+    for (unsigned i = 0U; i < 2U; ++i) {
+        args[i].port      = bound_port;
+        args[i].body_mode = (i == 1U);
+        threads[i]        = fci_thread_create(test_slowloris_thread, &args[i]);
+        EXPECT_TRUE(threads[i] != NULL);
+    }
+    for (uint32_t w = 0U; w < 400U; ++w) {
+        if (args[0].ready && args[1].ready) break;
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(args[0].ready && args[1].ready);
+    test_sleep_ms(50U); /* let both workers dequeue the slow connections */
+
+    char url[128];
+    (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)bound_port);
+    fci_remote_cas_opts_t popts;
+    memset(&popts, 0, sizeof(popts));
+    popts.url        = url;
+    popts.timeout_ms = 3000U;
+    popts.read_only  = true;
+    fci_remote_cas_t *rc_ping = fci_remote_cas_open(&popts, NULL);
+    fci_status_t      pst      = FCI_ERR_IO;
+    uint64_t          ping_ms  = 0U;
+    if (rc_ping != NULL) {
+        uint64_t rtt = 0U;
+        char     detail[128];
+        uint64_t pt0 = fci_now_ns();
+        pst = fci_remote_cas_ping(rc_ping, &rtt, detail, sizeof(detail));
+        ping_ms = (fci_now_ns() - pt0) / 1000000ULL;
+        fci_remote_cas_close(rc_ping);
+    }
+    for (unsigned i = 0U; i < 2U; ++i) {
+        if (threads[i] != NULL) fci_thread_join(threads[i]);
+    }
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)sth, 5000U);
+    CloseHandle((HANDLE)sth);
+#else
+    (void)pthread_join(sth, NULL);
+#endif
+    EXPECT_EQ_U64(pst, FCI_OK);
+    EXPECT_TRUE(ping_ms < 3000ULL);
+    for (unsigned i = 0U; i < 2U; ++i) {
+        EXPECT_TRUE(args[i].closed);
+        EXPECT_TRUE(args[i].elapsed_ms >= 150ULL && args[i].elapsed_ms < 2500ULL);
+    }
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+    (void)fci_remove_tree(root, NULL);
+}
+
+typedef struct {
+    fci_sock_t listen_sock;
+    bool       body_mode;
+    bool       accepted;
+} test_trickle_srv_t;
+
+static bool test_trickle_listener_open(test_trickle_srv_t *s, uint16_t *port_out) {
+    fci_net_init_once();
+    fci_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == FCI_INVALID_SOCK) return false;
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one,
+                     FCI_SOCKLEN_CAST(sizeof(one)));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port   = 0;
+    (void)inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (bind(fd, (const struct sockaddr *)&addr, FCI_SOCKLEN_CAST(sizeof(addr))) != 0 ||
+        listen(fd, 4) != 0) {
+        fci_sock_close(fd);
+        return false;
+    }
+#if defined(FCI_OS_WINDOWS)
+    int alen = (int)sizeof(addr);
+#else
+    socklen_t alen = (socklen_t)sizeof(addr);
+#endif
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
+        fci_sock_close(fd);
+        return false;
+    }
+    *port_out      = ntohs(addr.sin_port);
+    s->listen_sock = fd;
+    return true;
+}
+
+static void test_trickle_srv_thread(void *arg) {
+    test_trickle_srv_t *s = (test_trickle_srv_t *)arg;
+    fci_sock_t c = accept(s->listen_sock, NULL, NULL);
+    if (c == FCI_INVALID_SOCK) return;
+    s->accepted = true;
+    fci_sock_set_nodelay(c);
+    fci_sock_set_timeouts(c, 2000U);
+    char hex[65];
+    memset(hex, '0', 64U);
+    hex[64] = '\0';
+    char hdr[320];
+    int  hn = snprintf(hdr, sizeof(hdr),
+                       "HTTP/1.1 200 OK\r\n"
+                       "Server: fastci-trickle-test\r\n"
+                       "Content-Type: application/octet-stream\r\n"
+                       "Content-Length: 128\r\n"
+                       "X-FastCi-Blake3: %s\r\n"
+                       "Connection: close\r\n\r\n",
+                       hex);
+    uint64_t deadline = fci_now_ns() + 1200ULL * 1000000ULL;
+    bool     alive    = (hn > 0 && (size_t)hn < sizeof(hdr));
+    if (alive && !s->body_mode) {
+        for (size_t i = 0U; i < (size_t)hn && alive && fci_now_ns() < deadline; ++i) {
+            if (!fci_sock_send_all(c, (const uint8_t *)(hdr + i), 1U)) {
+                alive = false;
+                break;
+            }
+            fci_sleep_ms(25U);
+        }
+    } else if (alive) {
+        if (!fci_sock_send_all(c, (const uint8_t *)hdr, (size_t)hn)) {
+            alive = false;
+        }
+        uint8_t b = 0U;
+        while (alive && fci_now_ns() < deadline) {
+            if (!fci_sock_send_all(c, &b, 1U)) {
+                alive = false;
+                break;
+            }
+            fci_sleep_ms(25U);
+        }
+    }
+    (void)alive;
+    fci_sock_close(c);
+}
+
+static void test_remote_cas_client_io_deadlines(void) {
+    char root[FCI_MAX_PATH], cas_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rcto_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cas_dir, sizeof(cas_dir), root, "cas"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cas_dir, 1U, &err), FCI_OK);
+
+    for (unsigned mode = 0U; mode < 2U; ++mode) {
+        test_trickle_srv_t srv;
+        memset(&srv, 0, sizeof(srv));
+        uint16_t port = 0U;
+        EXPECT_TRUE(test_trickle_listener_open(&srv, &port));
+        srv.body_mode = (mode == 1U);
+        fci_thread_t *th = fci_thread_create(test_trickle_srv_thread, &srv);
+        EXPECT_TRUE(th != NULL);
+        char url[128];
+        (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)port);
+        fci_remote_cas_opts_t ropts;
+        memset(&ropts, 0, sizeof(ropts));
+        ropts.url        = url;
+        ropts.timeout_ms = 350U;
+        ropts.read_only  = true;
+        fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+        EXPECT_TRUE(rc != NULL);
+        fci_digest_t key;
+        fci_blake3("client-trickle-key", 19U, &key);
+        fci_remote_cas_stats_t before, after;
+        fci_remote_cas_stats(rc, &before);
+        bool     hit = true;
+        uint64_t t0  = fci_now_ns();
+        fci_status_t st = fci_remote_cas_fetch_blob(rc, &cas, &key, &hit);
+        uint64_t elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+        fci_remote_cas_stats(rc, &after);
+        fci_thread_join(th);
+        fci_sock_close(srv.listen_sock);
+        EXPECT_TRUE(srv.accepted);
+        EXPECT_EQ_U64(st, FCI_OK);
+        EXPECT_TRUE(!hit);
+        EXPECT_TRUE(after.errors > before.errors);
+        EXPECT_TRUE(elapsed_ms >= 150ULL && elapsed_ms < 1500ULL);
+        fci_remote_cas_close(rc);
+    }
+
+    /* Client PUT response-header deadline against a trickling server. */
+    {
+        test_trickle_srv_t srv;
+        memset(&srv, 0, sizeof(srv));
+        uint16_t port = 0U;
+        EXPECT_TRUE(test_trickle_listener_open(&srv, &port));
+        srv.body_mode = false;
+        fci_thread_t *th = fci_thread_create(test_trickle_srv_thread, &srv);
+        EXPECT_TRUE(th != NULL);
+        char url[128];
+        (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)port);
+        fci_remote_cas_opts_t ropts;
+        memset(&ropts, 0, sizeof(ropts));
+        ropts.url        = url;
+        ropts.timeout_ms = 350U;
+        fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+        EXPECT_TRUE(rc != NULL);
+        const char *body = "client-put-timeout-payload";
+        fci_digest_t key;
+        fci_blake3(body, strlen(body), &key);
+        EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas, &key, body, strlen(body), &err), FCI_OK);
+        fci_remote_cas_stats_t before, after;
+        fci_remote_cas_stats(rc, &before);
+        uint64_t t0 = fci_now_ns();
+        fci_status_t st = fci_remote_cas_push_blob_checked(rc, &cas, &key);
+        uint64_t elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+        fci_remote_cas_stats(rc, &after);
+        fci_thread_join(th);
+        fci_sock_close(srv.listen_sock);
+        EXPECT_TRUE(srv.accepted);
+        EXPECT_TRUE(st != FCI_OK);
+        EXPECT_TRUE(after.errors > before.errors);
+        EXPECT_TRUE(elapsed_ms >= 150ULL && elapsed_ms < 1500ULL);
+        fci_remote_cas_close(rc);
+    }
+
     (void)fci_remove_tree(root, NULL);
 }
 
@@ -15800,6 +16607,64 @@ static void test_audit_regressions_128_core(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Corrupting covered FCDM header fields (combined_digest or version) must
+ * invalidate the direct-mode manifest and force a recompile; a fresh compile
+ * rewrites a valid manifest that hits again. */
+static bool test_direct_manifest_crc_roundtrip(const fci_ccache_opts_t *copts,
+                                               const char *cdir, const char *obj,
+                                               const char *const *argv, size_t argc) {
+    fci_err_t err;
+    fci_err_clear(&err);
+    char mdir[FCI_MAX_PATH], mpath[FCI_MAX_PATH];
+    if (fci_path_join(mdir, sizeof(mdir), cdir, "manifests") != FCI_OK) return false;
+    fci_str_list_t list;
+    memset(&list, 0, sizeof(list));
+    if (fci_walk_files(mdir, false, &list, &err) != FCI_OK || list.count == 0U) {
+        fci_str_list_free(&list);
+        return false;
+    }
+    if (fci_path_join(mpath, sizeof(mpath), mdir, list.paths[0]) != FCI_OK) {
+        fci_str_list_free(&list);
+        return false;
+    }
+    fci_str_list_free(&list);
+
+    uint8_t *raw = NULL;
+    size_t   raw_len = 0U;
+    if (fci_read_file(mpath, 1024U * 1024U, &raw, &raw_len, &err) != FCI_OK ||
+        raw == NULL || raw_len < 88U) {
+        free(raw);
+        return false;
+    }
+    /* New manifests carry FCDM v3 with CRC over the full header. */
+    if (raw[0] != 'F' || raw[1] != 'C' || raw[2] != 'D' || raw[3] != 'M' ||
+        raw[4] != 3U || raw[5] != 0U || raw[6] != 0U || raw[7] != 0U) {
+        free(raw);
+        return false;
+    }
+    /* Tamper with combined_digest without updating the CRC. A loader that
+     * accepted it would use the corrupted digest and miss the object cache;
+     * CRC rejection falls back to compiler scanning and still hits. */
+    raw[16] ^= 0xFFU;
+    if (fci_write_file_atomic(mpath, raw, raw_len, 0644U, &err) != FCI_OK) {
+        free(raw);
+        return false;
+    }
+    free(raw);
+    (void)fci_remove_file(obj);
+    fci_ccache_stats_t st;
+    if (fci_ccache_exec(copts, argv, argc, &st, &err) != FCI_OK ||
+        st.exit_code != 0 || !st.cache_hit) {
+        return false;
+    }
+    (void)fci_remove_file(obj);
+    if (fci_ccache_exec(copts, argv, argc, &st, &err) != FCI_OK ||
+        st.exit_code != 0 || !st.cache_hit) {
+        return false;
+    }
+    return true;
+}
+
 static void test_perf_hotpath_manifest_statcache_and_simd(void) {
     char root[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_perf_%llu",
@@ -16023,6 +16888,7 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
         EXPECT_EQ_U64(fci_write_file_atomic(hdr1, "#define VAL 33\n", 15U, 0644U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 7U, &s4, &err), FCI_OK);
         EXPECT_TRUE(!s4.cache_hit && s4.exit_code == 0);
+        EXPECT_TRUE(test_direct_manifest_crc_roundtrip(&copts, cdir, obj, cc_argv, 7U));
         {
             fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
             fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
@@ -16070,6 +16936,7 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
         EXPECT_EQ_U64(fci_write_file_atomic(hdr1, "#define VAL 33\n", 15U, 0644U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 7U, &s4, &err), FCI_OK);
         EXPECT_TRUE(!s4.cache_hit && s4.exit_code == 0);
+        EXPECT_TRUE(test_direct_manifest_crc_roundtrip(&copts, cdir, obj, cl_argv, 7U));
         {
             fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
             fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
@@ -17133,6 +18000,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_asm_differential_kernels);
     RUN_TEST(test_arena_and_safety);
     RUN_TEST(test_manifest_and_dag);
+    RUN_TEST(test_manifest_expansion_limits);
+    RUN_TEST(test_manifest_canonical_output_overlap);
+    RUN_TEST(test_manifest_many_outputs_overlap);
     RUN_TEST(test_dep_scanner);
     RUN_TEST(test_dep_scan_relative_base);
     RUN_TEST(test_dep_scan_msvc_includer_dirs);
@@ -17189,6 +18059,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_cpp_modules_not_cached);
     RUN_TEST(test_toolchain_prefix_not_stale);
     RUN_TEST(test_statcache_and_fast_io);
+    RUN_TEST(test_statcache_reject_malformed_framing);
     RUN_TEST(test_windows_long_cache_path);
     RUN_TEST(test_cross_process_cache_gc_stress);
     RUN_TEST(test_compile_cache_cross_process_gc);
@@ -17233,6 +18104,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_concurrent_put_prune_stress);
     RUN_TEST(test_remote_cas_http_framing_storm);
     RUN_TEST(test_remote_cas_action_prune_stress);
+    RUN_TEST(test_remote_cas_file_limits);
+    RUN_TEST(test_remote_cas_http_slowloris_deadline);
+    RUN_TEST(test_remote_cas_client_io_deadlines);
 #if defined(FCI_OS_WINDOWS)
     RUN_TEST(test_remote_cas_long_storage_path);
 #endif
