@@ -30,6 +30,29 @@ sudo apt-get install build-essential pkg-config libfontconfig-dev \
 - **CI runs** come from GitHub Actions. Select one to see what FastCi saved.
   Press `Ctrl+1` for CI and `Ctrl+2` for Fleet.
 
+### Local clones
+
+The dashboard does not write a separate repository cache to disk. Instead it
+looks for existing git clones in common workspace folders (`~/source/repos`,
+`~/repos`, `~/projects`, `~/code`, `~/src`, `~/dev`, `~/Developer`,
+`~/Documents/GitHub`, `~/GitHub`) or in the path-separator-separated
+`FASTCI_REPO_DIRS` environment variable.
+
+Discovered clones whose `origin` points to `github.com` populate the project
+list immediately while the full GitHub list refreshes in the background, and
+add local context without opening GitHub:
+
+- current branch (or `detached`) and `*` when the working tree has changes
+- ahead/behind counts versus the upstream branch
+- latest commit short hash, summary and age
+- whether a `fastci.json` pipeline is present
+- the local path and an **Open folder** action
+
+Already-fetched repository lists are cached in memory for the session so
+switching back to an account is instant; nothing is duplicated on disk. The
+local `git` command is used only to read status/log data and failures fall back
+to the filesystem data (branch, remote, config).
+
 ## Where the numbers come from
 
 The dashboard reads the job logs. GitHub deletes them after the retention
@@ -124,6 +147,9 @@ the same private LAN or VPN.
 - A blank or missing token for an account is an error, never a silent fallback
   to the active account.
 - Links are opened only for validated `https://github.com/...` URLs.
+- Local clone discovery only reads git metadata inside the configured/default
+  workspace roots and runs local `git status`/`git log`; no repository data is
+  copied elsewhere and no network request is made for local scanning.
 - The UI is local and makes no third-party requests (no web fonts or
   analytics). The only network traffic is through `gh`, public avatar images
   loaded from GitHub when an account is shown (no GitHub token is sent with

@@ -39,7 +39,9 @@ pub struct DashboardState {
 
     pub repos: Vec<Repo>,
     pub repos_loading: bool,
+    pub repos_refreshing: bool,
     pub repos_error: Option<String>,
+    pub repos_refresh_error: Option<String>,
     pub repos_loading_more: bool,
     pub repos_more_error: Option<String>,
     pub repos_generation: u64,
@@ -71,7 +73,9 @@ impl Default for DashboardState {
             selected_account: None,
             repos: Vec::new(),
             repos_loading: false,
+            repos_refreshing: false,
             repos_error: None,
+            repos_refresh_error: None,
             repos_loading_more: false,
             repos_more_error: None,
             repos_generation: 0,
@@ -117,7 +121,9 @@ impl DashboardState {
     fn reset_repos(&mut self) {
         self.repos.clear();
         self.repos_loading = false;
+        self.repos_refreshing = false;
         self.repos_error = None;
+        self.repos_refresh_error = None;
         self.repos_loading_more = false;
         self.repos_more_error = None;
         self.repos_generation = self.repos_generation.wrapping_add(1);
@@ -285,11 +291,51 @@ impl DashboardState {
             return false;
         }
         self.repos_loading = true;
+        self.repos_refreshing = false;
         self.repos_error = None;
+        self.repos_refresh_error = None;
         self.repos_loading_more = false;
         self.repos_more_error = None;
         self.repos_generation = self.repos_generation.wrapping_add(1);
         self.repos.clear();
+        true
+    }
+
+    /// Starts a repository load that can display a cached list immediately
+    /// while the network refresh runs in the background.
+    pub fn begin_repos_load_cached(
+        &mut self,
+        epoch: u64,
+        login: &str,
+        cached: Option<Vec<Repo>>,
+    ) -> bool {
+        if !self.begin_repos_load(epoch, login) {
+            return false;
+        }
+        if let Some(repos) = cached {
+            self.repos = repos;
+            self.repos_loading = false;
+            self.repos_refreshing = true;
+        }
+        true
+    }
+
+    /// Shows local clones found on disk while a first network load is still in
+    /// flight. The pending network result is accepted because the load stays
+    /// in the refreshing state.
+    pub fn prime_repos_from_local(&mut self, login: &str, repos: Vec<Repo>) -> bool {
+        if self.current_login().as_deref() != Some(login)
+            || !self.repos_loading
+            || !self.repos.is_empty()
+            || repos.is_empty()
+        {
+            return false;
+        }
+        self.repos = repos;
+        self.repos_loading = false;
+        self.repos_refreshing = true;
+        self.repos_error = None;
+        self.repos_refresh_error = None;
         true
     }
 
@@ -303,6 +349,8 @@ impl DashboardState {
             return false;
         }
         self.repos_loading = false;
+        self.repos_refreshing = false;
+        self.repos_refresh_error = None;
         self.repos_loading_more = false;
         self.repos_more_error = None;
         match result {
@@ -334,17 +382,60 @@ impl DashboardState {
         if epoch != self.epoch || self.current_login().as_deref() != Some(login) {
             return false;
         }
+        self.apply_repos_first_page_inner(has_more, result)
+    }
+
+    /// Generation-keyed variant used by the app: selecting a project from a
+    /// cached list changes the navigation epoch but must not cancel the
+    /// background refresh of the same account's repository list.
+    pub fn apply_repos_refresh_first_page(
+        &mut self,
+        generation: u64,
+        login: &str,
+        has_more: bool,
+        result: Result<Vec<Repo>, String>,
+    ) -> bool {
+        if self.repos_generation != generation
+            || self.current_login().as_deref() != Some(login)
+            || (!self.repos_loading && !self.repos_refreshing)
+        {
+            return false;
+        }
+        self.apply_repos_first_page_inner(has_more, result)
+    }
+
+    fn apply_repos_first_page_inner(
+        &mut self,
+        has_more: bool,
+        result: Result<Vec<Repo>, String>,
+    ) -> bool {
+        let was_refreshing_cache = self.repos_refreshing && !self.repos.is_empty();
         self.repos_loading = false;
+        self.repos_refreshing = false;
+        self.repos_refresh_error = None;
         match result {
             Err(error) => {
                 self.repos_loading_more = false;
-                self.repos_error = Some(error);
+                if was_refreshing_cache {
+                    // Keep showing the cached list and report the failed
+                    // background refresh non-fatally.
+                    self.repos_refresh_error = Some(error);
+                } else {
+                    self.repos_error = Some(error);
+                }
             }
             Ok(repos) => {
                 self.repos = repos;
                 self.repos_error = None;
                 self.repos_loading_more = has_more;
                 self.repos_more_error = None;
+                if !has_more {
+                    if let Some(selected) = &self.selected_repo {
+                        if !self.repos.iter().any(|repo| &repo.name == selected) {
+                            self.clear_repo_selection();
+                        }
+                    }
+                }
                 // Keep a previously selected repository even if it lives on a
                 // later page; the remaining pages will confirm or drop it.
             }
@@ -1096,6 +1187,86 @@ mod tests {
         assert_eq!(state.screen(), Screen::Error("network down".into()));
         assert!(!state.repos_loading);
         assert!(!state.repos_loading_more);
+    }
+
+    #[test]
+    fn cached_and_local_repos_show_instantly_and_refresh_in_background() {
+        let repo = |name: &str| Repo {
+            name: name.into(),
+            private: false,
+        };
+        let mut state = DashboardState::new();
+        let epoch = state.begin_refresh();
+        assert!(state.apply_accounts(epoch, Ok(accounts())));
+        assert!(state.begin_repos_load_cached(epoch, "two", Some(vec![repo("two/cached")])));
+        assert_eq!(state.screen(), Screen::ChooseProject);
+        assert!(!state.repos_loading);
+        assert!(state.repos_refreshing);
+        let generation = state.repos_generation;
+
+        // Selecting a cached project changes the navigation epoch while the
+        // background refresh keeps running and its result is still accepted.
+        let _ = state.select_repo("two/cached").unwrap();
+        assert!(state.apply_repos_refresh_first_page(
+            generation,
+            "two",
+            false,
+            Ok(vec![repo("two/fresh")])
+        ));
+        assert!(!state.repos_refreshing);
+        assert_eq!(state.repos.len(), 1);
+        assert_eq!(state.repos[0].name, "two/fresh");
+        // The refreshed list no longer contains the selected project.
+        assert_eq!(state.selected_repo, None);
+        assert_eq!(state.screen(), Screen::ChooseProject);
+
+        // Stale generation is ignored.
+        assert!(!state.apply_repos_refresh_first_page(
+            generation,
+            "two",
+            false,
+            Ok(vec![repo("two/stale")])
+        ));
+
+        // Failed background refresh keeps the cached list visible and reports
+        // a non-fatal error instead of replacing the screen with an error.
+        let mut state = loaded_state();
+        let epoch = state.begin_refresh();
+        assert!(state.apply_accounts(epoch, Ok(accounts())));
+        assert!(state.begin_repos_load_cached(epoch, "two", Some(vec![repo("two/cached")])));
+        let generation = state.repos_generation;
+        assert!(state.apply_repos_refresh_first_page(
+            generation,
+            "two",
+            false,
+            Err("offline".into())
+        ));
+        assert_eq!(state.repos.len(), 1);
+        assert_eq!(state.repos[0].name, "two/cached");
+        assert_eq!(state.repos_refresh_error.as_deref(), Some("offline"));
+        assert!(!state.repos_refreshing);
+        assert_eq!(state.screen(), Screen::ChooseProject);
+
+        // Local clones can prime a loading screen before the network answers.
+        let mut state = DashboardState::new();
+        let epoch = state.begin_refresh();
+        assert!(state.apply_accounts(epoch, Ok(accounts())));
+        assert!(state.begin_repos_load(epoch, "two"));
+        assert_eq!(state.screen(), Screen::LoadingProjects);
+        assert!(state.prime_repos_from_local("two", vec![repo("two/local")]));
+        assert_eq!(state.screen(), Screen::ChooseProject);
+        assert!(state.repos_refreshing);
+        assert!(!state.repos_loading);
+        assert!(!state.prime_repos_from_local("two", vec![repo("two/ignored")]));
+        let generation = state.repos_generation;
+        assert!(state.apply_repos_refresh_first_page(
+            generation,
+            "two",
+            false,
+            Ok(vec![repo("two/remote")])
+        ));
+        assert_eq!(state.repos.len(), 1);
+        assert_eq!(state.repos[0].name, "two/remote");
     }
 
     #[test]
