@@ -367,6 +367,215 @@ static void test_manifest_and_dag(void) {
                   FCI_ERR_UNSAFE);
 }
 
+static bool test_buf_append(char *buf, size_t cap, size_t *pos, const char *s) {
+    size_t len = strlen(s);
+    if (len >= cap - *pos) {
+        return false;
+    }
+    memcpy(buf + *pos, s, len);
+    *pos += len;
+    buf[*pos] = '\0';
+    return true;
+}
+
+/* Builds a manifest whose matrix has a large string value plus tag_count small
+ * values, and a cmd referencing ${matrix.big} ref_count times either inside one
+ * argument or across separate arguments. */
+static char *build_expansion_manifest(size_t big_len, size_t tag_count,
+                                      size_t ref_count, bool same_arg,
+                                      size_t *out_len) {
+    size_t cap = big_len + 65536U;
+    char *buf = (char *)malloc(cap);
+    if (buf == NULL) {
+        return NULL;
+    }
+    size_t pos = 0U;
+    buf[0] = '\0';
+    bool ok = test_buf_append(
+        buf, cap, &pos,
+        "{\"jobs\":[{\"id\":\"m-${matrix.tag}\",\"matrix\":{\"big\":[\"");
+    if (ok) {
+        if (pos + big_len >= cap) {
+            ok = false;
+        } else {
+            memset(buf + pos, 'A', big_len);
+            pos += big_len;
+            buf[pos] = '\0';
+        }
+    }
+    ok = ok && test_buf_append(buf, cap, &pos, "\"],\"tag\":[");
+    for (size_t i = 0U; ok && i < tag_count; ++i) {
+        char tag[32];
+        (void)snprintf(tag, sizeof(tag), "%s\"t%zu\"", i ? "," : "", i);
+        ok = test_buf_append(buf, cap, &pos, tag);
+    }
+    ok = ok && test_buf_append(buf, cap, &pos, "]},\"cmd\":[");
+    if (same_arg) {
+        ok = ok && test_buf_append(buf, cap, &pos, "\"");
+        for (size_t i = 0U; ok && i < ref_count; ++i) {
+            ok = test_buf_append(buf, cap, &pos, "${matrix.big}");
+        }
+        ok = ok && test_buf_append(buf, cap, &pos, "\"");
+    } else {
+        for (size_t i = 0U; ok && i < ref_count; ++i) {
+            ok = ok && test_buf_append(buf, cap, &pos,
+                                       i ? ",\"${matrix.big}\"" : "\"${matrix.big}\"");
+        }
+    }
+    ok = ok && test_buf_append(buf, cap, &pos, "]}]}");
+    if (!ok) {
+        free(buf);
+        return NULL;
+    }
+    if (out_len != NULL) {
+        *out_len = pos;
+    }
+    return buf;
+}
+
+/* ---- 4b. Manifest expansion budgets reject amplification with FCI_ERR_LIMIT ---- */
+static void test_manifest_expansion_limits(void) {
+    const size_t big_len = 1024U * 1024U;
+    size_t       len     = 0U;
+    fci_pipeline_t p;
+    fci_err_t      err;
+
+    /* One argument expanding to > 4 MiB must fail with the per-string limit. */
+    char *json = build_expansion_manifest(big_len, 1U, 5U, true, &len);
+    EXPECT_TRUE(json != NULL);
+    if (json != NULL) {
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_manifest_parse_mem(json, len, ".", &p, &err), FCI_ERR_LIMIT);
+        EXPECT_TRUE(strstr(err.msg, "limit") != NULL);
+        fci_pipeline_destroy(&p);
+        free(json);
+    }
+
+    /* 8 matrix combinations x 512 args x 1 MiB would have expanded to 4 GiB. */
+    json = build_expansion_manifest(big_len, 8U, 512U, false, &len);
+    EXPECT_TRUE(json != NULL);
+    if (json != NULL) {
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_manifest_parse_mem(json, len, ".", &p, &err), FCI_ERR_LIMIT);
+        EXPECT_TRUE(strstr(err.msg, "limit") != NULL);
+        fci_pipeline_destroy(&p);
+        free(json);
+    }
+}
+
+/* ---- 4c. Canonical output paths and overlap validation ---- */
+static void test_manifest_canonical_output_overlap(void) {
+    fci_pipeline_t p;
+    fci_err_t      err;
+
+    static const char k_dot_overlap[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"out/./x\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"out/x\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_dot_overlap, sizeof(k_dot_overlap) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+    fci_pipeline_destroy(&p);
+
+    static const char k_slash_overlap[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"out//x\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"out/x\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_slash_overlap, sizeof(k_slash_overlap) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+    fci_pipeline_destroy(&p);
+
+    static const char k_prefix_overlap[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"build\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"build/./sub//out.o\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_prefix_overlap, sizeof(k_prefix_overlap) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+    fci_pipeline_destroy(&p);
+
+    /* Ordered jobs may share outputs, and stored outputs use the canonical form. */
+    static const char k_ordered[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"out/./x\"]},"
+        "{\"id\":\"b\",\"needs\":[\"a\"],\"cmd\":[\"y\"],\"outputs\":[\"out//x\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_ordered, sizeof(k_ordered) - 1U, ".", &p, &err), FCI_OK);
+    EXPECT_EQ_U64(p.job_count, 2U);
+    EXPECT_STREQ(p.jobs[0].outputs[0], "out/x");
+    EXPECT_STREQ(p.jobs[1].outputs[0], "out/x");
+    fci_pipeline_destroy(&p);
+
+    /* Case-insensitive overlap on Windows/macOS, case-sensitive on POSIX. */
+    static const char k_case_paths[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"Out/X\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"out/x\"]}"
+        "]}";
+    fci_err_clear(&err);
+#if defined(FCI_OS_WINDOWS) || defined(FCI_OS_MACOS)
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_case_paths, sizeof(k_case_paths) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+#else
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_case_paths, sizeof(k_case_paths) - 1U, ".", &p, &err),
+                  FCI_OK);
+#endif
+    fci_pipeline_destroy(&p);
+}
+
+/* ---- 4d. Many-output overlap check stays fast and catches prefix overlaps ---- */
+static void test_manifest_many_outputs_overlap(void) {
+    enum { NJOBS = 128, NOUT = 32 };
+    size_t cap = 512U * 1024U;
+    char  *json = (char *)malloc(cap);
+    EXPECT_TRUE(json != NULL);
+    if (json == NULL) {
+        return;
+    }
+
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t pos = 0U;
+        bool   ok  = test_buf_append(json, cap, &pos, "{\"jobs\":[");
+        for (unsigned i = 0U; ok && i < (unsigned)NJOBS; ++i) {
+            char item[96];
+            (void)snprintf(item, sizeof(item),
+                           "%s{\"id\":\"j%03u\",\"cmd\":[\"true\"],\"outputs\":[",
+                           i ? "," : "", i);
+            ok = test_buf_append(json, cap, &pos, item);
+            for (unsigned o = 0U; ok && o < (unsigned)NOUT; ++o) {
+                if (pass == 1 && i == (unsigned)(NJOBS - 1) && o == (unsigned)(NOUT - 1)) {
+                    ok = test_buf_append(json, cap, &pos, ",\"out/j000\"");
+                } else {
+                    (void)snprintf(item, sizeof(item), "%s\"out/j%03u/f%02u.bin\"",
+                                   o ? "," : "", i, o);
+                    ok = test_buf_append(json, cap, &pos, item);
+                }
+            }
+            ok = ok && test_buf_append(json, cap, &pos, "]}");
+        }
+        ok = ok && test_buf_append(json, cap, &pos, "]}");
+        EXPECT_TRUE(ok);
+
+        fci_pipeline_t p;
+        fci_err_t      err;
+        fci_err_clear(&err);
+        fci_status_t st = fci_manifest_parse_mem(json, pos, ".", &p, &err);
+        if (pass == 0) {
+            EXPECT_EQ_U64(st, FCI_OK);
+            EXPECT_EQ_U64(p.job_count, (uint64_t)NJOBS);
+        } else {
+            EXPECT_EQ_U64(st, FCI_ERR_INVAL);
+        }
+        fci_pipeline_destroy(&p);
+    }
+    free(json);
+}
+
 /* ---- 5. ASM-accelerated C/C++ #include dep scanner ---- */
 static void test_dep_scanner(void) {
     char root[FCI_MAX_PATH];
@@ -5756,6 +5965,101 @@ static void test_stats_log_rollover(void) {
 /* Two statcache instances opened before either flush both start empty. The
  * second flush must merge the first instance's entries, not overwrite them:
  * concurrent processes lose each other's hashes with last-writer-wins. */
+/* A truncated statcache record, wrong count or trailing garbage (even with a
+ * recomputed CRC) must discard the whole cache file rather than loading a
+ * partial table. */
+static void test_statcache_reject_malformed_framing(void) {
+    char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_scframe_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(sc_path, sizeof(sc_path), root, "statcache.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f1, sizeof(f1), root, "a.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f2, sizeof(f2), root, "b.bin"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *p1 = "statcache-frame-alpha-111";
+    const char *p2 = "statcache-frame-beta-222";
+    EXPECT_EQ_U64(fci_write_file_atomic(f1, p1, strlen(p1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(f2, p2, strlen(p2), 0644U, &err), FCI_OK);
+
+    fci_statcache_t *sc = fci_statcache_open(sc_path);
+    EXPECT_TRUE(sc != NULL);
+    fci_digest_t d;
+    bool hit = false;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f2, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_EQ_U64(fci_statcache_flush(sc, &err), FCI_OK);
+    fci_statcache_close(sc);
+
+    /* Baseline: valid cache hits. */
+    sc = fci_statcache_open(sc_path);
+    hit = false;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(hit);
+    fci_statcache_close(sc);
+
+    uint8_t *raw = NULL;
+    size_t   raw_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(sc_path, 1024U * 1024U, &raw, &raw_len, &err), FCI_OK);
+    EXPECT_TRUE(raw != NULL && raw_len >= 48U + 2U * 96U);
+
+    /* Wrong count fields (1 or 3 instead of 2) leave the CRC untouched and
+     * previously loaded a partial table. */
+    for (unsigned bad_count = 1U; bad_count <= 3U; bad_count += 2U) {
+        uint8_t *mut = (uint8_t *)malloc(raw_len);
+        EXPECT_TRUE(mut != NULL);
+        if (mut == NULL) {
+            free(raw);
+            return;
+        }
+        memcpy(mut, raw, raw_len);
+        mut[8]  = (uint8_t)(bad_count & 0xFFU);
+        mut[9]  = (uint8_t)((bad_count >> 8U) & 0xFFU);
+        mut[10] = 0U;
+        mut[11] = 0U;
+        EXPECT_EQ_U64(fci_write_file_atomic(sc_path, mut, raw_len, 0600U, &err), FCI_OK);
+        free(mut);
+        sc = fci_statcache_open(sc_path);
+        const char *files[2] = {f1, f2};
+        for (size_t i = 0U; i < 2U; ++i) {
+            hit = true;
+            EXPECT_EQ_U64(fci_statcache_hash_file(sc, files[i], &d, NULL, &hit, &err), FCI_OK);
+            EXPECT_TRUE(!hit);
+        }
+        fci_statcache_close(sc);
+    }
+
+    /* Trailing garbage with a valid recomputed CRC: previously accepted the
+     * original records and ignored the tail. */
+    uint8_t *tail = (uint8_t *)malloc(raw_len + 1U);
+    EXPECT_TRUE(tail != NULL);
+    if (tail == NULL) {
+        free(raw);
+        return;
+    }
+    memcpy(tail, raw, raw_len);
+    tail[raw_len] = 0xAAU;
+    uint32_t crc = fci_crc32c(tail + 16U, raw_len + 1U - 16U);
+    tail[12] = (uint8_t)(crc & 0xFFU);
+    tail[13] = (uint8_t)((crc >> 8U) & 0xFFU);
+    tail[14] = (uint8_t)((crc >> 16U) & 0xFFU);
+    tail[15] = (uint8_t)((crc >> 24U) & 0xFFU);
+    EXPECT_EQ_U64(fci_write_file_atomic(sc_path, tail, raw_len + 1U, 0600U, &err), FCI_OK);
+    free(tail);
+    free(raw);
+
+    sc = fci_statcache_open(sc_path);
+    hit = true;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    fci_statcache_close(sc);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 static void test_statcache_flush_merge(void) {
     char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], scpath[FCI_MAX_PATH];
     char f1[FCI_MAX_PATH], f2[FCI_MAX_PATH];
@@ -15884,6 +16188,64 @@ static void test_audit_regressions_128_core(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Corrupting covered FCDM header fields (combined_digest or version) must
+ * invalidate the direct-mode manifest and force a recompile; a fresh compile
+ * rewrites a valid manifest that hits again. */
+static bool test_direct_manifest_crc_roundtrip(const fci_ccache_opts_t *copts,
+                                               const char *cdir, const char *obj,
+                                               const char *const *argv, size_t argc) {
+    fci_err_t err;
+    fci_err_clear(&err);
+    char mdir[FCI_MAX_PATH], mpath[FCI_MAX_PATH];
+    if (fci_path_join(mdir, sizeof(mdir), cdir, "manifests") != FCI_OK) return false;
+    fci_str_list_t list;
+    memset(&list, 0, sizeof(list));
+    if (fci_walk_files(mdir, false, &list, &err) != FCI_OK || list.count == 0U) {
+        fci_str_list_free(&list);
+        return false;
+    }
+    if (fci_path_join(mpath, sizeof(mpath), mdir, list.paths[0]) != FCI_OK) {
+        fci_str_list_free(&list);
+        return false;
+    }
+    fci_str_list_free(&list);
+
+    uint8_t *raw = NULL;
+    size_t   raw_len = 0U;
+    if (fci_read_file(mpath, 1024U * 1024U, &raw, &raw_len, &err) != FCI_OK ||
+        raw == NULL || raw_len < 88U) {
+        free(raw);
+        return false;
+    }
+    /* New manifests carry FCDM v3 with CRC over the full header. */
+    if (raw[0] != 'F' || raw[1] != 'C' || raw[2] != 'D' || raw[3] != 'M' ||
+        raw[4] != 3U || raw[5] != 0U || raw[6] != 0U || raw[7] != 0U) {
+        free(raw);
+        return false;
+    }
+    /* Tamper with combined_digest without updating the CRC. A loader that
+     * accepted it would use the corrupted digest and miss the object cache;
+     * CRC rejection falls back to compiler scanning and still hits. */
+    raw[16] ^= 0xFFU;
+    if (fci_write_file_atomic(mpath, raw, raw_len, 0644U, &err) != FCI_OK) {
+        free(raw);
+        return false;
+    }
+    free(raw);
+    (void)fci_remove_file(obj);
+    fci_ccache_stats_t st;
+    if (fci_ccache_exec(copts, argv, argc, &st, &err) != FCI_OK ||
+        st.exit_code != 0 || !st.cache_hit) {
+        return false;
+    }
+    (void)fci_remove_file(obj);
+    if (fci_ccache_exec(copts, argv, argc, &st, &err) != FCI_OK ||
+        st.exit_code != 0 || !st.cache_hit) {
+        return false;
+    }
+    return true;
+}
+
 static void test_perf_hotpath_manifest_statcache_and_simd(void) {
     char root[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_perf_%llu",
@@ -16107,6 +16469,7 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
         EXPECT_EQ_U64(fci_write_file_atomic(hdr1, "#define VAL 33\n", 15U, 0644U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 7U, &s4, &err), FCI_OK);
         EXPECT_TRUE(!s4.cache_hit && s4.exit_code == 0);
+        EXPECT_TRUE(test_direct_manifest_crc_roundtrip(&copts, cdir, obj, cc_argv, 7U));
         {
             fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
             fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
@@ -16154,6 +16517,7 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
         EXPECT_EQ_U64(fci_write_file_atomic(hdr1, "#define VAL 33\n", 15U, 0644U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 7U, &s4, &err), FCI_OK);
         EXPECT_TRUE(!s4.cache_hit && s4.exit_code == 0);
+        EXPECT_TRUE(test_direct_manifest_crc_roundtrip(&copts, cdir, obj, cl_argv, 7U));
         {
             fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
             fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
@@ -17217,6 +17581,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_asm_differential_kernels);
     RUN_TEST(test_arena_and_safety);
     RUN_TEST(test_manifest_and_dag);
+    RUN_TEST(test_manifest_expansion_limits);
+    RUN_TEST(test_manifest_canonical_output_overlap);
+    RUN_TEST(test_manifest_many_outputs_overlap);
     RUN_TEST(test_dep_scanner);
     RUN_TEST(test_dep_scan_relative_base);
     RUN_TEST(test_dep_scan_msvc_includer_dirs);
@@ -17273,6 +17640,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_cpp_modules_not_cached);
     RUN_TEST(test_toolchain_prefix_not_stale);
     RUN_TEST(test_statcache_and_fast_io);
+    RUN_TEST(test_statcache_reject_malformed_framing);
     RUN_TEST(test_windows_long_cache_path);
     RUN_TEST(test_cross_process_cache_gc_stress);
     RUN_TEST(test_compile_cache_cross_process_gc);
