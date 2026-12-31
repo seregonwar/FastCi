@@ -1216,8 +1216,15 @@ static void test_cas_metadata_schema_contract(void) {
     }
     free(orig2);
 
-    /* Quarantine removed the corrupt entry during mutation checks; a fresh
-     * valid put self-heals and restores again. */
+    /* Quarantine removed the corrupt entry during mutation checks; recreate
+     * the declared output and a fresh valid put self-heals and restores. */
+    EXPECT_EQ_U64(fci_mkdir_p(ws, &err), FCI_OK);
+    {
+        char outdir[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(outdir, sizeof(outdir), ws, "out"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(outdir, &err), FCI_OK);
+    }
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body, strlen(body), 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_cas_put(&cas, &key, "contract-job", ws, outs, 1U, 7, 42ULL,
                               "contract-stdout", 15U, "contract-stderr", 15U,
                               NULL, &err), FCI_OK);
