@@ -687,6 +687,110 @@ static mut_result_t cat_link_archive(mut_ctx_t *c) {
     return MUT_PASS;
 }
 
+/* Archive passed as a linker file operand through -Wl, or -Xlinker instead of
+ * a driver-level -l. Rebuilding the archive must invalidate the link key. */
+static mut_result_t cat_link_wl_archive(mut_ctx_t *c) {
+    if (!c->has_cc || !c->has_ar) return MUT_SKIP;
+    unsigned base = mut_value(c);
+    unsigned mut  = mut_other(c, base);
+    char libdir[FCI_MAX_PATH], depsrc[FCI_MAX_PATH], mainsrc[FCI_MAX_PATH], text[256];
+    char depobj[FCI_MAX_PATH], mainobj[FCI_MAX_PATH], exe[FCI_MAX_PATH];
+    char run_f1[FCI_MAX_PATH], run_d1[FCI_MAX_PATH], probe[FCI_MAX_PATH];
+    if (!mut_work_path(c, libdir, sizeof(libdir), "lib") ||
+        !mut_work_path(c, depsrc, sizeof(depsrc), "dep.c") ||
+        !mut_work_path(c, mainsrc, sizeof(mainsrc), "main.c") ||
+        !mut_work_path(c, depobj, sizeof(depobj), "dep.o") ||
+        !mut_work_path(c, mainobj, sizeof(mainobj), "main.o") ||
+        !mut_work_path(c, exe, sizeof(exe), "f1" MUT_EXE_EXT) ||
+        !mut_work_path(c, run_f1, sizeof(run_f1), "f1" MUT_EXE_EXT) ||
+        !mut_work_path(c, run_d1, sizeof(run_d1), "d1" MUT_EXE_EXT) ||
+        !mut_work_path(c, probe, sizeof(probe), "probe" MUT_EXE_EXT)) return MUT_FAIL;
+    if (fci_mkdir_p(libdir, NULL) != FCI_OK) return MUT_FAIL;
+
+    (void)snprintf(text, sizeof(text), "int fci_dep(void) { return %u; }\n", base);
+    if (!mut_write_text(depsrc, text, 0644U)) return MUT_FAIL;
+    const char *main_text = "int fci_dep(void);\nint main(void) { return fci_dep(); }\n";
+    if (!mut_write_text(mainsrc, main_text, 0644U)) return MUT_FAIL;
+
+    int code = 0;
+    if (!mut_compile(c, c->work, false, c->cc, NULL, 0U, "dep.c", "dep.o", &code) ||
+        code != 0) {
+        return MUT_FAIL;
+    }
+    if (!mut_compile(c, c->work, false, c->cc, NULL, 0U, "main.c", "main.o", &code) ||
+        code != 0) {
+        return MUT_FAIL;
+    }
+    const char *ar_argv[4] = {c->ar, "rcs", "lib/libfci_mut.a", "dep.o"};
+    if (!mut_run_proc(c->work, ar_argv, 4U, &code, NULL, 0U) || code != 0) {
+        return MUT_FAIL;
+    }
+
+    const char *extra[2];
+    size_t      extra_n;
+    switch (mut_rng_between(c, 0U, 2U)) {
+        case 0:
+            extra[0] = "-Wl,--whole-archive,lib/libfci_mut.a,--no-whole-archive";
+            extra_n  = 1U;
+            break;
+        case 1:
+            extra[0] = "-Wl,lib/libfci_mut.a";
+            extra_n  = 1U;
+            break;
+        default:
+            extra[0] = "-Xlinker";
+            extra[1] = "lib/libfci_mut.a";
+            extra_n  = 2U;
+            break;
+    }
+    if (!mut_link(c, c->work, false, c->cc, extra, extra_n, "main.o", "probe", &code) ||
+        code != 0) {
+        return MUT_SKIP;
+    }
+    const char *run_probe[1] = {probe};
+    if (!mut_run_proc(c->work, run_probe, 1U, &code, NULL, 0U) || code != (int)base) {
+        return MUT_SKIP;
+    }
+
+    if (!mut_link(c, c->work, true, c->cc, extra, extra_n, "main.o", "f1", &code) ||
+        code != 0) {
+        return MUT_FAIL;
+    }
+    const char *run_argv[1] = {run_f1};
+    if (!mut_run_proc(c->work, run_argv, 1U, &code, NULL, 0U) || code != (int)base) {
+        return MUT_FAIL;
+    }
+
+    (void)snprintf(text, sizeof(text), "int fci_dep(void) { return %u; }\n", mut);
+    if (!mut_write_text(depsrc, text, 0644U)) return MUT_FAIL;
+    if (!mut_compile(c, c->work, false, c->cc, NULL, 0U, "dep.c", "dep.o", &code) ||
+        code != 0) {
+        return MUT_FAIL;
+    }
+    if (!mut_run_proc(c->work, ar_argv, 4U, &code, NULL, 0U) || code != 0) {
+        return MUT_FAIL;
+    }
+    if (!mut_link(c, c->work, false, c->cc, extra, extra_n, "main.o", "d1", &code) ||
+        code != 0) {
+        return MUT_SKIP;
+    }
+    const char *run_d[1] = {run_d1};
+    if (!mut_run_proc(c->work, run_d, 1U, &code, NULL, 0U) || code != (int)mut) {
+        return MUT_SKIP;
+    }
+    (void)fci_remove_file(exe);
+    if (!mut_link(c, c->work, true, c->cc, extra, extra_n, "main.o", "f1", &code) ||
+        code != 0) {
+        return MUT_FAIL;
+    }
+    if (!mut_run_proc(c->work, run_argv, 1U, &code, NULL, 0U) || code != (int)mut) {
+        (void)snprintf(c->detail, sizeof(c->detail),
+                       "stale cached link after -Wl/-Xlinker archive mutation");
+        return MUT_FAIL;
+    }
+    return MUT_PASS;
+}
+
 static mut_result_t cat_rust_cargo(mut_ctx_t *c) {
     if (!c->has_rustc) return MUT_SKIP;
     unsigned base = mut_value(c);
@@ -1805,6 +1909,7 @@ static const mut_category_t k_categories[] = {
     {"toolchain_cc1", cat_toolchain_cc1},
     {"toolchain_default", cat_toolchain_default},
     {"link_archive",  cat_link_archive},
+    {"link_wl_archive", cat_link_wl_archive},
     {"link_startfile", cat_link_startfile},
     {"rust_cargo",    cat_rust_cargo},
     {"rust_option_env", cat_rust_option_env},
