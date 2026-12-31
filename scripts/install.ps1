@@ -64,6 +64,9 @@ try {
     $BinPath = Join-Path $InstallDir "fastci.exe"
     Write-Host "Installed FastCi -> $BinPath"
     & $BinPath version
+    if ($LASTEXITCODE -ne 0) {
+        throw "fastci version failed with exit code $LASTEXITCODE"
+    }
 } finally {
     if (Test-Path $TmpDir) {
         Remove-Item -Recurse -Force $TmpDir
