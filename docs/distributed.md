@@ -56,7 +56,11 @@ fastci cc ──submit/poll──> scheduler ──assign──> worker
 
 ## Capabilities and job
 
-Capability tuple: `os/arch/compiler_id`.
+Capability tuple (`fci_dist_caps_t` in `include/fastci/dist_sched.h`):
+`(os, arch, compiler_id, target_triple, sysroot_hash)`. `os`, `arch`, and
+`compiler_id` are required; `target_triple` (optional, up to 63 characters from
+`[A-Za-z0-9._-]`) and `sysroot_hash` (optional 64-hex sysroot/SDK digest) are
+optional fields that are empty when unused.
 
 - Default `compiler_id`: BLAKE3 of compiler basename + normalized version output
   (`--version` for GCC/Clang, `-vV` for `rustc`, or the MSVC `cl` banner).
@@ -64,17 +68,34 @@ Capability tuple: `os/arch/compiler_id`.
   explicit `--toolchain-tag` / `FASTCI_DIST_TOOLCHAIN_TAG` (e.g. sysroot or
   container image digest) and/or `--toolchain-hash` /
   `FASTCI_DIST_TOOLCHAIN_HASH=1` (BLAKE3 of the compiler binary itself).
-- Client and worker capabilities must match exactly; mismatches fall back locally.
+- Client and worker capabilities must match exactly on all five fields (empty
+  optional fields included); mismatches fall back locally.
 
 Supported `lang` values: `c`, `c++`, `msvc-c`, `msvc-c++`, `rust`.
 Supported `input_mode` values: `preproc` (default when omitted), `archive`
 (requires canonical workspace-relative `entry_path`).
 
-Submit body:
+Worker registration body (`POST /dist/register`; `target_triple` and
+`sysroot_hash` are optional and omitted when empty):
+
+```json
+{
+  "worker_id": "worker-1",
+  "os": "linux", "arch": "x86_64", "compiler_id": "<blake3>",
+  "target_triple": "x86_64-unknown-linux-gnu",
+  "sysroot_hash": "<64-hex>",
+  "slots": 4
+}
+```
+
+Submit body (`POST /dist/jobs`; the optional capability fields must match the
+target worker and are included in the request key):
 
 ```json
 {
   "os": "linux", "arch": "x86_64", "compiler_id": "<blake3>",
+  "target_triple": "x86_64-unknown-linux-gnu",
+  "sysroot_hash": "<64-hex>",
   "request_key": "<blake3>", "input_key": "<blake3>",
   "lang": "c",
   "input_mode": "archive",
@@ -84,9 +105,19 @@ Submit body:
 }
 ```
 
-`request_key` is computed deterministically over capability, `lang`,
-`input_mode`, `entry_path` (when `archive`), `input_key`, and forwarded `args`
-(`fci_dist_request_key_v3`, identical to v1/v2 for `preproc` mode).
+`request_key` is computed deterministically by `fci_dist_request_key_v3()`
+(declared in `include/fastci/dist_sched.h`). For `preproc` mode with no
+`entry_path` it delegates to `fci_dist_request_key()`, producing tag
+`fastci-dist-request-v2`, or `fastci-dist-request-v2-abi` when either
+`target_triple` or `sysroot_hash` is non-empty. For `archive` mode (or any
+request with `input_mode`/`entry_path`) the tags are
+`fastci-dist-request-v3` and `fastci-dist-request-v4` respectively, with `-v4`
+selected when either optional ABI field is set. The hashed inputs are
+length-prefixed `os`, `arch`, `compiler_id`, `lang` (plus `input_mode` and
+`entry_path` in the v3/v4 path), `input_key`, optional `target_triple` and
+`sysroot_hash`, and forwarded `args`. The scheduler never trusts a
+client-supplied key: on submit it recomputes the key from the submitted fields
+and rejects a mismatch with `400`.
 
 ## Protocol (HTTP/1.1, bearer token)
 
@@ -109,8 +140,9 @@ Connections use short-lived HTTP/1.1 (`Connection: close`), strict
 Scheduler state and persistence:
 
 - `pending` → `running` (assigned to a matching worker) → `done|failed|expired`.
-- Strict idempotency: reusing `request_key` with mismatched capability,
-  `input_key`, `lang`, `input_mode`, or `entry_path` is rejected (`409`).
+- Strict idempotency: reusing `request_key` with mismatched capability
+  (including `target_triple`/`sysroot_hash`), `input_key`, `lang`,
+  `input_mode`, or `entry_path` is rejected (`400`).
 - When `--state-file` is configured, the scheduler loads prior state on startup,
   re-queues any previously `running` jobs back to `pending` (so restarting the
   scheduler recovers in-flight work cleanly), periodically snapshots via
@@ -156,7 +188,9 @@ export FASTCI_DIST_TIMEOUT_MS=30000           # total fallback budget
 export FASTCI_DIST_ARCHIVE=1                  # optional: archive mode for C/C++/MSVC (always on for rustc)
 export FASTCI_DIST_TOOLCHAIN_TAG=ubuntu24-v1  # optional: extra capability tag
 export FASTCI_DIST_TOOLCHAIN_HASH=1           # optional: include compiler binary BLAKE3
-# optional explicit override:
+export FASTCI_DIST_TARGET_TRIPLE=x86_64-unknown-linux-gnu  # optional capability
+export FASTCI_DIST_SYSROOT_HASH=<64-hex>      # optional sysroot/SDK hash
+# optional explicit client override:
 export FASTCI_DIST_COMPILER_ID=<blake3>
 
 fastci dist-serve --port 8981 \
@@ -165,10 +199,38 @@ fastci dist-serve --port 8981 \
 
 fastci dist-worker --scheduler "$FASTCI_DIST_URL" \
   --cas "$FASTCI_DIST_CAS_URL" --id worker-1 --cc /usr/bin/gcc --slots 4 \
+  --os linux --arch x86_64 \
+  --target-triple x86_64-unknown-linux-gnu \
+  --sysroot-hash <64-hex> \
   --sandbox auto --toolchain-tag ubuntu24-v1 --toolchain-hash
 ```
 
-Prefer `FASTCI_DIST_TOKEN` / `FASTCI_DIST_CAS_TOKEN` environment variables so secrets are not exposed in `ps` output. CLI flags (`--dist-url`, `--dist-cas`, and fallback `--dist-token`) override the environment. The client checks `/healthz` for a registered worker before doing
+Client and worker environment/flags:
+
+- Client (`fastci cc` / `fastci wrap`): offload requires scheduler URL, token,
+  and CAS URL; set `FASTCI_DIST=0` (or `false`) to disable it. CLI flags
+  override environment variables with this precedence: `--dist-url` over
+  `FASTCI_DIST_URL`; `--dist-token` over `FASTCI_DIST_TOKEN`; `--dist-cas` over
+  `--remote-cache`, then `FASTCI_DIST_CAS_URL`, then `FASTCI_REMOTE_CACHE`;
+  `--dist-cas-token` over `--remote-token`, then `FASTCI_DIST_CAS_TOKEN`, then
+  `FASTCI_REMOTE_TOKEN`; `--dist-compiler-id` over
+  `FASTCI_DIST_COMPILER_ID`; `--dist-timeout-ms` over
+  `FASTCI_DIST_TIMEOUT_MS` (default `30000`, valid `100..3600000`). The client
+  reads `FASTCI_DIST_TARGET_TRIPLE` and `FASTCI_DIST_SYSROOT_HASH` for the
+  optional capabilities (no client CLI flags), plus
+  `FASTCI_DIST_TOOLCHAIN_TAG`, `FASTCI_DIST_TOOLCHAIN_HASH=1|true`,
+  `FASTCI_DIST_ARCHIVE=1|true`, and `FASTCI_DIST_ARCHIVE_ROOT`.
+- Worker (`fastci dist-worker`): `--token` overrides `FASTCI_DIST_TOKEN`,
+  `--cas-token` overrides `FASTCI_DIST_CAS_TOKEN`, `--toolchain-tag` overrides
+  `FASTCI_DIST_TOOLCHAIN_TAG`, `--target-triple` overrides
+  `FASTCI_DIST_TARGET_TRIPLE`, and `--sysroot-hash` overrides
+  `FASTCI_DIST_SYSROOT_HASH`; `--toolchain-hash` (or
+  `FASTCI_DIST_TOOLCHAIN_HASH=1|true`) enables compiler binary hashing.
+  `--os` and `--arch` override the host OS/architecture capabilities and have
+  no environment-variable equivalent. `fastci dist-serve --token` likewise
+  overrides `FASTCI_DIST_TOKEN`.
+
+Prefer `FASTCI_DIST_TOKEN` / `FASTCI_DIST_CAS_TOKEN` environment variables so secrets are not exposed in `ps` output. The client checks `/healthz` for a registered worker before doing
 preprocessing or archive packing, so a scheduler with no workers falls back
 immediately.
 

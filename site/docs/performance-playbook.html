@@ -182,7 +182,7 @@
         <li><strong>Always use Ninja + MSVC <code>/Z7</code> on Windows:</strong> Never use MSBuild solution builds when Ninja works, and never pass <code>/Zi</code> (shared PDB locks kill cache hits).</li>
         <li><strong>Exclude cache &amp; build dirs from Windows Defender on self-hosted runners:</strong> Add <code>FASTCI_CACHE_DIR</code> and <code>build/</code> to Defender exclusions to avoid real-time scanning on every restored <code>.obj</code>.</li>
         <li><strong>Use <code>fastci wrap</code> + <code>CMAKE_*_LINKER_LAUNCHER</code>:</strong> Caching final static libs and binaries avoids re-linking unchanged executables on macOS and Windows.</li>
-        <li><strong>Use <code>FASTCI_PP_CACHE=1</code> on Windows:</strong> Caches preprocessed output in direct-mode misses to eliminate redundant <code>cl.exe /P</code> invocations.</li>
+        <li><strong>Avoid MSVC PDB side outputs in cached builds:</strong> <code>/Z7</code> objects cache fully, while <code>/Zi</code>/<code>/ZI</code> bail to a direct compile because PDB contents are build-directory specific.</li>
         <li><strong>Warm a shared Remote CAS on <code>main</code>:</strong> Let branch pushes populate the remote cache while PRs read from it with <code>FASTCI_REMOTE_READ_ONLY=1</code>.</li>
       </ol>
 

@@ -103,12 +103,29 @@ tar -xzf "${TMP_DIR}/${ASSET}" -C "${TMP_DIR}/extract"
 
 mkdir -p "$INSTALL_DIR"
 if [ -d "${TMP_DIR}/extract/lib" ]; then
-  # Self-contained Fil-C runtime bundle: preserve lib/ alongside fastci
-  rm -rf "${INSTALL_DIR}/lib"
-  cp -R "${TMP_DIR}/extract/lib" "${INSTALL_DIR}/lib"
+  mkdir -p "${INSTALL_DIR}/lib"
+  if [ "$VARIANT" = "filc" ]; then
+    # Self-contained Fil-C runtime bundle: install its regular files alongside
+    # fastci without deleting unrelated files already present in lib/.
+    for f in "${TMP_DIR}/extract/lib"/*; do
+      [ -f "$f" ] || continue
+      cp "$f" "${INSTALL_DIR}/lib/"
+    done
+  else
+    # Native archive: install only the FastCi FFI shared library.
+    for f in libfastci_ffi.so libfastci_ffi.dylib; do
+      if [ -f "${TMP_DIR}/extract/lib/${f}" ]; then
+        cp "${TMP_DIR}/extract/lib/${f}" "${INSTALL_DIR}/lib/${f}"
+      fi
+    done
+  fi
 fi
 cp "${TMP_DIR}/extract/fastci" "${INSTALL_DIR}/fastci"
 chmod +x "${INSTALL_DIR}/fastci"
+if [ -d "${TMP_DIR}/extract/include/fastci" ]; then
+  mkdir -p "${INSTALL_DIR}/include/fastci"
+  cp -R "${TMP_DIR}/extract/include/fastci/." "${INSTALL_DIR}/include/fastci/"
+fi
 
 echo "Installed FastCi -> ${INSTALL_DIR}/fastci"
 "${INSTALL_DIR}/fastci" version

@@ -30,6 +30,7 @@ static unsigned long cas_pid(void) {
 }
 #else
 #  include <dirent.h>
+#  include <pthread.h>
 #  include <sys/stat.h>
 #  include <time.h>
 #  include <unistd.h>
@@ -40,6 +41,37 @@ static uint64_t cas_next_seq(void) {
 }
 static unsigned long cas_pid(void) {
     return (unsigned long)getpid();
+}
+#endif
+
+/* Process-local serialization for quarantine mutations. A per-key file lock
+ * serializes separate processes; this mutex also covers POSIX fcntl locks
+ * (which are process-scoped) and keeps same-process threads from splitting a
+ * metadata/archive pair across two quarantine events. */
+#if defined(FCI_OS_WINDOWS)
+static INIT_ONCE     g_cas_q_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_cas_q_cs;
+static BOOL CALLBACK cas_q_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    InitializeCriticalSection(&g_cas_q_cs);
+    return TRUE;
+}
+static void cas_q_lock(void) {
+    (void)InitOnceExecuteOnce(&g_cas_q_once, cas_q_init_cb, NULL, NULL);
+    EnterCriticalSection(&g_cas_q_cs);
+}
+static void cas_q_unlock(void) {
+    LeaveCriticalSection(&g_cas_q_cs);
+}
+#else
+static pthread_mutex_t g_cas_q_mu = PTHREAD_MUTEX_INITIALIZER;
+static void cas_q_lock(void) {
+    (void)pthread_mutex_lock(&g_cas_q_mu);
+}
+static void cas_q_unlock(void) {
+    (void)pthread_mutex_unlock(&g_cas_q_mu);
 }
 #endif
 
@@ -223,6 +255,237 @@ static fci_status_t cas_blob_path(const fci_cas_t *cas, const fci_digest_t *key,
     return FCI_OK;
 }
 
+/* ---- Quarantine support ----
+ * Layout: <root>/quarantine/<timestamp_ms>_<pid>_<seq>/{meta.json,archive.slz,reason.txt}
+ * Event names use only numeric identifiers; caller-supplied reasons are stored
+ * as sanitized text inside reason.txt and never become path components. */
+
+#define CAS_Q_REASON_CAP 256U
+#define CAS_Q_EVENT_NAME_CAP 128U
+
+static bool cas_path_has_parent_segment(const char *path) {
+    if (path == NULL) {
+        return true;
+    }
+    const char *p = path;
+    while (*p != '\0') {
+        const char *seg = p;
+        size_t      len = 0U;
+        while (p[len] != '\0' && p[len] != '/' && p[len] != '\\') {
+            len++;
+        }
+        if (len == 2U && seg[0] == '.' && seg[1] == '.') {
+            return true;
+        }
+        p += len;
+        if (*p == '/' || *p == '\\') {
+            p++;
+        }
+    }
+    return false;
+}
+
+static fci_status_t cas_quarantine_root_path(const fci_cas_t *cas, char *out, size_t cap) {
+    int n = snprintf(out, cap, "%s/quarantine", cas->root_dir);
+    if (n < 0 || (size_t)n >= cap) {
+        return FCI_ERR_LIMIT;
+    }
+    if (cas_path_has_parent_segment(out)) {
+        return FCI_ERR_UNSAFE;
+    }
+    return FCI_OK;
+}
+
+static void cas_sanitize_reason(const char *reason, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    if (reason == NULL || reason[0] == '\0') {
+        reason = "unspecified";
+    }
+    size_t o = 0U;
+    for (const unsigned char *p = (const unsigned char *)reason;
+         *p != 0U && o + 1U < cap; ++p) {
+        unsigned char c = *p;
+        if (c < 0x20U || c == 0x7FU) {
+            out[o++] = ' ';
+        } else {
+            out[o++] = (char)c;
+        }
+    }
+    out[o] = '\0';
+}
+
+/* Move one active file into quarantine. If the move fails (e.g. a transient
+ * Windows sharing violation that outlasts internal retries), fall back to
+ * deleting the active corrupt copy so it can never be served again. */
+static bool cas_quarantine_relocate(const char *src, const char *dst, bool *moved_out) {
+    if (moved_out != NULL) {
+        *moved_out = false;
+    }
+    fci_stat_t st;
+    if (fci_stat(src, &st) != FCI_OK || !st.exists) {
+        return true; /* concurrent GC or another quarantiner already removed it */
+    }
+    if (fci_move_file(src, dst, NULL) == FCI_OK) {
+        if (moved_out != NULL) {
+            *moved_out = true;
+        }
+        return true;
+    }
+    fci_stat_t after;
+    if (fci_stat(src, &after) != FCI_OK || !after.exists) {
+        return true;
+    }
+    if (fci_remove_file(src) == FCI_OK) {
+        return true;
+    }
+    if (after.is_dir && fci_remove_tree(src, NULL) == FCI_OK) {
+        return true;
+    }
+    return false;
+}
+
+static fci_status_t cas_quarantine_locked(const fci_cas_t *cas, const char *hex,
+                                          const char *obj_path, const char *meta_path,
+                                          const char *reason, fci_err_t *err) {
+    fci_stat_t mst;
+    fci_stat_t ost;
+    bool have_meta = (fci_stat(meta_path, &mst) == FCI_OK && mst.exists);
+    bool have_obj  = (fci_stat(obj_path, &ost) == FCI_OK && ost.exists);
+    if (!have_meta && !have_obj) {
+        return FCI_OK; /* idempotent: already absent/quarantined */
+    }
+
+    char qroot[FCI_MAX_PATH];
+    fci_status_t qst = cas_quarantine_root_path(cas, qroot, sizeof(qroot));
+    if (qst != FCI_OK) {
+        return fci_err_set(err, qst, "invalid CAS quarantine root path");
+    }
+
+    uint64_t ts      = (uint64_t)fci_wall_time_ms();
+    char     qevent[FCI_MAX_PATH];
+    bool     created = false;
+    for (unsigned attempt = 0U; attempt < 64U; ++attempt) {
+        uint64_t seq = cas_next_seq();
+        int      en  = snprintf(qevent, sizeof(qevent), "%s/%llu_%lu_%llu",
+                                qroot, (unsigned long long)ts, cas_pid(),
+                                (unsigned long long)seq);
+        if (en < 0 || (size_t)en >= sizeof(qevent)) {
+            return fci_err_set(err, FCI_ERR_LIMIT, "CAS quarantine event path too long");
+        }
+        if (cas_path_has_parent_segment(qevent)) {
+            return fci_err_set(err, FCI_ERR_UNSAFE, "unsafe CAS quarantine event path");
+        }
+        if (fci_file_exists(qevent) || fci_is_dir(qevent)) {
+            continue;
+        }
+        if (fci_mkdir_p(qevent, NULL) == FCI_OK && fci_is_dir(qevent)) {
+            created = true;
+            break;
+        }
+    }
+    if (!created) {
+        /* Cannot preserve diagnostics; still remove active corrupt files so
+         * they are not repeatedly parsed/served. */
+        if (have_meta) {
+            (void)fci_remove_file(meta_path);
+        }
+        if (have_obj) {
+            (void)fci_remove_file(obj_path);
+        }
+        return fci_err_set(err, FCI_ERR_IO, "failed creating CAS quarantine event directory");
+    }
+
+    char qmeta[FCI_MAX_PATH];
+    char qobj[FCI_MAX_PATH];
+    char qreason[FCI_MAX_PATH];
+    int  n1 = snprintf(qmeta, sizeof(qmeta), "%s/meta.json", qevent);
+    int  n2 = snprintf(qobj, sizeof(qobj), "%s/archive.slz", qevent);
+    int  n3 = snprintf(qreason, sizeof(qreason), "%s/reason.txt", qevent);
+    if (n1 < 0 || (size_t)n1 >= sizeof(qmeta) ||
+        n2 < 0 || (size_t)n2 >= sizeof(qobj) ||
+        n3 < 0 || (size_t)n3 >= sizeof(qreason)) {
+        (void)fci_remove_tree(qevent, NULL);
+        return fci_err_set(err, FCI_ERR_LIMIT, "CAS quarantine file path too long");
+    }
+
+    bool moved_meta = false;
+    bool moved_obj  = false;
+    bool ok         = true;
+    if (have_meta) {
+        ok = cas_quarantine_relocate(meta_path, qmeta, &moved_meta) && ok;
+    }
+    if (have_obj) {
+        ok = cas_quarantine_relocate(obj_path, qobj, &moved_obj) && ok;
+    }
+    if (moved_meta || moved_obj) {
+        char safe_reason[CAS_Q_REASON_CAP];
+        cas_sanitize_reason(reason, safe_reason, sizeof(safe_reason));
+        char diag[1024];
+        int  dn = snprintf(diag, sizeof(diag),
+                           "timestamp_ms=%llu\nkey=%s\nreason=%s\n"
+                           "meta=meta/%.2s/%s.json\narchive=objects/%.2s/%s.slz\n",
+                           (unsigned long long)ts, hex, safe_reason,
+                           hex, hex, hex, hex);
+        if (dn > 0 && (size_t)dn < sizeof(diag)) {
+            (void)fci_write_file_atomic(qreason, diag, (size_t)dn, 0644U, NULL);
+        }
+    } else {
+        /* Nothing could be moved (e.g. fallback deletion or vanished files);
+         * do not leave an empty event that would inflate quarantine stats. */
+        (void)fci_remove_tree(qevent, NULL);
+    }
+    if (!ok) {
+        return fci_err_set(err, FCI_ERR_IO, "failed moving CAS entry into quarantine");
+    }
+    return FCI_OK;
+}
+
+static fci_status_t cas_quarantine_entry(const fci_cas_t *cas, const fci_digest_t *key,
+                                         const char *reason, fci_err_t *err) {
+    if (cas == NULL || key == NULL || cas->root_dir[0] == '\0') {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_quarantine_key arguments");
+    }
+    char obj_path[FCI_MAX_PATH];
+    char meta_path[FCI_MAX_PATH];
+    fci_status_t st = cas_paths(cas, key, obj_path, sizeof(obj_path),
+                                meta_path, sizeof(meta_path), err);
+    if (st != FCI_OK) {
+        return st;
+    }
+    if (cas_path_has_parent_segment(obj_path) || cas_path_has_parent_segment(meta_path)) {
+        return fci_err_set(err, FCI_ERR_UNSAFE, "unsafe CAS quarantine path");
+    }
+    char hex[65];
+    fci_digest_to_hex(key, hex);
+
+    char lock_path[FCI_MAX_PATH];
+    int  ln = snprintf(lock_path, sizeof(lock_path), "%s/tmp/q_%s.lock",
+                       cas->root_dir, hex);
+    bool can_lock = (ln > 0 && (size_t)ln < sizeof(lock_path) &&
+                     !cas_path_has_parent_segment(lock_path));
+
+    cas_q_lock();
+    fci_file_lock_t file_lock;
+    memset(&file_lock, 0, sizeof(file_lock));
+    bool have_file_lock = false;
+    if (can_lock) {
+        have_file_lock = fci_file_lock_acquire(lock_path, &file_lock);
+    }
+    fci_status_t rc = cas_quarantine_locked(cas, hex, obj_path, meta_path, reason, err);
+    if (have_file_lock) {
+        fci_file_lock_release(&file_lock);
+    }
+    cas_q_unlock();
+    return rc;
+}
+
+fci_status_t fci_cas_quarantine_key(fci_cas_t *cas, const fci_digest_t *key,
+                                    const char *reason, fci_err_t *err) {
+    return cas_quarantine_entry(cas, key, reason, err);
+}
+
 static fci_status_t ensure_parent(const char *path, fci_err_t *err) {
     const char *sl1 = strrchr(path, '/');
     const char *sl2 = strrchr(path, '\\');
@@ -321,8 +584,8 @@ fci_status_t fci_cas_open(fci_cas_t *cas, const char *root_dir, uint32_t threads
         return FCI_OK;
     }
 
-    static const char *const k_dirs[] = {"objects", "meta", "blobs", "tmp"};
-    for (size_t i = 0; i < 4U; ++i) {
+    static const char *const k_dirs[] = {"objects", "meta", "blobs", "tmp", "quarantine"};
+    for (size_t i = 0; i < sizeof(k_dirs) / sizeof(k_dirs[0]); ++i) {
         char sub[FCI_MAX_PATH];
         st = fci_path_join(sub, sizeof(sub), cas->root_dir, k_dirs[i]);
         if (st != FCI_OK) return st;
@@ -577,6 +840,118 @@ fci_status_t fci_cas_put(const fci_cas_t *cas,
     return st;
 }
 
+typedef struct {
+    int      exit_code;
+    uint64_t duration_ns;
+    uint64_t archive_bytes;
+    bool     has_archive;
+    char     archive_hex[65];
+    char    *stdout_buf;
+    size_t   stdout_len;
+    char    *stderr_buf;
+    size_t   stderr_len;
+} cas_parsed_meta_t;
+
+static void cas_parsed_meta_free(cas_parsed_meta_t *m) {
+    if (m == NULL) {
+        return;
+    }
+    free(m->stdout_buf);
+    free(m->stderr_buf);
+    m->stdout_buf = NULL;
+    m->stderr_buf = NULL;
+    m->stdout_len = 0U;
+    m->stderr_len = 0U;
+}
+
+/* Validate the CAS metadata schema v1 and decode logs before any archive is
+ * extracted. Returns NULL on success or a stable quarantine reason token. */
+static const char *cas_parse_meta_v1(JsonValue *root, cas_parsed_meta_t *out) {
+    memset(out, 0, sizeof(*out));
+    JsonValue *v      = NULL;
+    int64_t    schema = 0;
+    if (json_obj_get(root, "schema", &v) != JSON_OK || !json_is_integer(v) ||
+        json_get_int(v, &schema) != JSON_OK || schema != 1) {
+        return "metadata_schema_invalid";
+    }
+
+    int64_t exit_code = 0;
+    if (json_obj_get(root, "exit_code", &v) != JSON_OK || !json_is_integer(v) ||
+        json_get_int(v, &exit_code) != JSON_OK) {
+        return "metadata_exit_code_invalid";
+    }
+    int64_t duration_ns = 0;
+    if (json_obj_get(root, "duration_ns", &v) != JSON_OK || !json_is_integer(v) ||
+        json_get_int(v, &duration_ns) != JSON_OK || duration_ns < 0) {
+        return "metadata_duration_invalid";
+    }
+    bool has_archive = false;
+    if (json_obj_get(root, "has_archive", &v) != JSON_OK || !json_is_bool(v) ||
+        json_get_bool(v, &has_archive) != JSON_OK) {
+        return "metadata_has_archive_invalid";
+    }
+    int64_t archive_bytes = 0;
+    if (json_obj_get(root, "archive_bytes", &v) != JSON_OK || !json_is_integer(v) ||
+        json_get_int(v, &archive_bytes) != JSON_OK || archive_bytes < 0) {
+        return "metadata_archive_bytes_invalid";
+    }
+    int64_t logical_bytes = 0;
+    if (json_obj_get(root, "logical_bytes", &v) != JSON_OK || !json_is_integer(v) ||
+        json_get_int(v, &logical_bytes) != JSON_OK || logical_bytes < 0) {
+        return "metadata_logical_bytes_invalid";
+    }
+
+    const char *hex     = NULL;
+    uint32_t    hex_len = 0U;
+    if (json_obj_get(root, "archive_blake3", &v) != JSON_OK || !json_is_string(v) ||
+        json_get_string(v, &hex, &hex_len) != JSON_OK) {
+        return "metadata_archive_digest_invalid";
+    }
+    if (has_archive) {
+        if (hex_len != 64U) {
+            return "metadata_archive_digest_invalid";
+        }
+        memcpy(out->archive_hex, hex, 64U);
+        out->archive_hex[64] = '\0';
+        if (!fci_is_hex64(out->archive_hex)) {
+            return "metadata_archive_digest_invalid";
+        }
+    }
+
+    const char *b64  = NULL;
+    uint32_t    blen = 0U;
+    if (json_obj_get(root, "stdout_b64", &v) != JSON_OK || !json_is_string(v) ||
+        json_get_string(v, &b64, &blen) != JSON_OK) {
+        return "metadata_stdout_invalid";
+    }
+    if (blen > 0U) {
+        out->stdout_buf = b64_decode(b64, (size_t)blen, &out->stdout_len);
+        if (out->stdout_buf == NULL) {
+            return "metadata_stdout_invalid";
+        }
+    }
+    b64  = NULL;
+    blen = 0U;
+    if (json_obj_get(root, "stderr_b64", &v) != JSON_OK || !json_is_string(v) ||
+        json_get_string(v, &b64, &blen) != JSON_OK) {
+        cas_parsed_meta_free(out);
+        return "metadata_stderr_invalid";
+    }
+    if (blen > 0U) {
+        out->stderr_buf = b64_decode(b64, (size_t)blen, &out->stderr_len);
+        if (out->stderr_buf == NULL) {
+            cas_parsed_meta_free(out);
+            return "metadata_stderr_invalid";
+        }
+    }
+
+    out->exit_code     = (int)exit_code;
+    out->duration_ns   = (duration_ns > 0) ? (uint64_t)duration_ns : 0ULL;
+    out->archive_bytes = (archive_bytes > 0) ? (uint64_t)archive_bytes : 0ULL;
+    out->has_archive   = has_archive;
+    return NULL;
+}
+
 fci_status_t fci_cas_get(const fci_cas_t *cas,
                          const fci_digest_t *action_key,
                          const char *workspace_root,
@@ -596,10 +971,13 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
     }
 
     uint8_t   *mdata = NULL;
-    size_t     mlen  = 0;
+    size_t     mlen  = 0U;
     fci_stat_t mstat;
     memset(&mstat, 0, sizeof(mstat));
     if (fci_read_file_meta(meta_path, 4U * 1024U * 1024U, &mdata, &mlen, &mstat, NULL) != FCI_OK) {
+        if (fci_file_exists(meta_path)) {
+            (void)cas_quarantine_entry(cas, action_key, "metadata_unreadable", NULL);
+        }
         out->hit = false;
         return FCI_OK;
     }
@@ -615,44 +993,44 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
     free(mdata);
     if (root == NULL || !json_is_object(root)) {
         json_arena_destroy(ja);
+        (void)cas_quarantine_entry(cas, action_key, "metadata_json_invalid", NULL);
         out->hit = false;
         return FCI_OK;
     }
 
-    JsonValue *v          = NULL;
-    int64_t    exit_code  = 0;
-    int64_t    dur_ns     = 0;
-    int64_t    arch_bytes = 0;
-    bool       has_arch   = false;
-    const char *exp_hex   = NULL;
-    uint32_t    exp_hlen  = 0;
-
-    if (json_obj_get(root, "exit_code", &v) == JSON_OK)     (void)json_get_int(v, &exit_code);
-    if (json_obj_get(root, "duration_ns", &v) == JSON_OK)   (void)json_get_int(v, &dur_ns);
-    if (json_obj_get(root, "archive_bytes", &v) == JSON_OK) (void)json_get_int(v, &arch_bytes);
-    if (json_obj_get(root, "has_archive", &v) == JSON_OK)   (void)json_get_bool(v, &has_arch);
-    if (json_obj_get(root, "archive_blake3", &v) == JSON_OK) {
-        (void)json_get_string(v, &exp_hex, &exp_hlen);
+    cas_parsed_meta_t md;
+    const char       *bad_reason = cas_parse_meta_v1(root, &md);
+    if (bad_reason != NULL) {
+        cas_parsed_meta_free(&md);
+        json_arena_destroy(ja);
+        (void)cas_quarantine_entry(cas, action_key, bad_reason, NULL);
+        out->hit = false;
+        return FCI_OK;
     }
 
-    if (has_arch) {
-        if (!fci_file_exists(obj_path)) {
+    if (md.has_archive) {
+        if (!fci_is_regular_file(obj_path)) {
+            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
+            (void)cas_quarantine_entry(cas, action_key, "archive_missing", NULL);
             out->hit = false;
             return FCI_OK;
         }
         /* Verify cryptographic integrity of the .slz archive before extracting */
         fci_digest_t actual_dig;
         if (fci_blake3_file(obj_path, &actual_dig, NULL, NULL) != FCI_OK) {
+            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
+            (void)cas_quarantine_entry(cas, action_key, "archive_unreadable", NULL);
             out->hit = false;
             return FCI_OK;
         }
         char actual_hex[65];
         fci_digest_to_hex(&actual_dig, actual_hex);
-        if (exp_hex == NULL || exp_hlen != 64U || memcmp(actual_hex, exp_hex, 64U) != 0) {
-            /* Corrupted cache entry — treat as miss */
+        if (memcmp(actual_hex, md.archive_hex, 64U) != 0) {
+            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
+            (void)cas_quarantine_entry(cas, action_key, "archive_blake3_mismatch", NULL);
             out->hit = false;
             return FCI_OK;
         }
@@ -665,6 +1043,7 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
         int n = snprintf(ext_root, sizeof(ext_root), "%s/tmp/ex_%lu_%llu_%llu",
                          cas->root_dir, cas_pid(), (unsigned long long)ts, (unsigned long long)seq);
         if (n < 0 || (size_t)n >= sizeof(ext_root)) {
+            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
             return fci_err_set(err, FCI_ERR_LIMIT, "extract temp path too long");
         }
@@ -674,19 +1053,24 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
                                 &extracted_files, err);
         if (st != FCI_OK) {
             (void)fci_remove_tree(ext_root, NULL);
+            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
+            (void)cas_quarantine_entry(cas, action_key, "archive_extract_failed", NULL);
             out->hit = false;
             return FCI_OK;
         }
 
         st = fci_path_join(payload_dir, sizeof(payload_dir), ext_root, "payload");
         if (st != FCI_OK || !fci_is_dir(payload_dir)) {
-            /* Archive lacked expected payload/ root -> corrupted entry, treat as miss */
+            /* Archive lacked expected payload/ root -> corrupted entry */
             (void)fci_remove_tree(ext_root, NULL);
+            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
+            (void)cas_quarantine_entry(cas, action_key, "archive_payload_missing", NULL);
             out->hit = false;
             return FCI_OK;
         }
+        bool unsafe = false;
         {
             fci_str_list_t files;
             memset(&files, 0, sizeof(files));
@@ -694,8 +1078,7 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
             if (st == FCI_OK) {
                 for (size_t i = 0; i < files.count; ++i) {
                     if (!fci_path_is_safe_rel(files.paths[i])) {
-                        st = fci_err_set(err, FCI_ERR_UNSAFE,
-                                         "unsafe path in CAS archive: %s", files.paths[i]);
+                        unsafe = true;
                         break;
                     }
                     char sfile[FCI_MAX_PATH];
@@ -712,39 +1095,47 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
                         break;
                     }
                 }
-                out->unpacked_files = (uint64_t)files.count;
+                if (st == FCI_OK && !unsafe) {
+                    out->unpacked_files = (uint64_t)files.count;
+                }
             }
             fci_str_list_free(&files);
         }
         (void)fci_remove_tree(ext_root, NULL);
+        if (unsafe) {
+            cas_parsed_meta_free(&md);
+            json_arena_destroy(ja);
+            (void)cas_quarantine_entry(cas, action_key, "archive_unsafe_path", NULL);
+            return fci_err_set(err, FCI_ERR_UNSAFE, "unsafe path in CAS archive");
+        }
         if (st != FCI_OK) {
+            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
             return st;
         }
+    } else if (fci_file_exists(obj_path)) {
+        /* Metadata says this entry has no archive but an object is present. */
+        cas_parsed_meta_free(&md);
+        json_arena_destroy(ja);
+        (void)cas_quarantine_entry(cas, action_key, "archive_unexpected", NULL);
+        out->hit = false;
+        return FCI_OK;
     }
 
     /* Refresh mtime on cache hit so GC evicts by LRU rather than creation time */
     cas_touch_mtime_known(meta_path, mstat.mtime_ns);
-    if (has_arch) {
+    if (md.has_archive) {
         cas_touch_mtime(obj_path);
     }
 
-    /* Decode cached stdout/stderr */
-    const char *b64 = NULL;
-    uint32_t    bln = 0;
-    if (json_obj_get(root, "stdout_b64", &v) == JSON_OK &&
-        json_get_string(v, &b64, &bln) == JSON_OK && bln > 0) {
-        out->stdout_buf = b64_decode(b64, (size_t)bln, &out->stdout_len);
-    }
-    if (json_obj_get(root, "stderr_b64", &v) == JSON_OK &&
-        json_get_string(v, &b64, &bln) == JSON_OK && bln > 0) {
-        out->stderr_buf = b64_decode(b64, (size_t)bln, &out->stderr_len);
-    }
-
     out->hit                  = true;
-    out->exit_code            = (int)exit_code;
-    out->original_duration_ns = (dur_ns > 0) ? (uint64_t)dur_ns : 0ULL;
-    out->archive_bytes        = (arch_bytes > 0) ? (uint64_t)arch_bytes : 0ULL;
+    out->exit_code            = md.exit_code;
+    out->original_duration_ns = md.duration_ns;
+    out->archive_bytes        = md.archive_bytes;
+    out->stdout_buf           = md.stdout_buf;
+    out->stdout_len           = md.stdout_len;
+    out->stderr_buf           = md.stderr_buf;
+    out->stderr_len           = md.stderr_len;
 
     json_arena_destroy(ja);
     return FCI_OK;
@@ -898,6 +1289,59 @@ static bool cas_is_stale_stage_name(const char *rel) {
     return n >= 5U && strcmp(base + n - 5U, ".part") == 0;
 }
 
+/* Count quarantine event directories (top-level segments under quarantine/)
+ * and the bytes they occupy. Quarantine is intentionally outside the LRU/GC
+ * budget; GC preserves it and reports it consistently. Missing or concurrently
+ * removed files are skipped rather than failing stats/GC. */
+static void scan_quarantine_stats(const fci_cas_t *cas, fci_cas_stats_t *stats) {
+    char qroot[FCI_MAX_PATH];
+    if (cas_quarantine_root_path(cas, qroot, sizeof(qroot)) != FCI_OK ||
+        !fci_is_dir(qroot)) {
+        return;
+    }
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files(qroot, false, &files, NULL) != FCI_OK) {
+        fci_str_list_free(&files);
+        return;
+    }
+    char   prev[CAS_Q_EVENT_NAME_CAP];
+    size_t prev_len = 0U;
+    prev[0] = '\0';
+    for (size_t i = 0U; i < files.count; ++i) {
+        const char *rel = files.paths[i];
+        if (rel == NULL || rel[0] == '\0') {
+            continue;
+        }
+        char full[FCI_MAX_PATH];
+        if (fci_path_join(full, sizeof(full), qroot, rel) != FCI_OK) {
+            continue;
+        }
+        fci_stat_t st;
+        if (fci_stat(full, &st) != FCI_OK || !st.exists || st.is_dir) {
+            continue;
+        }
+        size_t seg = 0U;
+        while (rel[seg] != '\0' && rel[seg] != '/' && rel[seg] != '\\') {
+            seg++;
+        }
+        if (seg > 0U) {
+            if (seg < sizeof(prev)) {
+                if (!(seg == prev_len && memcmp(prev, rel, seg) == 0)) {
+                    stats->quarantined_entries++;
+                    memcpy(prev, rel, seg);
+                    prev[seg] = '\0';
+                    prev_len = seg;
+                }
+            } else {
+                stats->quarantined_entries++;
+            }
+        }
+        stats->quarantined_bytes += st.size;
+    }
+    fci_str_list_free(&files);
+}
+
 static fci_status_t scan_cas_entries(const fci_cas_t *cas,
                                      gc_item_t **items_out, size_t *count_out,
                                      fci_cas_stats_t *stats, fci_err_t *err) {
@@ -1005,6 +1449,8 @@ static fci_status_t scan_cas_entries(const fci_cas_t *cas,
 
     fci_str_list_free(&mfiles);
     fci_str_list_free(&bfiles);
+
+    scan_quarantine_stats(cas, stats);
 
     *items_out = items;
     *count_out = idx;
