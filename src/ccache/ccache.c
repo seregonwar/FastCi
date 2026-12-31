@@ -1868,8 +1868,19 @@ static bool cc_contains_bytes(const uint8_t *hay, size_t hay_len, const char *ne
     return false;
 }
 
+typedef struct {
+    const char *const *parse_argv;
+    size_t             parse_argc;
+    cc_pathvec_t      *defaults;
+} link_resolve_t;
+
 static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
-                                fci_blake3_t *acc, bool *hash_error, unsigned depth);
+                                fci_blake3_t *acc, bool *hash_error, unsigned depth,
+                                const link_resolve_t *resolve);
+static bool link_library_digest(const char *const *parse_argv, size_t parse_argc,
+                                const char *name, fci_statcache_t *sc,
+                                cc_pathvec_t *defaults, fci_digest_t *out,
+                                bool *hash_error, unsigned depth);
 
 typedef struct {
     char     path[FCI_MAX_PATH];
@@ -1891,25 +1902,273 @@ static void cc_toolset_hash(fci_blake3_t *h, const cc_toolset_t *ts);
 
 static void hash_toolchain_overrides(fci_blake3_t *h, const char *const *argv, size_t argc);
 
+static void link_ld_skip_ws(const uint8_t *data, size_t len, size_t *pos) {
+    size_t p = *pos;
+    for (;;) {
+        while (p < len && (data[p] == ' ' || data[p] == '\t' || data[p] == '\r' ||
+                           data[p] == '\n' || data[p] == '\f' || data[p] == '\v')) {
+            p++;
+        }
+        if (p + 1U < len && data[p] == '/' && data[p + 1U] == '*') {
+            p += 2U;
+            while (p + 1U < len && !(data[p] == '*' && data[p + 1U] == '/')) p++;
+            p = (p + 1U < len) ? (p + 2U) : len;
+            continue;
+        }
+        if (p < len && data[p] == '#') {
+            while (p < len && data[p] != '\n') p++;
+            continue;
+        }
+        break;
+    }
+    *pos = p;
+}
+
+static bool link_ld_looks_like_file(const char *tok) {
+    if (tok == NULL || tok[0] == '\0' || tok[0] == '-' || strchr(tok, '*') != NULL) {
+        return false;
+    }
+    if (strchr(tok, '/') != NULL || strchr(tok, '\\') != NULL) {
+        return true;
+    }
+    static const char *const k_exts[] = {
+        ".a", ".so", ".dylib", ".tbd", ".o", ".obj", ".lib", ".dll", ".lo", ".la"
+    };
+    size_t l = strlen(tok);
+    for (size_t i = 0U; i < sizeof(k_exts) / sizeof(k_exts[0]); ++i) {
+        size_t el = strlen(k_exts[i]);
+        if (l > el && strcmp(tok + l - el, k_exts[i]) == 0) return true;
+    }
+    return strstr(tok, ".so.") != NULL;
+}
+
+static bool link_ld_word_byte(uint8_t c) {
+    return isalnum((unsigned char)c) != 0 || strchr("/._-+:\\", (int)c) != NULL;
+}
+
+typedef enum {
+    LINK_LD_TOK_EOF = 0,
+    LINK_LD_TOK_WORD,
+    LINK_LD_TOK_STRING,
+    LINK_LD_TOK_PUNCT
+} link_ld_tok_kind_t;
+
+typedef struct {
+    link_ld_tok_kind_t kind;
+    uint8_t            punct;
+    bool               over;
+    char               text[FCI_MAX_PATH];
+} link_ld_tok_t;
+
+static void link_ld_next_tok(const uint8_t *data, size_t len, size_t *pos,
+                             link_ld_tok_t *tok) {
+    memset(tok, 0, sizeof(*tok));
+    link_ld_skip_ws(data, len, pos);
+    size_t p = *pos;
+    if (p >= len) {
+        tok->kind = LINK_LD_TOK_EOF;
+        return;
+    }
+    uint8_t c = data[p];
+    if (c == (uint8_t)'"' || c == (uint8_t)'\'') {
+        uint8_t q = c;
+        p++;
+        size_t n = 0U;
+        while (p < len && data[p] != q) {
+            uint8_t ch = data[p++];
+            if (ch == (uint8_t)'\\' && p < len) {
+                uint8_t next = data[p];
+                if (next == q || next == (uint8_t)'\\' || next == (uint8_t)' ' ||
+                    next == (uint8_t)'\t' || next == (uint8_t)'\n') {
+                    ch = data[p++];
+                }
+            }
+            if (n + 1U < sizeof(tok->text)) tok->text[n++] = (char)ch;
+            else tok->over = true;
+        }
+        if (p < len) p++;
+        tok->text[n] = '\0';
+        tok->kind = LINK_LD_TOK_STRING;
+        *pos = p;
+        return;
+    }
+    if (link_ld_word_byte(c)) {
+        size_t s = p;
+        while (p < len && link_ld_word_byte(data[p])) {
+            if (data[p] == (uint8_t)'/' && p + 1U < len && data[p + 1U] == (uint8_t)'*') {
+                break;
+            }
+            p++;
+        }
+        size_t n = p - s;
+        if (n >= sizeof(tok->text)) {
+            n = sizeof(tok->text) - 1U;
+            tok->over = true;
+        }
+        memcpy(tok->text, data + s, n);
+        tok->text[n] = '\0';
+        tok->kind = LINK_LD_TOK_WORD;
+        *pos = p;
+        return;
+    }
+    tok->kind  = LINK_LD_TOK_PUNCT;
+    tok->punct = c;
+    *pos = p + 1U;
+}
+
+static bool link_ld_input_cmd(const char *word) {
+    return strcmp(word, "GROUP") == 0 || strcmp(word, "INPUT") == 0 ||
+           strcmp(word, "AS_NEEDED") == 0;
+}
+
+static bool link_ld_single_cmd(const char *word) {
+    return strcmp(word, "STARTUP") == 0 || strcmp(word, "INCLUDE") == 0;
+}
+
+static bool link_ld_skip_cmd(const char *word) {
+    static const char *const k_cmds[] = {
+        "SEARCH_DIR", "OUTPUT_FORMAT", "OUTPUT_ARCH", "TARGET", "OUTPUT",
+        "ENTRY", "EXTERN", "PROVIDE", "PROVIDE_HIDDEN", "ASSERT", "NOCROSSREFS",
+        "LD_FEATURE"
+    };
+    for (size_t i = 0U; i < sizeof(k_cmds) / sizeof(k_cmds[0]); ++i) {
+        if (strcmp(word, k_cmds[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool link_ld_group_flag(const char *ref) {
+    static const char *const k_flags[] = {
+        "--start-group", "--end-group", "--whole-archive", "--no-whole-archive",
+        "--as-needed", "--no-as-needed", "-Bstatic", "-Bdynamic", "--push-state",
+        "--pop-state"
+    };
+    for (size_t i = 0U; i < sizeof(k_flags) / sizeof(k_flags[0]); ++i) {
+        if (strcmp(ref, k_flags[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool link_hash_ld_ref(const char *dir, const char *ref,
+                             fci_statcache_t *sc, fci_blake3_t *acc,
+                             bool *hash_error, unsigned depth,
+                             const link_resolve_t *resolve) {
+    if (ref[0] == '\0') {
+        return true;
+    }
+    if (ref[0] == '-') {
+        if (strncmp(ref, "-l", 2U) == 0 && ref[2] != '\0' &&
+            resolve != NULL && resolve->parse_argv != NULL &&
+            resolve->parse_argc > 0U) {
+            fci_digest_t ld;
+            if (!link_library_digest(resolve->parse_argv, resolve->parse_argc,
+                                     ref + 2, sc, resolve->defaults, &ld,
+                                     hash_error, depth + 1U)) {
+                *hash_error = true;
+                return false;
+            }
+            hash_str(acc, "ld-script-lib");
+            hash_str(acc, ref);
+            fci_blake3_update(acc, ld.bytes, 32U);
+            return true;
+        }
+        if (link_ld_group_flag(ref)) {
+            return true;
+        }
+        *hash_error = true;
+        return false;
+    }
+    fci_stat_t st;
+    if (cc_is_abs_path(ref)) {
+        if (fci_stat(ref, &st) != FCI_OK || !st.exists || st.is_dir) {
+            *hash_error = true;
+            return false;
+        }
+        return link_hash_candidate(ref, sc, acc, hash_error, depth + 1U, resolve);
+    }
+    /* Relative names inside linker scripts have been seen resolved both
+     * relative to the script directory and to the current directory. Hash all
+     * existing candidates (over-approximation) so either interpretation is
+     * covered, and refuse to cache if none resolves. Bare filenames (no slash)
+     * are additionally searched through the linker's library path. */
+    bool found = false;
+    if (fci_stat(ref, &st) == FCI_OK && st.exists && !st.is_dir) {
+        found = true;
+        if (!link_hash_candidate(ref, sc, acc, hash_error, depth + 1U, resolve)) {
+            return false;
+        }
+    }
+    char full[FCI_MAX_PATH];
+    if (fci_path_join(full, sizeof(full), dir, ref) == FCI_OK &&
+        fci_stat(full, &st) == FCI_OK && st.exists && !st.is_dir) {
+        found = true;
+        if (!link_hash_candidate(full, sc, acc, hash_error, depth + 1U, resolve)) {
+            return false;
+        }
+    }
+    bool bare = strchr(ref, '/') == NULL && strchr(ref, '\\') == NULL;
+    if (bare && resolve != NULL && resolve->parse_argv != NULL &&
+        resolve->parse_argc > 0U && strlen(ref) + 2U < FCI_MAX_PATH) {
+        char exact[FCI_MAX_PATH];
+        exact[0] = ':';
+        (void)snprintf(exact + 1, sizeof(exact) - 1U, "%s", ref);
+        fci_digest_t ld;
+        if (link_library_digest(resolve->parse_argv, resolve->parse_argc, exact,
+                                sc, resolve->defaults, &ld, hash_error,
+                                depth + 1U)) {
+            found = true;
+            hash_str(acc, "ld-script-search");
+            hash_str(acc, ref);
+            fci_blake3_update(acc, ld.bytes, 32U);
+        } else if (*hash_error) {
+            return false;
+        }
+    }
+    if (!found) {
+        *hash_error = true;
+        return false;
+    }
+    return true;
+}
+
 /* GNU ld reads small text scripts such as libc.so, which in turn name the real
  * shared object and the static helper libraries. Hash those referenced files
- * too, otherwise a glibc update leaves the link key unchanged. */
+ * too, otherwise a glibc/library update leaves the link key unchanged. Both
+ * absolute and relative (script-dir/CWD) filenames are followed; unresolved
+ * file-looking references make the link uncacheable instead of stale. */
 static bool link_hash_ld_script(const char *path, const uint8_t *data, size_t len,
                                 fci_statcache_t *sc, fci_blake3_t *acc,
-                                bool *hash_error, unsigned depth) {
+                                bool *hash_error, unsigned depth,
+                                const link_resolve_t *resolve) {
     if (len < 4U || len > 64U * 1024U) {
+        return true;
+    }
+    if (memchr(data, 0, len) != NULL) {
         return true;
     }
     if ((data[0] == 0x7fU && data[1] == 'E' && data[2] == 'L' && data[3] == 'F') ||
         (data[0] == 'M' && data[1] == 'Z') ||
         (data[0] == 0xcfU && data[1] == 0xfaU && data[2] == 0xedU && data[3] == 0xfeU) ||
-        (data[0] == 0xcaU && data[1] == 0xfeU && data[2] == 0xbaU && data[3] == 0xbeU)) {
+        (data[0] == 0xcaU && data[1] == 0xfeU && data[2] == 0xbaU && data[3] == 0xbeU) ||
+        (data[0] == '!' && len >= 8U && memcmp(data, "!<arch>\n", 8U) == 0) ||
+        (data[0] == '!' && len >= 8U && memcmp(data, "!<thin>\n", 8U) == 0)) {
         return true;
     }
-    if (!cc_contains_bytes(data, len, "GROUP (") &&
-        !cc_contains_bytes(data, len, "INPUT (") &&
+    if (!cc_contains_bytes(data, len, "GROUP") &&
+        !cc_contains_bytes(data, len, "INPUT") &&
+        !cc_contains_bytes(data, len, "AS_NEEDED") &&
+        !cc_contains_bytes(data, len, "STARTUP") &&
+        !cc_contains_bytes(data, len, "INCLUDE") &&
+        !cc_contains_bytes(data, len, "SECTIONS") &&
+        !cc_contains_bytes(data, len, "MEMORY") &&
+        !cc_contains_bytes(data, len, "OUTPUT_FORMAT") &&
+        !cc_contains_bytes(data, len, "SEARCH_DIR") &&
         !cc_contains_bytes(data, len, "GNU ld script")) {
         return true;
+    }
+    if (depth >= 6U) {
+        *hash_error = true;
+        return false;
     }
 
     char dir[FCI_MAX_PATH];
@@ -1927,60 +2186,121 @@ static bool link_hash_ld_script(const char *path, const uint8_t *data, size_t le
         dir[1] = '\0';
     }
 
-    size_t   i    = 0U;
+    enum {
+        LINK_LD_PEND_NONE = 0,
+        LINK_LD_PEND_INPUT,
+        LINK_LD_PEND_SINGLE,
+        LINK_LD_PEND_SKIP
+    };
+    int      pending = LINK_LD_PEND_NONE;
+    int      paren = 0;
+    int      skip_paren = 0;
+    int      input_starts[16];
+    int      input_n = 0;
+    size_t   p = 0U;
     unsigned refs = 0U;
-    while (i < len && refs < 16U) {
-        unsigned char c = data[i];
-        if (isalnum(c) == 0 && strchr("/._-+:\\", (int)c) == NULL) {
-            i++;
+    for (;;) {
+        link_ld_tok_t tok;
+        link_ld_next_tok(data, len, &p, &tok);
+        if (tok.kind == LINK_LD_TOK_EOF) break;
+        if (skip_paren > 0) {
+            if (tok.kind == LINK_LD_TOK_PUNCT) {
+                if (tok.punct == (uint8_t)'(') skip_paren++;
+                else if (tok.punct == (uint8_t)')') skip_paren--;
+            }
             continue;
         }
-        size_t start = i;
-        while (i < len && (isalnum(data[i]) != 0 ||
-                           strchr("/._-+:\\", (int)data[i]) != NULL)) {
-            i++;
+        if (pending == LINK_LD_PEND_SKIP) {
+            pending = LINK_LD_PEND_NONE;
+            if (tok.kind == LINK_LD_TOK_PUNCT && tok.punct == (uint8_t)'(') {
+                skip_paren = 1;
+                continue;
+            }
         }
-        size_t tlen = i - start;
-        if (tlen < 3U || tlen >= FCI_MAX_PATH || memchr(data + start, '/', tlen) == NULL ||
-            memchr(data + start, '*', tlen) != NULL) {
+        if (pending == LINK_LD_PEND_INPUT) {
+            if (tok.kind == LINK_LD_TOK_PUNCT && tok.punct == (uint8_t)'(') {
+                pending = LINK_LD_PEND_NONE;
+                paren++;
+                if (input_n >= (int)(sizeof(input_starts) / sizeof(input_starts[0]))) {
+                    *hash_error = true;
+                    return false;
+                }
+                input_starts[input_n++] = paren;
+                continue;
+            }
+            pending = LINK_LD_PEND_NONE;
+        } else if (pending == LINK_LD_PEND_SINGLE) {
+            if (tok.kind == LINK_LD_TOK_PUNCT && tok.punct == (uint8_t)'(') {
+                continue;
+            }
+            if (tok.kind == LINK_LD_TOK_PUNCT && tok.punct == (uint8_t)')') {
+                pending = LINK_LD_PEND_NONE;
+                continue;
+            }
+            if (tok.kind == LINK_LD_TOK_STRING || tok.kind == LINK_LD_TOK_WORD) {
+                pending = LINK_LD_PEND_NONE;
+                if (tok.over || ++refs > 64U) {
+                    *hash_error = true;
+                    return false;
+                }
+                if (!link_hash_ld_ref(dir, tok.text, sc, acc, hash_error, depth,
+                                      resolve)) {
+                    return false;
+                }
+                continue;
+            }
+            pending = LINK_LD_PEND_NONE;
+        }
+        if (tok.kind == LINK_LD_TOK_PUNCT) {
+            if (tok.punct == (uint8_t)'(') {
+                paren++;
+            } else if (tok.punct == (uint8_t)')') {
+                if (paren > 0) paren--;
+                while (input_n > 0 && input_starts[input_n - 1] > paren) input_n--;
+            }
             continue;
         }
-        char ref[FCI_MAX_PATH];
-        memcpy(ref, data + start, tlen);
-        ref[tlen] = '\0';
-        char full[FCI_MAX_PATH];
-        if (cc_is_abs_path(ref)) {
-            memcpy(full, ref, tlen + 1U);
-        } else if (fci_path_join(full, sizeof(full), dir, ref) != FCI_OK) {
+        bool in_input = input_n > 0;
+        if (tok.kind == LINK_LD_TOK_WORD) {
+            if (link_ld_input_cmd(tok.text)) {
+                pending = LINK_LD_PEND_INPUT;
+                continue;
+            }
+            if (link_ld_single_cmd(tok.text)) {
+                pending = LINK_LD_PEND_SINGLE;
+                continue;
+            }
+            if (link_ld_skip_cmd(tok.text)) {
+                pending = LINK_LD_PEND_SKIP;
+                continue;
+            }
+        }
+        if (!in_input && !link_ld_looks_like_file(tok.text)) {
             continue;
         }
-        fci_stat_t st;
-        if (fci_stat(full, &st) != FCI_OK || !st.exists || st.is_dir) {
-            continue;
-        }
-        if (!link_hash_candidate(full, sc, acc, hash_error, depth + 1U)) {
+        if (tok.over || ++refs > 64U) {
+            *hash_error = true;
             return false;
         }
-        refs++;
+        if (!link_hash_ld_ref(dir, tok.text, sc, acc, hash_error, depth, resolve)) {
+            return false;
+        }
     }
     return true;
 }
 
-static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
-                                fci_blake3_t *acc, bool *hash_error, unsigned depth) {
-    fci_digest_t fd;
-    if (fci_statcache_hash_file(sc, path, &fd, NULL, NULL, NULL) != FCI_OK) {
+/* Hash the transitive contents of a linker script input. Returns false only
+ * when an input cannot be safely modeled; ordinary binary inputs return true. */
+static bool link_hash_file_refs(const char *path, fci_statcache_t *sc,
+                                fci_blake3_t *acc, bool *hash_error, unsigned depth,
+                                const link_resolve_t *resolve) {
+    if (depth >= 8U) {
         *hash_error = true;
         return false;
     }
-    hash_str(acc, path);
-    fci_blake3_update(acc, fd.bytes, 32U);
-    if (depth >= 2U) {
-        return true;
-    }
     fci_stat_t st;
     if (fci_stat(path, &st) != FCI_OK || !st.exists || st.is_dir ||
-        st.size == 0U || st.size > 64U * 1024U) {
+        st.size < 4U || st.size > 64U * 1024U) {
         return true;
     }
     uint8_t *data = NULL;
@@ -1989,14 +2309,29 @@ static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
         free(data);
         return true;
     }
-    bool ok = link_hash_ld_script(path, data, len, sc, acc, hash_error, depth);
+    bool ok = link_hash_ld_script(path, data, len, sc, acc, hash_error, depth,
+                                  resolve);
     free(data);
     return ok;
 }
 
+static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
+                                fci_blake3_t *acc, bool *hash_error, unsigned depth,
+                                const link_resolve_t *resolve) {
+    fci_digest_t fd;
+    if (fci_statcache_hash_file(sc, path, &fd, NULL, NULL, NULL) != FCI_OK) {
+        *hash_error = true;
+        return false;
+    }
+    hash_str(acc, path);
+    fci_blake3_update(acc, fd.bytes, 32U);
+    return link_hash_file_refs(path, sc, acc, hash_error, depth, resolve);
+}
+
 static bool link_library_dir_digest(const char *dir, const char *name,
                                     fci_statcache_t *sc, fci_blake3_t *acc,
-                                    bool *found, bool *hash_error) {
+                                    bool *found, bool *hash_error, unsigned depth,
+                                    const link_resolve_t *resolve) {
     char candidate[FCI_MAX_PATH];
     if (name[0] == ':') {
         if (fci_path_join(candidate, sizeof(candidate), dir, name + 1) != FCI_OK) {
@@ -2004,7 +2339,7 @@ static bool link_library_dir_digest(const char *dir, const char *name,
         }
         fci_stat_t st;
         if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
-            if (!link_hash_candidate(candidate, sc, acc, hash_error, 0U)) {
+            if (!link_hash_candidate(candidate, sc, acc, hash_error, depth, resolve)) {
                 return false;
             }
             *found = true;
@@ -2027,7 +2362,7 @@ static bool link_library_dir_digest(const char *dir, const char *name,
         if (fci_path_join(candidate, sizeof(candidate), dir, leaf) != FCI_OK) continue;
         fci_stat_t st;
         if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
-            if (!link_hash_candidate(candidate, sc, acc, hash_error, 0U)) {
+            if (!link_hash_candidate(candidate, sc, acc, hash_error, depth, resolve)) {
                 return false;
             }
             *found = true;
@@ -2173,10 +2508,15 @@ static bool link_libdirs_probe(const char *const *parse_argv, size_t parse_argc,
 static bool link_library_digest(const char *const *parse_argv, size_t parse_argc,
                                 const char *name, fci_statcache_t *sc,
                                 cc_pathvec_t *defaults,
-                                fci_digest_t *out, bool *hash_error) {
+                                fci_digest_t *out, bool *hash_error,
+                                unsigned depth) {
     if (name == NULL || name[0] == '\0' || strlen(name) >= 200U) {
         return false;
     }
+    link_resolve_t resolve;
+    resolve.parse_argv = parse_argv;
+    resolve.parse_argc = parse_argc;
+    resolve.defaults   = defaults;
     fci_blake3_t acc;
     fci_blake3_init(&acc);
     bool found = false;
@@ -2190,7 +2530,8 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
             dir = a + 2;
         }
         if (dir == NULL || dir[0] == '\0') continue;
-        if (!link_library_dir_digest(dir, name, sc, &acc, &found, hash_error)) {
+        if (!link_library_dir_digest(dir, name, sc, &acc, &found, hash_error,
+                                     depth, &resolve)) {
             return false;
         }
     }
@@ -2208,7 +2549,8 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
             char dir[FCI_MAX_PATH];
             memcpy(dir, lp, len);
             dir[len] = '\0';
-            if (!link_library_dir_digest(dir, name, sc, &acc, &found, hash_error)) {
+            if (!link_library_dir_digest(dir, name, sc, &acc, &found, hash_error,
+                                         depth, &resolve)) {
                 return false;
             }
         }
@@ -2219,7 +2561,7 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
         size_t start_idx = 0U;
         for (size_t i = 0U; i < defaults->count; ++i) {
             if (!link_library_dir_digest(defaults->items[i], name, sc, &acc,
-                                         &found, hash_error)) {
+                                         &found, hash_error, depth, &resolve)) {
                 return false;
             }
         }
@@ -2230,7 +2572,7 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
             if (defaults->ready) {
                 for (size_t i = start_idx; i < defaults->count; ++i) {
                     if (!link_library_dir_digest(defaults->items[i], name, sc, &acc,
-                                                 &found, hash_error)) {
+                                                 &found, hash_error, depth, &resolve)) {
                         return false;
                     }
                 }
@@ -2323,7 +2665,8 @@ static bool link_implicit_is_file(const char *path) {
  * (notably Apple ld): ask the driver where lib<name> lives and hash that. */
 static bool link_implicit_driver_lib(const char *const *base_args, size_t base_argc,
                                      const char *name, fci_statcache_t *sc,
-                                     fci_blake3_t *h, bool *hash_error) {
+                                     fci_blake3_t *h, bool *hash_error,
+                                     const link_resolve_t *resolve) {
     static const char *const k_ext[] = {
         ".tbd", ".dylib", ".so", ".a", ".lib"
     };
@@ -2376,7 +2719,7 @@ static bool link_implicit_driver_lib(const char *const *base_args, size_t base_a
         hash_str(h, "implicit-lib");
         hash_str(h, name);
         hash_str(h, k_ext[e]);
-        if (!link_hash_candidate(line, sc, h, hash_error, 0U)) {
+        if (!link_hash_candidate(line, sc, h, hash_error, 0U, resolve)) {
             found = true;
             break;
         }
@@ -2531,6 +2874,11 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
     }
     synth[sn] = NULL;
 
+    link_resolve_t resolve;
+    resolve.parse_argv = synth;
+    resolve.parse_argc = sn;
+    resolve.defaults   = defdirs;
+
     /* Second pass: hash every input file and -l library of the real link. */
     size_t pos = 0U;
     char   tok[FCI_MAX_PATH * 2U];
@@ -2571,12 +2919,14 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
             hash_str(h, libname);
             fci_digest_t ld;
             bool         lherr = false;
-            if (link_library_digest(synth, sn, libname, sc, defdirs, &ld, &lherr)) {
+            if (link_library_digest(synth, sn, libname, sc, defdirs, &ld, &lherr,
+                                    0U)) {
                 hash_str(h, "resolved");
                 fci_blake3_update(h, ld.bytes, 32U);
             } else if (libname[0] != ':' && !herr) {
                 bool fherr = false;
-                (void)link_implicit_driver_lib(args, n + 1U, libname, sc, h, &fherr);
+                (void)link_implicit_driver_lib(args, n + 1U, libname, sc, h, &fherr,
+                                               &resolve);
                 if (fherr) {
                     herr = true;
                 }
@@ -2612,7 +2962,7 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
         fci_stat_t st;
         if (fci_stat(tok, &st) == FCI_OK && st.exists && !st.is_dir) {
             hash_str(h, "implicit-input");
-            if (!link_hash_candidate(tok, sc, h, &herr, 0U)) {
+            if (!link_hash_candidate(tok, sc, h, &herr, 0U, &resolve)) {
                 herr = true;
             }
             found = true;
@@ -2965,6 +3315,10 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     }
     cc_pathvec_t defdirs;
     memset(&defdirs, 0, sizeof(defdirs));
+    link_resolve_t resolve;
+    resolve.parse_argv = parse_argv;
+    resolve.parse_argc = parse_argc;
+    resolve.defaults   = &defdirs;
 
     const char *cdir = resolve_cache_dir(opts);
     fci_cas_t   cas;
@@ -3073,7 +3427,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
             fci_digest_t ld;
             bool         herr = false;
             if (link_library_digest(parse_argv, parse_argc, libname, sc, &defdirs,
-                                    &ld, &herr)) {
+                                    &ld, &herr, 0U)) {
                 hash_str(&lh, "resolved-lib");
                 fci_blake3_update(&lh, ld.bytes, 32U);
             } else {
@@ -3105,6 +3459,12 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
             }
             hash_str(&lh, "input");
             fci_blake3_update(&lh, fd.bytes, 32U);
+            bool refs_herr = false;
+            if (!link_hash_file_refs(a, sc, &lh, &refs_herr, 0U, &resolve) ||
+                refs_herr) {
+                ok = false;
+                break;
+            }
         } else {
             hash_str(&lh, a);
         }
