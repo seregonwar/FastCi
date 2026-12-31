@@ -66,6 +66,13 @@ static const char *main_take_secret_arg(char *arg) {
     return copy;
 }
 
+/* FASTCI_REMOTE_CACHE is the historical env name; FASTCI_REMOTE_URL is a new alias. */
+static const char *main_remote_env_url(void) {
+    const char *u = fci_getenv("FASTCI_REMOTE_CACHE");
+    if (u == NULL || u[0] == '\0') u = fci_getenv("FASTCI_REMOTE_URL");
+    return (u != NULL && u[0] != '\0') ? u : NULL;
+}
+
 static bool main_parse_u64_range(const char *s, uint64_t min_v, uint64_t max_v,
                                  uint64_t *out) {
     if (s == NULL || s[0] < '0' || s[0] > '9' || out == NULL) return false;
@@ -116,7 +123,14 @@ static void print_usage(void) {
         "                      [--sandbox-mem-mb N] [--sandbox-max-procs N]\n"
         "                      (auth: set FASTCI_DIST_TOKEN / FASTCI_DIST_CAS_TOKEN)\n"
         "  fastci dist-info    (print this build's distributed support)\n"
-        "  fastci doctor       [--cache-dir DIR] [--remote-cache URL] [--json]\n"
+        "  fastci doctor       [--cache-dir DIR] [--remote-cache URL] [--json]\n",
+        FCI_VERSION_STR);
+    fprintf(stdout,
+        "  Remote cache URL schemes (--remote-cache URL or FASTCI_REMOTE_CACHE / FASTCI_REMOTE_URL):\n"
+        "    file:///path | http://host:port[/prefix] | https://host[:port][/prefix]\n"
+        "    redis://[user[:password]@]host[:port][/prefix]  (RESP2 plaintext; rediss:// rejected)\n"
+        "    s3://bucket[/prefix]?endpoint=http(s)://host[:port][&region=REGION]\n"
+        "      (path-style S3-compatible gateway; Bearer token only, no AWS SigV4)\n"
         "  fastci deps         [--lang auto|c|asm|rust|go|zig|python|js|java|csharp|swift]\n"
         "                      [-I DIR]... [-w DIR] [--json] <files...>\n"
         "  fastci hash         <path...>\n"
@@ -134,12 +148,14 @@ static void print_usage(void) {
         "  fastci version\n\n"
         "Authentication (recommended via environment variables — CLI --token/--remote-token\n"
         "flags remain supported for compatibility but are visible in ps before startup):\n"
-        "  FASTCI_REMOTE_TOKEN      Bearer token for Remote CAS read/write\n"
+        "  FASTCI_REMOTE_URL        Alias for FASTCI_REMOTE_CACHE (selects any backend URL)\n"
+        "  FASTCI_REMOTE_TOKEN      Bearer token for Remote CAS read/write (HTTP/HTTPS/S3 gateway)\n"
         "  FASTCI_REMOTE_READ_TOKEN Read-only Bearer token for PR builds (remote-serve)\n"
-        "  FASTCI_REMOTE_SIGN_KEY   HMAC-BLAKE3 key for action manifest authentication\n"
+        "  FASTCI_REMOTE_SIGN_KEY   HMAC-BLAKE3 key for action manifest authentication (file/HTTP)\n"
+        "  FASTCI_REDIS_PASSWORD    Redis AUTH password when absent from redis:// URL\n"
+        "  FASTCI_S3_ENDPOINT       Fallback http(s):// gateway endpoint for s3:// URLs\n"
         "  FASTCI_DIST_TOKEN        Bearer token for dist-serve / dist-worker / cc --dist-url\n"
-        "  FASTCI_DIST_CAS_TOKEN    Optional separate CAS Bearer token for dist-worker\n",
-        FCI_VERSION_STR);
+        "  FASTCI_DIST_CAS_TOKEN    Optional separate CAS Bearer token for dist-worker\n");
 }
 
 static int cmd_version(void) {
@@ -293,6 +309,9 @@ static int cmd_run(int argc, char **argv) {
             return 2;
         }
     }
+    if (opts.remote_cache_url == NULL || opts.remote_cache_url[0] == '\0') {
+        opts.remote_cache_url = main_remote_env_url();
+    }
 
     fci_pipeline_t p;
     fci_err_t      err;
@@ -423,6 +442,10 @@ static int cmd_cc(int argc, char **argv) {
             cmd_start = i;
             break;
         }
+    }
+
+    if (opts.remote_url == NULL || opts.remote_url[0] == '\0') {
+        opts.remote_url = main_remote_env_url();
     }
 
     /* `fastci cc -c x.c ...` (e.g. CC="fastci cc" in a Makefile, or launching a compiler that
@@ -1265,6 +1288,14 @@ static int cmd_dist_worker(int argc, char **argv) {
     if (opts.scheduler_token == NULL) {
         opts.scheduler_token = fci_getenv("FASTCI_DIST_TOKEN");
     }
+    if (opts.cas_url == NULL || opts.cas_url[0] == '\0') {
+        const char *cas_env = fci_getenv("FASTCI_DIST_CAS_URL");
+        if (cas_env != NULL && cas_env[0] != '\0') {
+            opts.cas_url = cas_env;
+        } else {
+            opts.cas_url = main_remote_env_url();
+        }
+    }
     if (opts.cas_token == NULL) {
         opts.cas_token = fci_getenv("FASTCI_DIST_CAS_TOKEN");
     }
@@ -1392,7 +1423,7 @@ static bool doctor_tool_on_path(const char *tool, char *found_out, size_t found_
 
 static int cmd_doctor(int argc, char **argv) {
     const char *cache_dir    = fci_getenv("FASTCI_CACHE_DIR");
-    const char *remote_url   = fci_getenv("FASTCI_REMOTE_CACHE");
+    const char *remote_url   = main_remote_env_url();
     const char *remote_token = fci_getenv("FASTCI_REMOTE_TOKEN");
     bool        json_out     = false;
 
@@ -1549,7 +1580,7 @@ static int cmd_doctor(int argc, char **argv) {
                remote_ok ? "OK" : "WARN", remote_url,
                (double)remote_rtt_ns / 1e6, remote_detail);
     } else {
-        printf("  [--] Remote CAS  : not configured (set FASTCI_REMOTE_CACHE or --remote-cache)\n");
+        printf("  [--] Remote CAS  : not configured (set FASTCI_REMOTE_CACHE / FASTCI_REMOTE_URL or --remote-cache)\n");
     }
     printf("  [OK] Toolchains  :");
     bool any_tool = false;
@@ -1850,6 +1881,7 @@ int main(int argc, char **argv) {
         if (matched) {
             fci_ccache_opts_t opts;
             memset(&opts, 0, sizeof(opts));
+            opts.remote_url = main_remote_env_url();
             fci_ccache_stats_t stats;
             fci_err_t          err;
             fci_err_clear(&err);

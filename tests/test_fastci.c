@@ -22,6 +22,7 @@
 #include "fastci/manifest.h"
 #include "fastci/net.h"
 #include "fastci/os.h"
+#include "fastci/remote_backend.h"
 #include "fastci/remote_cas.h"
 #include "fastci/report.h"
 #include "fastci/sched.h"
@@ -22512,6 +22513,1609 @@ static void test_init_scan_json_escaping_and_cli(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- Pluggable remote cache backends (#221): mock Redis/S3 servers and tests ---- */
+enum {
+    TEST_RB_READER_BUF = 16384,
+    TEST_RB_MAX_KV     = 32,
+    TEST_RB_MAX_OBJ    = 32,
+    TEST_RB_MAX_LOG    = 256
+};
+
+typedef struct {
+    fci_sock_t s;
+    uint8_t    buf[TEST_RB_READER_BUF];
+    size_t     pos;
+    size_t     len;
+    uint64_t   deadline_ns;
+} test_rb_reader_t;
+
+static bool test_rb_reader_fill(test_rb_reader_t *r) {
+    if (r->pos < r->len) return true;
+    r->pos = 0U;
+    r->len = 0U;
+    int64_t n = 0;
+    if (fci_sock_recv_some_deadline(r->s, r->buf, sizeof(r->buf), r->deadline_ns, &n) !=
+            FCI_NET_IO_OK ||
+        n <= 0) {
+        return false;
+    }
+    r->len = (size_t)n;
+    return true;
+}
+
+static bool test_rb_reader_line(test_rb_reader_t *r, char *line, size_t cap, size_t *len_out) {
+    if (cap < 2U) return false;
+    size_t n = 0U;
+    for (;;) {
+        if (r->pos == r->len && !test_rb_reader_fill(r)) return false;
+        uint8_t ch = r->buf[r->pos++];
+        if (ch == '\n') {
+            if (n == 0U || line[n - 1U] != '\r') return false;
+            n--;
+            line[n] = '\0';
+            if (len_out != NULL) *len_out = n;
+            return true;
+        }
+        if (n + 1U >= cap) return false;
+        line[n++] = (char)ch;
+    }
+}
+
+static bool test_rb_reader_exact(test_rb_reader_t *r, uint8_t *out, size_t n) {
+    size_t got = 0U;
+    while (got < n) {
+        if (r->pos == r->len && !test_rb_reader_fill(r)) return false;
+        size_t avail = r->len - r->pos;
+        size_t take  = n - got;
+        if (take > avail) take = avail;
+        memcpy(out + got, r->buf + r->pos, take);
+        r->pos += take;
+        got    += take;
+    }
+    return true;
+}
+
+static bool test_rb_send(fci_sock_t s, const void *data, size_t len) {
+    if (len == 0U) return true;
+    uint64_t deadline = fci_now_ns() + 3000ULL * 1000000ULL;
+    return fci_sock_send_all_deadline(s, (const uint8_t *)data, len, deadline) == FCI_NET_IO_OK;
+}
+
+static fci_sock_t test_rb_accept(fci_sock_t listen_fd, volatile int *stop_flag) {
+    for (;;) {
+        if (stop_flag != NULL && *stop_flag) return FCI_INVALID_SOCK;
+        uint64_t slice = fci_now_ns() + 50ULL * 1000000ULL;
+        int      wr    = fci_sock_wait_ready(listen_fd, false, slice);
+        if (wr < 0) return FCI_INVALID_SOCK;
+        if (wr == 0) continue;
+        struct sockaddr_storage ss;
+#if defined(FCI_OS_WINDOWS)
+        int slen = (int)sizeof(ss);
+#else
+        socklen_t slen = (socklen_t)sizeof(ss);
+#endif
+        fci_sock_t c = accept(listen_fd, (struct sockaddr *)&ss, &slen);
+        if (c == FCI_INVALID_SOCK) {
+            if (stop_flag != NULL && *stop_flag) return FCI_INVALID_SOCK;
+            continue;
+        }
+        (void)fci_sock_set_nonblock(c, false);
+        fci_sock_set_nodelay(c);
+        fci_sock_set_timeouts(c, 2000U);
+        return c;
+    }
+}
+
+static bool test_rb_listener_open(fci_sock_t *fd_out, uint16_t *port_out) {
+    test_trickle_srv_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    if (!test_trickle_listener_open(&tmp, port_out)) return false;
+    if (!fci_sock_set_nonblock(tmp.listen_sock, true)) {
+        fci_sock_close(tmp.listen_sock);
+        return false;
+    }
+    *fd_out = tmp.listen_sock;
+    return true;
+}
+
+static size_t test_rb_fill_payload(uint8_t *buf, size_t len, uint32_t seed) {
+    uint32_t st = (seed == 0U) ? 1U : seed;
+    for (size_t i = 0U; i < len; ++i) {
+        st ^= st << 13U;
+        st ^= st >> 17U;
+        st ^= st << 5U;
+        buf[i] = (uint8_t)(st & 0xFFU);
+    }
+    if (len >= 8U) {
+        buf[0] = 0U;
+        buf[1] = '\r';
+        buf[2] = '\n';
+        buf[3] = 0xFFU;
+        buf[len / 2U] = 0U;
+        buf[len - 1U] = '\n';
+    }
+    return len;
+}
+
+/* ---- Mock Redis RESP2 server ---- */
+typedef struct {
+    char     key[512];
+    uint8_t *data;
+    size_t   len;
+    bool     used;
+} test_rb_kv_t;
+
+typedef struct {
+    fci_sock_t   listen_sock;
+    volatile int stop;
+    volatile int ready;
+    char         require_user[64];
+    char         require_pass[64];
+    bool         require_auth;
+    char         expected_prefix[128];
+    volatile int error_mode;
+    volatile int hang_once;
+    volatile int oversize_once;
+    uint64_t     oversize_len;
+    volatile int connections;
+    volatile int auths;
+    volatile int auth_failures;
+    volatile int pings;
+    volatile int gets;
+    volatile int sets;
+    volatile int exists_cmds;
+    volatile int del_cmds;
+    volatile int bad_prefix;
+    volatile int server_errors;
+    volatile int key_count;
+    char         keys[64][512];
+    test_rb_kv_t kv[TEST_RB_MAX_KV];
+} test_rb_redis_t;
+
+static void test_rb_redis_log_key(test_rb_redis_t *srv, const char *key, size_t klen) {
+    int idx = srv->key_count;
+    if (idx < 0 || idx >= 64) return;
+    size_t copy = (klen < sizeof(srv->keys[0]) - 1U) ? klen : (sizeof(srv->keys[0]) - 1U);
+    memcpy(srv->keys[idx], key, copy);
+    srv->keys[idx][copy] = '\0';
+    srv->key_count = idx + 1;
+}
+
+static bool test_rb_redis_prefix_ok(test_rb_redis_t *srv, const char *key, size_t klen) {
+    if (srv->expected_prefix[0] == '\0') return true;
+    size_t plen = strlen(srv->expected_prefix);
+    return klen > plen && memcmp(key, srv->expected_prefix, plen) == 0 && key[plen] == '/';
+}
+
+static int test_rb_redis_find(test_rb_redis_t *srv, const char *key, size_t klen) {
+    for (int i = 0; i < TEST_RB_MAX_KV; ++i) {
+        if (srv->kv[i].used && strlen(srv->kv[i].key) == klen &&
+            memcmp(srv->kv[i].key, key, klen) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool test_rb_redis_store(test_rb_redis_t *srv, const char *key, size_t klen,
+                                const uint8_t *val, size_t vlen) {
+    if (klen == 0U || klen >= sizeof(srv->kv[0].key)) return false;
+    int idx = test_rb_redis_find(srv, key, klen);
+    if (idx < 0) {
+        for (int i = 0; i < TEST_RB_MAX_KV; ++i) {
+            if (!srv->kv[i].used) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx < 0) return false;
+    uint8_t *copy = NULL;
+    if (vlen > 0U) {
+        copy = (uint8_t *)malloc(vlen);
+        if (copy == NULL) return false;
+        memcpy(copy, val, vlen);
+    }
+    free(srv->kv[idx].data);
+    srv->kv[idx].data = copy;
+    srv->kv[idx].len  = vlen;
+    memcpy(srv->kv[idx].key, key, klen);
+    srv->kv[idx].key[klen] = '\0';
+    srv->kv[idx].used = true;
+    return true;
+}
+
+static bool test_rb_redis_del(test_rb_redis_t *srv, const char *key, size_t klen) {
+    int idx = test_rb_redis_find(srv, key, klen);
+    if (idx < 0) return false;
+    free(srv->kv[idx].data);
+    srv->kv[idx].data = NULL;
+    srv->kv[idx].len  = 0U;
+    srv->kv[idx].used = false;
+    srv->kv[idx].key[0] = '\0';
+    return true;
+}
+
+static void test_rb_redis_reply_bulk(fci_sock_t s, const uint8_t *data, size_t len) {
+    char hdr[64];
+    int  n = snprintf(hdr, sizeof(hdr), "$%llu\r\n", (unsigned long long)len);
+    if (n <= 0 || (size_t)n >= sizeof(hdr)) return;
+    (void)test_rb_send(s, hdr, (size_t)n);
+    if (len > 0U) (void)test_rb_send(s, data, len);
+    (void)test_rb_send(s, "\r\n", 2U);
+}
+
+static bool test_rb_redis_read_cmd(test_rb_reader_t *r, char **args, size_t *lens,
+                                   int *argc_out) {
+    char   line[64];
+    size_t llen = 0U;
+    if (!test_rb_reader_line(r, line, sizeof(line), &llen)) return false;
+    if (llen < 2U || line[0] != '*') return false;
+    char *end = NULL;
+    unsigned long count = strtoul(line + 1, &end, 10);
+    if (end == NULL || *end != '\0' || count < 1UL || count > 4UL) return false;
+    for (unsigned long i = 0UL; i < count; ++i) {
+        char   hdr[64];
+        size_t hl = 0U;
+        if (!test_rb_reader_line(r, hdr, sizeof(hdr), &hl) || hl < 2U || hdr[0] != '$') {
+            for (unsigned long j = 0UL; j < i; ++j) free(args[j]);
+            return false;
+        }
+        unsigned long long blen = strtoull(hdr + 1, &end, 10);
+        if (end == NULL || *end != '\0' || blen > 8ULL * 1024ULL * 1024ULL) {
+            for (unsigned long j = 0UL; j < i; ++j) free(args[j]);
+            return false;
+        }
+        char *a = (char *)malloc((size_t)blen + 1U);
+        if (a == NULL) {
+            for (unsigned long j = 0UL; j < i; ++j) free(args[j]);
+            return false;
+        }
+        if (!test_rb_reader_exact(r, (uint8_t *)a, (size_t)blen)) {
+            free(a);
+            for (unsigned long j = 0UL; j < i; ++j) free(args[j]);
+            return false;
+        }
+        uint8_t crlf[2];
+        if (!test_rb_reader_exact(r, crlf, 2U) || crlf[0] != '\r' || crlf[1] != '\n') {
+            free(a);
+            for (unsigned long j = 0UL; j < i; ++j) free(args[j]);
+            return false;
+        }
+        a[blen] = '\0';
+        args[i] = a;
+        lens[i] = (size_t)blen;
+    }
+    *argc_out = (int)count;
+    return true;
+}
+
+static void test_rb_redis_thread(void *arg) {
+    test_rb_redis_t *srv = (test_rb_redis_t *)arg;
+    srv->ready = 1;
+    while (!srv->stop) {
+        fci_sock_t c = test_rb_accept(srv->listen_sock, &srv->stop);
+        if (c == FCI_INVALID_SOCK) {
+            if (srv->stop) break;
+            continue;
+        }
+        srv->connections++;
+        bool authed = !srv->require_auth;
+        test_rb_reader_t r;
+        memset(&r, 0, sizeof(r));
+        r.s = c;
+        for (;;) {
+            r.deadline_ns = fci_now_ns() + 3000ULL * 1000000ULL;
+            char  *args[4] = {NULL, NULL, NULL, NULL};
+            size_t lens[4] = {0U, 0U, 0U, 0U};
+            int    argc = 0;
+            if (!test_rb_redis_read_cmd(&r, args, lens, &argc)) break;
+            const char *cmd = args[0];
+            bool        close_conn = false;
+            if (strcmp(cmd, "AUTH") == 0) {
+                const char *user = (argc == 3) ? args[1] : "";
+                const char *pass = (argc == 3) ? args[2] : ((argc == 2) ? args[1] : "");
+                srv->auths++;
+                bool ok = (argc == 2 || argc == 3) &&
+                          (srv->require_user[0] == '\0' || strcmp(user, srv->require_user) == 0) &&
+                          strcmp(pass, srv->require_pass) == 0;
+                if (ok) {
+                    authed = true;
+                    (void)test_rb_send(c, "+OK\r\n", 5U);
+                } else {
+                    srv->auth_failures++;
+                    (void)test_rb_send(c, "-WRONGPASS invalid username-password pair\r\n",
+                                       sizeof("-WRONGPASS invalid username-password pair\r\n") - 1U);
+                }
+            } else if (!authed) {
+                (void)test_rb_send(c, "-NOAUTH Authentication required.\r\n",
+                                   sizeof("-NOAUTH Authentication required.\r\n") - 1U);
+            } else if (srv->hang_once) {
+                srv->hang_once = 0;
+                for (int i = 0; i < argc; ++i) free(args[i]);
+                fci_sleep_ms(450U);
+                break;
+            } else if (strcmp(cmd, "PING") == 0) {
+                srv->pings++;
+                if (srv->error_mode) {
+                    srv->server_errors++;
+                    (void)test_rb_send(c, "-ERR simulated failure\r\n", 24U);
+                } else {
+                    (void)test_rb_send(c, "+PONG\r\n", 7U);
+                }
+            } else if (strcmp(cmd, "GET") == 0 && argc == 2) {
+                srv->gets++;
+                test_rb_redis_log_key(srv, args[1], lens[1]);
+                if (!test_rb_redis_prefix_ok(srv, args[1], lens[1])) srv->bad_prefix++;
+                if (srv->error_mode) {
+                    srv->server_errors++;
+                    (void)test_rb_send(c, "-ERR simulated failure\r\n", 24U);
+                } else if (srv->oversize_once) {
+                    srv->oversize_once = 0;
+                    char hdr[64];
+                    int  hn = snprintf(hdr, sizeof(hdr), "$%llu\r\n",
+                                       (unsigned long long)srv->oversize_len);
+                    if (hn > 0 && (size_t)hn < sizeof(hdr)) {
+                        (void)test_rb_send(c, hdr, (size_t)hn);
+                    }
+                    close_conn = true;
+                } else {
+                    int idx = test_rb_redis_find(srv, args[1], lens[1]);
+                    if (idx < 0) {
+                        (void)test_rb_send(c, "$-1\r\n", 5U);
+                    } else {
+                        test_rb_redis_reply_bulk(c, srv->kv[idx].data, srv->kv[idx].len);
+                    }
+                }
+            } else if (strcmp(cmd, "SET") == 0 && argc == 3) {
+                srv->sets++;
+                test_rb_redis_log_key(srv, args[1], lens[1]);
+                if (!test_rb_redis_prefix_ok(srv, args[1], lens[1])) srv->bad_prefix++;
+                if (srv->error_mode) {
+                    srv->server_errors++;
+                    (void)test_rb_send(c, "-ERR simulated failure\r\n", 24U);
+                } else if (!test_rb_redis_store(srv, args[1], lens[1],
+                                                (const uint8_t *)args[2], lens[2])) {
+                    (void)test_rb_send(c, "-ERR store full\r\n", 17U);
+                } else {
+                    (void)test_rb_send(c, "+OK\r\n", 5U);
+                }
+            } else if (strcmp(cmd, "EXISTS") == 0 && argc == 2) {
+                srv->exists_cmds++;
+                test_rb_redis_log_key(srv, args[1], lens[1]);
+                if (!test_rb_redis_prefix_ok(srv, args[1], lens[1])) srv->bad_prefix++;
+                if (srv->error_mode) {
+                    srv->server_errors++;
+                    (void)test_rb_send(c, "-ERR simulated failure\r\n", 24U);
+                } else if (test_rb_redis_find(srv, args[1], lens[1]) >= 0) {
+                    (void)test_rb_send(c, ":1\r\n", 4U);
+                } else {
+                    (void)test_rb_send(c, ":0\r\n", 4U);
+                }
+            } else if (strcmp(cmd, "DEL") == 0 && argc == 2) {
+                srv->del_cmds++;
+                test_rb_redis_log_key(srv, args[1], lens[1]);
+                if (!test_rb_redis_prefix_ok(srv, args[1], lens[1])) srv->bad_prefix++;
+                if (srv->error_mode) {
+                    srv->server_errors++;
+                    (void)test_rb_send(c, "-ERR simulated failure\r\n", 24U);
+                } else if (test_rb_redis_del(srv, args[1], lens[1])) {
+                    (void)test_rb_send(c, ":1\r\n", 4U);
+                } else {
+                    (void)test_rb_send(c, ":0\r\n", 4U);
+                }
+            } else {
+                (void)test_rb_send(c, "-ERR unknown command\r\n", 22U);
+            }
+            for (int i = 0; i < argc; ++i) free(args[i]);
+            if (close_conn) break;
+        }
+        fci_sock_close(c);
+    }
+    for (int i = 0; i < TEST_RB_MAX_KV; ++i) {
+        free(srv->kv[i].data);
+        srv->kv[i].data = NULL;
+    }
+}
+
+static void test_remote_backend_redis_mock(void) {
+    test_env_slot_t envs[5];
+    envs[0].name = "FASTCI_REMOTE_CACHE";
+    envs[1].name = "FASTCI_REMOTE_URL";
+    envs[2].name = "FASTCI_REMOTE_TOKEN";
+    envs[3].name = "FASTCI_REDIS_PASSWORD";
+    envs[4].name = "FASTCI_REDIS_USERNAME";
+    test_env_save_all(envs, 5U);
+    test_env_set_var("FASTCI_REMOTE_CACHE", NULL);
+    test_env_set_var("FASTCI_REMOTE_URL", NULL);
+    test_env_set_var("FASTCI_REMOTE_TOKEN", NULL);
+    test_env_set_var("FASTCI_REDIS_PASSWORD", NULL);
+    test_env_set_var("FASTCI_REDIS_USERNAME", NULL);
+
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rbredis_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    test_rb_redis_t *srv = (test_rb_redis_t *)calloc(1U, sizeof(test_rb_redis_t));
+    EXPECT_TRUE(srv != NULL);
+    (void)snprintf(srv->require_user, sizeof(srv->require_user), "alice");
+    (void)snprintf(srv->require_pass, sizeof(srv->require_pass), "p@ss");
+    srv->require_auth = true;
+    (void)snprintf(srv->expected_prefix, sizeof(srv->expected_prefix), "fastci/cache");
+
+    uint16_t port = 0U;
+    EXPECT_TRUE(test_rb_listener_open(&srv->listen_sock, &port));
+    fci_thread_t *th = fci_thread_create(test_rb_redis_thread, srv);
+    EXPECT_TRUE(th != NULL);
+    for (uint32_t w = 0U; w < 400U && !srv->ready; ++w) test_sleep_ms(5U);
+    EXPECT_TRUE(srv->ready != 0);
+
+    char url[256];
+    (void)snprintf(url, sizeof(url), "redis://alice:p%%40ss@127.0.0.1:%u/fastci/cache",
+                   (unsigned)port);
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_remote_backend_opts_t bo;
+    memset(&bo, 0, sizeof(bo));
+    bo.timeout_ms = 2500U;
+    fci_remote_backend_t *be = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(url, &bo, &be, &err), FCI_OK);
+    EXPECT_TRUE(be != NULL);
+    EXPECT_EQ_U64(fci_remote_backend_scheme(be), FCI_REMOTE_REDIS);
+    EXPECT_STREQ(fci_remote_backend_name(be), "redis");
+
+    uint64_t rtt = 0U;
+    char     detail[256];
+    EXPECT_EQ_U64(fci_remote_backend_ping(be, &rtt, detail, sizeof(detail)), FCI_OK);
+    EXPECT_TRUE(strstr(detail, "PONG") != NULL);
+
+    char src[FCI_MAX_PATH], dst[FCI_MAX_PATH], dst_missing[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "payload.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dst, sizeof(dst), root, "get.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dst_missing, sizeof(dst_missing), root, "none.bin"), FCI_OK);
+    size_t plen = 4097U;
+    uint8_t *pdata = (uint8_t *)malloc(plen);
+    EXPECT_TRUE(pdata != NULL);
+    (void)test_rb_fill_payload(pdata, plen, 0x1234U);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, pdata, plen, 0644U, &err), FCI_OK);
+    fci_digest_t dig;
+    fci_blake3(pdata, plen, &dig);
+    char b3hex[65];
+    fci_digest_to_hex(&dig, b3hex);
+    char hex[65];
+    memset(hex, 'a', 64U);
+    hex[64] = '\0';
+
+    fci_remote_object_t o;
+    memset(&o, 0, sizeof(o));
+    o.kind         = "blobs";
+    o.hex          = hex;
+    o.ext          = ".blob";
+    o.src_path     = src;
+    o.dest_path    = dst;
+    o.content_type = "application/octet-stream";
+    o.blake3_hex   = b3hex;
+    o.max_bytes    = 1024U * 1024U;
+    uint64_t sent = 0U;
+    EXPECT_TRUE(fci_remote_backend_put(be, &o, &sent));
+    EXPECT_EQ_U64(sent, plen);
+    bool has = false;
+    EXPECT_EQ_U64(fci_remote_backend_exists(be, &o, &has), FCI_OK);
+    EXPECT_TRUE(has);
+    fci_remote_object_result_t ores;
+    bool werr = false;
+    EXPECT_TRUE(fci_remote_backend_get(be, &o, &ores, &werr));
+    EXPECT_TRUE(!werr);
+    EXPECT_EQ_U64(ores.bytes, plen);
+    uint8_t *got = NULL;
+    size_t   glen = 0U;
+    EXPECT_EQ_U64(fci_read_file(dst, plen + 1U, &got, &glen, &err), FCI_OK);
+    EXPECT_EQ_U64(glen, plen);
+    EXPECT_TRUE(memcmp(got, pdata, plen) == 0);
+    free(got);
+    bool removed = false;
+    EXPECT_EQ_U64(fci_remote_backend_remove(be, &o, &removed), FCI_OK);
+    EXPECT_TRUE(removed);
+    EXPECT_EQ_U64(fci_remote_backend_exists(be, &o, &has), FCI_OK);
+    EXPECT_TRUE(!has);
+    o.dest_path = dst_missing;
+    werr = true;
+    EXPECT_TRUE(!fci_remote_backend_get(be, &o, &ores, &werr));
+    EXPECT_TRUE(!werr);
+    EXPECT_TRUE(!fci_file_exists(dst_missing));
+    removed = true;
+    EXPECT_EQ_U64(fci_remote_backend_remove(be, &o, &removed), FCI_OK);
+    EXPECT_TRUE(!removed);
+    fci_remote_backend_close(be);
+
+    /* Read-only handle keeps reads working and rejects mutations. */
+    fci_remote_backend_opts_t ropts = bo;
+    ropts.read_only = true;
+    fci_remote_backend_t *be_ro = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(url, &ropts, &be_ro, &err), FCI_OK);
+    EXPECT_TRUE(!fci_remote_backend_put(be_ro, &o, &sent));
+    EXPECT_EQ_U64(fci_remote_backend_remove(be_ro, &o, &removed), FCI_ERR_UNSUP);
+    fci_remote_backend_close(be_ro);
+
+    /* Wrong credentials fail auth cleanly (no silent unauthenticated access). */
+    char badurl[256];
+    (void)snprintf(badurl, sizeof(badurl),
+                   "redis://alice:wrong@127.0.0.1:%u/fastci/cache", (unsigned)port);
+    fci_remote_backend_t *be_bad = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(badurl, &bo, &be_bad, &err), FCI_OK);
+    werr = false;
+    o.dest_path = dst_missing;
+    EXPECT_TRUE(!fci_remote_backend_get(be_bad, &o, &ores, &werr));
+    EXPECT_TRUE(werr);
+    EXPECT_TRUE(fci_remote_backend_ping(be_bad, &rtt, detail, sizeof(detail)) != FCI_OK);
+    fci_remote_backend_close(be_bad);
+
+    /* No credentials against an auth-required server -> NOAUTH error. */
+    char nourl[256];
+    (void)snprintf(nourl, sizeof(nourl), "redis://127.0.0.1:%u/fastci/cache", (unsigned)port);
+    fci_remote_backend_t *be_noauth = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(nourl, &bo, &be_noauth, &err), FCI_OK);
+    EXPECT_TRUE(fci_remote_backend_ping(be_noauth, &rtt, detail, sizeof(detail)) != FCI_OK);
+    fci_remote_backend_close(be_noauth);
+
+    /* Environment password fallback when the URL has no userinfo. */
+    test_env_set_var("FASTCI_REDIS_USERNAME", "alice");
+    test_env_set_var("FASTCI_REDIS_PASSWORD", "p@ss");
+    fci_remote_backend_t *be_env = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(nourl, &bo, &be_env, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remote_backend_ping(be_env, &rtt, detail, sizeof(detail)), FCI_OK);
+    fci_remote_backend_close(be_env);
+    test_env_set_var("FASTCI_REDIS_PASSWORD", NULL);
+    test_env_set_var("FASTCI_REDIS_USERNAME", NULL);
+
+    /* End-to-end Remote CAS blob push/pull through the Redis adapter. */
+    char cas_src_dir[FCI_MAX_PATH], cas_dst_dir[FCI_MAX_PATH], cas_act_dir[FCI_MAX_PATH];
+    char ws_dir[FCI_MAX_PATH], art_path[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(cas_src_dir, sizeof(cas_src_dir), root, "cas_src"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_dst_dir, sizeof(cas_dst_dir), root, "cas_dst"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_act_dir, sizeof(cas_act_dir), root, "cas_act"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws_dir, sizeof(ws_dir), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(art_path, sizeof(art_path), ws_dir, "out/app.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(ws_dir, &err), FCI_OK);
+    char out_dir[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(out_dir, sizeof(out_dir), ws_dir, "out"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(out_dir, &err), FCI_OK);
+    const char *art_payload = "redis-remote-action-output-payload-0123456789";
+    EXPECT_EQ_U64(fci_write_file_atomic(art_path, art_payload, strlen(art_payload), 0644U, &err),
+                  FCI_OK);
+
+    fci_cas_t cas_src, cas_dst, cas_act;
+    EXPECT_EQ_U64(fci_cas_open(&cas_src, cas_src_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_dst, cas_dst_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_act, cas_act_dir, 1U, &err), FCI_OK);
+
+    fci_remote_cas_opts_t ro;
+    memset(&ro, 0, sizeof(ro));
+    ro.url        = url;
+    ro.timeout_ms = 3000U;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&ro, &err);
+    EXPECT_TRUE(rc != NULL);
+    EXPECT_EQ_U64(fci_remote_cas_scheme(rc), FCI_REMOTE_REDIS);
+
+    fci_digest_t blob_key;
+    fci_blake3(pdata, plen, &blob_key);
+    char blob_hex[65];
+    fci_digest_to_hex(&blob_key, blob_hex);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_src, &blob_key, pdata, plen, &err), FCI_OK);
+    fci_remote_cas_stats_t st_before, st_after;
+    fci_remote_cas_stats(rc, &st_before);
+    EXPECT_EQ_U64(fci_remote_cas_push_blob_checked(rc, &cas_src, &blob_key), FCI_OK);
+    bool hit = false;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas_dst, &blob_key, &hit), FCI_OK);
+    EXPECT_TRUE(hit);
+    fci_remote_cas_stats(rc, &st_after);
+    EXPECT_TRUE(st_after.uploads > st_before.uploads);
+    EXPECT_TRUE(st_after.hits > st_before.hits);
+    EXPECT_TRUE(st_after.verified_downloads > st_before.verified_downloads);
+    EXPECT_TRUE(st_after.bytes_rx > st_before.bytes_rx);
+    uint8_t *back = NULL;
+    size_t   back_len = 0U;
+    hit = false;
+    EXPECT_EQ_U64(fci_cas_read_blob(&cas_dst, &blob_key, plen + 1U, &back, &back_len, &hit, &err),
+                  FCI_OK);
+    EXPECT_TRUE(hit && back_len == plen && back != NULL && memcmp(back, pdata, plen) == 0);
+    free(back);
+
+    /* Clean miss (Redis nil) must not count as an error. */
+    fci_digest_t miss_key;
+    fci_blake3("redis-missing-key", 18U, &miss_key);
+    fci_remote_cas_stats(rc, &st_before);
+    hit = true;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas_dst, &miss_key, &hit), FCI_OK);
+    EXPECT_TRUE(!hit);
+    fci_remote_cas_stats(rc, &st_after);
+    EXPECT_EQ_U64(st_after.errors, st_before.errors);
+    EXPECT_TRUE(st_after.misses > st_before.misses);
+
+    /* Poisoned remote bytes under the same key must fail BLAKE3 verification. */
+    {
+        char poison_path[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(poison_path, sizeof(poison_path), root, "poison.bin"),
+                      FCI_OK);
+        const char *poison = "poisoned-redis-payload";
+        EXPECT_EQ_U64(fci_write_file_atomic(poison_path, poison, strlen(poison), 0644U, &err),
+                      FCI_OK);
+        fci_remote_object_t po;
+        memset(&po, 0, sizeof(po));
+        po.kind      = "blobs";
+        po.hex       = blob_hex;
+        po.ext       = ".blob";
+        po.src_path  = poison_path;
+        po.max_bytes = 1024U * 1024U;
+        fci_remote_backend_t *be_poison = NULL;
+        EXPECT_EQ_U64(fci_remote_backend_open(url, &bo, &be_poison, &err), FCI_OK);
+        uint64_t psent = 0U;
+        EXPECT_TRUE(fci_remote_backend_put(be_poison, &po, &psent));
+        fci_remote_backend_close(be_poison);
+        fci_remote_cas_stats(rc, &st_before);
+        hit = true;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas_dst, &blob_key, &hit), FCI_OK);
+        EXPECT_TRUE(!hit);
+        fci_remote_cas_stats(rc, &st_after);
+        EXPECT_TRUE(st_after.errors > st_before.errors);
+    }
+
+    /* Action manifest + archive push/pull end-to-end. */
+    fci_digest_t action_key;
+    fci_blake3("redis-remote-action-key", 24U, &action_key);
+    const char *outs[1] = {"out/app.bin"};
+    EXPECT_EQ_U64(fci_cas_put(&cas_src, &action_key, "redis-job", ws_dir, outs, 1U, 0,
+                              50000ULL, "ok", 2U, "", 0U, NULL, &err),
+                  FCI_OK);
+    fci_remote_cas_push_action(rc, &cas_src, &action_key);
+    hit = false;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc, &cas_act, &action_key, &hit), FCI_OK);
+    EXPECT_TRUE(hit);
+    fci_cas_restore_t rest;
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas_act, &action_key, ws_dir, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit && rest.unpacked_files == 1U);
+    fci_cas_restore_free(&rest);
+    uint8_t *art_got = NULL;
+    size_t   art_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(art_path, 4096U, &art_got, &art_len, &err), FCI_OK);
+    EXPECT_EQ_U64(art_len, strlen(art_payload));
+    EXPECT_TRUE(memcmp(art_got, art_payload, art_len) == 0);
+    free(art_got);
+
+    /* CLI/config integration: FASTCI_REMOTE_URL alias + doctor reaches Redis backend. */
+    char cache_dir[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(cache_dir, sizeof(cache_dir), root, "doctor_cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cache_dir, &err), FCI_OK);
+    test_env_set_var("FASTCI_REMOTE_CACHE", NULL);
+    test_env_set_var("FASTCI_REMOTE_URL", url);
+    test_env_set_var("FASTCI_REMOTE_TOKEN", NULL);
+    {
+        const char *argv[5] = {FASTCI_TEST_BIN, "doctor", "--cache-dir", cache_dir, "--json"};
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv             = argv;
+        spec.argc             = 5U;
+        spec.timeout_ms       = 30000U;
+        spec.max_output_bytes = 65536U;
+        fci_proc_result_t pres;
+        memset(&pres, 0, sizeof(pres));
+        EXPECT_EQ_U64(fci_proc_run(&spec, &pres, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)pres.exit_code, 0U);
+        EXPECT_TRUE(pres.stdout_buf != NULL &&
+                    strstr(pres.stdout_buf, "\"reachable\"") != NULL &&
+                    strstr(pres.stdout_buf, "true") != NULL);
+        fci_proc_result_free(&pres);
+    }
+    test_env_set_var("FASTCI_REMOTE_URL", NULL);
+
+    /* Server error responses surface as stats.errors/miss (not hits). */
+    srv->error_mode = 1;
+    fci_remote_cas_stats(rc, &st_before);
+    EXPECT_TRUE(fci_remote_cas_push_blob_checked(rc, &cas_src, &blob_key) != FCI_OK);
+    EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas_dst, &miss_key, &hit), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_TRUE(fci_remote_cas_ping(rc, &rtt, detail, sizeof(detail)) != FCI_OK);
+    fci_remote_cas_stats(rc, &st_after);
+    EXPECT_TRUE(st_after.errors > st_before.errors);
+    srv->error_mode = 0;
+    fci_remote_cas_close(rc);
+
+    /* Oversize bulk-string header is rejected before allocating/reading the body. */
+    fci_remote_backend_t *be2 = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(url, &bo, &be2, &err), FCI_OK);
+    o.dest_path = dst_missing;
+    o.max_bytes = 128U;
+    srv->oversize_len = 4096U;
+    srv->oversize_once = 1;
+    werr = false;
+    uint64_t t0 = fci_now_ns();
+    EXPECT_TRUE(!fci_remote_backend_get(be2, &o, &ores, &werr));
+    uint64_t elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+    EXPECT_TRUE(werr);
+    EXPECT_TRUE(!fci_file_exists(dst_missing));
+    EXPECT_TRUE(elapsed_ms < 1500ULL);
+    fci_remote_backend_close(be2);
+
+    /* Server that accepts but never replies: absolute deadline expires deterministically. */
+    fci_remote_backend_opts_t topts = bo;
+    topts.timeout_ms = 200U;
+    fci_remote_backend_t *be_to = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(url, &topts, &be_to, &err), FCI_OK);
+    srv->hang_once = 1;
+    t0 = fci_now_ns();
+    fci_status_t tst = fci_remote_backend_ping(be_to, &rtt, detail, sizeof(detail));
+    elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+    EXPECT_TRUE(tst != FCI_OK);
+    EXPECT_TRUE(elapsed_ms >= 100ULL && elapsed_ms < 2000ULL);
+    fci_remote_backend_close(be_to);
+
+    srv->stop = 1;
+    fci_thread_join(th);
+    fci_sock_close(srv->listen_sock);
+
+    EXPECT_EQ_U64(srv->bad_prefix, 0U);
+    EXPECT_TRUE(srv->auth_failures >= 1);
+    EXPECT_TRUE(srv->pings >= 1);
+    EXPECT_TRUE(srv->gets >= 1);
+    EXPECT_TRUE(srv->sets >= 1);
+    EXPECT_TRUE(srv->exists_cmds >= 1);
+    EXPECT_TRUE(srv->del_cmds >= 1);
+    bool saw_blob_key = false;
+    bool saw_ac_key   = false;
+    bool saw_cas_key  = false;
+    bool saw_exact    = false;
+    char expect_blob[256];
+    (void)snprintf(expect_blob, sizeof(expect_blob), "fastci/cache/blobs/%s", blob_hex);
+    for (int i = 0; i < srv->key_count && i < 64; ++i) {
+        if (strstr(srv->keys[i], "fastci/cache/blobs/") != NULL) saw_blob_key = true;
+        if (strstr(srv->keys[i], "fastci/cache/ac/") != NULL) saw_ac_key = true;
+        if (strstr(srv->keys[i], "fastci/cache/cas/") != NULL) saw_cas_key = true;
+        if (strcmp(srv->keys[i], expect_blob) == 0) saw_exact = true;
+    }
+    EXPECT_TRUE(saw_blob_key && saw_ac_key && saw_cas_key && saw_exact);
+
+    free(pdata);
+    free(srv);
+    (void)fci_remove_tree(root, NULL);
+    test_env_restore_all(envs, 5U);
+}
+
+/* ---- Mock S3-compatible HTTP gateway ---- */
+static void test_rb_copy_str(char *dst, size_t cap, const char *src) {
+    if (cap == 0U) return;
+    size_t n = (src != NULL) ? strlen(src) : 0U;
+    if (n >= cap) n = cap - 1U;
+    if (n > 0U) memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+typedef struct {
+    bool     used;
+    char     path[512];
+    uint8_t *data;
+    size_t   len;
+    char     blake3[65];
+    char     mac[65];
+} test_rb_s3_obj_t;
+
+typedef struct {
+    char method[16];
+    char path[512];
+    char auth[256];
+    char blake3[65];
+    char mac[65];
+    int  status;
+} test_rb_s3_req_t;
+
+typedef struct {
+    fci_sock_t   listen_sock;
+    volatile int stop;
+    volatile int ready;
+    char         require_token[128];
+    volatile int error_status;
+    volatile int hang_once;
+    volatile int oversize_header_once;
+    volatile int oversize_stream_once;
+    uint64_t     oversize_len;
+    volatile int requests;
+    volatile int gets;
+    volatile int puts;
+    volatile int heads;
+    volatile int deletes;
+    volatile int auth_failures;
+    volatile int missing;
+    volatile int log_count;
+    test_rb_s3_req_t log[64];
+    test_rb_s3_obj_t objs[TEST_RB_MAX_OBJ];
+} test_rb_s3_t;
+
+static int test_rb_s3_log(test_rb_s3_t *srv, const char *method, const char *path,
+                          const char *auth, const char *b3, const char *mac) {
+    int idx = srv->log_count;
+    if (idx < 0 || idx >= 64) return -1;
+    test_rb_copy_str(srv->log[idx].method, sizeof(srv->log[idx].method), method);
+    test_rb_copy_str(srv->log[idx].path, sizeof(srv->log[idx].path), path);
+    test_rb_copy_str(srv->log[idx].auth, sizeof(srv->log[idx].auth), auth);
+    test_rb_copy_str(srv->log[idx].blake3, sizeof(srv->log[idx].blake3), b3);
+    test_rb_copy_str(srv->log[idx].mac, sizeof(srv->log[idx].mac), mac);
+    srv->log[idx].status = 0;
+    srv->log_count = idx + 1;
+    return idx;
+}
+
+static void test_rb_s3_set_status(test_rb_s3_t *srv, int idx, int status) {
+    if (idx >= 0 && idx < srv->log_count) srv->log[idx].status = status;
+}
+
+static int test_rb_s3_find(test_rb_s3_t *srv, const char *path) {
+    for (int i = 0; i < TEST_RB_MAX_OBJ; ++i) {
+        if (srv->objs[i].used && strcmp(srv->objs[i].path, path) == 0) return i;
+    }
+    return -1;
+}
+
+static bool test_rb_s3_store(test_rb_s3_t *srv, const char *path, const uint8_t *data,
+                             size_t len, const char *b3, const char *mac) {
+    if (strlen(path) >= sizeof(srv->objs[0].path)) return false;
+    int idx = test_rb_s3_find(srv, path);
+    if (idx < 0) {
+        for (int i = 0; i < TEST_RB_MAX_OBJ; ++i) {
+            if (!srv->objs[i].used) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx < 0) return false;
+    uint8_t *copy = NULL;
+    if (len > 0U) {
+        copy = (uint8_t *)malloc(len);
+        if (copy == NULL) return false;
+        memcpy(copy, data, len);
+    }
+    free(srv->objs[idx].data);
+    srv->objs[idx].data = copy;
+    srv->objs[idx].len  = len;
+    test_rb_copy_str(srv->objs[idx].path, sizeof(srv->objs[idx].path), path);
+    test_rb_copy_str(srv->objs[idx].blake3, sizeof(srv->objs[idx].blake3), b3);
+    test_rb_copy_str(srv->objs[idx].mac, sizeof(srv->objs[idx].mac), mac);
+    srv->objs[idx].used = true;
+    return true;
+}
+
+static bool test_rb_s3_del(test_rb_s3_t *srv, const char *path) {
+    int idx = test_rb_s3_find(srv, path);
+    if (idx < 0) return false;
+    free(srv->objs[idx].data);
+    srv->objs[idx].data = NULL;
+    srv->objs[idx].len  = 0U;
+    srv->objs[idx].used = false;
+    srv->objs[idx].path[0] = '\0';
+    return true;
+}
+
+static bool test_rb_s3_is_bucket_path(const char *path) {
+    if (path[0] != '/' || path[1] == '\0') return false;
+    size_t slashes = 0U;
+    for (const char *p = path; *p != '\0'; ++p) {
+        if (*p == '/') slashes++;
+    }
+    return slashes == 1U;
+}
+
+static void test_rb_s3_respond(fci_sock_t c, int status, const char *reason,
+                               const uint8_t *body, size_t len, bool send_body,
+                               const char *b3, const char *mac) {
+    char   hdr[1024];
+    size_t pos = 0U;
+    int    w   = snprintf(hdr + pos, sizeof(hdr) - pos,
+                          "HTTP/1.1 %d %s\r\nContent-Length: %llu\r\nConnection: close\r\n",
+                          status, reason, (unsigned long long)len);
+    if (w <= 0 || (size_t)w >= sizeof(hdr) - pos) return;
+    pos += (size_t)w;
+    if (b3 != NULL && b3[0] != '\0') {
+        w = snprintf(hdr + pos, sizeof(hdr) - pos, "X-FastCi-Blake3: %s\r\n", b3);
+        if (w <= 0 || (size_t)w >= sizeof(hdr) - pos) return;
+        pos += (size_t)w;
+    }
+    if (mac != NULL && mac[0] != '\0') {
+        w = snprintf(hdr + pos, sizeof(hdr) - pos, "X-FastCi-Action-Mac: %s\r\n", mac);
+        if (w <= 0 || (size_t)w >= sizeof(hdr) - pos) return;
+        pos += (size_t)w;
+    }
+    w = snprintf(hdr + pos, sizeof(hdr) - pos, "\r\n");
+    if (w <= 0 || (size_t)w >= sizeof(hdr)) return;
+    pos += (size_t)w;
+    (void)test_rb_send(c, hdr, pos);
+    if (send_body && len > 0U && body != NULL) (void)test_rb_send(c, body, len);
+}
+
+static void test_rb_s3_handle(test_rb_s3_t *srv, fci_sock_t c) {
+    test_rb_reader_t r;
+    memset(&r, 0, sizeof(r));
+    r.s           = c;
+    r.deadline_ns = fci_now_ns() + 4000ULL * 1000000ULL;
+
+    char   line[1024];
+    size_t llen = 0U;
+    if (!test_rb_reader_line(&r, line, sizeof(line), &llen)) return;
+    char *sp1 = strchr(line, ' ');
+    if (sp1 == NULL) return;
+    *sp1++ = '\0';
+    char *sp2 = strchr(sp1, ' ');
+    if (sp2 == NULL) return;
+    *sp2 = '\0';
+    char method[16], path[512];
+    test_rb_copy_str(method, sizeof(method), line);
+    test_rb_copy_str(path, sizeof(path), sp1);
+
+    size_t content_length = 0U;
+    bool   have_cl = false;
+    char   auth[256];
+    char   b3[65];
+    char   mac[65];
+    auth[0] = '\0';
+    b3[0]   = '\0';
+    mac[0]  = '\0';
+    for (;;) {
+        char   hline[1024];
+        size_t hl = 0U;
+        if (!test_rb_reader_line(&r, hline, sizeof(hline), &hl)) return;
+        if (hl == 0U) break;
+        char *colon = strchr(hline, ':');
+        if (colon == NULL) return;
+        *colon++ = '\0';
+        while (*colon == ' ' || *colon == '\t') colon++;
+        char *vend = colon + strlen(colon);
+        while (vend > colon && (vend[-1] == ' ' || vend[-1] == '\t')) *--vend = '\0';
+        size_t nlen = strlen(hline);
+        if (nlen == 14U && test_http_ieq_n(hline, "content-length", 14U)) {
+            if (colon[0] == '\0') return;
+            uint64_t cl = 0U;
+            for (const char *p = colon; *p != '\0'; ++p) {
+                unsigned char uc = (unsigned char)*p;
+                if (uc < '0' || uc > '9') return;
+                cl = cl * 10U + (uint64_t)(uc - (unsigned char)'0');
+                if (cl > 16ULL * 1024ULL * 1024ULL) return;
+            }
+            content_length = (size_t)cl;
+            have_cl = true;
+        } else if (nlen == 13U && test_http_ieq_n(hline, "authorization", 13U)) {
+            test_rb_copy_str(auth, sizeof(auth), colon);
+        } else if (nlen == 15U && test_http_ieq_n(hline, "x-fastci-blake3", 15U)) {
+            test_rb_copy_str(b3, sizeof(b3), colon);
+        } else if (nlen == 19U && test_http_ieq_n(hline, "x-fastci-action-mac", 19U)) {
+            test_rb_copy_str(mac, sizeof(mac), colon);
+        }
+    }
+    if (strcmp(method, "PUT") == 0 && !have_cl) {
+        (void)test_rb_send(c, "HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\n"
+                              "Connection: close\r\n\r\n", 61U);
+        return;
+    }
+    uint8_t *body = NULL;
+    size_t   blen = content_length;
+    if (blen > 0U) {
+        body = (uint8_t *)malloc(blen);
+        if (body == NULL) return;
+        if (!test_rb_reader_exact(&r, body, blen)) {
+            free(body);
+            return;
+        }
+    }
+
+    int idx = test_rb_s3_log(srv, method, path, auth, b3, mac);
+    srv->requests++;
+    if (srv->require_token[0] != '\0') {
+        char expect_auth[200];
+        (void)snprintf(expect_auth, sizeof(expect_auth), "Bearer %s", srv->require_token);
+        if (strcmp(auth, expect_auth) != 0) {
+            srv->auth_failures++;
+            test_rb_s3_set_status(srv, idx, 403);
+            free(body);
+            test_rb_s3_respond(c, 403, "Forbidden", (const uint8_t *)"forbidden", 9U, true,
+                               NULL, NULL);
+            return;
+        }
+    }
+    if (strcmp(method, "PUT") == 0) srv->puts++;
+    else if (strcmp(method, "GET") == 0) srv->gets++;
+    else if (strcmp(method, "HEAD") == 0) srv->heads++;
+    else if (strcmp(method, "DELETE") == 0) srv->deletes++;
+
+    if (srv->hang_once) {
+        srv->hang_once = 0;
+        free(body);
+        fci_sleep_ms(450U);
+        return;
+    }
+    if (srv->error_status != 0) {
+        int es = srv->error_status;
+        test_rb_s3_set_status(srv, idx, es);
+        free(body);
+        test_rb_s3_respond(c, es, "Error", (const uint8_t *)"mock error", 10U, true, NULL, NULL);
+        return;
+    }
+    if (strcmp(method, "GET") == 0) {
+        if (srv->oversize_header_once) {
+            srv->oversize_header_once = 0;
+            test_rb_s3_set_status(srv, idx, 200);
+            free(body);
+            test_rb_s3_respond(c, 200, "OK", NULL, (size_t)srv->oversize_len, false, NULL, NULL);
+            return;
+        }
+        if (srv->oversize_stream_once) {
+            srv->oversize_stream_once = 0;
+            test_rb_s3_set_status(srv, idx, 200);
+            free(body);
+            static const char hdr[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+            (void)test_rb_send(c, hdr, sizeof(hdr) - 1U);
+            uint8_t *big = (uint8_t *)malloc(1024U);
+            if (big != NULL) {
+                memset(big, 'X', 1024U);
+                (void)test_rb_send(c, big, 1024U);
+                free(big);
+            }
+            return;
+        }
+        int oi = test_rb_s3_find(srv, path);
+        if (oi >= 0) {
+            test_rb_s3_set_status(srv, idx, 200);
+            test_rb_s3_respond(c, 200, "OK", srv->objs[oi].data, srv->objs[oi].len, true,
+                               srv->objs[oi].blake3, srv->objs[oi].mac);
+        } else {
+            srv->missing++;
+            test_rb_s3_set_status(srv, idx, 404);
+            test_rb_s3_respond(c, 404, "Not Found", (const uint8_t *)"missing", 7U, true,
+                               NULL, NULL);
+        }
+    } else if (strcmp(method, "PUT") == 0) {
+        bool ok = test_rb_s3_store(srv, path, body, blen, b3, mac);
+        test_rb_s3_set_status(srv, idx, ok ? 201 : 500);
+        test_rb_s3_respond(c, ok ? 201 : 500, ok ? "Created" : "Internal Server Error",
+                           NULL, 0U, false, NULL, NULL);
+    } else if (strcmp(method, "HEAD") == 0) {
+        if (test_rb_s3_is_bucket_path(path)) {
+            test_rb_s3_set_status(srv, idx, 200);
+            test_rb_s3_respond(c, 200, "OK", NULL, 0U, false, NULL, NULL);
+        } else {
+            int oi = test_rb_s3_find(srv, path);
+            if (oi >= 0) {
+                test_rb_s3_set_status(srv, idx, 200);
+                test_rb_s3_respond(c, 200, "OK", srv->objs[oi].data, srv->objs[oi].len, false,
+                                   srv->objs[oi].blake3, srv->objs[oi].mac);
+            } else {
+                srv->missing++;
+                test_rb_s3_set_status(srv, idx, 404);
+                test_rb_s3_respond(c, 404, "Not Found", NULL, 0U, false, NULL, NULL);
+            }
+        }
+    } else if (strcmp(method, "DELETE") == 0) {
+        if (test_rb_s3_del(srv, path)) {
+            test_rb_s3_set_status(srv, idx, 204);
+            test_rb_s3_respond(c, 204, "No Content", NULL, 0U, false, NULL, NULL);
+        } else {
+            srv->missing++;
+            test_rb_s3_set_status(srv, idx, 404);
+            test_rb_s3_respond(c, 404, "Not Found", NULL, 0U, false, NULL, NULL);
+        }
+    } else {
+        test_rb_s3_set_status(srv, idx, 405);
+        test_rb_s3_respond(c, 405, "Method Not Allowed", NULL, 0U, false, NULL, NULL);
+    }
+    free(body);
+}
+
+static void test_rb_s3_thread(void *arg) {
+    test_rb_s3_t *srv = (test_rb_s3_t *)arg;
+    srv->ready = 1;
+    while (!srv->stop) {
+        fci_sock_t c = test_rb_accept(srv->listen_sock, &srv->stop);
+        if (c == FCI_INVALID_SOCK) {
+            if (srv->stop) break;
+            continue;
+        }
+        test_rb_s3_handle(srv, c);
+        fci_sock_close(c);
+    }
+    for (int i = 0; i < TEST_RB_MAX_OBJ; ++i) {
+        free(srv->objs[i].data);
+        srv->objs[i].data = NULL;
+    }
+}
+
+static void test_remote_backend_s3_mock(void) {
+    test_env_slot_t envs[2];
+    envs[0].name = "FASTCI_REMOTE_TOKEN";
+    envs[1].name = "FASTCI_S3_ENDPOINT";
+    test_env_save_all(envs, 2U);
+    test_env_set_var("FASTCI_REMOTE_TOKEN", NULL);
+    test_env_set_var("FASTCI_S3_ENDPOINT", NULL);
+
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rbs3_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    test_rb_s3_t *srv = (test_rb_s3_t *)calloc(1U, sizeof(test_rb_s3_t));
+    EXPECT_TRUE(srv != NULL);
+    (void)snprintf(srv->require_token, sizeof(srv->require_token), "s3-secret");
+    uint16_t port = 0U;
+    EXPECT_TRUE(test_rb_listener_open(&srv->listen_sock, &port));
+    fci_thread_t *th = fci_thread_create(test_rb_s3_thread, srv);
+    EXPECT_TRUE(th != NULL);
+    for (uint32_t w = 0U; w < 400U && !srv->ready; ++w) test_sleep_ms(5U);
+    EXPECT_TRUE(srv->ready != 0);
+
+    char url[320];
+    (void)snprintf(url, sizeof(url),
+                   "s3://test-bucket/fastci/cache?endpoint=http://127.0.0.1:%u&region=us-east-1",
+                   (unsigned)port);
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_remote_backend_opts_t bo;
+    memset(&bo, 0, sizeof(bo));
+    bo.bearer_token = "s3-secret";
+    bo.timeout_ms   = 2500U;
+    fci_remote_backend_t *be = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(url, &bo, &be, &err), FCI_OK);
+    EXPECT_TRUE(be != NULL);
+    EXPECT_EQ_U64(fci_remote_backend_scheme(be), FCI_REMOTE_S3);
+    EXPECT_STREQ(fci_remote_backend_name(be), "s3");
+
+    uint64_t rtt = 0U;
+    char     detail[256];
+    EXPECT_EQ_U64(fci_remote_backend_ping(be, &rtt, detail, sizeof(detail)), FCI_OK);
+    EXPECT_TRUE(strstr(detail, "S3 gateway HTTP 200") != NULL);
+
+    char src[FCI_MAX_PATH], dst[FCI_MAX_PATH], dst_missing[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "payload.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dst, sizeof(dst), root, "get.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dst_missing, sizeof(dst_missing), root, "none.bin"), FCI_OK);
+    size_t plen = 6001U;
+    uint8_t *pdata = (uint8_t *)malloc(plen);
+    EXPECT_TRUE(pdata != NULL);
+    (void)test_rb_fill_payload(pdata, plen, 0xBEEFU);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, pdata, plen, 0644U, &err), FCI_OK);
+    fci_digest_t dig;
+    fci_blake3(pdata, plen, &dig);
+    char b3hex[65];
+    fci_digest_to_hex(&dig, b3hex);
+    char hex[65];
+    memset(hex, 'b', 64U);
+    hex[64] = '\0';
+
+    fci_remote_object_t o;
+    memset(&o, 0, sizeof(o));
+    o.kind         = "blobs";
+    o.hex          = hex;
+    o.ext          = ".blob";
+    o.src_path     = src;
+    o.dest_path    = dst;
+    o.content_type = "application/octet-stream";
+    o.blake3_hex   = b3hex;
+    o.max_bytes    = 1024U * 1024U;
+    uint64_t sent = 0U;
+    EXPECT_TRUE(fci_remote_backend_put(be, &o, &sent));
+    EXPECT_EQ_U64(sent, plen);
+    bool has = false;
+    EXPECT_EQ_U64(fci_remote_backend_exists(be, &o, &has), FCI_OK);
+    EXPECT_TRUE(has);
+    fci_remote_object_result_t ores;
+    bool werr = false;
+    EXPECT_TRUE(fci_remote_backend_get(be, &o, &ores, &werr));
+    EXPECT_TRUE(!werr);
+    EXPECT_EQ_U64(ores.bytes, plen);
+    EXPECT_STREQ(ores.blake3_hex, b3hex);
+    uint8_t *got = NULL;
+    size_t   glen = 0U;
+    EXPECT_EQ_U64(fci_read_file(dst, plen + 1U, &got, &glen, &err), FCI_OK);
+    EXPECT_EQ_U64(glen, plen);
+    EXPECT_TRUE(memcmp(got, pdata, plen) == 0);
+    free(got);
+    bool removed = false;
+    EXPECT_EQ_U64(fci_remote_backend_remove(be, &o, &removed), FCI_OK);
+    EXPECT_TRUE(removed);
+    EXPECT_EQ_U64(fci_remote_backend_exists(be, &o, &has), FCI_OK);
+    EXPECT_TRUE(!has);
+    o.dest_path = dst_missing;
+    werr = true;
+    EXPECT_TRUE(!fci_remote_backend_get(be, &o, &ores, &werr));
+    EXPECT_TRUE(!werr);
+    EXPECT_TRUE(!fci_file_exists(dst_missing));
+    removed = true;
+    EXPECT_EQ_U64(fci_remote_backend_remove(be, &o, &removed), FCI_OK);
+    EXPECT_TRUE(!removed);
+    fci_remote_backend_close(be);
+
+    /* Read-only rejects PUT/DELETE while allowing reads. */
+    fci_remote_backend_opts_t rook = bo;
+    rook.read_only = true;
+    fci_remote_backend_t *be_ro = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(url, &rook, &be_ro, &err), FCI_OK);
+    EXPECT_TRUE(!fci_remote_backend_put(be_ro, &o, &sent));
+    EXPECT_EQ_U64(fci_remote_backend_remove(be_ro, &o, &removed), FCI_ERR_UNSUP);
+    fci_remote_backend_close(be_ro);
+
+    /* Wrong token -> 403 errors. */
+    fci_remote_backend_opts_t badopts = bo;
+    badopts.bearer_token = "wrong-token";
+    fci_remote_backend_t *be_bad = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(url, &badopts, &be_bad, &err), FCI_OK);
+    EXPECT_TRUE(fci_remote_backend_ping(be_bad, &rtt, detail, sizeof(detail)) != FCI_OK);
+    EXPECT_TRUE(strstr(detail, "403") != NULL);
+    werr = false;
+    o.dest_path = dst_missing;
+    EXPECT_TRUE(!fci_remote_backend_get(be_bad, &o, &ores, &werr));
+    EXPECT_TRUE(werr);
+    fci_remote_backend_close(be_bad);
+
+    /* End-to-end Remote CAS blob + action push/pull through the S3 gateway adapter. */
+    char cas_src_dir[FCI_MAX_PATH], cas_dst_dir[FCI_MAX_PATH], cas_act_dir[FCI_MAX_PATH];
+    char ws_dir[FCI_MAX_PATH], out_dir[FCI_MAX_PATH], art_path[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(cas_src_dir, sizeof(cas_src_dir), root, "cas_src"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_dst_dir, sizeof(cas_dst_dir), root, "cas_dst"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_act_dir, sizeof(cas_act_dir), root, "cas_act"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws_dir, sizeof(ws_dir), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dir, sizeof(out_dir), ws_dir, "out"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(art_path, sizeof(art_path), out_dir, "app.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(out_dir, &err), FCI_OK);
+    const char *art_payload = "s3-remote-action-output-payload-0123456789";
+    EXPECT_EQ_U64(fci_write_file_atomic(art_path, art_payload, strlen(art_payload), 0644U, &err),
+                  FCI_OK);
+
+    fci_cas_t cas_src, cas_dst, cas_act;
+    EXPECT_EQ_U64(fci_cas_open(&cas_src, cas_src_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_dst, cas_dst_dir, 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_open(&cas_act, cas_act_dir, 1U, &err), FCI_OK);
+
+    fci_remote_cas_opts_t ro;
+    memset(&ro, 0, sizeof(ro));
+    ro.url          = url;
+    ro.bearer_token = "s3-secret";
+    ro.timeout_ms   = 3000U;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&ro, &err);
+    EXPECT_TRUE(rc != NULL);
+    EXPECT_EQ_U64(fci_remote_cas_scheme(rc), FCI_REMOTE_S3);
+
+    fci_digest_t blob_key;
+    fci_blake3(pdata, plen, &blob_key);
+    char blob_hex[65];
+    fci_digest_to_hex(&blob_key, blob_hex);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas_src, &blob_key, pdata, plen, &err), FCI_OK);
+    fci_remote_cas_stats_t st_before, st_after;
+    fci_remote_cas_stats(rc, &st_before);
+    EXPECT_EQ_U64(fci_remote_cas_push_blob_checked(rc, &cas_src, &blob_key), FCI_OK);
+    bool hit = false;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas_dst, &blob_key, &hit), FCI_OK);
+    EXPECT_TRUE(hit);
+    fci_remote_cas_stats(rc, &st_after);
+    EXPECT_TRUE(st_after.uploads > st_before.uploads);
+    EXPECT_TRUE(st_after.hits > st_before.hits);
+    EXPECT_TRUE(st_after.bytes_rx > st_before.bytes_rx);
+    uint8_t *back = NULL;
+    size_t   back_len = 0U;
+    hit = false;
+    EXPECT_EQ_U64(fci_cas_read_blob(&cas_dst, &blob_key, plen + 1U, &back, &back_len, &hit, &err),
+                  FCI_OK);
+    EXPECT_TRUE(hit && back_len == plen && back != NULL && memcmp(back, pdata, plen) == 0);
+    free(back);
+
+    fci_digest_t miss_key;
+    fci_blake3("s3-missing-key", 13U, &miss_key);
+    fci_remote_cas_stats(rc, &st_before);
+    hit = true;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas_dst, &miss_key, &hit), FCI_OK);
+    EXPECT_TRUE(!hit);
+    fci_remote_cas_stats(rc, &st_after);
+    EXPECT_EQ_U64(st_after.errors, st_before.errors);
+    EXPECT_TRUE(st_after.misses > st_before.misses);
+
+    /* Poisoned remote bytes under the same key must fail BLAKE3 verification. */
+    {
+        char poison_path[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(poison_path, sizeof(poison_path), root, "poison.bin"),
+                      FCI_OK);
+        const char *poison = "poisoned-s3-payload";
+        EXPECT_EQ_U64(fci_write_file_atomic(poison_path, poison, strlen(poison), 0644U, &err),
+                      FCI_OK);
+        fci_remote_object_t po;
+        memset(&po, 0, sizeof(po));
+        po.kind      = "blobs";
+        po.hex       = blob_hex;
+        po.ext       = ".blob";
+        po.src_path  = poison_path;
+        po.max_bytes = 1024U * 1024U;
+        fci_remote_backend_t *be_poison = NULL;
+        EXPECT_EQ_U64(fci_remote_backend_open(url, &bo, &be_poison, &err), FCI_OK);
+        uint64_t psent = 0U;
+        EXPECT_TRUE(fci_remote_backend_put(be_poison, &po, &psent));
+        fci_remote_backend_close(be_poison);
+        fci_remote_cas_stats(rc, &st_before);
+        hit = true;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas_dst, &blob_key, &hit), FCI_OK);
+        EXPECT_TRUE(!hit);
+        fci_remote_cas_stats(rc, &st_after);
+        EXPECT_TRUE(st_after.errors > st_before.errors);
+    }
+
+    fci_digest_t action_key;
+    fci_blake3("s3-remote-action-key", 21U, &action_key);
+    const char *outs[1] = {"out/app.bin"};
+    EXPECT_EQ_U64(fci_cas_put(&cas_src, &action_key, "s3-job", ws_dir, outs, 1U, 0,
+                              50000ULL, "ok", 2U, "", 0U, NULL, &err),
+                  FCI_OK);
+    fci_remote_cas_push_action(rc, &cas_src, &action_key);
+    hit = false;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc, &cas_act, &action_key, &hit), FCI_OK);
+    EXPECT_TRUE(hit);
+    fci_cas_restore_t rest;
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas_act, &action_key, ws_dir, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit && rest.unpacked_files == 1U);
+    fci_cas_restore_free(&rest);
+    uint8_t *art_got = NULL;
+    size_t   art_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(art_path, 4096U, &art_got, &art_len, &err), FCI_OK);
+    EXPECT_EQ_U64(art_len, strlen(art_payload));
+    EXPECT_TRUE(memcmp(art_got, art_payload, art_len) == 0);
+    free(art_got);
+
+    /* FASTCI_S3_ENDPOINT fallback. */
+    char env_endpoint[64];
+    (void)snprintf(env_endpoint, sizeof(env_endpoint), "http://127.0.0.1:%u", (unsigned)port);
+    test_env_set_var("FASTCI_S3_ENDPOINT", env_endpoint);
+    fci_remote_backend_t *be_env = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open("s3://test-bucket/fastci/cache", &bo, &be_env, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_remote_backend_ping(be_env, &rtt, detail, sizeof(detail)), FCI_OK);
+    fci_remote_backend_close(be_env);
+    test_env_set_var("FASTCI_S3_ENDPOINT", NULL);
+
+    /* HTTP 500 responses surface as errors/misses. */
+    srv->error_status = 500;
+    fci_remote_cas_stats(rc, &st_before);
+    EXPECT_TRUE(fci_remote_cas_push_blob_checked(rc, &cas_src, &blob_key) != FCI_OK);
+    EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas_dst, &miss_key, &hit), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_TRUE(fci_remote_cas_ping(rc, &rtt, detail, sizeof(detail)) != FCI_OK);
+    EXPECT_TRUE(strstr(detail, "HTTP 500") != NULL);
+    fci_remote_cas_stats(rc, &st_after);
+    EXPECT_TRUE(st_after.errors > st_before.errors);
+    srv->error_status = 0;
+    fci_remote_cas_close(rc);
+
+    /* Body cap enforcement: advertised oversized Content-Length and streamed oversize. */
+    fci_remote_backend_t *be_ov = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(url, &bo, &be_ov, &err), FCI_OK);
+    char hex_ov[65];
+    memset(hex_ov, 'c', 64U);
+    hex_ov[64] = '\0';
+    o.hex       = hex_ov;
+    o.dest_path = dst_missing;
+    o.max_bytes = 128U;
+    srv->oversize_len = 4096U;
+    srv->oversize_header_once = 1;
+    werr = false;
+    uint64_t t0 = fci_now_ns();
+    EXPECT_TRUE(!fci_remote_backend_get(be_ov, &o, &ores, &werr));
+    uint64_t elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+    EXPECT_TRUE(werr);
+    EXPECT_TRUE(!fci_file_exists(dst_missing));
+    EXPECT_TRUE(elapsed_ms < 1500ULL);
+    srv->oversize_stream_once = 1;
+    werr = false;
+    t0 = fci_now_ns();
+    EXPECT_TRUE(!fci_remote_backend_get(be_ov, &o, &ores, &werr));
+    elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+    EXPECT_TRUE(werr);
+    EXPECT_TRUE(!fci_file_exists(dst_missing));
+    EXPECT_TRUE(elapsed_ms < 1500ULL);
+    fci_remote_backend_close(be_ov);
+
+    /* Absolute deadline against a gateway that accepts but never replies. */
+    fci_remote_backend_opts_t topts = bo;
+    topts.timeout_ms = 200U;
+    fci_remote_backend_t *be_to = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open(url, &topts, &be_to, &err), FCI_OK);
+    srv->hang_once = 1;
+    t0 = fci_now_ns();
+    fci_status_t tst = fci_remote_backend_ping(be_to, &rtt, detail, sizeof(detail));
+    elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+    EXPECT_TRUE(tst != FCI_OK);
+    EXPECT_TRUE(elapsed_ms >= 100ULL && elapsed_ms < 2000ULL);
+    fci_remote_backend_close(be_to);
+
+    srv->stop = 1;
+    fci_thread_join(th);
+    fci_sock_close(srv->listen_sock);
+
+    EXPECT_TRUE(srv->auth_failures >= 1);
+    EXPECT_TRUE(srv->gets >= 1 && srv->puts >= 1 && srv->heads >= 1 && srv->deletes >= 1);
+    EXPECT_TRUE(srv->missing >= 1);
+    char obj_path[256];
+    (void)snprintf(obj_path, sizeof(obj_path), "/test-bucket/fastci/cache/blobs/%s", hex);
+    bool saw_put = false, saw_get = false, saw_head_obj = false, saw_del = false;
+    bool saw_bucket_ping = false, saw_ac = false, saw_cas = false;
+    bool saw_auth = false, saw_b3 = false;
+    for (int i = 0; i < srv->log_count && i < 64; ++i) {
+        const test_rb_s3_req_t *e = &srv->log[i];
+        if (strcmp(e->method, "PUT") == 0 && strcmp(e->path, obj_path) == 0) {
+            saw_put = true;
+            if (strcmp(e->blake3, b3hex) == 0) saw_b3 = true;
+        }
+        if (strcmp(e->method, "GET") == 0 && strcmp(e->path, obj_path) == 0) saw_get = true;
+        if (strcmp(e->method, "HEAD") == 0 && strcmp(e->path, obj_path) == 0) saw_head_obj = true;
+        if (strcmp(e->method, "DELETE") == 0 && strcmp(e->path, obj_path) == 0) saw_del = true;
+        if (strcmp(e->method, "HEAD") == 0 && strcmp(e->path, "/test-bucket") == 0) {
+            saw_bucket_ping = true;
+        }
+        if (strstr(e->path, "/test-bucket/fastci/cache/ac/") != NULL) saw_ac = true;
+        if (strstr(e->path, "/test-bucket/fastci/cache/cas/") != NULL) saw_cas = true;
+        if (strcmp(e->auth, "Bearer s3-secret") == 0) saw_auth = true;
+    }
+    EXPECT_TRUE(saw_put && saw_get && saw_head_obj && saw_del && saw_bucket_ping);
+    EXPECT_TRUE(saw_ac && saw_cas && saw_auth && saw_b3);
+
+    free(pdata);
+    free(srv);
+    (void)fci_remove_tree(root, NULL);
+    test_env_restore_all(envs, 2U);
+}
+
+/* ---- Registry dispatch and URL/config validation ---- */
+static bool test_rb_cas_open_fails(const char *url, const char *needle) {
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_remote_cas_opts_t o;
+    memset(&o, 0, sizeof(o));
+    o.url        = url;
+    o.timeout_ms = 1000U;
+    o.read_only  = true;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&o, &err);
+    if (rc != NULL) {
+        fci_remote_cas_close(rc);
+        fprintf(stderr, "FAIL: expected URL rejection for %s\n", url ? url : "(null)");
+        return false;
+    }
+    if (err.msg[0] == '\0') {
+        fprintf(stderr, "FAIL: empty error for URL %s\n", url ? url : "(null)");
+        return false;
+    }
+    if (needle != NULL && strstr(err.msg, needle) == NULL) {
+        fprintf(stderr, "FAIL: URL %s error '%s' lacks '%s'\n", url ? url : "(null)",
+                err.msg, needle);
+        return false;
+    }
+    return true;
+}
+
+static void test_remote_backend_registry_and_url_validation(void) {
+    const fci_remote_backend_ops_t *rops = fci_remote_backend_find("redis");
+    const fci_remote_backend_ops_t *sops = fci_remote_backend_find("s3");
+    EXPECT_TRUE(rops != NULL && rops->scheme == FCI_REMOTE_REDIS);
+    EXPECT_TRUE(sops != NULL && sops->scheme == FCI_REMOTE_S3);
+    EXPECT_TRUE(fci_remote_backend_find("bogus") == NULL);
+    EXPECT_TRUE(fci_remote_backend_find(NULL) == NULL);
+    EXPECT_TRUE(fci_remote_backend_find_scheme(FCI_REMOTE_REDIS) == rops);
+    EXPECT_TRUE(fci_remote_backend_find_scheme(FCI_REMOTE_S3) == sops);
+    EXPECT_TRUE(fci_remote_backend_find_scheme(FCI_REMOTE_HTTP) == NULL);
+    EXPECT_EQ_U64(fci_remote_backend_scheme_from_url("redis://127.0.0.1:6379"), FCI_REMOTE_REDIS);
+    EXPECT_EQ_U64(fci_remote_backend_scheme_from_url("s3://bucket?endpoint=x"), FCI_REMOTE_S3);
+    EXPECT_EQ_U64(fci_remote_backend_scheme_from_url("http://x"), FCI_REMOTE_NONE);
+    EXPECT_EQ_U64(fci_remote_backend_scheme_from_url("file:///x"), FCI_REMOTE_NONE);
+    EXPECT_EQ_U64(fci_remote_backend_scheme_from_url(NULL), FCI_REMOTE_NONE);
+
+    EXPECT_TRUE(!fci_remote_backend_get(NULL, NULL, NULL, NULL));
+    EXPECT_TRUE(!fci_remote_backend_put(NULL, NULL, NULL));
+    EXPECT_EQ_U64(fci_remote_backend_exists(NULL, NULL, NULL), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_remote_backend_remove(NULL, NULL, NULL), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_remote_backend_ping(NULL, NULL, NULL, 0U), FCI_ERR_INVAL);
+    fci_err_t berr;
+    fci_err_clear(&berr);
+    int sentinel = 0;
+    fci_remote_backend_t *badbe = (fci_remote_backend_t *)(void *)&sentinel;
+    EXPECT_EQ_U64(fci_remote_backend_open("ftp://example", NULL, &badbe, &berr), FCI_ERR_UNSUP);
+    EXPECT_TRUE(badbe == NULL);
+
+    test_env_slot_t env_s3[1];
+    env_s3[0].name = "FASTCI_S3_ENDPOINT";
+    test_env_save_all(env_s3, 1U);
+    test_env_set_var("FASTCI_S3_ENDPOINT", NULL);
+
+    EXPECT_TRUE(test_rb_cas_open_fails("ftp://example/cache", "unsupported"));
+    EXPECT_TRUE(test_rb_cas_open_fails("rediss://127.0.0.1:6379", "unsupported"));
+    EXPECT_TRUE(test_rb_cas_open_fails("redis://", NULL));
+    EXPECT_TRUE(test_rb_cas_open_fails("redis://127.0.0.1:99999", "port"));
+    EXPECT_TRUE(test_rb_cas_open_fails("redis://127.0.0.1:abc", "port"));
+    EXPECT_TRUE(test_rb_cas_open_fails("redis://127.0.0.1:6379/prefix?x=1", "query"));
+    EXPECT_TRUE(test_rb_cas_open_fails("redis://127.0.0.1:6379/bad..prefix", "prefix"));
+    EXPECT_TRUE(test_rb_cas_open_fails("redis://127.0.0.1:6379/prefix#frag", "fragment"));
+    EXPECT_TRUE(test_rb_cas_open_fails("s3://bucket", "endpoint"));
+    EXPECT_TRUE(test_rb_cas_open_fails("s3://bucket?endpoint=ftp://h", "http"));
+    EXPECT_TRUE(test_rb_cas_open_fails("s3://bucket?endpoint=http://127.0.0.1:1&region=bad!",
+                                       "region"));
+    EXPECT_TRUE(test_rb_cas_open_fails("s3://bucket?endpoint=http://127.0.0.1:1&foo=bar",
+                                       "unsupported s3:// option"));
+    EXPECT_TRUE(test_rb_cas_open_fails("s3://bucket?endpoint=http://127.0.0.1:1&endpoint=http://127.0.0.1:2",
+                                       "duplicate"));
+    EXPECT_TRUE(test_rb_cas_open_fails("s3://bucket?endpoint=http://127.0.0.1:1/path",
+                                       "base path"));
+    EXPECT_TRUE(test_rb_cas_open_fails("s3://bucket?endpoint=https://127.0.0.1:1#frag",
+                                       "fragment"));
+    EXPECT_TRUE(test_rb_cas_open_fails("s3://bad bucket?endpoint=http://127.0.0.1:1", "bucket"));
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_remote_cas_opts_t o;
+    memset(&o, 0, sizeof(o));
+    o.timeout_ms = 1000U;
+    o.read_only  = true;
+
+    static const char k_redis_url[] = "redis://user:p%40ss@127.0.0.1:6379/fastci/cache";
+    o.url = k_redis_url;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&o, &err);
+    EXPECT_TRUE(rc != NULL);
+    EXPECT_EQ_U64(fci_remote_cas_scheme(rc), FCI_REMOTE_REDIS);
+    fci_remote_cas_close(rc);
+
+    /* Signing-key sidecar MACs are unsupported fail-closed for adapters. */
+    o.signing_key = "sign-secret";
+    err.msg[0] = '\0';
+    EXPECT_TRUE(fci_remote_cas_open(&o, &err) == NULL);
+    EXPECT_TRUE(strstr(err.msg, "signing key") != NULL);
+    o.signing_key = NULL;
+
+    static const char k_s3_url[] =
+        "s3://cache-bucket/fastci/cache?endpoint=http://127.0.0.1:1&region=us-east-1";
+    o.url = k_s3_url;
+    rc = fci_remote_cas_open(&o, &err);
+    EXPECT_TRUE(rc != NULL);
+    EXPECT_EQ_U64(fci_remote_cas_scheme(rc), FCI_REMOTE_S3);
+    fci_remote_cas_close(rc);
+    o.signing_key = "sign-secret";
+    err.msg[0] = '\0';
+    EXPECT_TRUE(fci_remote_cas_open(&o, &err) == NULL);
+    EXPECT_TRUE(strstr(err.msg, "signing key") != NULL);
+    o.signing_key = NULL;
+
+    /* HTTPS S3 endpoint is accepted (curl transport is selected at request time). */
+    o.url = "s3://cache-bucket?endpoint=https://127.0.0.1:1";
+    rc = fci_remote_cas_open(&o, &err);
+    EXPECT_TRUE(rc != NULL && fci_remote_cas_scheme(rc) == FCI_REMOTE_S3);
+    fci_remote_cas_close(rc);
+
+    /* FASTCI_S3_ENDPOINT fallback when URL has no endpoint query. */
+    test_env_set_var("FASTCI_S3_ENDPOINT", "http://127.0.0.1:1");
+    o.url = "s3://cache-bucket/fastci/cache";
+    rc = fci_remote_cas_open(&o, &err);
+    EXPECT_TRUE(rc != NULL && fci_remote_cas_scheme(rc) == FCI_REMOTE_S3);
+    fci_remote_cas_close(rc);
+    test_env_set_var("FASTCI_S3_ENDPOINT", NULL);
+    test_env_restore_all(env_s3, 1U);
+
+    /* Built-in file/HTTP/HTTPS schemes and ABI enum values remain unchanged. */
+    o.url = "http://127.0.0.1:1/prefix";
+    rc = fci_remote_cas_open(&o, &err);
+    EXPECT_TRUE(rc != NULL && fci_remote_cas_scheme(rc) == FCI_REMOTE_HTTP);
+    fci_remote_cas_close(rc);
+    o.url = "https://127.0.0.1:1/prefix";
+    rc = fci_remote_cas_open(&o, &err);
+    EXPECT_TRUE(rc != NULL && fci_remote_cas_scheme(rc) == FCI_REMOTE_HTTPS);
+    fci_remote_cas_close(rc);
+    o.url = "file:///tmp/fastci-rb-regression-nonexistent";
+    rc = fci_remote_cas_open(&o, &err);
+    EXPECT_TRUE(rc != NULL && fci_remote_cas_scheme(rc) == FCI_REMOTE_FILE);
+    fci_remote_cas_close(rc);
+    EXPECT_EQ_U64((uint64_t)FCI_REMOTE_FILE, 1U);
+    EXPECT_EQ_U64((uint64_t)FCI_REMOTE_HTTP, 2U);
+    EXPECT_EQ_U64((uint64_t)FCI_REMOTE_HTTPS, 3U);
+    EXPECT_EQ_U64((uint64_t)FCI_REMOTE_REDIS, 4U);
+    EXPECT_EQ_U64((uint64_t)FCI_REMOTE_S3, 5U);
+}
+
 /* ---- External dependency hook (issue #225) tests ---- */
 
 static bool test_json_escape(const char *s, char *out, size_t cap) {
@@ -23282,7 +24886,25 @@ static void test_hooks_pipeline_e2e(void) {
     EXPECT_EQ_U64(fci_sched_run(&p4, &sopts, &s, &err), FCI_OK);
     EXPECT_TRUE(s.success && s.jobs_cached == 1U);
     fci_run_summary_free(&s);
-    EXPECT_EQ_U64(fci_append_file(copy_path, "X", 1U, &err), FCI_OK);
+    {
+        uint8_t *hook_bytes = NULL;
+        size_t   hook_len   = 0U;
+        EXPECT_EQ_U64(fci_read_file(copy_path, 64U * 1024U * 1024U,
+                                    &hook_bytes, &hook_len, &err), FCI_OK);
+        uint8_t *edited = (uint8_t *)malloc(hook_len + 1U);
+        EXPECT_TRUE(edited != NULL);
+        memcpy(edited, hook_bytes, hook_len);
+        edited[hook_len] = (uint8_t)'X';
+        /* Atomic replace avoids transient ETXTBSY while a just-exited hook
+         * executable's old inode is still being torn down on slow runners. */
+        EXPECT_EQ_U64(fci_write_file_atomic(copy_path, edited, hook_len + 1U,
+                                            0755U, &err), FCI_OK);
+#if !defined(FCI_OS_WINDOWS)
+        EXPECT_EQ_U64((uint64_t)chmod(copy_path, 0755), 0U);
+#endif
+        free(edited);
+        free(hook_bytes);
+    }
     EXPECT_EQ_U64(fci_sched_run(&p4, &sopts, &s, &err), FCI_OK);
     EXPECT_TRUE(s.success && s.jobs_passed == 1U && s.jobs_cached == 0U);
     fci_run_summary_free(&s);
@@ -24998,6 +26620,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_perf_bottlenecks_dag_cond_and_remote_pool);
     RUN_TEST(test_arch_security_hardening_all_five);
     RUN_TEST(test_compiler_exact_deps_kbuild_and_cow);
+    RUN_TEST(test_remote_backend_redis_mock);
+    RUN_TEST(test_remote_backend_s3_mock);
+    RUN_TEST(test_remote_backend_registry_and_url_validation);
     RUN_TEST(test_init_scan_empty_and_errors);
     RUN_TEST(test_init_scan_cmake_and_manifest_builder);
     RUN_TEST(test_init_scan_make_meson_ninja_xcode);

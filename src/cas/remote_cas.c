@@ -7,6 +7,7 @@
 #endif
 
 #include "fastci/remote_cas.h"
+#include "fastci/remote_backend.h"
 #include "fastci/net.h"
 #include "fastci/os.h"
 
@@ -45,6 +46,7 @@ enum {
 
 struct fci_remote_cas {
     fci_remote_scheme_t     scheme;
+    fci_remote_backend_t   *backend;
     char                    raw_url[FCI_MAX_PATH];
     char                    file_root[FCI_MAX_PATH];
     char                    host[256];
@@ -309,6 +311,16 @@ static fci_status_t parse_remote_url(fci_remote_cas_t *rc, const char *url, fci_
         return FCI_OK;
     }
 
+    if (strncmp(rc->raw_url, "rediss://", 9U) == 0) {
+        return fci_err_set(err, FCI_ERR_UNSUP,
+                           "rediss:// is unsupported: Redis TLS is not linked; use redis:// on a trusted network or a TLS tunnel");
+    }
+    fci_remote_scheme_t adapter_scheme = fci_remote_backend_scheme_from_url(rc->raw_url);
+    if (adapter_scheme != FCI_REMOTE_NONE) {
+        rc->scheme = adapter_scheme;
+        return FCI_OK;
+    }
+
     const char *rest = NULL;
     if (strncmp(rc->raw_url, "http://", 7U) == 0) {
         rc->scheme = FCI_REMOTE_HTTP;
@@ -320,7 +332,7 @@ static fci_status_t parse_remote_url(fci_remote_cas_t *rc, const char *url, fci_
         (void)snprintf(rc->port_str, sizeof(rc->port_str), "443");
     } else {
         return fci_err_set(err, FCI_ERR_INVAL,
-                           "unsupported remote cache scheme (use file://, http://, or https://)");
+                           "unsupported remote cache scheme (use file://, http://, https://, redis://, or s3://)");
     }
 
     for (const char *p = rest; *p != '\0'; ++p) {
@@ -456,6 +468,30 @@ fci_remote_cas_t *fci_remote_cas_open(const fci_remote_cas_opts_t *opts, fci_err
     rc->timeout_ms = (opts->timeout_ms > 0U) ? opts->timeout_ms : RC_DEFAULT_TO_MS;
     rc->read_only  = opts->read_only;
 
+    if (rc->scheme == FCI_REMOTE_REDIS || rc->scheme == FCI_REMOTE_S3) {
+        if (rc->has_sign_key) {
+            const char *bname = (rc->scheme == FCI_REMOTE_REDIS) ? "redis" : "s3";
+            fci_mutex_destroy(rc->mu);
+            fci_mutex_destroy(rc->net_mu);
+            free(rc);
+            (void)fci_err_set(err, FCI_ERR_UNSUP,
+                              "remote signing key is not supported by %s backend", bname);
+            return NULL;
+        }
+        fci_remote_backend_opts_t bopts;
+        memset(&bopts, 0, sizeof(bopts));
+        bopts.bearer_token = (rc->bearer_token[0] != '\0') ? rc->bearer_token : NULL;
+        bopts.timeout_ms   = rc->timeout_ms;
+        bopts.read_only    = rc->read_only;
+        fci_status_t bst = fci_remote_backend_open(rc->raw_url, &bopts, &rc->backend, err);
+        if (bst != FCI_OK) {
+            fci_mutex_destroy(rc->mu);
+            fci_mutex_destroy(rc->net_mu);
+            free(rc);
+            return NULL;
+        }
+    }
+
     if (rc->scheme == FCI_REMOTE_FILE && !rc->read_only) {
         (void)fci_mkdir_p(rc->file_root, NULL);
     }
@@ -464,6 +500,10 @@ fci_remote_cas_t *fci_remote_cas_open(const fci_remote_cas_opts_t *opts, fci_err
 
 void fci_remote_cas_close(fci_remote_cas_t *rc) {
     if (rc == NULL) return;
+    if (rc->backend != NULL) {
+        fci_remote_backend_close(rc->backend);
+        rc->backend = NULL;
+    }
     for (size_t i = 0U; i < rc->ka_count; ++i) {
         if (rc->ka_pool[i] != FCI_INVALID_SOCK) {
             fci_sock_close(rc->ka_pool[i]);
@@ -1245,6 +1285,32 @@ static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
         return true;
     }
 
+    if (rc->backend != NULL) {
+        fci_remote_object_t obj;
+        memset(&obj, 0, sizeof(obj));
+        obj.kind      = kind;
+        obj.hex       = hex;
+        obj.ext       = ext;
+        obj.dest_path = dest_tmp;
+        obj.max_bytes = rc_kind_size_cap(kind);
+        char tdir[FCI_MAX_PATH + 32U];
+        if (local_cas != NULL) {
+            (void)snprintf(tdir, sizeof(tdir), "%s/tmp", local_cas->root_dir);
+            obj.tmp_dir = tdir;
+        }
+        fci_remote_object_result_t ores;
+        memset(&ores, 0, sizeof(ores));
+        bool berr = false;
+        if (!fci_remote_backend_get(rc->backend, &obj, &ores, &berr)) {
+            if (was_error != NULL) *was_error = berr;
+            return false;
+        }
+        if (exp_blake3_out != NULL) memcpy(exp_blake3_out, ores.blake3_hex, 65U);
+        if (action_mac_out != NULL) memcpy(action_mac_out, ores.action_mac, 65U);
+        if (bytes_out != NULL) *bytes_out = ores.bytes;
+        return true;
+    }
+
     char uri[128];
     (void)snprintf(uri, sizeof(uri), "%s/%s", kind, hex);
 
@@ -1334,6 +1400,28 @@ static bool remote_put_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
             *bytes_out = fst.size;
         }
         return true;
+    }
+
+    if (rc->backend != NULL) {
+        fci_remote_object_t obj;
+        memset(&obj, 0, sizeof(obj));
+        obj.kind         = kind;
+        obj.hex          = hex;
+        obj.ext          = ext;
+        obj.content_type = content_type;
+        obj.blake3_hex   = blake3_hex;
+        obj.action_mac   = action_mac;
+        obj.src_path     = src_path;
+        obj.max_bytes    = rc_kind_size_cap(kind);
+        char tdir[FCI_MAX_PATH + 32U];
+        if (local_cas != NULL) {
+            (void)snprintf(tdir, sizeof(tdir), "%s/tmp", local_cas->root_dir);
+            obj.tmp_dir = tdir;
+        }
+        uint64_t sent = 0U;
+        bool     ok   = fci_remote_backend_put(rc->backend, &obj, &sent);
+        if (ok && bytes_out != NULL) *bytes_out = sent;
+        return ok;
     }
 
     char uri[128];
@@ -2280,6 +2368,10 @@ fci_status_t fci_remote_cas_ping(fci_remote_cas_t *rc, uint64_t *rtt_ns_out,
             (void)snprintf(detail, detail_cap, "file:// directory missing (%s)", rc->file_root);
         }
         return FCI_ERR_NOTFOUND;
+    }
+
+    if (rc->backend != NULL) {
+        return fci_remote_backend_ping(rc->backend, rtt_ns_out, detail, detail_cap);
     }
 
     if (rc->scheme == FCI_REMOTE_HTTP) {

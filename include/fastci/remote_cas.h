@@ -1,6 +1,23 @@
 /* FastCi - Remote Content-Addressable Store (file://, native HTTP/1.1, HTTPS) + built-in server.
  * Copyright (c) 2026 Seregon.
  * SPDX-License-Identifier: GPL-3.0-only
+ *
+ * Pluggable adapter schemes (see fastci/remote_backend.h for full usage/auth/TLS notes):
+ *   redis://[user[:password]@]host[:port][/prefix]
+ *       RESP2 over plaintext TCP (GET/SET/DEL/EXISTS/PING, optional AUTH).
+ *       Keys are `<prefix>/<kind>/<hex>`; `FASTCI_REDIS_PASSWORD` is an optional
+ *       fallback when credentials are not in the URL. `rediss://` is rejected
+ *       fail-closed because Redis TLS is not linked.
+ *   s3://bucket[/prefix]?endpoint=http(s)://host[:port][&region=REGION]
+ *       Path-style S3-compatible gateway (Bearer token via FASTCI_REMOTE_TOKEN /
+ *       bearer_token). Objects map to `/<bucket>/<prefix>/<kind>/<hex>`.
+ *       AWS SigV4 is not implemented (no portable SHA-256/HMAC in this repo), so
+ *       AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/AWS_SESSION_TOKEN are unused.
+ *       http endpoints use the native socket transport; https endpoints use curl.
+ *       `FASTCI_REMOTE_URL` is accepted by the CLI as an alias for FASTCI_REMOTE_CACHE.
+ *
+ * `signing_key` (FASTCI_REMOTE_SIGN_KEY) requires the HTTP/file sidecar MAC storage
+ * and is rejected fail-closed for redis:// and s3:// adapters.
  */
 #ifndef FCI_REMOTE_CAS_H
 #define FCI_REMOTE_CAS_H
@@ -16,11 +33,13 @@ typedef enum {
     FCI_REMOTE_NONE  = 0,
     FCI_REMOTE_FILE  = 1, /* file:///path (NFS / SMB / shared CI volume) */
     FCI_REMOTE_HTTP  = 2, /* http://host[:port][/prefix] (native C17 HTTP/1.1 sockets) */
-    FCI_REMOTE_HTTPS = 3  /* https://host[:port][/prefix] (TLS via curl direct-exec) */
+    FCI_REMOTE_HTTPS = 3, /* https://host[:port][/prefix] (TLS via curl direct-exec) */
+    FCI_REMOTE_REDIS = 4, /* redis://[user[:pass]@]host[:port][/prefix] (RESP2, plaintext) */
+    FCI_REMOTE_S3    = 5  /* s3://bucket[/prefix]?endpoint=http(s)://host[:port] (gateway adapter) */
 } fci_remote_scheme_t;
 
 typedef struct {
-    const char *url;          /* file://, http://, or https:// */
+    const char *url;          /* file://, http://, https://, redis://, or s3:// */
     const char *bearer_token; /* optional Authorization: Bearer token (or FASTCI_REMOTE_TOKEN) */
     const char *signing_key;  /* optional keyed-BLAKE3 action manifest MAC secret (or FASTCI_REMOTE_SIGN_KEY) */
     uint32_t    timeout_ms;   /* default 10000 ms */

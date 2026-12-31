@@ -160,6 +160,7 @@ set(FASTCI_LIB_SOURCES
   src/pipeline/init_scan.c
   src/cas/cas.c
   src/cas/remote_cas.c
+  src/cas/remote_backends.c
   src/sched/sched.c
   src/ccache/ccache.c
   src/dist/dist_archive.c
