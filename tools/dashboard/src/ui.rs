@@ -2530,19 +2530,10 @@ fn avatar(
 ) -> AnyElement {
     let radius = size / 2.;
     if let Some(image) = image {
-        return div()
+        return gpui::img(image)
             .size(px(size))
             .flex_shrink_0()
-            .rounded(px(radius))
-            .overflow_hidden()
-            .border_1()
-            .border_color(color(palette.border))
-            .child(
-                gpui::img(image)
-                    .size(px(size))
-                    .rounded(px(radius))
-                    .object_fit(ObjectFit::Cover),
-            )
+            .object_fit(ObjectFit::Cover)
             .into_any_element();
     }
     let initial = login
