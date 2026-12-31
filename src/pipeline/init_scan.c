@@ -1731,7 +1731,10 @@ static char *iscan_build_manifest_reason(const fci_job_t *job, const char *scan_
         free(base);
         return NULL;
     }
-    if (nparts == 1U) return full;
+    if (nparts == 1U) {
+        free(base);
+        return full;
+    }
     char *full2 = iscan_fmt("%s%s", full, parts[1]);
     free(base);
     free(full);
