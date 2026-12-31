@@ -157,6 +157,7 @@ set(FASTCI_LIB_SOURCES
   src/pipeline/manifest.c
   src/pipeline/hooks.c
   src/pipeline/dep_scan.c
+  src/pipeline/init_scan.c
   src/cas/cas.c
   src/cas/remote_cas.c
   src/cas/remote_backends.c

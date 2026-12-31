@@ -442,6 +442,7 @@ pub struct GithubClient {
     cache_tick: AtomicU64,
     in_flight: Mutex<HashMap<JobKey, Arc<Mutex<()>>>>,
     cache_capacity: usize,
+    repos_cache: Mutex<HashMap<String, Vec<Repo>>>,
 }
 
 impl GithubClient {
@@ -456,7 +457,32 @@ impl GithubClient {
             cache_tick: AtomicU64::new(1),
             in_flight: Mutex::new(HashMap::new()),
             cache_capacity: cache_capacity.max(1),
+            repos_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns the last successfully fetched repository list for `login` in
+    /// this session. No files are duplicated on disk: local git clones are
+    /// used as the persistent source of instant project names instead.
+    pub fn cached_repos(&self, login: &str) -> Option<Vec<Repo>> {
+        validate_account(login).ok()?;
+        self.repos_cache
+            .lock()
+            .expect("repos cache")
+            .get(login)
+            .cloned()
+    }
+
+    /// Caches a complete repository list in memory for the rest of the
+    /// session.
+    pub fn store_repos_cache(&self, login: &str, repos: &[Repo]) {
+        if validate_account(login).is_err() {
+            return;
+        }
+        self.repos_cache
+            .lock()
+            .expect("repos cache")
+            .insert(login.to_owned(), repos.to_vec());
     }
 
     fn cached_log(&self, key: &JobKey) -> Option<ParsedLog> {
@@ -1094,6 +1120,23 @@ mod tests {
         assert!(validate_repo("owner/repo/extra").is_err());
         assert!(validate_repo("-owner/repo").is_err());
         assert!(validate_repo("owner/repo name").is_err());
+    }
+
+    #[test]
+    fn repos_memory_cache_serves_without_calling_gh() {
+        let (client, calls) = mock(|_, _| panic!("gh must not be called"), 16);
+        let repos = vec![Repo {
+            name: "a/one".into(),
+            private: true,
+        }];
+        assert_eq!(client.cached_repos("a"), None);
+        client.store_repos_cache("a", &repos);
+        assert_eq!(client.cached_repos("a"), Some(repos.clone()));
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(client.cached_repos("A"), None);
+        assert_eq!(client.cached_repos("../bad"), None);
+        client.store_repos_cache("../bad", &repos);
+        assert_eq!(client.cached_repos("../bad"), None);
     }
 
     #[test]

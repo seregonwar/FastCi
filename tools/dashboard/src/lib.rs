@@ -11,6 +11,7 @@ pub mod fleet;
 pub mod format;
 pub mod gh;
 pub mod icons;
+pub mod local_repo;
 pub mod log_parser;
 pub mod model;
 pub mod state;

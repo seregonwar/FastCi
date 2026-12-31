@@ -13,6 +13,8 @@ use worker_net::ServerIdentity;
 
 use crate::fleet::{FleetState, DEFAULT_FLEET_PORT};
 use crate::gh::GithubClient;
+use crate::local_repo::{self, LocalRepo};
+use crate::model::Repo;
 use crate::state::{DashboardState, Screen};
 use crate::text_input::{FilterInput, InputChanged};
 
@@ -40,6 +42,9 @@ pub struct DashboardApp {
     pub(crate) avatars: HashMap<String, Arc<Image>>,
     avatars_pending: HashSet<String>,
     avatar_loader: AvatarLoader,
+    pub(crate) local_repos: HashMap<String, LocalRepo>,
+    local_scan_pending: bool,
+    local_scan_enabled: bool,
     pub(crate) expanded_jobs: HashSet<u64>,
     pub(crate) method_open: bool,
     pub(crate) last_loaded_at: Option<Instant>,
@@ -114,6 +119,12 @@ impl DashboardApp {
             avatars: HashMap::new(),
             avatars_pending: HashSet::new(),
             avatar_loader,
+            local_repos: HashMap::new(),
+            local_scan_pending: false,
+            #[cfg(test)]
+            local_scan_enabled: false,
+            #[cfg(not(test))]
+            local_scan_enabled: true,
             expanded_jobs: HashSet::new(),
             method_open: false,
             last_loaded_at: None,
@@ -171,6 +182,102 @@ impl DashboardApp {
             })
             .detach();
         }
+    }
+
+    pub(crate) fn local_repo(&self, full_name: &str) -> Option<&LocalRepo> {
+        self.local_repos.get(&full_name.to_lowercase())
+    }
+
+    fn set_local_repos(&mut self, repos: Vec<LocalRepo>) {
+        self.local_repos = repos
+            .into_iter()
+            .map(|repo| (repo.full_name.to_lowercase(), repo))
+            .collect();
+    }
+
+    fn local_repos_as_repos(&self) -> Vec<Repo> {
+        let mut local: Vec<&LocalRepo> = self.local_repos.values().collect();
+        local.sort_by(|a, b| {
+            let a_time = a
+                .last_commit
+                .as_ref()
+                .map(|commit| commit.timestamp)
+                .unwrap_or(0);
+            let b_time = b
+                .last_commit
+                .as_ref()
+                .map(|commit| commit.timestamp)
+                .unwrap_or(0);
+            b_time
+                .cmp(&a_time)
+                .then_with(|| a.full_name.to_lowercase().cmp(&b.full_name.to_lowercase()))
+        });
+        local
+            .into_iter()
+            .map(|repo| Repo {
+                name: repo.full_name.clone(),
+                private: false,
+            })
+            .collect()
+    }
+
+    fn prime_repos_from_local(&mut self, cx: &mut Context<Self>) {
+        let Some(login) = self.state.current_login() else {
+            return;
+        };
+        let repos = self.local_repos_as_repos();
+        if repos.is_empty() {
+            return;
+        }
+        if self.state.prime_repos_from_local(&login, repos) {
+            let epoch = self.state.epoch;
+            self.continue_after_repos(cx, epoch);
+            cx.notify();
+        }
+    }
+
+    fn start_local_repo_scan(&mut self, cx: &mut Context<Self>) {
+        if !self.local_scan_enabled || self.local_scan_pending {
+            return;
+        }
+        self.local_scan_pending = true;
+        let roots = local_repo::default_roots();
+        cx.spawn(async move |this, cx| {
+            let discovered = cx
+                .background_executor()
+                .spawn(
+                    async move { local_repo::discover_repos(&roots, local_repo::MAX_SCAN_DEPTH) },
+                )
+                .await;
+            let phase_one = discovered.clone();
+            let keep_going = this
+                .update(cx, |app, cx| {
+                    app.set_local_repos(phase_one);
+                    app.prime_repos_from_local(cx);
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                return;
+            }
+            let mut enriched = discovered;
+            let enriched = cx
+                .background_executor()
+                .spawn(async move {
+                    local_repo::enrich_repos(&mut enriched);
+                    enriched
+                })
+                .await;
+            this.update(cx, |app, cx| {
+                app.local_scan_pending = false;
+                app.set_local_repos(enriched);
+                app.prime_repos_from_local(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn set_fleet_tab(&mut self, tab: FleetTab, cx: &mut Context<Self>) {
@@ -275,6 +382,7 @@ impl DashboardApp {
         self.account_menu_open = false;
         self.reset_detail_view_state();
         let epoch = self.state.begin_refresh();
+        self.start_local_repo_scan(cx);
         self.fetch_accounts(cx, epoch);
         cx.notify();
     }
@@ -487,8 +595,20 @@ impl DashboardApp {
     }
 
     fn start_repos_load(&mut self, cx: &mut Context<Self>, epoch: u64, login: String) {
-        if !self.state.begin_repos_load(epoch, &login) {
+        let mut cached = self.client.cached_repos(&login);
+        if cached.is_none() {
+            let local = self.local_repos_as_repos();
+            if !local.is_empty() {
+                cached = Some(local);
+            }
+        }
+        let had_cache = cached.is_some();
+        if !self.state.begin_repos_load_cached(epoch, &login, cached) {
             return;
+        }
+        if had_cache {
+            self.continue_after_repos(cx, epoch);
+            cx.notify();
         }
         let generation = self.state.repos_generation;
         let client_first = self.client.clone();
@@ -503,8 +623,8 @@ impl DashboardApp {
                 Ok(pages) => pages,
                 Err(error) => {
                     this.update(cx, |app, cx| {
-                        if app.state.apply_repos_first_page(
-                            epoch,
+                        if app.state.apply_repos_refresh_first_page(
+                            generation,
                             &login,
                             false,
                             Err(error.to_string()),
@@ -519,12 +639,20 @@ impl DashboardApp {
             let has_more = last_page > 1;
             let applied = this
                 .update(cx, |app, cx| {
-                    if app
-                        .state
-                        .apply_repos_first_page(epoch, &login, has_more, Ok(first_page))
-                    {
+                    if app.state.apply_repos_refresh_first_page(
+                        generation,
+                        &login,
+                        has_more,
+                        Ok(first_page),
+                    ) {
                         app.last_loaded_at = Some(Instant::now());
-                        app.continue_after_repos(cx, epoch);
+                        if !had_cache {
+                            app.continue_after_repos(cx, epoch);
+                        }
+                        if !has_more {
+                            let repos = app.state.repos.clone();
+                            app.client.store_repos_cache(&login, &repos);
+                        }
                         cx.notify();
                         true
                     } else {
@@ -540,12 +668,14 @@ impl DashboardApp {
                 .background_executor()
                 .spawn(async move { client_rest.repos_remaining_pages(&login_for_rest, last_page) })
                 .await;
+            let rest_ok = rest.is_ok();
+            let result = rest.map_err(|error| error.to_string());
             this.update(cx, |app, cx| {
-                if app.state.apply_more_repos(
-                    generation,
-                    &login,
-                    rest.map_err(|error| error.to_string()),
-                ) {
+                if app.state.apply_more_repos(generation, &login, result) {
+                    if rest_ok {
+                        let repos = app.state.repos.clone();
+                        app.client.store_repos_cache(&login, &repos);
+                    }
                     app.last_loaded_at = Some(Instant::now());
                     cx.notify();
                 }
@@ -1032,6 +1162,20 @@ mod tests {
                     include_bytes!("../../../assets/logo.ico").to_vec(),
                 )),
             );
+            app.set_local_repos(vec![LocalRepo {
+                full_name: "octo/demo".into(),
+                path: std::path::PathBuf::from("C:/work/demo"),
+                branch: Some("main".into()),
+                dirty: Some(2),
+                ahead: 1,
+                behind: 0,
+                last_commit: Some(crate::local_repo::LocalCommit {
+                    short_hash: "abc1234".into(),
+                    timestamp: 1_700_000_000,
+                    summary: "Improve the demo".into(),
+                }),
+                has_fastci_config: true,
+            }]);
             cx.notify();
         });
 
@@ -1135,6 +1279,49 @@ mod tests {
             assert!(!app.state.repos_loading_more);
             assert!(app.state.repos_more_error.is_none());
         });
+    }
+
+    #[gpui::test]
+    async fn local_clones_prime_repos_before_network_finishes(cx: &mut TestAppContext) {
+        let (client, _runner) = mock_client(false);
+        let app = cx.new(|cx| DashboardApp::new(cx, client.clone(), Some(false)));
+        app.update(cx, |app, cx| {
+            let epoch = app.state.begin_refresh();
+            assert!(app.state.apply_accounts(
+                epoch,
+                Ok(vec![Account {
+                    login: "octo".into(),
+                    active: true,
+                    ok: true,
+                }])
+            ));
+            app.set_local_repos(vec![LocalRepo {
+                full_name: "octo/local".into(),
+                path: std::path::PathBuf::from("C:/work/local"),
+                branch: Some("main".into()),
+                dirty: None,
+                ahead: 0,
+                behind: 0,
+                last_commit: None,
+                has_fastci_config: false,
+            }]);
+            app.start_repos_load(cx, epoch, "octo".into());
+            assert_eq!(app.screen(), Screen::ChooseProject);
+            assert_eq!(app.state.repos.len(), 1);
+            assert_eq!(app.state.repos[0].name, "octo/local");
+            assert!(!app.state.repos_loading);
+            assert!(app.state.repos_refreshing);
+        });
+        cx.run_until_parked();
+        app.update(cx, |app, _cx| {
+            assert_eq!(app.screen(), Screen::ChooseProject);
+            let names: Vec<&str> = app.state.repos.iter().map(|r| r.name.as_str()).collect();
+            assert_eq!(names, vec!["octo/demo"]);
+            assert!(!app.state.repos_refreshing);
+            assert!(app.state.repos_refresh_error.is_none());
+        });
+        let cached = client.cached_repos("octo").unwrap();
+        assert_eq!(cached[0].name, "octo/demo");
     }
 
     #[gpui::test]
