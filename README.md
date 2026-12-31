@@ -73,6 +73,11 @@ curl -fsSL https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/inst
 irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1 | iex
 ```
 
+> **Nightly prereleases**: the release workflow also publishes a daily 02:00 UTC
+> change-gated prerelease (`vX.Y.Z-nightly.<date>.<run>`) only when `main` has
+> commits since the latest published release; stable tags such as `v0.5.0`
+> remain the recommended pins.
+
 ### 3. Accelerate Your Build Immediately
 
 ```bash
@@ -190,7 +195,7 @@ flowchart TD
   CI --> Entry["fastci run (DAG)  /  fastci wrap (Compiler Cache)"]
   Entry --> Scan["Statcache v5 (FCS2) + SIMD Dep Scanner → BLAKE3-256 Action Key"]
   Scan --> Local["Local CAS (.slz + Hardlink / Atomic Move)"]
-  Local <--> Remote["Remote CAS (HTTP/1.1 Keep-Alive · HTTPS · file://)"]
+  Local <--> Remote["Remote CAS (HTTP/1.1 Keep-Alive · HTTPS · file:// · Redis · S3 gateway)"]
   Local -->|Hit| Out["Zero-Copy Restore + Stdout/Stderr Replay"]
   Local -->|Miss| Exec["Critical-Path DAG Scheduler + Direct-Spawn"]
   Exec --> Local
@@ -225,7 +230,9 @@ Additional correctness guarantees:
 - **Globs & exclusions**: Pure C17 `*`, `?`, `**`, and `!exclude` pattern matching in `inputs` and `critical_inputs`.
 - **Shim-resilient compiler fingerprinting**: Caches real compiler identity (`rustc -vV`, `zig version`, MSVC `cl` banner, `--version`) rather than hashing proxy wrappers like `rustup` or `xcrun`.
 - **Response-file expansion (`@file.rsp`)**: Bounded recursive parsing in `fastci wrap` for cache keying while passing original unexpanded `argv` to the compiler (respecting Windows' 32 KiB command-line limit).
-- **Final link cache**: Set `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.21+) to reuse executables/shared libraries. Link keys hash every object/library by content and ignore build-directory paths; MinGW `--out-implib` side outputs are restored too. MSVC `link.exe`/`lld-link.exe` and `cl.exe` link mode cache safe links with `.drectve` `/DEFAULTLIB` closure over CRT/SDK/static libraries, toolchain identity and linker environment (`LIB`, `/LIBPATH`, `INCLUDE`, `LINK`/`_LINK_`, VC/SDK vars); DLL import-library/export, PDB and manifest side outputs are restored, and unmodeled links fall back directly.
+- **Final link cache**: Set `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.29+) to reuse executables/shared libraries. Link keys hash every object/library/`-Wl`/`-Xlinker` input by content (including thin archives and ld scripts) and ignore build-directory paths; MinGW `--out-implib` side outputs are restored too. MSVC `link.exe`/`lld-link.exe` and `cl.exe` link mode cache safe links with `.drectve` `/DEFAULTLIB` closure over CRT/SDK/static libraries, toolchain identity and linker environment (`LIB`, `/LIBPATH`, `INCLUDE`, `LINK`/`_LINK_`, VC/SDK vars); DLL import-library/export, PDB and manifest side outputs are restored, and unmodeled links fall back directly.
+- **Local CAS quarantine/self-heal**: corrupted local action metadata/archives (schema mismatch, missing archive, BLAKE3 mismatch, extract failure) are moved to `<cache>/quarantine/<event>/` and treated as a miss that recompiles; missing metadata stays a clean miss for in-flight puts. GC/stats exclude quarantine from the live budget and report `quarantined_entries`/`quarantined_bytes`; `fastci cache clear` removes it.
+- **External dependency scanner hooks**: top-level manifest `"hooks"` plus job `"dep_hook"` (or unique `"lang"` binding), with direct-exec shell-free runner, sanitized environment, workspace cwd, bounded timeout/output and strict JSON stdout protocol (`dependencies`, `cacheable`, `digest_inputs`, `reason`); all failures fail closed to uncacheable/opaque. Hook identity, executable content, dependencies and digest inputs enter cache keys; `FASTCI_HOOKS_FILE`/`FASTCI_DEP_HOOK` configure compiler-cache hooks (including a hook-only path for unsupported source languages). See [`docs/hooks.md`](docs/hooks.md).
 - **Compiler-exact dependency discovery**: `fastci cc` does **not** guess C/C++ `#include` resolution by hand. On a cache miss it runs the real compiler once (reusing existing `-MD`/`-MMD -MF` flags, injecting `-MD -MF` on GCC/Clang, or `/showIncludes` on MSVC, plus a `/clang:-MD` depfile on clang-cl because `/showIncludes` omits `#embed` files), parses the compiler's exact resolved header list, and saves a self-contained manifest for sub-millisecond direct-mode warm hits — including computed `#include` macros (e.g. Linux kernel `kconfig`, Lua `LUA_USER_H`) natively.
 
 ### Differential Test Against ccache and sccache (`tools/cachefuzz`)
@@ -256,9 +263,9 @@ The harness also caught two FastCi regressions before this run: 13 wrong hits at
 
 Share build outputs and compiler-cache entries across ephemeral GitHub Actions, GitLab CI, and LocalCI runners:
 
-- **Backends**: Native C17 **`http://`** (POSIX + Winsock2 with **Keep-Alive connection pooling** and `TCP_NODELAY`), **`https://`** (TLS + `0600` Bearer config), and **`file://`** (NFS/SMB/shared volumes).
+- **Backends**: Native C17 **`http://`** (POSIX + Winsock2 with **Keep-Alive connection pooling** and `TCP_NODELAY`), **`https://`** (TLS + `0600` Bearer config), **`file://`** (NFS/SMB/shared volumes), plus pluggable **Redis RESP2** (`redis://[user[:password]@]host[:port][/prefix]`, plaintext only, `rediss://` rejected) and **S3-compatible gateway** (`s3://bucket[/prefix]?endpoint=http(s)://...&region=...`, path-style, Bearer token, no AWS SigV4, https via `curl`) adapters. `FASTCI_REMOTE_URL` aliases `FASTCI_REMOTE_CACHE`; Redis/S3 support `FASTCI_REDIS_USERNAME`/`FASTCI_REDIS_PASSWORD` and `FASTCI_S3_ENDPOINT` fallbacks.
 - **Built-in Server**: `FASTCI_REMOTE_TOKEN="$SECRET" fastci remote-serve --host 0.0.0.0 --port 8980 --dir /var/cache/fastci --workers 16 --max-mb 20480` with bounded thread pool, oldest-`mtime` quota eviction, `/healthz`, and authenticated JSON `/metrics`. (Always prefer `FASTCI_REMOTE_TOKEN` / `FASTCI_DIST_TOKEN` env vars over CLI `--token`/`--remote-token`, which are visible in `ps` before startup.)
-- **Cryptographic Verification & PR Isolation**: Every downloaded archive is verified locally against its **BLAKE3-256** digest before commit. Use `--remote-read-only` (`FASTCI_REMOTE_READ_ONLY=1` — automatic on `pull_request` in the GitHub Action) so untrusted forks can read hits without writing to the shared cache.
+- **Cryptographic Verification & PR Isolation**: Every downloaded archive is verified locally against its **BLAKE3-256** digest before commit and transfers enforce absolute deadlines plus 16 MiB metadata / 256 MiB body caps (failed/oversized downloads are cleaned up). Use `--remote-read-only` (`FASTCI_REMOTE_READ_ONLY=1` - automatic on `pull_request` in the GitHub Action) so untrusted forks can read hits without writing to the shared cache. See [`docs/remote-cache.md`](docs/remote-cache.md) for backend syntax, safety limits and limitations.
 
 ### Windows CI Cost Reduction (2x Billed Minutes — Safe by Default)
 
@@ -266,11 +273,11 @@ Share build outputs and compiler-cache entries across ephemeral GitHub Actions, 
 | --- | --- |
 | No inline ASM on MSVC x64 | Dedicated **MASM64** kernels (`src/asm/x86_64_win64.asm`, SEH `PROC FRAME`) |
 | Repeated full-file hashing on NTFS | Persistent **`statcache.bin` v5 (`FCS2`)** with NTFS USN identity + keyed BLAKE3-256 sample MAC |
-| Heavy NTFS copy & AV I/O churn | Zero-copy **`CreateHardLinkA`** staging + **`MoveFileExA`** restore + `FILE_FLAG_SEQUENTIAL_SCAN` |
-| `cmd.exe /d /c` process spawn tax | **Direct-spawn** `CreateProcessW` (`CREATE_NO_WINDOW`) for metachar-free commands, with automatic `.cmd`/`.bat` fallback |
+| Heavy NTFS copy & AV I/O churn | Zero-copy **`CreateHardLinkW`** staging + **`MoveFileExW`** restore + UTF-16 wide Win32 paths + `FILE_FLAG_SEQUENTIAL_SCAN` |
+| `cmd.exe /d /c` process spawn tax | **Direct-spawn** `CreateProcessW` (`CREATE_NO_WINDOW`, UTF-16 argv/env/cwd) for metachar-free commands, with automatic `.cmd`/`.bat` fallback |
 | Windows Defender exclusions | **Off by default** — opt-in via `fastci emit-gha --unsafe-win-defender-exclude`, always gated by `github.event_name != 'pull_request'` |
 
-Reports (`--report`, `--summary`) track runner-weighted billed milliseconds saved (`1x` Linux / `2x` Windows / `10x` macOS), statcache tamper detections, and Remote CAS transfer volume.
+Reports (`--report`, `--summary`) track runner-weighted billed milliseconds saved (`1x` Linux / `2x` Windows / `10x` macOS), statcache tamper detections, and Remote CAS transfer volume. `fastci report` adds a local cache breakdown (hit/miss, per-tool stats, heaviest entries and near-hit candidates), and `fastci metrics` exports cache/CAS counters as Prometheus 0.0.4 or OTLP JSON; see [`docs/reporting.md`](docs/reporting.md).
 
 ---
 
@@ -289,20 +296,24 @@ Reports (`--report`, `--summary`) track runner-weighted billed milliseconds save
 | **C# / .NET** | `using` + project sibling sources | DAG + CAS + statcache | `*.sln` / `*.csproj` |
 | **Swift** | `import` + module sibling sources | `swiftc` | `Package.swift` |
 
+`fastci init` auto-discovers build systems beyond the original set (CMake, Make, Meson, Ninja, Cargo, Go, Zig, Python, `package.json` scripts, Maven, Gradle, .NET, Swift and Xcode), classifies steps as cacheable/uncacheable with reasons, and emits a deterministic heuristic impact estimate. `fastci init --json` is read-only analysis that never writes `fastci.json`; without `--force`, an existing manifest is analyzed in place instead of overwritten. External dependency scanner hooks extend pipeline and compiler caching to other languages (see [`docs/hooks.md`](docs/hooks.md)).
+
 ---
 
 ## CLI Reference
 
 | Command | Purpose |
 | --- | --- |
-| `fastci init` | Auto-detect repository ecosystems (9 build systems) and generate `fastci.json` |
-| `fastci run <file>` | Execute DAG with local/remote CAS, `--verify-inputs`, `--trace`, `--report`, `--summary` |
+| `fastci init [--dir DIR] [-o fastci.json] [--force] [--json]` | Discover build systems/ecosystems, classify step cacheability with reasons and a heuristic impact estimate, and generate `fastci.json` (`--json` is read-only analysis and never writes a manifest; existing manifests are analyzed unless `--force`) |
+| `fastci run <file>` | Execute DAG with local/remote CAS (`http`/`https`/`file`/`redis`/`s3`), `--verify-inputs`, `--trace`, `--report`, `--summary`; supports manifest `hooks` + job `dep_hook` |
 | `fastci validate <file>` / `plan <file>` | Validate manifest schema/cycles and print topological execution plan |
-| `fastci wrap -- <tool> <args...>` | Cache compiler invocations and final links (`cc`, `c++`, `cl.exe`, `rustc`, `zig`, `swiftc`, `esbuild`) |
+| `fastci wrap -- <tool> <args...>` | Cache compiler invocations and final links (`cc`, `c++`, `cl.exe`, `link.exe`, `lld-link.exe`, `rustc`, `zig`, `swiftc`, `esbuild`); external scanner hooks via `FASTCI_HOOKS_FILE` / `FASTCI_DEP_HOOK` |
 | `fastci remote-serve` | Start the built-in multi-threaded HTTP/1.1 Keep-Alive Remote CAS server |
 | `fastci doctor [--json]` | Inspect SIMD/ASM support, local CAS health, toolchains, and Remote CAS latency |
 | `fastci deps [opts] <files...>` | Run the 10-language SIMD dependency scanner (`--lang auto`, `--json`) |
-| `fastci cache <stats\|gc\|clear>` | Inspect local CAS usage or evict entries to `--max-mb N` |
+| `fastci stats` / `fastci cache <stats\|zero\|gc\|clear>` | Inspect compiler-cache/local CAS usage or evict entries to `--max-mb N` (quarantine is preserved by GC and removed by `clear`) |
+| `fastci report [--cache-dir DIR] [--top N] [--json]` | Rich local cache report: hits/misses, per-tool breakdown, time saved, heaviest entries, near-hit candidates |
+| `fastci metrics [--cache-dir DIR] [--format prometheus\|otel-json]` | Export cache/CAS stats as deterministic Prometheus 0.0.4 or OpenTelemetry OTLP JSON metrics |
 | `fastci pack` / `unpack` / `hash` | Direct `slibz` `.slz` archiving (`lz4`/`store`/`zstd`) and BLAKE3-256 hashing |
 | `fastci emit-gha -f fastci.json` | Generate a hardened GitHub Actions workflow (Defender exclusion off by default) |
 | `fastci bench [--iters N] [--json]` | Run hardware ASM, `sJson`, `slibz`, statcache, and CAS microbenchmarks |
@@ -329,6 +340,11 @@ fastci doctor --json
 # Manage local CAS storage
 fastci cache stats --cache-dir .fastci/cas
 fastci cache gc --cache-dir .fastci/cas --max-mb 1024
+
+# Analyze a workspace without writing fastci.json, inspect cache report & export metrics
+fastci init --dir . --json
+fastci report --cache-dir .fastci/cache --top 20
+fastci metrics --cache-dir .fastci/cache --format prometheus
 ```
 
 ```json
@@ -403,13 +419,16 @@ Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds 
 | [`docs/github-actions.md`](docs/github-actions.md) | `seregonwar/FastCi@v0.5.0` Action inputs/outputs and CMake, Cargo, Gradle & DAG recipes |
 | [`docs/dashboard.md`](docs/dashboard.md) | Native Rust + GPUI dashboard: GitHub accounts, projects, CI runs, saved time, keyboard shortcuts and secure private-LAN Compile/Publish workers |
 | [`docs/ffi.md`](docs/ffi.md) | C ABI reference, Python (`ctypes`) and Rust bindings, ownership/truncation/thread-safety guarantees |
-| [`docs/remote-cache.md`](docs/remote-cache.md) | `fastci remote-serve`, Keep-Alive HTTP/1.1, Caddy/Nginx TLS setup, metrics & PR isolation |
+| [`docs/remote-cache.md`](docs/remote-cache.md) | `fastci remote-serve`, HTTP/1.1 Keep-Alive, Redis RESP2 and S3-compatible gateway adapters, deadlines/caps, TLS setup & PR isolation |
+| [`docs/reporting.md`](docs/reporting.md) | `fastci report`, Prometheus/OTLP `fastci metrics`, and read-only `fastci init --json` workspace analysis |
+| [`docs/hooks.md`](docs/hooks.md) | External dependency scanner hooks: manifest `hooks`/`dep_hook`, strict JSON protocol, sanitized runner, key contribution and limitations |
+| [`docs/CONTRACTS.md`](docs/CONTRACTS.md) | Frozen v1 compatibility contracts for manifest, FCDM v3, FCS2 v5, CAS schema 1, Remote CAS protocol v1, FCIA v1 and FFI ABI v1 |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Continuous benchmark methodology, comparative build results & local reproduction |
-| [`docs/cache-safety.md`](docs/cache-safety.md) | Cache-key invariants, statcache/remote-CAS trust model and the PR checklist for cache changes |
-| [`docs/verification.md`](docs/verification.md) | Hardening matrix: sanitizers, Fil-C, CodeQL, cppcheck, TSan, Safe C adoption rules and release gates |
+| [`docs/cache-safety.md`](docs/cache-safety.md) | Cache-key invariants, statcache/hooks/quarantine/remote-CAS trust model and the PR checklist for cache changes |
+| [`docs/verification.md`](docs/verification.md) | Hardening matrix: sanitizers, Fil-C, CodeQL, cppcheck, TSan, contract mismatch tests, Safe C adoption rules and release gates |
 | [`SECURITY.md`](SECURITY.md) | Memory safety, path-traversal defense, cache integrity, Defender policy & reporting |
-| [`ROADMAP.md`](ROADMAP.md) | Current baseline, v0.5.0 additions and v1.0.0 readiness checklist |
-| [`CHANGELOG.md`](CHANGELOG.md) | Release history and feature changelog |
+| [`ROADMAP.md`](ROADMAP.md) | Current baseline, v0.5.0 additions, pending merges and v1.0.0 readiness checklist |
+| [`CHANGELOG.md`](CHANGELOG.md) | Release history and unreleased feature/fix batch |
 | [`LICENSE`](LICENSE) | GNU General Public License v3.0 (`GPL-3.0-only`) |
 
 ---

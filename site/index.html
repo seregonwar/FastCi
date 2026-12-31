@@ -126,7 +126,7 @@
   -DCMAKE_C_LINKER_LAUNCHER=fastci \
   -DCMAKE_CXX_LINKER_LAUNCHER=fastci
 cmake --build build --parallel
-fastci stats</code></pre><p class="pane-note">On MSVC, build with <code>/Z7</code> instead of <code>/Zi</code>. MSVC link steps run normally and are not cached yet.</p></div><div class="tab-pane" data-pane-group="quick" data-pane="cargo"><pre data-label="Terminal"><code>export RUSTC_WRAPPER=fastci
+fastci stats</code></pre><p class="pane-note">On MSVC, build with <code>/Z7</code> instead of <code>/Zi</code>. Safe MSVC <code>link.exe</code>/<code>lld-link.exe</code>/<code>cl.exe</code> link-mode steps are cached fail-closed; unmodeled/ambiguous links still run directly.</p></div><div class="tab-pane" data-pane-group="quick" data-pane="cargo"><pre data-label="Terminal"><code>export RUSTC_WRAPPER=fastci
 cargo build --release
 fastci stats</code></pre><p class="pane-note">Reads of <code>env!</code> and included files count as inputs, so changing one is a miss, not a stale binary.</p></div><div class="tab-pane" data-pane-group="quick" data-pane="dag"><pre data-label="Terminal"><code>fastci init
 fastci validate -f fastci.json

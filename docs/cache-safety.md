@@ -109,11 +109,52 @@ compiler-exact discovery now caches computed includes whose header is known
 
 A link may only be cached when:
 
-- Every object, archive, shared library and linker script on the command line is hashed by content, and linker scripts are followed to the files they reference.
+- Every object, archive, shared library and linker script on the command line is hashed by content, and linker scripts (`GROUP`, `INPUT`, `AS_NEEDED`, `STARTUP`, `INCLUDE`) are followed to the files they reference.
+- `-Wl,` comma-separated segments and `-Xlinker` values are parsed like ordinary linker options: file operands (including archives, thin archives and ld scripts) are hashed by content, and unknown or file-bearing options fail closed to a direct link.
+- GNU/LLVM thin archives (`!<thin>\n`) hash every external member transitively (long names, relative/absolute paths, nested archives/scripts); unparseable or unresolved thin archives are uncacheable.
 - The real link line is inspected (`cc -###` or equivalent) and every implicit startup object and `-l` library it names is hashed, including SDK stubs on macOS and MinGW runtime libraries. Inputs already present on the command line are skipped by path so identical objects from another build directory still hit.
 - Options that read extra files (`-T`, `--script`, `--version-script`, `--dynamic-list`, `-filelist`, `-force_load`, `-sectcreate`, `-Map`, `--emit-relocs` companions, ...) either have those files hashed or force a direct link.
 - Flags that pull implicit runtimes (`-fsanitize=*`, `-fopenmp`, PGO/coverage, `-pg`, `-static-lib*`, `-rtlib=`) force a direct link until the resolved runtimes are hashed.
+- Linker environment (`LD_RUN_PATH`, diagnostic/codegen variables) is hashed with presence bits; MSVC link steps additionally hash `LIB`, `/LIBPATH`, `INCLUDE`, `LINK`/`_LINK_`, VC/SDK variables and the resolved `.drectve` `/DEFAULTLIB` closure across CRT/SDK/static libraries.
 - The output basename, target OS/arch and the compiler identity/toolset are in the key; build-directory paths are not, so the cache is reusable after moving the build tree.
+
+## External dependency scanner hooks
+
+Hooks (`docs/hooks.md`) extend caching to unsupported languages only under a
+fail-closed envelope:
+
+- The hook executable is resolved to a regular file, spawned directly (no
+  shell), run with workspace cwd, a sanitized allowlisted environment, a hard
+  timeout (`1..600000` ms, default `10000`) and bounded stdout/stderr
+  (`64..4194304` bytes, default `262144`). Nested hook invocation is refused
+  via `FASTCI_HOOK_ACTIVE=1`.
+- Output must be a strict JSON object with required `dependencies` (safe
+  relative literal paths, no absolute/drive/`..`/glob/empty/root paths) and
+  optional `cacheable` (default true), `digest_inputs` and `reason`. Unknown or
+  duplicate fields, wrong types, malformed/truncated JSON, non-zero exit,
+  timeout, spawn failure, output overflow, missing dependencies or unsafe paths
+  all fail closed to uncacheable/opaque — never a cache hit.
+- The key hashes hook identity (name, command argv, resolved executable path
+  and content hash, timeout, output cap, languages), all dependencies by
+  content through statcache/BLAKE3, and sorted/deduplicated `digest_inputs`.
+- `FASTCI_HOOKS_FILE`/`FASTCI_DEP_HOOK` configure ccache hooks; the hook-only
+  compiler-cache path for unsupported source extensions still requires a
+  compile-only single-output invocation and hashes the source path/content.
+
+## Path validation and strict walking
+
+- Parent-directory detection is segment-aware (`fci_path_has_parent_ref`):
+  only exact `..` segments separated by `/` or `\` are rejected; names that
+  merely contain `..` as a substring (for example `libfoo..a`, `a..b.c`,
+  `cache..v1`) are valid across path joining, globs, statcache, CAS, ccache,
+  remote CAS and distributed archives.
+- Correctness-critical callers (dependency discovery, input hashing/cache
+  keys, manifest/archive packing, cache restore, hook dependency directories)
+  use `fci_walk_files_strict()`, which propagates POSIX/Windows enumeration,
+  UTF-16 conversion and stat failures instead of returning a silently
+  truncated list. Only raced child disappearance and dangling links are
+  skipped. Tolerant walkers remain for best-effort cleanup, GC, reporting and
+  probes.
 
 ## Statcache (`statcache.bin`, format v5, `FCS2`)
 
@@ -134,6 +175,8 @@ A link may only be cached when:
 - Action archives are verified against `archive_blake3` from the metadata before extraction. The metadata itself is written by the same client that produced the outputs, so a shared remote is trusted storage unless `FASTCI_REMOTE_SIGN_KEY` is configured: with a signing key the server rejects unsigned `/ac` PUTs and clients verify the keyed-BLAKE3 `X-FastCi-Action-Mac` before trusting metadata. Use authentication/TLS, per-project namespaces, and read-only tokens for untrusted pull requests.
 - Staging names include the PID and an atomic process-wide counter; a timestamp alone is not unique across parallel jobs. Replacement on Windows retries transient sharing violations.
 - The built-in server's PUT path validates the route (`/ac|/cas|/blobs/<64 hex>`), verifies an optional `X-FastCi-Blake3` header, and commits with an atomic rename.
+- Redis and S3-compatible adapters share the same BLAKE3/archive/metadata trust model, but do not support `FASTCI_REMOTE_SIGN_KEY` (opening with a signing key is rejected). Redis (`redis://`) is plaintext RESP2 only (`rediss://` rejected); the S3 gateway (`s3://`) is path-style Bearer-token HTTP(S) with no AWS SigV4. Both enforce absolute deadlines, 16 MiB metadata / 256 MiB body caps, exclusive staging and clean misses; use trusted networks/TLS gateways because action metadata is untrusted unless signed (which these adapters cannot sign).
+- All HTTP and adapter transfers enforce absolute monotonic send/recv deadlines (slowloris-safe) and out-of-band size limits (16 MiB action metadata, 256 MiB body, 16 KiB headers), cleaning failed/oversized staging files before returning.
 - Local CAS quarantine (issue #223): `fci_cas_get` validates metadata schema v1 and the archive BLAKE3 before extraction. Corrupted metadata/archive entries (unreadable JSON, schema mismatch, missing/unexpected archive, hash mismatch, extract/payload failure) are moved out of active CAS into `<root>/quarantine/<timestamp>_<pid>_<seq>/{meta.json,archive.slz,reason.txt}` and reported as a miss; missing metadata stays a clean miss so an in-flight `put` (archive published before metadata) is never quarantined. `fci_cas_quarantine_key` exposes the same operation to higher layers after restore/integrity failures, is idempotent, and serializes concurrent callers. GC ignores quarantine (excluded from live entry counts and the size budget) and reports `quarantined_entries`/`quarantined_bytes` from scanning it; quarantine is removed by `fastci cache clear` or manual cleanup. Tests: `test_cas_quarantine_corrupt_archive_and_self_heal`, `test_cas_quarantine_corrupt_metadata_and_mismatch`, `test_cas_quarantine_explicit_and_idempotent`, `test_cas_gc_preserves_quarantine`.
 - `remote-serve --max-mb N` prunes the oldest complete files when the quota is exceeded. In-flight staging names (`*.part`, `*.tmp.*`) are never counted or evicted, so a concurrent PUT cannot lose its temp file and fail its rename. Test: `test_remote_cas_prune_preserves_staging`.
 - Stress: `test_remote_cas_concurrent_put_prune_stress` runs 3 clients × 4 PUT/GET cycles of 350 KiB against `max_mb=1` while the server prunes. Every confirmed PUT must be a byte-exact hit or a clean 404; a corrupt/partial body increments the client error counter and fails. A persistent `.part` must survive the whole run.
@@ -158,7 +201,7 @@ A link may only be cached when:
 
 ## Versioning
 
-Any change to a persisted format (statcache, CAS metadata, remote layout) bumps its version. Do not silently reinterpret old records, especially on Windows where the old identity fields meant something else.
+Any change to a persisted format (statcache, CAS metadata, remote layout) bumps its version. Do not silently reinterpret old records, especially on Windows where the old identity fields meant something else. The frozen v1 compatibility contracts and mismatch rules for the pipeline manifest, FCDM v3, FCS2 v5 statcache, CAS schema 1, Remote CAS protocol v1, FCIA v1 and FFI C ABI v1 are documented in [`CONTRACTS.md`](CONTRACTS.md) and covered by contract mismatch tests.
 
 ## Required evidence for a key change
 
@@ -202,7 +245,7 @@ Removing an entry from this list requires capturing/hashing the hidden input and
 
 - **Windows long paths**: FastCi prefixes absolute paths with `\\?\` (and normalizes separators) inside the core OS primitives, so the compiler cache, statcache, blob CAS and pipeline action CAS can live under a cache directory longer than `MAX_PATH`. Test: `test_windows_long_cache_path` creates a >260-character cache root, compiles a short-path source through `fastci cc` (MISS then HIT), performs a nested action-CAS put/get through the same root, and removes the tree. The compiler/toolchain still has to open its own source/output paths; keep those under `MAX_PATH` unless the toolchain is long-path aware. Relative paths are resolved against the current directory before the prefix decision (`test_windows_relative_path_with_long_cwd` uses a 240+ char cwd and a short relative file name whose effective path exceeds 260; without resolution the write fails). Drive-relative names (`C:foo`) are treated as relative, not as absolute `C:\...`.
 - **Windows Unicode paths**: FastCi's core converts UTF-8 paths to UTF-16 at the Win32 boundary and uses wide file, directory, process, cwd and environment APIs, so non-ASCII paths work regardless of the process active code page, including DLL hosts such as Python and Rust that do not embed the UTF-8 manifest. The CLI and test binaries also embed `resources/fastci.manifest` (`activeCodePage: UTF-8`, `longPathAware`) for their own CRT/console output. `test_windows_utf8_paths` creates a Chinese+emoji cache path, reads/writes a file, runs a child `fastci cache stats`, and (MSVC) compiles through the wrapper with Unicode source/object paths; Python/Rust FFI tests cover Unicode cache/source/output paths and child executables from non-UTF-8-ACP hosts. Cache roots containing `?`/`*` are still rejected with `FCI_ERR_INVAL` (`test_windows_non_ansi_cache_path_rejected`) instead of creating a literal `??` directory. The compiler must also support Unicode paths: MSVC `cl` does; MinGW GCC's assembler currently rejects a Unicode output path.
-- **POSIX**: paths are limited by `FCI_MAX_PATH` (4096); filesystem and compiler limits apply as usual.
+- **POSIX**: paths are limited by `FCI_MAX_PATH` (4096); filesystem and compiler limits apply as usual. Hash/copy sources are opened non-blocking with `O_CLOEXEC` and rejected unless regular files (`fstat`); file locks use `flock(LOCK_EX)` with EINTR retry; recursive removal traverses anchor directory descriptors (`openat(O_NOFOLLOW|O_DIRECTORY)`, `fdopendir`/`unlinkat`) so a concurrent symlink swap cannot escape the tree. Regression tests cover symlink-safety and lock behavior.
 - **NFS/SMB**: keep `sample` or `strict` verification; metadata caching can be stale across clients.
 
 ## Pull-request checklist

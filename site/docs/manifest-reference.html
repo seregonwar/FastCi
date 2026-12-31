@@ -96,10 +96,11 @@
           <tbody>
             <tr><td><code>$schema</code></td><td>string</td><td>Optional</td><td>JSON Schema URL for editor &amp; AI validation.</td></tr>
             <tr><td><code>name</code></td><td>string</td><td><code>"fastci-pipeline"</code></td><td>Human-readable pipeline name.</td></tr>
-            <tr><td><code>version</code></td><td>string</td><td><code>"1"</code></td><td>Manifest schema version string.</td></tr>
+            <tr><td><code>version</code></td><td>string</td><td><code>"1"</code></td><td>Manifest schema version; present value must be exactly <code>"1"</code> (absent is legacy v1; other strings/types rejected, document capped at 8 MiB).</td></tr>
             <tr><td><code>cache_dir</code></td><td>string</td><td><code>.fastci/cache</code></td><td>Default local CAS/statcache directory, relative to the workspace root; overridden by <code>fastci run --cache-dir</code>/<code>--cache</code>. (<code>FASTCI_CACHE_DIR</code> supplies the default for <code>wrap</code>/<code>cc</code>, <code>cache</code>/<code>stats</code>, and <code>doctor</code>.)</td></tr>
             <tr><td><code>verify_inputs</code></td><td>enum</td><td><code>"sample"</code></td><td><code>"fast"</code> | <code>"sample"</code> | <code>"strict"</code>. Inherited by jobs unless overridden.</td></tr>
-            <tr><td><code>remote_cache</code></td><td>string</td><td>Optional</td><td>HTTP/HTTPS/file Remote CAS base URL (e.g. <code>https://cas.internal:8080</code>).</td></tr>
+            <tr><td><code>remote_cache</code></td><td>string</td><td>Optional</td><td>Remote CAS base URL: <code>http(s)://</code>, <code>file://</code>, <code>redis://</code> (plaintext RESP2), or <code>s3://bucket[/prefix]?endpoint=http(s)://...</code> (S3-compatible gateway, Bearer token, no AWS SigV4); overridden by <code>--remote-cache</code>/<code>FASTCI_REMOTE_CACHE</code>/<code>FASTCI_REMOTE_URL</code>.</td></tr>
+            <tr><td><code>hooks</code></td><td>object</td><td>Optional</td><td>External dependency scanner registry (max 64 hooks). Each hook has <code>command</code> (argv array, no shell), optional <code>timeout_ms</code> (1..600000, default 10000), <code>max_output_bytes</code> (64..4194304, default 262144), and <code>languages</code> tokens. Hook identity/executable/dependencies enter cache keys; failures fail closed.</td></tr>
             <tr><td><code>remote_read_only</code></td><td>boolean</td><td><code>false</code></td><td>Disable remote uploads; read-only cache lookups (ideal for untrusted PRs).</td></tr>
             <tr><td><code>workers</code></td><td>integer</td><td>Logical CPUs (<code>1..256</code>)</td><td>Maximum concurrent jobs executed by the DAG scheduler (values above <code>256</code> are clamped).</td></tr>
             <tr><td><code>max_ram_mb</code></td><td>integer</td><td>80% of host RAM (min 512 MiB; <code>0</code> = auto)</td><td>Total RAM budget in MiB enforced across jobs declaring <code>mem_mb</code>.</td></tr>
@@ -127,7 +128,8 @@
             <tr><td><code>critical_inputs</code></td><td>string[]</td><td>Max 128</td><td>High-priority inputs always verified strictly, even under <code>verify_inputs: "sample"</code>.</td></tr>
             <tr><td><code>outputs</code></td><td>string[]</td><td>Max 64</td><td>Files or directories stored in CAS on success and restored on cache hit.</td></tr>
             <tr><td><code>scan_deps</code></td><td>string[]</td><td>Max 128</td><td>Entry-point files for FastCi's SIMD transitive dependency scanner. Alias: <code>scan_c_deps</code>.</td></tr>
-            <tr><td><code>lang</code></td><td>enum</td><td><code>"auto"</code></td><td><code>auto</code>, <code>c</code>, <code>asm</code>, <code>rust</code>, <code>go</code>, <code>zig</code>, <code>python</code>, <code>js</code>, <code>java</code>, <code>csharp</code>, <code>swift</code>.</td></tr>
+            <tr><td><code>dep_hook</code></td><td>string</td><td>Optional</td><td>Name of a hook in top-level <code>hooks</code> used for this job's external dependency scan; a job with explicit <code>lang</code> can instead be bound to the unique hook declaring that language (ambiguous matches are a validation error).</td></tr>
+            <tr><td><code>lang</code></td><td>enum</td><td><code>"auto"</code></td><td><code>auto</code>, <code>c</code>, <code>asm</code>, <code>rust</code>, <code>go</code>, <code>zig</code>, <code>python</code>, <code>js</code>, <code>java</code>, <code>csharp</code>, <code>swift</code>. Explicit values can bind matching <code>hooks[].languages</code>.</td></tr>
             <tr><td><code>include_dirs</code></td><td>string[]</td><td>Max 128</td><td>Search roots for <code>scan_deps</code>. Alias: <code>search_dirs</code>.</td></tr>
             <tr><td><code>verify_inputs</code></td><td>enum</td><td>Inherited</td><td>Per-job override: <code>"fast"</code> | <code>"sample"</code> | <code>"strict"</code>.</td></tr>
             <tr><td><code>env</code></td><td>object</td><td>Max 128 keys</td><td>Job-level env overrides (merged over pipeline <code>env</code>).</td></tr>
@@ -136,12 +138,34 @@
             <tr><td><code>retries</code></td><td>integer</td><td><code>0</code> (<code>0..10</code>)</td><td>Automatic retry count on non-zero exit code.</td></tr>
             <tr><td><code>timeout_ms</code></td><td>integer</td><td><code>0</code> (none)</td><td>Hard per-job timeout in milliseconds.</td></tr>
             <tr><td><code>weight</code></td><td>integer</td><td><code>10</code> (<code>1..1000000</code>)</td><td>Critical-path priority weight. Higher values run earlier.</td></tr>
-            <tr><td><code>cache</code></td><td>boolean</td><td>Auto: <code>true</code> if <code>inputs</code>, <code>critical_inputs</code>, <code>outputs</code>, or <code>scan_deps</code> is non-empty; else <code>false</code></td><td>Explicitly enable/disable CAS lookup and storage for this job.</td></tr>
+            <tr><td><code>cache</code></td><td>boolean</td><td>Auto: <code>true</code> if <code>inputs</code>, <code>critical_inputs</code>, <code>outputs</code>, <code>scan_deps</code>, or <code>dep_hook</code> is present; else <code>false</code></td><td>Explicitly enable/disable CAS lookup and storage for this job.</td></tr>
             <tr><td><code>allow_failure</code></td><td>boolean</td><td><code>false</code></td><td>Allow pipeline to continue if this job fails.</td></tr>
             <tr><td><code>matrix</code></td><td>object</td><td>Max 16 axes / 256 combos</td><td>Cartesian expansion map: <code>{ "axis": ["v1", "v2"] }</code>.</td></tr>
           </tbody>
         </table>
       </div>
+
+      <h2 id="hooks">External Dependency Scanner Hooks</h2>
+      <p>A top-level <code>hooks</code> registry adds safe external dependency scanning for languages without a built-in scanner. The hook executable runs directly without a shell, with a sanitized environment, workspace cwd, hard timeout and bounded output; it must exit 0 and print a strict JSON object such as <code>{"dependencies": ["src/a.foo"], "cacheable": true, "digest_inputs": ["flag=value"], "reason": ""}</code> to stdout. <code>dependencies</code> are safe relative literal paths; <code>cacheable:false</code> or any malformed output/timeout/error marks the step uncacheable/opaque (fail closed). Hook identity, executable content, dependencies and digest inputs are hashed into the job key. Compiler-cache hooks use <code>FASTCI_HOOKS_FILE</code> and optional <code>FASTCI_DEP_HOOK</code>.</p>
+<pre data-label="fastci.json (hook example)"><code>{
+  "version": "1",
+  "hooks": {
+    "foo-scan": {
+      "command": ["tools/scan-foo", "--json"],
+      "timeout_ms": 5000,
+      "max_output_bytes": 262144,
+      "languages": ["foo"]
+    }
+  },
+  "jobs": [
+    {
+      "id": "build",
+      "cmd": ["mycc", "-c", "src/a.foo", "-o", "a.o"],
+      "outputs": ["a.o"],
+      "dep_hook": "foo-scan"
+    }
+  ]
+}</code></pre>
 
       <h2 id="matrix">Matrix Expansion</h2>
       <p>Declaring a <code>matrix</code> object expands the job into the Cartesian product of all axes (up to 16 axes and <code>256</code> combinations per job). Substitute matrix values using <code>${matrix.KEY}</code> in <code>id</code>, <code>name</code>, <code>cwd</code>, <code>cmd</code>, <code>shell</code>, <code>toolchain_cmd</code>, <code>needs</code>, <code>inputs</code>, <code>critical_inputs</code>, <code>outputs</code>, <code>scan_deps</code>, <code>include_dirs</code>, <code>lang</code>, <code>verify_inputs</code>, and <code>env</code>:</p>
@@ -225,6 +249,7 @@
       <div class="toc-title">On this page</div>
       <a href="#top-level">Top-Level Properties</a>
       <a href="#job-fields">Job Properties</a>
+      <a href="#hooks">Dependency Hooks</a>
       <a href="#matrix">Matrix Expansion</a>
       <a href="#globs">Glob &amp; Exclusions</a>
       <a href="#full-example">Full Polyglot Example</a>

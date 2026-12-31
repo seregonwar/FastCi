@@ -119,7 +119,7 @@
             <tr>
               <td><strong>Tier 1: Drop-in Compiler &amp; Link Cache</strong></td>
               <td>2 lines in GitHub Actions or CMake/Cargo</td>
-              <td>Direct-mode C/C++/ASM/Rust/Zig/Swift caching + link caching with <code>CMAKE_*_LAUNCHER</code> or <code>RUSTC_WRAPPER</code>.</td>
+              <td>Direct-mode C/C++/ASM/Rust/Zig/Swift caching + GCC/Clang/MinGW and safe MSVC link caching with <code>CMAKE_*_LAUNCHER</code> or <code>RUSTC_WRAPPER</code>; optional external scanner hooks.</td>
             </tr>
             <tr>
               <td><strong>Tier 2: DAG Pipeline Runner</strong></td>
@@ -129,7 +129,7 @@
             <tr>
               <td><strong>Tier 3: Shared Remote CAS &amp; Distributed Pool</strong></td>
               <td>Self-hosted <code>remote-serve</code> / <code>dist-serve</code></td>
-              <td>Team-wide HTTP/1.1 keep-alive CAS sharing + sandboxed distributed compilation workers (<code>bwrap</code> + <code>RLIMIT</code>).</td>
+              <td>Team-wide HTTP/1.1 keep-alive, Redis RESP2 or S3-compatible gateway CAS sharing + sandboxed distributed compilation workers (<code>bwrap</code> + <code>RLIMIT</code>).</td>
             </tr>
           </tbody>
         </table>
@@ -187,11 +187,13 @@ jobs:
       </div>
 
       <h2 id="first-pipeline">4. Your First <code>fastci.json</code> Pipeline</h2>
-      <p>Generate a starter manifest with <code>fastci init</code>, validate it, inspect the critical-path execution order, and execute with Chrome trace profiling:</p>
-<pre data-label="Terminal"><code>fastci init
+      <p>Generate a starter manifest with <code>fastci init</code> (or run <code>fastci init --json</code> for read-only workspace discovery, cacheability reasons and a heuristic impact estimate without writing a manifest), validate it, inspect the critical-path execution order, and execute with Chrome trace profiling:</p>
+<pre data-label="Terminal"><code>fastci init --json
+fastci init
 fastci validate -f fastci.json
 fastci plan -f fastci.json
-fastci run -f fastci.json --trace trace.json --report report.json</code></pre>
+fastci run -f fastci.json --trace trace.json --report report.json
+fastci report --top 20</code></pre>
 
       <h2 id="architecture">5. Why FastCi Is Fast Under the Hood</h2>
       <ul>
