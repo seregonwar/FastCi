@@ -6,11 +6,14 @@
 //! `app`, `ui`).
 
 pub mod app;
+pub mod fleet;
 pub mod format;
 pub mod gh;
+pub mod icons;
 pub mod log_parser;
 pub mod model;
 pub mod state;
 pub mod text_input;
 pub mod theme;
 pub mod ui;
+pub(crate) mod ui_fleet;

@@ -1,13 +1,26 @@
 //! GPUI application state and asynchronous loading orchestration.
 
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use gpui::{AppContext, Context, Entity, KeyDownEvent, Subscription, Window, WindowAppearance};
+use gpui::{
+    AppContext, ClipboardItem, Context, Entity, KeyDownEvent, Subscription, Window,
+    WindowAppearance,
+};
+use worker_net::ServerIdentity;
 
+use crate::fleet::{FleetState, DEFAULT_FLEET_PORT};
 use crate::gh::GithubClient;
 use crate::state::{DashboardState, Screen};
 use crate::text_input::{FilterInput, InputChanged};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppView {
+    Ci,
+    Fleet,
+}
 
 pub struct DashboardApp {
     pub(crate) state: DashboardState,
@@ -18,7 +31,17 @@ pub struct DashboardApp {
     pub(crate) account_menu_open: bool,
     pub(crate) expanded_jobs: HashSet<u64>,
     pub(crate) method_open: bool,
+    pub(crate) last_loaded_at: Option<Instant>,
+    pub(crate) ticker_active: bool,
+    pub(crate) copied: Option<String>,
+    pub(crate) last_window_title: String,
+    pub(crate) view: AppView,
+    pub(crate) fleet: FleetState,
+    pub(crate) fleet_program_input: Entity<FilterInput>,
+    pub(crate) fleet_args_input: Entity<FilterInput>,
+    pub(crate) fleet_timeout_input: Entity<FilterInput>,
     _filter_subscription: Subscription,
+    _fleet_subscriptions: Vec<Subscription>,
 }
 
 impl DashboardApp {
@@ -35,6 +58,33 @@ impl DashboardApp {
                 cx.notify();
             },
         );
+        let fleet_program_input = cx.new(|cx| FilterInput::new("cargo", cx));
+        let fleet_args_input = cx.new(|cx| FilterInput::new("build --release", cx));
+        let fleet_timeout_input = cx.new(|cx| FilterInput::new("60", cx));
+        let program_subscription = cx.subscribe(
+            &fleet_program_input,
+            |this: &mut Self, input, _event: &InputChanged, cx| {
+                this.fleet.dispatch_program = input.read(cx).value();
+                this.fleet.dispatch_error = None;
+                cx.notify();
+            },
+        );
+        let args_subscription = cx.subscribe(
+            &fleet_args_input,
+            |this: &mut Self, input, _event: &InputChanged, cx| {
+                this.fleet.dispatch_args = input.read(cx).value();
+                this.fleet.dispatch_error = None;
+                cx.notify();
+            },
+        );
+        let timeout_subscription = cx.subscribe(
+            &fleet_timeout_input,
+            |this: &mut Self, input, _event: &InputChanged, cx| {
+                this.fleet.dispatch_timeout_secs = input.read(cx).value();
+                this.fleet.dispatch_error = None;
+                cx.notify();
+            },
+        );
         Self {
             state: DashboardState::new(),
             client,
@@ -44,8 +94,39 @@ impl DashboardApp {
             account_menu_open: false,
             expanded_jobs: HashSet::new(),
             method_open: false,
+            last_loaded_at: None,
+            ticker_active: false,
+            copied: None,
+            last_window_title: String::new(),
+            view: AppView::Ci,
+            fleet: FleetState::new(),
+            fleet_program_input,
+            fleet_args_input,
+            fleet_timeout_input,
             _filter_subscription: subscription,
+            _fleet_subscriptions: vec![
+                program_subscription,
+                args_subscription,
+                timeout_subscription,
+            ],
         }
+    }
+
+    pub fn view(&self) -> AppView {
+        self.view
+    }
+
+    pub fn set_view(&mut self, view: AppView, cx: &mut Context<Self>) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        self.account_menu_open = false;
+        self.copied = None;
+        if self.view == AppView::Fleet {
+            self.ensure_ticker(cx);
+        }
+        cx.notify();
     }
 
     pub fn state(&self) -> &DashboardState {
@@ -61,13 +142,245 @@ impl DashboardApp {
         self.method_open = false;
     }
 
+    pub fn is_loading(&self) -> bool {
+        self.state.accounts_loading
+            || self.state.repos_loading
+            || self.state.runs_loading
+            || self.state.detail_loading
+    }
+
+    fn needs_ticker(&self) -> bool {
+        let live_run = self
+            .state
+            .runs
+            .iter()
+            .any(|run| run.status != "completed");
+        let live_job = self
+            .state
+            .detail
+            .as_ref()
+            .map(|detail| detail.jobs.iter().any(|job| job.status != "completed"))
+            .unwrap_or(false);
+        let live_fleet = self.view == AppView::Fleet
+            && self.fleet.is_running()
+            && (self.fleet.has_running_job() || self.fleet.is_running());
+        live_run || live_job || live_fleet
+    }
+
+    pub(crate) fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.ticker_active || !self.needs_ticker() {
+            return;
+        }
+        self.ticker_active = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.needs_ticker() {
+                            cx.notify();
+                            true
+                        } else {
+                            app.ticker_active = false;
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Starts a full reload, preserving the selected repository and run.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.is_loading() {
+            return;
+        }
         self.account_menu_open = false;
         self.reset_detail_view_state();
         let epoch = self.state.begin_refresh();
         self.fetch_accounts(cx, epoch);
         cx.notify();
+    }
+
+    pub fn copy_to_clipboard(&mut self, text: &str, key: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+        self.copied = Some(key.to_owned());
+        cx.notify();
+        let key = key.to_owned();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1800))
+                .await;
+            this.update(cx, |app, cx| {
+                if app.copied.as_deref() == Some(key.as_str()) {
+                    app.copied = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.account_menu_open = false;
+        self.filter_input.update(cx, |input, cx| {
+            let handle = input.focus_handle();
+            window.focus(&handle, cx);
+            input.select_all_content(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn refresh_current(&mut self, cx: &mut Context<Self>) {
+        if self.view == AppView::Fleet {
+            if self.fleet.drain_events() {
+                self.ensure_ticker(cx);
+            }
+            cx.notify();
+        } else {
+            self.refresh(cx);
+        }
+    }
+
+    fn spawn_fleet_pump(&mut self, cx: &mut Context<Self>) {
+        let generation = self.fleet.generation;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.fleet.generation != generation || app.fleet.server.is_none() {
+                            return false;
+                        }
+                        if app.fleet.drain_events() {
+                            app.ensure_ticker(cx);
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn start_fleet_server_on(&mut self, bind: SocketAddr, cx: &mut Context<Self>) {
+        let identity_path = crate::theme::config_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("worker-server.key");
+        let identity = match ServerIdentity::load_or_create(&identity_path) {
+            Ok(identity) => identity,
+            Err(error) => {
+                let message = format!(
+                    "Could not load or create the server key at {}: {error}",
+                    identity_path.display()
+                );
+                self.fleet.server_error = Some(message);
+                cx.notify();
+                return;
+            }
+        };
+        self.start_fleet_server_with_identity(bind, identity, cx);
+    }
+
+    pub fn start_fleet_server_with_identity(
+        &mut self,
+        bind: SocketAddr,
+        identity: ServerIdentity,
+        cx: &mut Context<Self>,
+    ) {
+        match self.fleet.start_server(bind, identity) {
+            Ok(_) => {
+                self.spawn_fleet_pump(cx);
+                self.ensure_ticker(cx);
+            }
+            Err(_) => {}
+        }
+        cx.notify();
+    }
+
+    pub fn start_fleet_server(&mut self, cx: &mut Context<Self>) {
+        let port = std::env::var("FASTCI_DASHBOARD_PORT")
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(DEFAULT_FLEET_PORT);
+        let bind: SocketAddr = SocketAddr::from(([0, 0, 0, 0], port));
+        self.start_fleet_server_on(bind, cx);
+    }
+
+    pub fn stop_fleet_server(&mut self, cx: &mut Context<Self>) {
+        self.fleet.stop_server();
+        cx.notify();
+    }
+
+    pub fn rotate_fleet_pairing_code(&mut self, cx: &mut Context<Self>) {
+        let _ = self.fleet.rotate_pairing_code();
+        let _ = self.fleet.drain_events();
+        cx.notify();
+    }
+
+    pub fn select_fleet_role(&mut self, role: worker_net::WorkerRole, cx: &mut Context<Self>) {
+        self.fleet.dispatch_role = role;
+        self.fleet.dispatch_error = None;
+        cx.notify();
+    }
+
+    pub fn select_fleet_target(&mut self, worker_id: Option<String>, cx: &mut Context<Self>) {
+        self.fleet.dispatch_target = worker_id;
+        self.fleet.dispatch_error = None;
+        cx.notify();
+    }
+
+    pub fn select_fleet_worker(&mut self, worker_id: Option<String>, cx: &mut Context<Self>) {
+        self.fleet.selected_worker = worker_id;
+        cx.notify();
+    }
+
+    pub fn select_fleet_job(&mut self, job_id: String, cx: &mut Context<Self>) {
+        self.fleet.selected_job = Some(job_id);
+        cx.notify();
+    }
+
+    pub fn close_fleet_job(&mut self, cx: &mut Context<Self>) {
+        self.fleet.selected_job = None;
+        cx.notify();
+    }
+
+    pub fn dispatch_fleet_job(&mut self, cx: &mut Context<Self>) {
+        self.fleet.dispatch_error = None;
+        let spec = match self.fleet.draft_spec() {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.fleet.dispatch_error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let target = self.fleet.dispatch_target.clone();
+        let result = self.fleet.dispatch(spec.clone(), target.as_deref());
+        if result.is_ok() {
+            let _ = self.fleet.drain_events();
+            self.ensure_ticker(cx);
+        } else {
+            let _ = self.fleet.drain_events();
+        }
+        cx.notify();
+    }
+
+    pub fn fleet_worker_online(&self) -> usize {
+        self.fleet.workers.len()
     }
 
     fn fetch_accounts(&mut self, cx: &mut Context<Self>, epoch: u64) {
@@ -116,6 +429,7 @@ impl DashboardApp {
                 {
                     return;
                 }
+                app.last_loaded_at = Some(Instant::now());
                 app.continue_after_repos(cx, epoch);
                 cx.notify();
             })
@@ -161,6 +475,8 @@ impl DashboardApp {
                     &repo,
                     result.map_err(|error| error.to_string()),
                 ) {
+                    app.last_loaded_at = Some(Instant::now());
+                    app.ensure_ticker(cx);
                     cx.notify();
                 }
             })
@@ -197,6 +513,8 @@ impl DashboardApp {
                     run_id,
                     result.map_err(|error| error.to_string()),
                 ) {
+                    app.last_loaded_at = Some(Instant::now());
+                    app.ensure_ticker(cx);
                     cx.notify();
                 }
             })
@@ -282,6 +600,8 @@ impl DashboardApp {
                     page,
                     result.map_err(|error| error.to_string()),
                 ) {
+                    app.last_loaded_at = Some(Instant::now());
+                    app.ensure_ticker(cx);
                     cx.notify();
                 }
             })
@@ -343,15 +663,60 @@ impl DashboardApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key != "escape" {
+        let key = event.keystroke.key.to_ascii_lowercase();
+        let mods = event.keystroke.modifiers;
+        let secondary = mods.secondary(cx);
+        if key == "escape" {
+            if self.account_menu_open {
+                self.account_menu_open = false;
+                cx.notify();
+            } else if self.filter_input.read(cx).focus_handle().is_focused(window) {
+                self.filter_input
+                    .update(cx, |input, cx| input.clear(window, cx));
+            }
+            cx.stop_propagation();
             return;
         }
-        if self.account_menu_open {
-            self.account_menu_open = false;
-            cx.notify();
-        } else if self.filter_input.read(cx).focus_handle().is_focused(window) {
-            self.filter_input
-                .update(cx, |input, cx| input.clear(window, cx));
+        if secondary && !mods.alt {
+            if key == "r" {
+                self.refresh_current(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "f" {
+                self.focus_filter(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "t" && mods.shift {
+                self.toggle_theme(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "1" {
+                self.set_view(AppView::Ci, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "2" {
+                self.set_view(AppView::Fleet, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "enter" && self.view == AppView::Fleet {
+                self.dispatch_fleet_job(cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if key == "f5" && !mods.modified() {
+            self.refresh_current(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key == "/" && !mods.modified() && !self.filter_is_focused(window, cx) {
+            self.focus_filter(window, cx);
+            cx.stop_propagation();
         }
     }
 

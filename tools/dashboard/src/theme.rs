@@ -26,6 +26,11 @@ pub struct Palette {
     pub miss: u32,
     pub none: u32,
     pub hero_text: u32,
+    pub bar_hit: u32,
+    pub selected_hover: u32,
+    pub ok_bg: u32,
+    pub warn_bg: u32,
+    pub bad_bg: u32,
 }
 
 impl Palette {
@@ -46,8 +51,13 @@ impl Palette {
             brand: 0xFF805D,
             field: 0xD1441B,
             miss: 0x8C8072,
-            none: 0xCBBFAE,
+            none: 0x9C8F7C,
             hero_text: 0xFFFFFF,
+            bar_hit: 0xD1441B,
+            selected_hover: 0xB83A14,
+            ok_bg: 0xE6F2EA,
+            warn_bg: 0xF7EEDD,
+            bad_bg: 0xF8E7E4,
         }
     }
 
@@ -68,8 +78,13 @@ impl Palette {
             brand: 0xFF805D,
             field: 0xD1441B,
             miss: 0x8F8578,
-            none: 0x5A5249,
+            none: 0x7A7064,
             hero_text: 0xFFFFFF,
+            bar_hit: 0xFF805D,
+            selected_hover: 0xB83A14,
+            ok_bg: 0x1F3327,
+            warn_bg: 0x3A2D1B,
+            bad_bg: 0x3D2220,
         }
     }
 
@@ -99,7 +114,8 @@ pub fn theme_name(dark: bool) -> &'static str {
     }
 }
 
-fn config_dir() -> Option<PathBuf> {
+/// Per-user configuration directory for dashboard preferences and keys.
+pub fn config_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         std::env::var_os("APPDATA")

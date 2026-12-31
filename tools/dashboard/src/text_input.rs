@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, div, fill, point, prelude::*, px, relative, rgba, size, App, Bounds, ClipboardItem,
+    actions, div, fill, point, prelude::*, px, relative, rgb, size, App, Bounds, ClipboardItem,
     Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
@@ -67,6 +67,8 @@ pub struct FilterInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    accent: u32,
+    selection: u32,
 }
 
 impl EventEmitter<InputChanged> for FilterInput {}
@@ -83,6 +85,8 @@ impl FilterInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            accent: 0xB53A17,
+            selection: 0xD1441B,
         }
     }
 
@@ -92,6 +96,20 @@ impl FilterInput {
 
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus_handle.clone()
+    }
+
+    /// Keeps the cursor and selection colours in sync with the active theme.
+    pub fn set_colors(&mut self, accent: u32, selection: u32, cx: &mut Context<Self>) {
+        if self.accent != accent || self.selection != selection {
+            self.accent = accent;
+            self.selection = selection;
+            cx.notify();
+        }
+    }
+
+    pub fn select_all_content(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.move_to(0, window, cx);
+        self.select_to(self.content.len(), window, cx);
     }
 
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -544,6 +562,8 @@ impl gpui::Element for TextElement {
         let content = input.content.clone();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
+        let accent = input.accent;
+        let selection_color = input.selection;
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
@@ -603,7 +623,7 @@ impl gpui::Element for TextElement {
                         point(bounds.left() + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    gpui::blue(),
+                    rgb(accent),
                 )),
             )
         } else {
@@ -619,7 +639,7 @@ impl gpui::Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x3311ff30),
+                    rgb(selection_color).opacity(0.22),
                 )),
                 None,
             )

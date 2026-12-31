@@ -32,3 +32,4 @@ __pycache__/
 *.egg-info/
 bindings/rust/**/target/
 /tools/dashboard/target
+/tools/dashboard/worker-net/target
