@@ -5685,17 +5685,32 @@ static void cc_toolset_hash(fci_blake3_t *h, const cc_toolset_t *ts) {
  * - Manifests are never written for computed includes, time macros, inline-asm file
  *   directives, MSVC #import, unresolved asm includes, or non-regular entries (.gch/ dirs). */
 enum {
-    CC_MAN_MAGIC           = 0x4D444346U, /* "FCDM" */
-    CC_MAN_VERSION         = 2U,
-    CC_MAN_CRC_OFFSET      = 56U,
-    CC_MAN_HEADER_BYTES    = 88U, /* 56B fixed header + 32B statcache sample_key */
-    CC_MAN_DIR_FIXED       = 24U,
-    CC_MAN_FILE_FIXED      = 96U, /* 4B plen + 44B stat meta/flags + 16B MAC + 32B digest */
-    CC_MAN_MAX_DIRS        = 1024U,
-    CC_MAN_MAX_FILES       = 4096U,
-    CC_MAN_MAX_BYTES       = 4U * 1024U * 1024U,
-    CC_MAN_MAX_DIR_ENTRIES = 8192U
+    CC_MAN_MAGIC              = 0x4D444346U, /* "FCDM" */
+    CC_MAN_VERSION            = 3U,
+    CC_MAN_CRC_FIELD_OFFSET   = 48U,
+    CC_MAN_SAMPLE_KEY_OFFSET  = 56U,
+    CC_MAN_HEADER_BYTES       = 88U, /* 56B fixed header + 32B statcache sample_key */
+    CC_MAN_DIR_FIXED          = 24U,
+    CC_MAN_FILE_FIXED         = 96U, /* 4B plen + 44B stat meta/flags + 16B MAC + 32B digest */
+    CC_MAN_MAX_DIRS           = 1024U,
+    CC_MAN_MAX_FILES          = 4096U,
+    CC_MAN_MAX_BYTES          = 4U * 1024U * 1024U,
+    CC_MAN_MAX_DIR_ENTRIES    = 8192U
 };
+
+/* CRC32C covers the complete FCDM record with the CRC field zeroed, so magic,
+ * version, counts, combined_digest and the sample key are all authenticated
+ * against accidental corruption. */
+static uint32_t cc_man_crc32(const uint8_t *data, size_t len) {
+    static const uint8_t zero_crc[4] = { 0U, 0U, 0U, 0U };
+    if (data == NULL || len < (size_t)CC_MAN_CRC_FIELD_OFFSET + 4U) {
+        return 0U;
+    }
+    uint32_t crc = fci_crc32c(data, (size_t)CC_MAN_CRC_FIELD_OFFSET);
+    crc = fci_crc32c_update(crc, zero_crc, sizeof(zero_crc));
+    return fci_crc32c_update(crc, data + (size_t)CC_MAN_CRC_FIELD_OFFSET + 4U,
+                             len - ((size_t)CC_MAN_CRC_FIELD_OFFSET + 4U));
+}
 
 static const int64_t CC_MAN_HOT_NS = 2000000000LL; /* 2s coarse-mtime guard */
 
@@ -7372,20 +7387,18 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
     uint32_t version    = fci_load_le32(data + 4U);
     uint32_t dir_count  = fci_load_le32(data + 8U);
     uint32_t file_count = fci_load_le32(data + 12U);
-    uint32_t exp_crc    = fci_load_le32(data + 48U);
+    uint32_t exp_crc    = fci_load_le32(data + (size_t)CC_MAN_CRC_FIELD_OFFSET);
     if (magic != (uint32_t)CC_MAN_MAGIC || version != (uint32_t)CC_MAN_VERSION ||
         dir_count > (uint32_t)CC_MAN_MAX_DIRS ||
         file_count == 0U || file_count > (uint32_t)CC_MAN_MAX_FILES) {
         free(data);
         return false;
     }
-    uint32_t got_crc = fci_crc32c(data + (size_t)CC_MAN_CRC_OFFSET,
-                                  len - (size_t)CC_MAN_CRC_OFFSET);
-    if (got_crc != exp_crc) {
+    if (cc_man_crc32(data, len) != exp_crc) {
         free(data);
         return false;
     }
-    const uint8_t *sample_key = data + (size_t)CC_MAN_CRC_OFFSET;
+    const uint8_t *sample_key = data + (size_t)CC_MAN_SAMPLE_KEY_OFFSET;
 
     int64_t now_wall_ns = fci_wall_time_ms() * 1000000LL;
     size_t  off         = (size_t)CC_MAN_HEADER_BYTES;
@@ -7743,7 +7756,7 @@ static bool cc_dep_manifest_save_files(const char *man_path,
 
     uint8_t sample_key[FCI_BLAKE3_OUT_LEN];
     fci_statcache_get_sample_key(sc, sample_key);
-    memcpy(buf + (size_t)CC_MAN_CRC_OFFSET, sample_key, FCI_BLAKE3_OUT_LEN);
+    memcpy(buf + (size_t)CC_MAN_SAMPLE_KEY_OFFSET, sample_key, FCI_BLAKE3_OUT_LEN);
 
     size_t off = (size_t)CC_MAN_HEADER_BYTES;
     for (size_t i = 0U; i < watch_dirs.count; ++i) {
@@ -7774,15 +7787,15 @@ static bool cc_dep_manifest_save_files(const char *man_path,
         off += (size_t)plen;
     }
 
-    uint32_t crc = fci_crc32c(buf + (size_t)CC_MAN_CRC_OFFSET,
-                              off - (size_t)CC_MAN_CRC_OFFSET);
     fci_store_le32(buf + 0U, (uint32_t)CC_MAN_MAGIC);
     fci_store_le32(buf + 4U, (uint32_t)CC_MAN_VERSION);
     fci_store_le32(buf + 8U, (uint32_t)watch_dirs.count);
     fci_store_le32(buf + 12U, (uint32_t)fpaths.count);
     memcpy(buf + 16U, combined_digest->bytes, 32U);
-    fci_store_le32(buf + 48U, crc);
+    fci_store_le32(buf + (size_t)CC_MAN_CRC_FIELD_OFFSET, 0U);
     fci_store_le32(buf + 52U, 0U);
+    uint32_t crc = cc_man_crc32(buf, off);
+    fci_store_le32(buf + (size_t)CC_MAN_CRC_FIELD_OFFSET, crc);
 
     bool wrote = (fci_write_file_atomic(man_path, buf, off, 0644U, NULL) == FCI_OK);
     free(buf);
@@ -7812,15 +7825,13 @@ static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
     uint32_t version    = fci_load_le32(data + 4U);
     uint32_t dir_count  = fci_load_le32(data + 8U);
     uint32_t file_count = fci_load_le32(data + 12U);
-    uint32_t exp_crc    = fci_load_le32(data + 48U);
+    uint32_t exp_crc    = fci_load_le32(data + (size_t)CC_MAN_CRC_FIELD_OFFSET);
     if (magic != (uint32_t)CC_MAN_MAGIC || version != (uint32_t)CC_MAN_VERSION ||
         dir_count > (uint32_t)CC_MAN_MAX_DIRS ||
         file_count == 0U || file_count > (uint32_t)CC_MAN_MAX_FILES) {
         return false;
     }
-    uint32_t got_crc = fci_crc32c(data + (size_t)CC_MAN_CRC_OFFSET,
-                                  len - (size_t)CC_MAN_CRC_OFFSET);
-    if (got_crc != exp_crc) {
+    if (cc_man_crc32(data, len) != exp_crc) {
         return false;
     }
 
