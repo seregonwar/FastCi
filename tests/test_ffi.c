@@ -203,6 +203,7 @@ static int ffi_file_nonempty(const char *path) {
 }
 
 static void test_metadata(void) {
+    CHECK(FASTCI_FFI_ABI_VERSION == 1U);
     CHECK(fastci_ffi_abi_version() == FASTCI_FFI_ABI_VERSION);
     const char *version = fastci_ffi_version();
     CHECK(version != NULL);
@@ -259,6 +260,31 @@ static void test_validation(const char *cache_dir) {
     CHECK(result.status == (int32_t)FCI_ERR_INVAL);
     CHECK(strcmp(result.status_text, "invalid argument") == 0);
     CHECK(strstr(result.error, "struct_size") != NULL);
+
+    /* Minimum v1 size is enforced for any non-zero value below sizeof. */
+    fastci_ffi_ccache_opts_init(&opts);
+    opts.struct_size = (uint32_t)(sizeof(opts) - 1U);
+    CHECK(fastci_ffi_ccache_exec_ex(&opts, 1, argv_ok, &result) == (int)FCI_ERR_INVAL);
+    CHECK(strstr(result.error, "struct_size") != NULL);
+
+    /* Forward compatibility: a caller built against a later ABI may pass a
+     * larger struct_size; the v1 prefix is honored and trailing fields ignored. */
+    typedef struct {
+        fastci_ffi_ccache_opts_t v1;
+        uint64_t                 future_field;
+    } ffi_opts_future_t;
+    ffi_opts_future_t ext;
+    memset(&ext, 0, sizeof ext);
+    fastci_ffi_ccache_opts_init(&ext.v1);
+    ext.v1.struct_size = (uint32_t)sizeof ext;
+    ext.future_field   = 0x123456789ABCDEF0ULL;
+    CHECK(fastci_ffi_ccache_exec_ex((const fastci_ffi_ccache_opts_t *)&ext, 0,
+                                    argv_ok, &result) == (int)FCI_ERR_INVAL);
+    CHECK(strstr(result.error, "argv is empty") != NULL);
+    ext.v1.verify_mode = 9;
+    CHECK(fastci_ffi_ccache_exec_ex((const fastci_ffi_ccache_opts_t *)&ext, 1,
+                                    argv_ok, &result) == (int)FCI_ERR_INVAL);
+    CHECK(strstr(result.error, "verify_mode") != NULL);
 
     fastci_ffi_ccache_opts_init(&opts);
     opts.verify_mode = 3;
