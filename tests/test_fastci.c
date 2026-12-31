@@ -1216,8 +1216,11 @@ static void test_cas_metadata_schema_contract(void) {
     }
     free(orig2);
 
-    /* Restore original schema 1 document -> valid archive restores again. */
-    EXPECT_EQ_U64(fci_write_file_atomic(meta_path, orig, strlen(orig), 0644U, &err), FCI_OK);
+    /* Quarantine removed the corrupt entry during mutation checks; a fresh
+     * valid put self-heals and restores again. */
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "contract-job", ws, outs, 1U, 7, 42ULL,
+                              "contract-stdout", 15U, "contract-stderr", 15U,
+                              NULL, &err), FCI_OK);
     (void)fci_remove_file(out);
     memset(&rest, 0, sizeof(rest));
     EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
@@ -14992,10 +14995,12 @@ static bool test_quarantine_file_contains(const char *cdir, const char *suffix,
 static size_t test_cas_make_meta_json(char *buf, size_t cap, int schema,
                                       bool has_archive, const char *blake_hex) {
     int n = snprintf(buf, cap,
-                     "{\"schema\":%d,\"exit_code\":0,\"duration_ns\":1,"
-                     "\"has_archive\":%s,\"archive_bytes\":1,\"logical_bytes\":1,"
-                     "\"archive_blake3\":\"%s\",\"stdout_b64\":\"\",\"stderr_b64\":\"\"}",
-                     schema, has_archive ? "true" : "false", blake_hex);
+                     "{\"schema\":%d,\"job_id\":\"q-job\",\"exit_code\":0,"
+                     "\"duration_ns\":1,\"timestamp_ms\":1,\"has_archive\":%s,"
+                     "\"archive_blake3\":\"%s\",\"archive_bytes\":%d,"
+                     "\"logical_bytes\":%d,\"stdout_b64\":\"\",\"stderr_b64\":\"\"}",
+                     schema, has_archive ? "true" : "false", blake_hex,
+                     has_archive ? 1 : 0, has_archive ? 1 : 0);
     return (n > 0 && (size_t)n < cap) ? (size_t)n : 0U;
 }
 
@@ -19787,6 +19792,7 @@ static void test_metrics_cli_export(void) {
 
     (void)fci_remove_tree(root, NULL);
 #endif
+}
 
 /* FCIA v1 deterministic input-tree archive contract: header magic/version/
  * count/flags, entry framing and exact-size validation. */
