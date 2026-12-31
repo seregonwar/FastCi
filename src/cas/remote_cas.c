@@ -35,6 +35,7 @@ enum {
     RC_HDR_BUF_MAX     = 16384U,
     RC_IO_CHUNK        = 65536U,
     RC_DEFAULT_TO_MS   = 10000U,
+    RC_SRV_DEFAULT_TO_MS = 5000U,
     RC_SRV_QUEUE_CAP   = 128U,
     RC_SRV_MAX_WORKERS = 64U,
     RC_KA_POOL_MAX     = 16U
@@ -159,6 +160,37 @@ static void rc_derive_sign_key(const char *secret, uint8_t key_out[FCI_BLAKE3_OU
     fci_digest_t d;
     fci_blake3_final(&h, &d);
     memcpy(key_out, d.bytes, FCI_BLAKE3_OUT_LEN);
+}
+
+/* Absolute I/O budget: base timeout plus an allowance for large payloads
+ * (4 MiB/s throughput floor, capped at +60 s) so legitimate large uploads
+ * stay bounded without letting declared Content-Length extend a slowloris. */
+static uint32_t rc_io_budget_ms(uint32_t base_ms, uint64_t bytes) {
+    if (base_ms == 0U) base_ms = RC_DEFAULT_TO_MS;
+    uint64_t extra_ms = (bytes / (4ULL * 1024ULL * 1024ULL)) * 1000ULL;
+    if (extra_ms > 60000ULL) extra_ms = 60000ULL;
+    uint64_t total = (uint64_t)base_ms + extra_ms;
+    if (total > (uint64_t)UINT32_MAX) total = (uint64_t)UINT32_MAX;
+    return (uint32_t)total;
+}
+
+static uint64_t rc_kind_size_cap(const char *kind) {
+    return (kind != NULL && strcmp(kind, "ac") == 0) ? (uint64_t)RC_MAX_META_BYTES
+                                                     : (uint64_t)RC_MAX_BODY_BYTES;
+}
+
+/* Reject missing/directory/non-regular files (FIFOs, sockets, devices, symlink
+ * targets that are not regular) and enforce the remote object size cap before
+ * any open/copy/read can block or allocate unbounded memory. */
+static bool rc_check_regular_bounded(const char *path, uint64_t max_bytes,
+                                     uint64_t *size_out) {
+    if (path == NULL || path[0] == '\0') return false;
+    fci_stat_t st;
+    if (fci_stat(path, &st) != FCI_OK || !st.exists || st.is_dir) return false;
+    if (!fci_is_regular_file(path)) return false;
+    if (st.size > max_bytes) return false;
+    if (size_out != NULL) *size_out = st.size;
+    return true;
 }
 
 static void rc_compute_action_mac_buf(const uint8_t sign_key[FCI_BLAKE3_OUT_LEN],
@@ -614,15 +646,19 @@ static bool http_parse_headers(const char *hdr, size_t hdr_len, http_resp_info_t
     return true;
 }
 
-static bool sock_drain_exact(fci_sock_t s, size_t already_have, int64_t content_len) {
+static bool sock_drain_exact(fci_sock_t s, size_t already_have, int64_t content_len,
+                             uint64_t deadline_ns) {
     if (content_len < 0 || content_len > 65536) return false;
     if ((uint64_t)already_have > (uint64_t)content_len) return false;
     uint64_t rem = (uint64_t)content_len - (uint64_t)already_have;
     uint8_t  sink[1024];
     while (rem > 0) {
         size_t  want = (rem < sizeof(sink)) ? (size_t)rem : sizeof(sink);
-        int64_t n    = fci_sock_recv_some(s, sink, want);
-        if (n <= 0) return false;
+        int64_t n    = 0;
+        if (fci_sock_recv_some_deadline(s, sink, want, deadline_ns, &n) != FCI_NET_IO_OK ||
+            n <= 0) {
+            return false;
+        }
         rem -= (uint64_t)n;
     }
     return true;
@@ -669,19 +705,25 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
             return false;
         }
 
-        if (!fci_sock_send_all(s, (const uint8_t *)req, (size_t)rlen)) {
+        uint64_t req_deadline_ns = fci_now_ns() + (uint64_t)rc->timeout_ms * 1000000ULL;
+        if (fci_sock_send_all_deadline(s, (const uint8_t *)req, (size_t)rlen,
+                                       req_deadline_ns) != FCI_NET_IO_OK) {
             fci_sock_close(s);
             if (reused) continue;
             return false;
         }
 
-        /* Read until \r\n\r\n */
+        /* Read until \r\n\r\n under one absolute request deadline. */
         uint8_t hbuf[RC_HDR_BUF_MAX];
         size_t  hlen    = 0;
         size_t  hdr_end = 0;
         while (hlen < sizeof(hbuf)) {
-            int64_t n = fci_sock_recv_some(s, hbuf + hlen, sizeof(hbuf) - hlen);
-            if (n <= 0) break;
+            int64_t n = 0;
+            if (fci_sock_recv_some_deadline(s, hbuf + hlen, sizeof(hbuf) - hlen,
+                                            req_deadline_ns, &n) != FCI_NET_IO_OK ||
+                n <= 0) {
+                break;
+            }
             hlen += (size_t)n;
             for (size_t i = 0; i + 4U <= hlen; ++i) {
                 if (hbuf[i] == '\r' && hbuf[i + 1U] == '\n' &&
@@ -699,8 +741,11 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
         }
 
         if (info_out->status_code != 200) {
+            uint64_t drain_deadline_ns =
+                fci_now_ns() + (uint64_t)rc_io_budget_ms(rc->timeout_ms, 0U) * 1000000ULL;
             bool can_reuse = info_out->keep_alive &&
-                             sock_drain_exact(s, hlen - hdr_end, info_out->content_length);
+                             sock_drain_exact(s, hlen - hdr_end, info_out->content_length,
+                                              drain_deadline_ns);
             if (can_reuse) {
                 sock_return_http(rc, s);
             } else {
@@ -748,6 +793,9 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
             return false;
         }
 
+        uint64_t body_allow = (exact_len) ? (uint64_t)info_out->content_length : 0ULL;
+        uint64_t body_deadline_ns =
+            fci_now_ns() + (uint64_t)rc_io_budget_ms(rc->timeout_ms, body_allow) * 1000000ULL;
         bool io_ok = true;
         while (!exact_len || total < (uint64_t)info_out->content_length) {
             size_t want = RC_IO_CHUNK;
@@ -755,8 +803,10 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
                 uint64_t left = (uint64_t)info_out->content_length - total;
                 if (left < (uint64_t)want) want = (size_t)left;
             }
-            int64_t n = fci_sock_recv_some(s, chunk, want);
-            if (n < 0) {
+            int64_t n = 0;
+            fci_net_io_result_t rr = fci_sock_recv_some_deadline(s, chunk, want,
+                                                                body_deadline_ns, &n);
+            if (rr != FCI_NET_IO_OK) {
                 io_ok = false;
                 break;
             }
@@ -799,7 +849,7 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
                                uint64_t *bytes_sent_out) {
     fci_stat_t fst;
     if (fci_stat(src_path, &fst) != FCI_OK || !fst.exists || fst.is_dir ||
-        fst.size > (uint64_t)RC_MAX_BODY_BYTES) {
+        !fci_is_regular_file(src_path) || fst.size > (uint64_t)RC_MAX_BODY_BYTES) {
         return false;
     }
 
@@ -851,7 +901,9 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
             return false;
         }
 
-        if (!fci_sock_send_all(s, (const uint8_t *)req, (size_t)rlen)) {
+        uint64_t req_deadline_ns = fci_now_ns() + (uint64_t)rc->timeout_ms * 1000000ULL;
+        if (fci_sock_send_all_deadline(s, (const uint8_t *)req, (size_t)rlen,
+                                       req_deadline_ns) != FCI_NET_IO_OK) {
             (void)fclose(fp);
             fci_sock_close(s);
             if (reused) continue;
@@ -865,6 +917,8 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
             return false;
         }
 
+        uint64_t upload_deadline_ns =
+            fci_now_ns() + (uint64_t)rc_io_budget_ms(rc->timeout_ms, fst.size) * 1000000ULL;
         bool     send_ok = true;
         uint64_t sent    = 0;
         while (sent < fst.size) {
@@ -875,7 +929,7 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
                 send_ok = false;
                 break;
             }
-            if (!fci_sock_send_all(s, chunk, n)) {
+            if (fci_sock_send_all_deadline(s, chunk, n, upload_deadline_ns) != FCI_NET_IO_OK) {
                 send_ok = false;
                 break;
             }
@@ -889,13 +943,18 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
             return false;
         }
 
-        /* Read response headers */
+        /* Read response headers under one absolute deadline. */
         uint8_t rbuf[4096];
         size_t  rpos    = 0;
         size_t  hdr_end = 0;
+        uint64_t resp_deadline_ns = fci_now_ns() + (uint64_t)rc->timeout_ms * 1000000ULL;
         while (rpos < sizeof(rbuf)) {
-            int64_t rn = fci_sock_recv_some(s, rbuf + rpos, sizeof(rbuf) - rpos);
-            if (rn <= 0) break;
+            int64_t rn = 0;
+            if (fci_sock_recv_some_deadline(s, rbuf + rpos, sizeof(rbuf) - rpos,
+                                            resp_deadline_ns, &rn) != FCI_NET_IO_OK ||
+                rn <= 0) {
+                break;
+            }
             rpos += (size_t)rn;
             for (size_t i = 0; i + 4U <= rpos; ++i) {
                 if (rbuf[i] == '\r' && rbuf[i + 1U] == '\n' &&
@@ -917,7 +976,10 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
             fci_sock_close(s);
             return false;
         }
-        if (info.keep_alive && sock_drain_exact(s, rpos - hdr_end, info.content_length)) {
+        uint64_t drain_deadline_ns =
+            fci_now_ns() + (uint64_t)rc_io_budget_ms(rc->timeout_ms, 0U) * 1000000ULL;
+        if (info.keep_alive &&
+            sock_drain_exact(s, rpos - hdr_end, info.content_length, drain_deadline_ns)) {
             sock_return_http(rc, s);
         } else {
             fci_sock_close(s);
@@ -939,8 +1001,11 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
                                 const char *rel_uri, const char *local_file,
                                 const char *blake3_hex, const char *action_mac,
                                 char action_mac_out[65], const char *tmp_dir,
-                                uint64_t *bytes_out) {
+                                uint64_t max_bytes, uint64_t *bytes_out) {
     if (action_mac_out != NULL) action_mac_out[0] = '\0';
+    if (is_put && !rc_check_regular_bounded(local_file, max_bytes, NULL)) {
+        return false;
+    }
     char full_url[FCI_MAX_PATH + 256U];
     int  un = snprintf(full_url, sizeof(full_url), "%s/%s", rc->raw_url, rel_uri);
     if (un < 0 || (size_t)un >= sizeof(full_url)) return false;
@@ -949,6 +1014,9 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
     uint32_t secs = (rc->timeout_ms + 999U) / 1000U;
     if (secs < 1U) secs = 1U;
     (void)snprintf(max_time, sizeof(max_time), "%u", secs);
+    char max_filesize[32];
+    (void)snprintf(max_filesize, sizeof(max_filesize), "%llu",
+                   (unsigned long long)max_bytes);
 
     char cfg_path[FCI_MAX_PATH + 128U];
     cfg_path[0] = '\0';
@@ -1022,6 +1090,8 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
     argv[argc++] = "--fail";
     argv[argc++] = "--max-time";
     argv[argc++] = max_time;
+    argv[argc++] = "--max-filesize";
+    argv[argc++] = max_filesize;
     if (cfg_path[0] != '\0') {
         argv[argc++] = "-K";
         argv[argc++] = cfg_path;
@@ -1080,10 +1150,13 @@ static bool https_curl_transfer(fci_remote_cas_t *rc, bool is_put,
         }
         (void)fci_remove_file(hdr_path);
     }
-    if (ok && bytes_out != NULL) {
-        fci_stat_t fst;
-        if (fci_stat(local_file, &fst) == FCI_OK && fst.exists) {
-            *bytes_out = fst.size;
+    if (ok) {
+        uint64_t fsz = 0U;
+        if (!rc_check_regular_bounded(local_file, max_bytes, &fsz)) {
+            if (!is_put) (void)fci_remove_file(local_file);
+            ok = false;
+        } else if (bytes_out != NULL) {
+            *bytes_out = fsz;
         }
     }
     return ok;
@@ -1116,18 +1189,30 @@ static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
     if (rc->scheme == FCI_REMOTE_FILE) {
         char rpath[FCI_MAX_PATH + 128U];
         if (file_remote_path(rc, kind, hex, ext, rpath, sizeof(rpath)) != FCI_OK) {
+            if (was_error != NULL) *was_error = true;
             return false;
         }
         if (!fci_file_exists(rpath)) {
             return false; /* clean miss */
         }
-        if (fci_copy_file(rpath, dest_tmp, NULL) != FCI_OK) {
+        uint64_t cap = rc_kind_size_cap(kind);
+        if (!rc_check_regular_bounded(rpath, cap, NULL)) {
             if (was_error != NULL) *was_error = true;
             return false;
         }
-        fci_stat_t fst;
-        if (bytes_out != NULL && fci_stat(dest_tmp, &fst) == FCI_OK && fst.exists) {
-            *bytes_out = fst.size;
+        if (fci_copy_file(rpath, dest_tmp, NULL) != FCI_OK) {
+            (void)fci_remove_file(dest_tmp);
+            if (was_error != NULL) *was_error = true;
+            return false;
+        }
+        uint64_t dsize = 0U;
+        if (!rc_check_regular_bounded(dest_tmp, cap, &dsize)) {
+            (void)fci_remove_file(dest_tmp);
+            if (was_error != NULL) *was_error = true;
+            return false;
+        }
+        if (bytes_out != NULL) {
+            *bytes_out = dsize;
         }
         /* Optional sidecar .b3 check for blobs */
         if (exp_blake3_out != NULL) {
@@ -1188,9 +1273,10 @@ static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
     if (rc->scheme == FCI_REMOTE_HTTPS) {
         char tdir[FCI_MAX_PATH + 32U];
         (void)snprintf(tdir, sizeof(tdir), "%s/tmp", local_cas->root_dir);
+        uint64_t cap = rc_kind_size_cap(kind);
         return https_curl_transfer(rc, false, uri, dest_tmp, NULL, NULL,
                                    rc->has_sign_key ? action_mac_out : NULL,
-                                   tdir, bytes_out);
+                                   tdir, cap, bytes_out);
     }
 
     return false;
@@ -1208,6 +1294,7 @@ static bool remote_put_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
     if (rc->scheme == FCI_REMOTE_FILE) {
         char rpath[FCI_MAX_PATH + 128U];
         if (file_remote_path(rc, kind, hex, ext, rpath, sizeof(rpath)) != FCI_OK) return false;
+        if (!rc_check_regular_bounded(src_path, rc_kind_size_cap(kind), NULL)) return false;
         if (ensure_parent_dir(rpath) != FCI_OK) return false;
 
         char rtmp[FCI_MAX_PATH + 192U];
@@ -1215,7 +1302,8 @@ static bool remote_put_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
                           rpath, rc_pid(), (unsigned long long)fci_now_ns(),
                           (unsigned long long)rc_next_seq());
         if (n < 0 || (size_t)n >= sizeof(rtmp)) return false;
-        if (fci_copy_file(src_path, rtmp, NULL) != FCI_OK) {
+        if (fci_copy_file(src_path, rtmp, NULL) != FCI_OK ||
+            !rc_check_regular_bounded(rtmp, rc_kind_size_cap(kind), NULL)) {
             (void)fci_remove_file(rtmp);
             return false;
         }
@@ -1257,8 +1345,9 @@ static bool remote_put_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
     if (rc->scheme == FCI_REMOTE_HTTPS) {
         char tdir[FCI_MAX_PATH + 32U];
         (void)snprintf(tdir, sizeof(tdir), "%s/tmp", local_cas->root_dir);
+        uint64_t cap = rc_kind_size_cap(kind);
         return https_curl_transfer(rc, true, uri, src_path, blake3_hex, action_mac,
-                                   NULL, tdir, bytes_out);
+                                   NULL, tdir, cap, bytes_out);
     }
     return false;
 }
@@ -2213,8 +2302,10 @@ fci_status_t fci_remote_cas_ping(fci_remote_cas_t *rc, uint64_t *rtt_ns_out,
                              "User-Agent: FastCi/%s\r\n"
                              "Connection: close\r\n\r\n",
                              rc->prefix, host_hdr, FCI_VERSION_STR);
+        uint64_t ping_deadline_ns = fci_now_ns() + (uint64_t)rc->timeout_ms * 1000000ULL;
         if (rlen <= 0 || (size_t)rlen >= sizeof(req) ||
-            !fci_sock_send_all(s, (const uint8_t *)req, (size_t)rlen)) {
+            fci_sock_send_all_deadline(s, (const uint8_t *)req, (size_t)rlen,
+                                       ping_deadline_ns) != FCI_NET_IO_OK) {
             fci_sock_close(s);
             return FCI_ERR_IO;
         }
@@ -2222,8 +2313,10 @@ fci_status_t fci_remote_cas_ping(fci_remote_cas_t *rc, uint64_t *rtt_ns_out,
         size_t  rpos    = 0U;
         size_t  hdr_end = 0U;
         while (rpos < sizeof(rbuf) - 1U) {
-            int64_t rn = fci_sock_recv_some(s, rbuf + rpos, sizeof(rbuf) - 1U - rpos);
-            if (rn <= 0) {
+            int64_t rn = 0;
+            if (fci_sock_recv_some_deadline(s, rbuf + rpos, sizeof(rbuf) - 1U - rpos,
+                                            ping_deadline_ns, &rn) != FCI_NET_IO_OK ||
+                rn <= 0) {
                 break;
             }
             rpos += (size_t)rn;
@@ -2853,55 +2946,45 @@ static void srv_count_error(srv_ctx_t *ctx) {
 static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
     const fci_remote_serve_opts_t *opts = ctx->opts;
     fci_sock_set_nodelay(c);
+    uint32_t io_timeout_ms = (opts->timeout_ms > 0U) ? opts->timeout_ms
+                                                     : (uint32_t)RC_SRV_DEFAULT_TO_MS;
+    fci_sock_set_timeouts(c, io_timeout_ms);
 
     uint8_t hbuf[RC_HDR_BUF_MAX];
     size_t  hlen     = 0;
     uint32_t req_idx = 0;
 
     for (;;) {
+        uint64_t req_start_ns = fci_now_ns();
+        uint64_t req_deadline_ns =
+            req_start_ns + (uint64_t)io_timeout_ms * 1000000ULL;
         uint32_t wait_budget_ms = (req_idx == 0U) ? 15000U
                                                   : ((opts->max_requests > 0U) ? 1500U : 2500U);
-        fci_sock_set_timeouts(c, wait_budget_ms);
+        if (wait_budget_ms > io_timeout_ms) wait_budget_ms = io_timeout_ms;
+        uint64_t idle_deadline_ns =
+            req_start_ns + (uint64_t)wait_budget_ms * 1000000ULL;
 
-        /* Poll before blocking on an idle keep-alive socket so shutdown is immediate */
+        /* Poll before blocking on an idle keep-alive socket so shutdown is immediate.
+         * Every request also has an absolute header deadline so a trickled byte
+         * stream cannot hold a worker forever (slowloris). */
         if (hlen == 0) {
-            uint64_t waited_ms = 0;
             for (;;) {
                 fci_mutex_lock(ctx->mu);
                 bool stop = ctx->stopping;
                 fci_mutex_unlock(ctx->mu);
                 if (stop) return;
-
-#if !defined(FCI_OS_WINDOWS)
-                struct pollfd pfd;
-                pfd.fd      = c;
-                pfd.events  = POLLIN;
-                pfd.revents = 0;
-                int sr = poll(&pfd, 1, 50); /* 50 ms */
-#else
-                fd_set rfds;
-                FD_ZERO(&rfds);
-                FD_SET(c, &rfds);
-                struct timeval tv;
-                tv.tv_sec  = 0;
-                tv.tv_usec = 50000;
-                int sr = select(0, &rfds, NULL, NULL, &tv);
-#endif
+                uint64_t now = fci_now_ns();
+                if (now >= idle_deadline_ns) return;
+                uint64_t slice = now + 50ULL * 1000000ULL;
+                if (slice > idle_deadline_ns) slice = idle_deadline_ns;
+                int sr = fci_sock_wait_ready(c, false, slice);
                 if (sr > 0) break;
-                if (sr < 0) {
-#if !defined(FCI_OS_WINDOWS)
-                    if (errno == EINTR) continue;
-#endif
-                    return;
-                }
-                waited_ms += 50U;
-                if (waited_ms >= (uint64_t)wait_budget_ms) {
-                    return;
-                }
+                if (sr < 0) return;
             }
         }
 
         size_t hdr_end = 0;
+        bool   hdr_timed_out = false;
         for (size_t i = 0; i + 4U <= hlen; ++i) {
             if (hbuf[i] == '\r' && hbuf[i + 1U] == '\n' &&
                 hbuf[i + 2U] == '\r' && hbuf[i + 3U] == '\n') {
@@ -2910,8 +2993,15 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
             }
         }
         while (hdr_end == 0 && hlen < sizeof(hbuf)) {
-            int64_t n = fci_sock_recv_some(c, hbuf + hlen, sizeof(hbuf) - hlen);
-            if (n <= 0) break;
+            int64_t n = 0;
+            fci_net_io_result_t rr = fci_sock_recv_some_deadline(c, hbuf + hlen,
+                                                                sizeof(hbuf) - hlen,
+                                                                req_deadline_ns, &n);
+            if (rr == FCI_NET_IO_TIMEOUT) {
+                hdr_timed_out = true;
+                break;
+            }
+            if (rr != FCI_NET_IO_OK || n <= 0) break;
             hlen += (size_t)n;
             for (size_t i = 0; i + 4U <= hlen; ++i) {
                 if (hbuf[i] == '\r' && hbuf[i + 1U] == '\n' &&
@@ -2922,6 +3012,14 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
             }
         }
         if (hdr_end == 0) {
+            if (hdr_timed_out) {
+                if (hlen > 0) {
+                    srv_count_error(ctx);
+                    srv_send_simple(c, 408, "Request Timeout",
+                                    "{\"error\":\"header timeout\"}", false);
+                }
+                return;
+            }
             if (hlen > 0) {
                 srv_send_simple(c, 400, "Bad Request", "{\"error\":\"malformed headers\"}", false);
             }
@@ -3316,8 +3414,11 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                                (fmac[0] != '\0') ? fmac : "",
                                (fmac[0] != '\0') ? "\r\n" : "",
                                keep_alive ? "keep-alive" : "close");
+            uint64_t tx_deadline_ns =
+                fci_now_ns() + (uint64_t)rc_io_budget_ms(io_timeout_ms, fsize) * 1000000ULL;
             if (hn <= 0 || (size_t)hn >= sizeof(hdr) ||
-                !fci_sock_send_all(c, (const uint8_t *)hdr, (size_t)hn)) {
+                fci_sock_send_all_deadline(c, (const uint8_t *)hdr, (size_t)hn,
+                                           tx_deadline_ns) != FCI_NET_IO_OK) {
                 (void)fclose(fp);
                 return;
             }
@@ -3339,7 +3440,7 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                         tx_ok = false;
                         break;
                     }
-                    if (!fci_sock_send_all(c, chunk, n)) {
+                    if (fci_sock_send_all_deadline(c, chunk, n, tx_deadline_ns) != FCI_NET_IO_OK) {
                         tx_ok = false;
                         break;
                     }
@@ -3466,12 +3567,23 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 return;
             }
 
-            bool ok = true;
+            uint64_t body_deadline_ns =
+                fci_now_ns() +
+                (uint64_t)rc_io_budget_ms(io_timeout_ms, content_len) * 1000000ULL;
+            bool ok             = true;
+            bool body_timed_out = false;
             while (got < (uint64_t)content_len) {
                 uint64_t rem  = (uint64_t)content_len - got;
                 size_t   want = (rem < (uint64_t)RC_IO_CHUNK) ? (size_t)rem : (size_t)RC_IO_CHUNK;
-                int64_t  n    = fci_sock_recv_some(c, chunk, want);
-                if (n <= 0) {
+                int64_t  n    = 0;
+                fci_net_io_result_t rr = fci_sock_recv_some_deadline(c, chunk, want,
+                                                                    body_deadline_ns, &n);
+                if (rr == FCI_NET_IO_TIMEOUT) {
+                    ok             = false;
+                    body_timed_out = true;
+                    break;
+                }
+                if (rr != FCI_NET_IO_OK || n <= 0) {
                     ok = false;
                     break;
                 }
@@ -3490,7 +3602,14 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
 
             if (!ok || got != (uint64_t)content_len) {
                 (void)fci_remove_file(tmp_path);
-                srv_send_simple(c, 400, "Bad Request", "{\"error\":\"truncated upload\"}", false);
+                if (body_timed_out) {
+                    srv_count_error(ctx);
+                    srv_send_simple(c, 408, "Request Timeout",
+                                    "{\"error\":\"upload timeout\"}", false);
+                } else {
+                    srv_send_simple(c, 400, "Bad Request",
+                                    "{\"error\":\"truncated upload\"}", false);
+                }
                 return;
             }
 

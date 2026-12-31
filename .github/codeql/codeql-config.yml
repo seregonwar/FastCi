@@ -10,11 +10,11 @@
 # open regardless of traversal guards; network-facing HTTP endpoints
 # (remote_cas.c, dist_*.c) exclusively derive filesystem paths from re-encoded
 # 64-hex BLAKE3-256 digests and reject traversal via fci_path_is_safe_rel.
+#
+# cpp/path-injection is intentionally not blanket-excluded: each finding must
+# be reviewed and dismissed in GitHub code scanning with a documented
+# justification (local-trust boundary vs. digest-derived remote paths).
 paths-ignore:
   - third_party/**
   - tests/**
   - fuzz/**
-
-query-filters:
-  - exclude:
-      id: cpp/path-injection

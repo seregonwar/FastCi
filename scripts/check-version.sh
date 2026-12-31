@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
 #
 # Keep the CMake project version, the compiled banner and the release tag in
-# sync. Run without arguments in CI; run with a tag (vX.Y.Z) before publishing.
+# sync. Run without arguments in CI; run with a tag (vX.Y.Z or
+# vX.Y.Z-prerelease) before publishing.
 
 set -euo pipefail
 
@@ -62,7 +63,8 @@ fi
 
 if [ "$#" -ge 1 ]; then
     tag="${1#v}"
-    if [ "$tag" != "$cmake_version" ]; then
+    base_version="${tag%%-*}"
+    if [ "$base_version" != "$cmake_version" ]; then
         echo "error: release tag $1 does not match project version $cmake_version" >&2
         echo "bump CMakeLists.txt, include/fastci/types.h and action.yml before tagging" >&2
         exit 1
