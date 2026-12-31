@@ -1,0 +1,168 @@
+# FastCi - Copyright (c) 2026 Seregon.
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+#
+# Build and attach the native FastCi Desktop (GPUI dashboard) binaries to a
+# GitHub release. Runs automatically for new releases and can be dispatched for
+# an existing tag (for example to backfill a release).
+name: FastCi Dashboard Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach dashboard binaries to (e.g. v0.6.0)'
+        required: true
+        default: 'v0.6.0'
+      upload:
+        description: 'Upload the built dashboard assets to the release'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: dashboard-release-${{ github.event.release.tag_name || github.event.inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Dashboard (${{ matrix.id }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: linux-x86_64
+            os: ubuntu-24.04
+            asset: fastci-dashboard-linux-x86_64.tar.gz
+          - id: macos-arm64
+            os: macos-latest
+            asset: fastci-dashboard-macos-arm64.tar.gz
+          - id: windows-x86_64
+            os: windows-latest
+            asset: fastci-dashboard-windows-x86_64.zip
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name || github.event.inputs.tag }}
+          persist-credentials: false
+
+      - name: Install GPUI Linux build dependencies
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libx11-dev libx11-xcb-dev libvulkan1
+
+      - name: Install Rust (Unix)
+        if: matrix.os != 'windows-latest'
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile "$env:RUNNER_TEMP\rustup-init.exe"
+          & "$env:RUNNER_TEMP\rustup-init.exe" -y --profile minimal --default-toolchain stable
+          "$env:USERPROFILE\.cargo\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build & package dashboard (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path tools/dashboard/Cargo.toml
+          BIN="tools/dashboard/target/release/fastci-dashboard"
+          "$BIN" --version
+          mkdir -p dist stage
+          cp "$BIN" stage/fastci-dashboard
+          cp LICENSE README.md stage/
+          cp docs/dashboard.md stage/DASHBOARD.md
+          chmod +x stage/fastci-dashboard
+          tar -C stage -czf "dist/${{ matrix.asset }}" fastci-dashboard DASHBOARD.md LICENSE README.md
+
+      - name: Build & package dashboard (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --locked --manifest-path tools/dashboard/Cargo.toml
+          $bin = (Resolve-Path 'tools/dashboard/target/release/fastci-dashboard.exe').Path
+          $probe = Start-Process -FilePath $bin -ArgumentList '--version' -Wait -PassThru -WindowStyle Hidden
+          if ($probe.ExitCode -ne 0) { throw "fastci-dashboard --version failed with exit $($probe.ExitCode)" }
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item $bin, LICENSE, README.md stage\
+          Copy-Item docs\dashboard.md stage\DASHBOARD.md
+          Compress-Archive -Path stage\* -DestinationPath "dist\${{ matrix.asset }}" -Force
+
+      - name: Upload dashboard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-${{ matrix.id }}
+          path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish dashboard release assets
+    needs: build
+    if: github.event_name == 'release' || github.event.inputs.upload == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download dashboard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dashboard-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate dashboard checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          find . -maxdepth 1 -type f ! -name 'fastci-dashboard-SHA256SUMS.txt' -printf '%f\n' \
+            | LC_ALL=C sort \
+            | xargs sha256sum > fastci-dashboard-SHA256SUMS.txt
+          cat fastci-dashboard-SHA256SUMS.txt
+
+      - name: Attest dashboard build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/fastci-dashboard-*
+            dist/fastci-dashboard-SHA256SUMS.txt
+
+      - name: Upload dashboard assets to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null
+          gh release upload "$RELEASE_TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          echo "Uploaded dashboard assets to $RELEASE_TAG"
