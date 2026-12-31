@@ -62,7 +62,7 @@ byte-identical result.
 | 4.14.4 MSVC `/Yc` macro changes | PCH built from wrong defines | **Gestito (bail)**: `/Yc`/`/Yu` compile directly | `test_ccache_unmodeled_file_flags_not_cached` | `ca47c28`, `6aa8908` |
 | 4.14.4 `-v` stale include paths | cached `-v` output feeds CMake wrong dirs | **Gestito (bail)**: `-v`, `-###`, `--verbose` are never cached | `test_ccache_wrapper` | `bd2a956` |
 | 4.14.4 MSVC `/dynamicdeopt` | too hard to model | **Gestito (bail)** | `test_ccache_unmodeled_file_flags_not_cached` | `ca47c28`, `6aa8908` |
-| 4.14.3 `.incbin` with macro operands | embedded file not in key | **Gestito (bail)**: inline-asm file directives and unresolved asm includes bail | `test_asm_incbin_variants`, `test_inline_asm_file_directive_not_cached` | `bd2a956` |
+| 4.14.3 `.incbin` with macro operands | embedded file not in key | **Gestito (bail)**: inline-asm file directives and unresolved asm includes bail | `test_dep_scan_incbin_variants`, `test_inline_asm_file_directive_not_cached` | `bd2a956` |
 | 4.14.3 GCC PCH not found in depend mode | stale object after PCH swap | **Gestito**: `.gch` discovery + `-M` probe + binary hash | `test_implicit_gch_not_stale` | `0c04c48` |
 | 4.14.1 C++20 modules / `-fprebuilt-module-path` | changed PCM/IFC not hashed | **Gestito (bail)**: module translations and `-fmodule-*` bail | `test_cpp_modules_not_cached` | `bd2a956` |
 | 4.14.1 `/clang:`, `/FA`, `/Fa` | smuggled flags / side outputs | **Gestito (bail)** | `test_ccache_unmodeled_file_flags_not_cached` | `ca47c28`, `6aa8908` |
@@ -74,7 +74,7 @@ byte-identical result.
 | 4.8.3 hard-link bookkeeping | wrong size/count stats | **Non applicabile**: statistics-only bug, not returned bytes | — | — |
 | 4.7 debug filename timestamps | overwritten debug files | **Non applicabile**: FastCi has no ccache `debug` file layout | — | — |
 | 4.6.2 inline `__asm__(".incbin" "file")` | file not in key | **Gestito (bail)** | `test_inline_asm_file_directive_not_cached` | `bd2a956` |
-| 4.6 `.incbin` false positives | over-invalidation only | **Gestito**: safety scan recognizes directives, no false hits | `test_asm_incbin_variants` | `bd2a956` |
+| 4.6 `.incbin` false positives | over-invalidation only | **Gestito**: safety scan recognizes directives, no false hits | `test_dep_scan_incbin_variants` | `bd2a956` |
 | 4.4 `-fprofile-generate` relative paths | stale profile paths | **Gestito (bail)** | `test_profile_use_flag_not_cached` | `bd2a956` |
 | 4.3 `-fprofile-arcs` object path | stale `.gcda` path | **Gestito (bail)** | `test_profile_use_flag_not_cached` | `bd2a956` |
 | 4.2.1 `-frecord-gcc-switches` | `-o` embedded in object | **Gestito**: object path/cwd hashed when command line is recorded | `test_ccache_record_command_line_output_key` | `bd2a956` |
@@ -119,11 +119,11 @@ A link may only be cached when:
 
 `statcache.bin` is only an accelerator; its job is to decide whether the cached BLAKE3 digest of a file is still valid.
 
-- Entries store `(size, mtime_ns, ctime_ns, inode_id, change_id)` plus a 128-bit keyed BLAKE3-256 sample MAC. A hit requires exact identity plus the `EXACT_META` flag.
+- Entries store `(size, mtime_ns, ctime_ns, inode_id, change_id)` plus a 128-bit keyed BLAKE3-256 sample MAC. In `fast` mode a metadata-only hit requires exact metadata identity plus the `EXACT_META` flag (recent files still verify the sample MAC); in `sample` mode a hit requires metadata equality plus a valid sample MAC; `strict` re-hashes the full file.
 - POSIX: `ctime_ns` changes on every write and cannot be set by user code.
 - Windows: the NTFS **USN** (`FSCTL_READ_FILE_USN_DATA`) is stored in `change_id`. It is monotonic per file and is not limited by the ~15.6 ms system clock tick that affects `ChangeTime`. Without a USN (FAT, some network shares), `identity_exact` is false and no metadata-only hit is trusted.
 - The sample MAC uses a random 32-byte per-cache key stored in the file header. Files up to 4 KiB are hashed in full; larger files sample 1 KiB head, middle and tail windows plus a key-derived secret interior 1 KiB window. A header CRC32C covers the serialized payload on load; bad or version-mismatched files are discarded.
-- `fast` trusts this identity, but recently modified files (within 2 s) still verify the stored sample MAC before a hit. On Windows `fast` is upgraded to `sample` because some filesystems expose no reliable monotonic file id. `sample` additionally compares the keyed BLAKE3 sample MAC. `strict` re-hashes the whole file with BLAKE3. The default is `sample`; NFS/SMB users should keep it or use `strict`.
+- `fast` trusts this identity, but recently modified files (within 2 s) still verify the stored sample MAC before a hit. On Windows `fast` is upgraded to `sample` because some filesystems expose no reliable monotonic file id. `sample` (the default) requires metadata equality plus a valid keyed BLAKE3 sample MAC. `strict` re-hashes the whole file with BLAKE3. NFS/SMB users should keep `sample` or use `strict`.
 - `critical_inputs` in a manifest always use `strict`, independent of the global mode.
 - Any change to the record layout or semantics bumps `SC_VERSION`; old entries are discarded rather than reinterpreted.
 - Regression: `test_scheduler_statcache_mtime_preserved` runs `fastci run` in three separate processes, edits an input header in place with the same size and restored mtime, and asserts the middle run re-executes (`jobs_cached=0`, new bytes) while the last run hits the new key. Disabling the ctime/USN/sample-MAC verification makes the middle run hit the old key and restore the old bytes (verified on NTFS). On WSL DrvFs the timestamp cannot be restored exactly, so the edit is detected by the mtime change; ext4 and NTFS exercise the same-mtime path.
@@ -131,7 +131,7 @@ A link may only be cached when:
 ## Remote CAS
 
 - Blobs are content-addressed. A downloaded blob is always re-hashed and compared with the requested key, even when a `.b3` sidecar or `X-FastCi-Blake3` header is present. Never trust the sidecar over the key.
-- Action archives are verified against `archive_blake3` from the metadata before extraction. The metadata is written by the same client that produced the outputs, so a shared remote is trusted storage: use authentication/TLS, per-project namespaces, and read-only tokens for untrusted pull requests.
+- Action archives are verified against `archive_blake3` from the metadata before extraction. The metadata itself is written by the same client that produced the outputs, so a shared remote is trusted storage unless `FASTCI_REMOTE_SIGN_KEY` is configured: with a signing key the server rejects unsigned `/ac` PUTs and clients verify the keyed-BLAKE3 `X-FastCi-Action-Mac` before trusting metadata. Use authentication/TLS, per-project namespaces, and read-only tokens for untrusted pull requests.
 - Staging names include the PID and an atomic process-wide counter; a timestamp alone is not unique across parallel jobs. Replacement on Windows retries transient sharing violations.
 - The built-in server's PUT path validates the route (`/ac|/cas|/blobs/<64 hex>`), verifies an optional `X-FastCi-Blake3` header, and commits with an atomic rename.
 - `remote-serve --max-mb N` prunes the oldest complete files when the quota is exceeded. In-flight staging names (`*.part`, `*.tmp.*`) are never counted or evicted, so a concurrent PUT cannot lose its temp file and fail its rename. Test: `test_remote_cas_prune_preserves_staging`.

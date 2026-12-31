@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>CLI &amp; Environment Variables Reference — FastCi Docs</title>
-  <meta name="description" content="Complete reference for all 18 FastCi CLI subcommands, global flags, FASTCI_* environment variables, and GitHub Action inputs verified against src/main.c and action.yml." />
+  <meta name="description" content="Complete reference for FastCi CLI subcommands, global flags, FASTCI_* environment variables, and GitHub Action inputs verified against src/main.c and action.yml." />
   <link rel="canonical" href="https://fastci.dev/docs/cli-reference.html" />
   <link rel="icon" type="image/svg+xml" href="../assets/logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -74,7 +74,7 @@
 
       <header class="docs-header">
         <h1>CLI &amp; Environment Variables Reference</h1>
-        <p class="lead">All 18 subcommands, global options, <code>FASTCI_*</code> environment variables, and GitHub Action parameters verified directly against <code>src/main.c</code> and <code>action.yml</code>.</p>
+        <p class="lead">All subcommands, global options, <code>FASTCI_*</code> environment variables, and GitHub Action parameters verified directly against <code>src/main.c</code> and <code>action.yml</code>.</p>
         <div class="docs-meta-bar">
           <button type="button" class="meta-btn" data-copy-md>Copy page as Markdown</button>
           <a class="meta-btn" href="../llms-full.txt">View llms-full.txt</a>
@@ -82,31 +82,32 @@
         </div>
       </header>
 
-      <h2 id="subcommands">1. CLI Subcommands (18 Total)</h2>
+      <h2 id="subcommands">1. CLI Subcommands</h2>
       <div class="table-wrap">
         <table>
           <thead>
             <tr><th>Subcommand</th><th>Description &amp; Key Flags</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>fastci run</code></td><td>Execute DAG pipeline. Flags: <code>-f &lt;file&gt;</code>, <code>-j &lt;workers&gt;</code>, <code>-c &lt;cache_dir&gt;</code>, <code>--dry-run</code>, <code>--no-cache</code>, <code>--keep-going</code>, <code>--verify &lt;fast|sample|strict&gt;</code>, <code>--trace &lt;file&gt;</code>, <code>--report &lt;file&gt;</code>, <code>--target &lt;id&gt;</code>, <code>--remote &lt;url&gt;</code>, <code>--remote-ro</code>.</td></tr>
-            <tr><td><code>fastci init</code></td><td>Generate a starter <code>fastci.json</code> in the current directory.</td></tr>
-            <tr><td><code>fastci validate</code></td><td>Validate manifest syntax, limits, and DAG acyclicity (<code>-f fastci.json</code>).</td></tr>
-            <tr><td><code>fastci plan</code></td><td>Print topological execution order, matrix expansions, and critical-path weights.</td></tr>
-            <tr><td><code>fastci wrap</code></td><td>Wrap any compiler/linker invocation with direct-mode caching (<code>fastci wrap -- gcc -c a.c -o a.o</code>).</td></tr>
-            <tr><td><code>fastci cc</code></td><td>Alias for compiler-cache wrapper mode (<code>fastci cc gcc ...</code>).</td></tr>
-            <tr><td><code>fastci stats</code></td><td>Display compiler/link cache hit rate, direct-mode hits, misses, and bypass reasons.</td></tr>
-            <tr><td><code>fastci cache</code></td><td>Manage local CAS: <code>cache stats [--json]</code>, <code>cache gc [--max-size-mb N]</code>, <code>cache clean</code>.</td></tr>
-            <tr><td><code>fastci remote-serve</code></td><td>Run self-hosted HTTP/1.1 keep-alive Remote CAS server (<code>--host</code>, <code>--port</code>, <code>--dir</code>, <code>--max-mb</code>; auth via <code>FASTCI_REMOTE_TOKEN</code>).</td></tr>
-            <tr><td><code>fastci dist-serve</code></td><td>Run distributed compilation coordinator (<code>--host</code>, <code>--port</code>; auth via <code>FASTCI_DIST_TOKEN</code>).</td></tr>
-            <tr><td><code>fastci dist-worker</code></td><td>Run sandboxed distributed compilation worker (<code>--scheduler</code>, <code>--cas</code>, <code>--id</code>, <code>--cc</code>, <code>--slots</code>, <code>--sandbox bwrap|rlimit|off</code>; auth via <code>FASTCI_DIST_TOKEN</code>).</td></tr>
-            <tr><td><code>fastci doctor</code></td><td>Inspect OS, CPU SIMD flags (AVX2/SSE4.2/NEON), Fil-C status, and cache health (<code>--json</code>).</td></tr>
-            <tr><td><code>fastci deps</code></td><td>Run the 10-language SIMD dependency scanner on entry files (<code>--lang</code>, <code>-I &lt;dir&gt;</code>).</td></tr>
-            <tr><td><code>fastci hash</code></td><td>Compute BLAKE3-256 hex digest of files or stdin.</td></tr>
-            <tr><td><code>fastci pack</code></td><td>Compress files/directories into streaming <code>slibz</code> (<code>.slz</code>) archive.</td></tr>
-            <tr><td><code>fastci unpack</code></td><td>Decompress a <code>.slz</code> archive to a target directory.</td></tr>
-            <tr><td><code>fastci emit-gha</code></td><td>Generate a GitHub Actions workflow wired with FastCi from <code>fastci.json</code>.</td></tr>
-            <tr><td><code>fastci bench</code> / <code>version</code></td><td>Run built-in BLAKE3/SIMD micro-benchmarks (<code>bench</code>) or print version &amp; build info (<code>version</code>).</td></tr>
+            <tr><td><code>fastci run</code></td><td>Execute DAG pipeline. Flags: <code>-f/--file/--manifest &lt;file&gt;</code>, <code>-w/--workspace &lt;dir&gt;</code>, <code>-j/--workers &lt;n&gt;</code>, <code>--ram &lt;MB&gt;</code>, <code>-t/--target &lt;id&gt;</code>, <code>--cache-dir/--cache &lt;dir&gt;</code>, <code>--no-cache</code>, <code>--no-stat-cache</code>, <code>--verify-inputs &lt;fast|sample|strict&gt;</code>, <code>--remote-cache &lt;url&gt;</code>, <code>--remote-token &lt;token&gt;</code>, <code>--remote-sign-key &lt;key&gt;</code>, <code>--remote-read-only</code>, <code>--keep-going</code>, <code>--dry-run</code>, <code>--report &lt;file&gt;</code>, <code>--trace &lt;file&gt;</code>, <code>--summary &lt;file&gt;</code>, <code>-v/--verbose</code>.</td></tr>
+            <tr><td><code>fastci init</code></td><td>Generate a starter <code>fastci.json</code>. Flags: <code>--dir/-w &lt;dir&gt;</code>, <code>-o/--output &lt;file&gt;</code>, <code>-f/--force</code>.</td></tr>
+            <tr><td><code>fastci validate</code></td><td>Validate manifest syntax, limits, and DAG acyclicity (<code>-f/--file/--manifest &lt;file&gt;</code>, <code>-w/--workspace &lt;dir&gt;</code>).</td></tr>
+            <tr><td><code>fastci plan</code></td><td>Print topological execution order, matrix expansions, and critical-path weights (same manifest/workspace flags).</td></tr>
+            <tr><td><code>fastci wrap</code></td><td>Wrap any compiler/linker invocation with direct-mode caching (<code>fastci wrap -- gcc -c a.c -o a.o</code>). Flags: <code>--cache-dir &lt;dir&gt;</code>, <code>--remote-cache &lt;url&gt;</code>, <code>--remote-token &lt;token&gt;</code>, <code>--remote-sign-key &lt;key&gt;</code>, <code>--remote-read-only</code>, <code>--dist-url &lt;url&gt;</code>, <code>--dist-token &lt;token&gt;</code>, <code>--dist-cas &lt;url&gt;</code>, <code>--dist-cas-token &lt;token&gt;</code>, <code>--dist-compiler-id &lt;hex&gt;</code>, <code>--dist-timeout-ms &lt;ms&gt;</code>, <code>--verify-inputs &lt;fast|sample|strict&gt;</code>, <code>--no-cache</code>, <code>-v/--verbose</code>.</td></tr>
+            <tr><td><code>fastci cc</code></td><td>Alias for <code>fastci wrap</code> (<code>fastci cc gcc ...</code> works without <code>--</code>).</td></tr>
+            <tr><td><code>fastci stats</code></td><td>Alias for <code>fastci cache stats</code>: compiler/link cache hit rate, direct-mode hits, misses, and bypass reasons. Flags: <code>--cache-dir/--cache &lt;dir&gt;</code>, <code>--json</code>.</td></tr>
+            <tr><td><code>fastci cache</code></td><td>Manage local CAS: <code>cache stats [--json]</code>, <code>cache zero</code>, <code>cache gc [--max-mb N]</code> (default 512), <code>cache clear</code>. Flags: <code>--cache-dir/--cache &lt;dir&gt;</code>.</td></tr>
+            <tr><td><code>fastci remote-serve</code></td><td>Run self-hosted HTTP/1.1 keep-alive Remote CAS server. Flags: <code>--dir/-d &lt;dir&gt;</code>, <code>--host &lt;ip&gt;</code>, <code>--port/-p &lt;port&gt;</code>, <code>--workers/-j &lt;n&gt;</code>, <code>--max-mb &lt;n&gt;</code>, <code>--max-requests &lt;n&gt;</code>, <code>--read-only</code>, <code>--token &lt;secret&gt;</code>, <code>--read-token &lt;secret&gt;</code>, <code>--sign-key &lt;secret&gt;</code>, <code>-q/--quiet</code>. Auth via <code>FASTCI_REMOTE_TOKEN</code> / <code>FASTCI_REMOTE_READ_TOKEN</code> / <code>FASTCI_REMOTE_SIGN_KEY</code>.</td></tr>
+            <tr><td><code>fastci dist-serve</code></td><td>Run distributed compilation coordinator. Flags: <code>--host &lt;h&gt;</code>, <code>--port &lt;n&gt;</code>, <code>--token &lt;secret&gt;</code>, <code>--max-jobs &lt;n&gt;</code>, <code>--worker-ttl-ms &lt;n&gt;</code>, <code>--job-ttl-ms &lt;n&gt;</code>, <code>--state-file &lt;path&gt;</code>, <code>--save-interval-ms &lt;n&gt;</code>, <code>--max-pending-jobs &lt;n&gt;</code>, <code>--max-running-jobs &lt;n&gt;</code>, <code>--max-slots-per-worker &lt;n&gt;</code>, <code>--max-jobs-per-worker &lt;n&gt;</code>, <code>-q/--quiet</code>. Auth via <code>FASTCI_DIST_TOKEN</code>.</td></tr>
+            <tr><td><code>fastci dist-worker</code></td><td>Run sandboxed distributed compilation worker. Required: <code>--scheduler &lt;url&gt;</code>, <code>--cas &lt;url&gt;</code>, <code>--id &lt;id&gt;</code>, <code>--cc &lt;path&gt;</code> (plus scheduler token). Optional: <code>--slots &lt;1..32&gt;</code>, <code>--work &lt;dir&gt;</code>, <code>--token &lt;secret&gt;</code>, <code>--cas-token &lt;secret&gt;</code>, <code>--compiler-id &lt;hex&gt;</code>, <code>--os &lt;os&gt;</code>, <code>--arch &lt;arch&gt;</code>, <code>--target-triple &lt;triple&gt;</code>, <code>--sysroot-hash &lt;64-hex&gt;</code>, <code>--toolchain-tag &lt;tag&gt;</code>, <code>--toolchain-hash</code>, <code>--sandbox auto|off|rlimit|bwrap</code>, <code>--bwrap &lt;path&gt;</code>, <code>--sandbox-mem-mb &lt;n&gt;</code>, <code>--sandbox-max-procs &lt;n&gt;</code>, <code>-q/--quiet</code>. Auth via <code>FASTCI_DIST_TOKEN</code> / <code>FASTCI_DIST_CAS_TOKEN</code>.</td></tr>
+            <tr><td><code>fastci dist-info</code></td><td>Print compiled distributed support, endpoints, sandbox availability, and environment summary.</td></tr>
+            <tr><td><code>fastci doctor</code></td><td>Inspect OS, CPU SIMD flags (AVX2/SSE4.2/NEON), Fil-C status, and cache health. Flags: <code>--cache-dir/--cache &lt;dir&gt;</code>, <code>--remote-cache &lt;url&gt;</code>, <code>--remote-token &lt;token&gt;</code>, <code>--json</code>.</td></tr>
+            <tr><td><code>fastci deps</code></td><td>Run the 10-language SIMD dependency scanner on entry files. Flags: <code>--lang/-l &lt;lang&gt;</code>, <code>-I &lt;dir&gt;</code>, <code>-w/--workspace &lt;dir&gt;</code>, <code>--json</code>.</td></tr>
+            <tr><td><code>fastci hash</code></td><td>Compute BLAKE3-256 hex digest of files or directories.</td></tr>
+            <tr><td><code>fastci pack</code></td><td>Compress files/directories into a streaming <code>slibz</code> (<code>.slz</code>) archive. Flags: <code>--codec lz4|store|zstd</code>, <code>-j/--threads &lt;n&gt;</code>.</td></tr>
+            <tr><td><code>fastci unpack</code></td><td>Decompress a <code>.slz</code> archive to a target directory (<code>-j/--threads &lt;n&gt;</code>).</td></tr>
+            <tr><td><code>fastci emit-gha</code></td><td>Generate a GitHub Actions workflow wired with FastCi from <code>fastci.json</code>. Flags: <code>-f/--file/--manifest &lt;file&gt;</code>, <code>-o/--out &lt;file&gt;</code>, <code>--unsafe-win-defender-exclude</code>.</td></tr>
+            <tr><td><code>fastci bench</code> / <code>version</code></td><td>Run built-in BLAKE3/SIMD micro-benchmarks (<code>bench [--iters N] [--json]</code>) or print version &amp; build info (<code>version</code>).</td></tr>
           </tbody>
         </table>
       </div>
@@ -118,17 +119,33 @@
             <tr><th>Variable</th><th>Default</th><th>Effect</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>FASTCI_CACHE_DIR</code></td><td><code>.fastci-cache</code></td><td>Override local CAS storage directory.</td></tr>
-            <tr><td><code>FASTCI_VERIFY_INPUTS</code></td><td><code>fast</code></td><td>Override input verification mode: <code>fast</code> | <code>sample</code> | <code>strict</code>.</td></tr>
-            <tr><td><code>FASTCI_PP_CACHE</code></td><td><code>0</code></td><td>Set <code>1</code> to cache preprocessed output on direct-mode misses (helpful on Windows/MSVC).</td></tr>
-            <tr><td><code>FASTCI_DISABLE</code></td><td><code>0</code></td><td>Set <code>1</code> to bypass caching and pass compiler/linker commands straight through.</td></tr>
-            <tr><td><code>FASTCI_REMOTE_CACHE</code></td><td>Unset</td><td>Remote CAS base URL (<code>http://</code> or <code>https://</code>).</td></tr>
-            <tr><td><code>FASTCI_REMOTE_TOKEN</code></td><td>Unset</td><td>Bearer authentication token for Remote CAS.</td></tr>
-            <tr><td><code>FASTCI_REMOTE_READ_ONLY</code></td><td><code>0</code></td><td>Set <code>1</code> to disable Remote CAS uploads (mandatory on untrusted PRs).</td></tr>
-            <tr><td><code>FASTCI_DIST_URL</code></td><td>Unset</td><td>Distributed compilation coordinator URL.</td></tr>
-            <tr><td><code>FASTCI_DIST_TOKEN</code></td><td>Unset</td><td>Bearer token for distributed compilation requests.</td></tr>
-            <tr><td><code>FASTCI_DIST_LOCAL_FALLBACK</code></td><td><code>1</code></td><td>Fallback transparently to local compiler if remote worker fails.</td></tr>
-            <tr><td><code>FASTCI_VERBOSE</code></td><td><code>0</code></td><td>Set <code>1</code> for detailed cache key / bypass diagnostics on stderr.</td></tr>
+            <tr><td><code>FASTCI_CACHE_DIR</code></td><td><code>.fastci/cache</code></td><td>Default cache directory for <code>wrap</code>/<code>cc</code>, <code>cache</code>/<code>stats</code>, and <code>doctor</code>; <code>fastci run</code> uses the manifest <code>cache_dir</code> unless <code>--cache-dir</code>/<code>--cache</code> is passed.</td></tr>
+            <tr><td><code>FASTCI_VERIFY_INPUTS</code></td><td><code>sample</code></td><td>Override input verification mode: <code>fast</code> | <code>sample</code> | <code>strict</code>.</td></tr>
+            <tr><td><code>FASTCI_CC_DISABLE</code></td><td><code>0</code></td><td>Set <code>1</code> to bypass the compiler cache and pass invocations straight through.</td></tr>
+            <tr><td><code>FASTCI_STATS</code></td><td><code>1</code></td><td>Set <code>0</code> to stop recording wrapper statistics to <code>stats.log</code>.</td></tr>
+            <tr><td><code>FASTCI_STATS_MAX_BYTES</code></td><td><code>268435456</code> (256 MiB)</td><td>Override the stats log cap (valid 1 KiB..256 MiB).</td></tr>
+            <tr><td><code>FASTCI_RSP_WORKSPACE_ONLY</code></td><td><code>0</code></td><td>Set <code>1</code> to reject absolute <code>@file</code> response-file paths.</td></tr>
+            <tr><td><code>FASTCI_MSVC_DEP_PREFIX</code></td><td><code>Note: including file:</code></td><td>Override the localized MSVC <code>/showIncludes</code> line prefix.</td></tr>
+            <tr><td><code>FASTCI_HARDLINK</code></td><td><code>0</code></td><td>Set <code>1</code> (or <code>true</code>) to opt into hardlink restore instead of atomic copy.</td></tr>
+            <tr><td><code>FASTCI_WALK_CACHE_DIRS</code></td><td><code>0</code></td><td>Set <code>1</code> to include skipped cache/build directories during glob walks.</td></tr>
+            <tr><td><code>FASTCI_REMOTE_CACHE</code></td><td>Unset</td><td>Remote CAS base URL (<code>http://</code>, <code>https://</code>, or <code>file://</code>).</td></tr>
+            <tr><td><code>FASTCI_REMOTE_TOKEN</code></td><td>Unset</td><td>Bearer authentication token for Remote CAS read/write.</td></tr>
+            <tr><td><code>FASTCI_REMOTE_READ_TOKEN</code></td><td>Unset</td><td>Read-only bearer token accepted by <code>remote-serve</code>.</td></tr>
+            <tr><td><code>FASTCI_REMOTE_SIGN_KEY</code></td><td>Unset</td><td>Keyed-BLAKE3 action-metadata MAC secret (<code>X-FastCi-Action-Mac</code>).</td></tr>
+            <tr><td><code>FASTCI_REMOTE_READ_ONLY</code></td><td><code>0</code></td><td>Set <code>1</code> or <code>true</code> to disable Remote CAS uploads (mandatory on untrusted PRs).</td></tr>
+            <tr><td><code>FASTCI_DIST</code></td><td>Enabled when configured</td><td>Set <code>0</code> or <code>false</code> to disable distributed offload.</td></tr>
+            <tr><td><code>FASTCI_DIST_URL</code></td><td>Unset</td><td>Distributed compilation scheduler URL.</td></tr>
+            <tr><td><code>FASTCI_DIST_TOKEN</code></td><td>Unset</td><td>Bearer token for scheduler/worker authentication.</td></tr>
+            <tr><td><code>FASTCI_DIST_CAS_URL</code></td><td><code>FASTCI_REMOTE_CACHE</code> (client)</td><td>CAS URL for distributed artifacts.</td></tr>
+            <tr><td><code>FASTCI_DIST_CAS_TOKEN</code></td><td><code>FASTCI_REMOTE_TOKEN</code> (client)</td><td>CAS bearer token for distributed artifacts.</td></tr>
+            <tr><td><code>FASTCI_DIST_TIMEOUT_MS</code></td><td><code>30000</code></td><td>Remote compile fallback budget (100..3600000 ms).</td></tr>
+            <tr><td><code>FASTCI_DIST_COMPILER_ID</code></td><td>Unset</td><td>Explicit client compiler fingerprint hex.</td></tr>
+            <tr><td><code>FASTCI_DIST_TARGET_TRIPLE</code></td><td>Unset</td><td>Optional <code>target_triple</code> capability for client and <code>dist-worker</code>; worker <code>--target-triple</code> overrides.</td></tr>
+            <tr><td><code>FASTCI_DIST_SYSROOT_HASH</code></td><td>Unset</td><td>Optional 64-hex <code>sysroot_hash</code> capability for client and <code>dist-worker</code>; worker <code>--sysroot-hash</code> overrides.</td></tr>
+            <tr><td><code>FASTCI_DIST_TOOLCHAIN_TAG</code></td><td>Unset</td><td>Extra toolchain tag folded into <code>compiler_id</code>.</td></tr>
+            <tr><td><code>FASTCI_DIST_TOOLCHAIN_HASH</code></td><td><code>0</code></td><td>Set <code>1</code> or <code>true</code> to fold compiler binary BLAKE3 into <code>compiler_id</code>.</td></tr>
+            <tr><td><code>FASTCI_DIST_ARCHIVE</code></td><td><code>0</code></td><td>Set <code>1</code> or <code>true</code> to force <code>FCIA</code> archive mode for C/C++/MSVC (always on for Rust).</td></tr>
+            <tr><td><code>FASTCI_DIST_ARCHIVE_ROOT</code></td><td>Working directory</td><td>Root directory for <code>FCIA</code> archive packaging.</td></tr>
           </tbody>
         </table>
       </div>
@@ -140,15 +157,18 @@
             <tr><th>Input</th><th>Default</th><th>Description</th></tr>
           </thead>
           <tbody>
-            <tr><td><code>version</code></td><td><code>v0.5.0</code></td><td>FastCi release tag to install (e.g. <code>v0.5.0</code>).</td></tr>
-            <tr><td><code>variant</code></td><td><code>native</code></td><td><code>native</code> or <code>filc</code> (Linux x86_64 memory-safe Fil-C build).</td></tr>
-            <tr><td><code>cache-dir</code></td><td><code>.fastci-cache</code></td><td>Path persisted with <code>actions/cache@v4</code>.</td></tr>
+            <tr><td><code>version</code></td><td><code>v0.5.0</code></td><td>FastCi release tag to install (<code>v0.5.0</code>, <code>latest</code>, or <code>source</code>).</td></tr>
+            <tr><td><code>variant</code></td><td><code>auto</code></td><td><code>auto</code>, <code>native</code>, or <code>filc</code> (Linux x86_64/aarch64 memory-safe Fil-C build).</td></tr>
+            <tr><td><code>cache-dir</code></td><td><code>""</code> (&rarr; <code>${{ runner.temp }}/fastci-cache</code>)</td><td>Path persisted with <code>actions/cache@v4</code>.</td></tr>
+            <tr><td><code>cache-enable</code></td><td><code>true</code></td><td>Automatically restore/save <code>cache-dir</code> via <code>actions/cache@v4</code>.</td></tr>
             <tr><td><code>cache-key-prefix</code></td><td><code>fastci</code></td><td>Prefix for GitHub Actions cache keys.</td></tr>
             <tr><td><code>verify-inputs</code></td><td><code>sample</code></td><td>Sets <code>FASTCI_VERIFY_INPUTS</code> for all subsequent steps.</td></tr>
+            <tr><td><code>remote-cache</code></td><td><code>""</code></td><td>Sets <code>FASTCI_REMOTE_CACHE</code>.</td></tr>
+            <tr><td><code>remote-token</code></td><td><code>""</code></td><td>Optional Remote CAS bearer token (pass from <code>${{ secrets.* }}</code>).</td></tr>
+            <tr><td><code>remote-read-only</code></td><td><code>""</code> (auto on PRs)</td><td>Sets <code>FASTCI_REMOTE_READ_ONLY</code> (empty defaults to read-only on <code>pull_request</code> events).</td></tr>
             <tr><td><code>enable-cmake-launcher</code></td><td><code>false</code></td><td>Exports <code>CMAKE_C/CXX_COMPILER_LAUNCHER=fastci</code> and linker launchers.</td></tr>
             <tr><td><code>enable-rustc-wrapper</code></td><td><code>false</code></td><td>Exports <code>RUSTC_WRAPPER=fastci</code> for Cargo builds.</td></tr>
-            <tr><td><code>remote-cache</code></td><td><code>""</code></td><td>Sets <code>FASTCI_REMOTE_CACHE</code>.</td></tr>
-            <tr><td><code>remote-read-only</code></td><td>Auto on PRs</td><td>Sets <code>FASTCI_REMOTE_READ_ONLY</code> (defaults to read-only on untrusted PRs).</td></tr>
+            <tr><td><code>run-doctor</code></td><td><code>false</code></td><td>Runs <code>fastci doctor</code> after install.</td></tr>
           </tbody>
         </table>
       </div>

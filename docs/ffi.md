@@ -75,7 +75,7 @@ opts.verify_mode = FASTCI_FFI_VERIFY_SAMPLE;
 
 const char *argv[] = {"cc", "-c", "hello.c", "-o", "hello.o"};
 fastci_ffi_ccache_result_t result;
-int rc = fastci_ffi_ccache_exec_ex(&opts, 3, argv, &result);
+int rc = fastci_ffi_ccache_exec_ex(&opts, 5, argv, &result);
 if (rc != 0) {
     fprintf(stderr, "fastci: %s\n", result.error);
     return 1;

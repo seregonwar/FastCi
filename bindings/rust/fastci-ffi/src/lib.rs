@@ -2,7 +2,7 @@
 //!
 //! Build the shared library with `-DFASTCI_BUILD_FFI=ON` and point the build
 //! at its directory with `FASTCI_FFI_LIB_DIR` (for example
-//! `FASTCI_FFI_LIB_DIR=build/lib cargo test`). At runtime the OS loader must
+//! `FASTCI_FFI_LIB_DIR=$PWD/build cargo test`). At runtime the OS loader must
 //! find `libfastci_ffi.so` / `fastci_ffi.dll` / `libfastci_ffi.dylib`; tests
 //! add an rpath on Unix, while Windows needs the DLL directory on `PATH`.
 //!
