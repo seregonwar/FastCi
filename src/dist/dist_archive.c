@@ -329,7 +329,7 @@ fci_status_t fci_dist_archive_pack_files(const char *root_dir,
         }
         fci_status_t st = fci_path_join(items[i].full_path, sizeof(items[i].full_path),
                                         root_dir, items[i].canon_path);
-        if (st != FCI_OK || strstr(items[i].full_path, "..") != NULL) {
+        if (st != FCI_OK || fci_path_has_parent_ref(items[i].full_path)) {
             free(items);
             return fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: invalid path");
         }
@@ -412,7 +412,7 @@ fci_status_t fci_dist_archive_pack_files(const char *root_dir,
         if (items[i].size > 0U) {
             char lbuf[FCI_MAX_PATH + 8U];
             const char *open_path = fci_path_long(items[i].full_path, lbuf, sizeof(lbuf));
-            if (open_path == NULL || strstr(open_path, "..") != NULL) {
+            if (open_path == NULL || fci_path_has_parent_ref(open_path)) {
                 free(buf);
                 free(items);
                 return fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: invalid path");

@@ -381,6 +381,28 @@ const char *fci_os_arch_name(void) {
  * Path Validation & Manipulation
  * ============================================================================ */
 
+bool fci_path_has_parent_ref(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+    const char *p = path;
+    while (*p != '\0') {
+        const char *seg = p;
+        size_t      len = 0U;
+        while (p[len] != '\0' && p[len] != '/' && p[len] != '\\') {
+            len++;
+        }
+        if (len == 2U && seg[0] == '.' && seg[1] == '.') {
+            return true;
+        }
+        p += len;
+        if (*p == '/' || *p == '\\') {
+            p++;
+        }
+    }
+    return false;
+}
+
 bool fci_path_is_safe_rel(const char *rel) {
     if (rel == NULL || rel[0] == '\0') {
         return false;
@@ -392,52 +414,18 @@ bool fci_path_is_safe_rel(const char *rel) {
     if (((rel[0] >= 'A' && rel[0] <= 'Z') || (rel[0] >= 'a' && rel[0] <= 'z')) && rel[1] == ':') {
         return false;
     }
-    const char *p = rel;
-    while (*p != '\0') {
-        const char *seg = p;
-        size_t      len = 0;
-        while (p[len] != '\0' && p[len] != '/' && p[len] != '\\') {
-            len++;
-        }
-        if (len == 2U && seg[0] == '.' && seg[1] == '.') {
-            return false;
-        }
-        p += len;
-        if (*p == '/' || *p == '\\') {
-            p++;
-        }
-    }
-    return true;
+    return !fci_path_has_parent_ref(rel);
 }
 
 static bool glob_is_sep(char c) {
     return c == '/' || c == '\\';
 }
 
-static bool glob_has_parent_ref(const char *s) {
-    const char *p = s;
-    while (*p != '\0') {
-        const char *seg = p;
-        size_t      len = 0U;
-        while (p[len] != '\0' && !glob_is_sep(p[len])) {
-            len++;
-        }
-        if (len == 2U && seg[0] == '.' && seg[1] == '.') {
-            return true;
-        }
-        p += len;
-        if (glob_is_sep(*p)) {
-            p++;
-        }
-    }
-    return false;
-}
-
 bool fci_glob_match(const char *pattern, const char *path) {
     if (pattern == NULL || path == NULL) return false;
     /* Reject parent-directory traversal segments ("..") rather than lexically
      * folding them (which could mask symlink escapes or cross root prefixes). */
-    if (glob_has_parent_ref(pattern) || glob_has_parent_ref(path)) {
+    if (fci_path_has_parent_ref(pattern) || fci_path_has_parent_ref(path)) {
         return false;
     }
 
@@ -3286,7 +3274,7 @@ bool fci_file_lock_acquire(const char *lock_path, fci_file_lock_t *out) {
 #if !defined(FCI_OS_WINDOWS)
     out->fd = -1;
 #endif
-    if (lock_path == NULL || lock_path[0] == '\0' || strstr(lock_path, "..") != NULL) {
+    if (lock_path == NULL || lock_path[0] == '\0' || fci_path_has_parent_ref(lock_path)) {
         return false;
     }
     {

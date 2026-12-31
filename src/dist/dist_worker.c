@@ -99,7 +99,7 @@ static bool dw_triple_ok(const char *s) {
         unsigned char c = (unsigned char)s[i];
         if (!(isalnum(c) || c == '-' || c == '_' || c == '.')) return false;
     }
-    return strstr(s, "..") == NULL;
+    return !fci_path_has_parent_ref(s);
 }
 
 static bool dw_lang_ok(const char *s) {
@@ -184,7 +184,7 @@ static bool dw_str_in_list(const char *s, const char *const *list, size_t count)
 
 static bool dw_chars_ok(const char *s, const char *extra) {
     if (s == NULL || s[0] == '\0') return false;
-    if (strstr(s, "..") != NULL) return false;
+    if (fci_path_has_parent_ref(s)) return false;
     for (const char *p = s; *p != '\0'; ++p) {
         unsigned char c = (unsigned char)*p;
         if (isalnum(c)) continue;
@@ -1019,7 +1019,7 @@ static bool dw_archive_include_target_safe(dw_scan_t *sc) {
         return fci_dist_archive_path_safe(target);
     }
     /* System header <...>: reject leading slash, backslash, drive letter, or '..'. */
-    if (target[0] == '/' || target[0] == '\\' || strstr(target, "..") != NULL) {
+    if (target[0] == '/' || target[0] == '\\' || fci_path_has_parent_ref(target)) {
         return false;
     }
     for (size_t i = 0U; i < n; ++i) {

@@ -26,6 +26,10 @@ const char *fci_os_host_name(void);
 const char *fci_os_arch_name(void);
 
 /* Path validation & manipulation */
+/* True iff `path` contains an exact ".." path segment separated by '/' or '\\'.
+ * Names merely containing ".." as a substring (e.g. "libfoo..a", "....")
+ * are not parent references. NULL/empty paths return false. */
+bool         fci_path_has_parent_ref(const char *path);
 bool         fci_path_is_safe_rel(const char *rel);
 bool         fci_glob_match(const char *pattern, const char *path);
 fci_status_t fci_path_join(char *out, size_t out_cap, const char *base, const char *rel);

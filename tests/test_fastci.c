@@ -13,6 +13,8 @@
 #include "fastci/ccache.h"
 #include "fastci/cpu.h"
 #include "fastci/dep_scan.h"
+#include "fastci/dist_archive.h"
+#include "fastci/dist_worker.h"
 #include "fastci/err.h"
 #include "fastci/hash.h"
 #include "fastci/hooks.h"
@@ -22390,6 +22392,486 @@ static void test_report_cli(void) {
 #endif
 }
 
+/* Shared segment-aware parent-reference detection: legitimate names containing
+ * ".." substrings/segments (libfoo..a, a..b.c, cache..v1, ...) must work across
+ * OS/PAL, statcache, CAS, ccache, remote CAS and dist archives, while actual
+ * ".." traversal segments remain rejected everywhere. */
+static void test_dotdot_path_false_positives_and_parent_refs(void) {
+    /* 1. Shared helper and edge cases (both '/' and '\\' separators). */
+    EXPECT_TRUE(!fci_path_has_parent_ref(NULL));
+    EXPECT_TRUE(!fci_path_has_parent_ref(""));
+
+    const char *legit_paths[] = {
+        "libfoo..a", "a..b.c", "cache..v1", "work..dir",
+        "....", ". .", "..a", "a..", "a...b", ".", ".. .", ". ..", ".. /x",
+        "dir/foo..bar/baz..qux.c", "a/.../b", "a/. ./b", "a/.. /b",
+        "a/b..", "a/", "a//b", "trailing/",
+        "/abs/cache..v1/libfoo..a",
+        "C:\\cache..v1\\libfoo..a", "C:\\work..dir\\a..b.c",
+        "C:/work..dir/a..b.c",
+        "\\\\server\\share\\cache..v1\\libfoo..a",
+        "\\\\?\\C:\\work..dir\\a..b.c",
+        "https://host/cache..v1/libfoo..a", "file:///tmp/cache..v1"
+    };
+    for (size_t i = 0U; i < sizeof(legit_paths) / sizeof(legit_paths[0]); ++i) {
+        EXPECT_TRUE(!fci_path_has_parent_ref(legit_paths[i]));
+    }
+
+    const char *parent_paths[] = {
+        "..", "../x", "a/../b", "a\\..\\b", "a/..", "a\\..", "..\\x",
+        "/..", "/../x", "C:\\..\\x", "C:\\a\\..\\b", "C:/a/../b",
+        "\\\\server\\share\\..\\x", "\\\\?\\C:\\a\\..\\b",
+        "a/../", "a\\..\\", "https://host/a/../b", "file:///tmp/a/../b",
+        "a/..\\b"
+    };
+    for (size_t i = 0U; i < sizeof(parent_paths) / sizeof(parent_paths[0]); ++i) {
+        EXPECT_TRUE(fci_path_has_parent_ref(parent_paths[i]));
+    }
+
+    /* 2. OS path helpers: safe_rel keeps absolute/drive restrictions and is
+     * segment-aware; glob/join/file-lock accept ".." substrings only. */
+    EXPECT_TRUE(fci_path_is_safe_rel("src/main.c"));
+    EXPECT_TRUE(fci_path_is_safe_rel("libfoo..a"));
+    EXPECT_TRUE(fci_path_is_safe_rel("a..b.c"));
+    EXPECT_TRUE(fci_path_is_safe_rel("cache..v1/libfoo..a"));
+    EXPECT_TRUE(fci_path_is_safe_rel("...."));
+    EXPECT_TRUE(fci_path_is_safe_rel(". ."));
+    EXPECT_TRUE(fci_path_is_safe_rel("..a"));
+    EXPECT_TRUE(fci_path_is_safe_rel("a.."));
+    EXPECT_TRUE(fci_path_is_safe_rel("flags..rsp"));
+    EXPECT_TRUE(fci_path_is_safe_rel("sub/flags..rsp"));
+    EXPECT_TRUE(fci_path_is_safe_rel("dir\\a..b"));
+    EXPECT_TRUE(fci_path_is_safe_rel("a/"));
+    EXPECT_TRUE(fci_path_is_safe_rel("a//b"));
+    EXPECT_TRUE(!fci_path_is_safe_rel(""));
+    EXPECT_TRUE(!fci_path_is_safe_rel(".."));
+    EXPECT_TRUE(!fci_path_is_safe_rel("../secret"));
+    EXPECT_TRUE(!fci_path_is_safe_rel("a/../../etc/passwd"));
+    EXPECT_TRUE(!fci_path_is_safe_rel("a/../b"));
+    EXPECT_TRUE(!fci_path_is_safe_rel("a\\..\\b"));
+    EXPECT_TRUE(!fci_path_is_safe_rel("a/.."));
+    EXPECT_TRUE(!fci_path_is_safe_rel("flags/../flags..rsp"));
+    EXPECT_TRUE(!fci_path_is_safe_rel("/libfoo..a"));
+    EXPECT_TRUE(!fci_path_is_safe_rel("\\libfoo..a"));
+    EXPECT_TRUE(!fci_path_is_safe_rel("C:/libfoo..a"));
+    EXPECT_TRUE(!fci_path_is_safe_rel("C:libfoo..a"));
+
+    EXPECT_TRUE(fci_glob_match("**/*.c", "work..dir/a..b.c"));
+    EXPECT_TRUE(fci_glob_match("src/**", "src/..../libfoo..a"));
+    EXPECT_TRUE(!fci_glob_match("src/**", "src/../libfoo..a"));
+    EXPECT_TRUE(!fci_glob_match("src/**", "src\\..\\libfoo..a"));
+
+    char joined[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(joined, sizeof(joined), "cache..v1", "libfoo..a"), FCI_OK);
+    EXPECT_STREQ(joined, "cache..v1/libfoo..a");
+
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_dotdot_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+
+    {
+        char lock_dir[FCI_MAX_PATH], lock_ok[FCI_MAX_PATH], lock_bad[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(lock_dir, sizeof(lock_dir), root, "cache..v1"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(lock_dir, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(lock_ok, sizeof(lock_ok), lock_dir, "lock..file"), FCI_OK);
+        fci_file_lock_t lk;
+        memset(&lk, 0, sizeof(lk));
+        EXPECT_TRUE(fci_file_lock_acquire(lock_ok, &lk));
+        fci_file_lock_release(&lk);
+        EXPECT_EQ_U64(fci_path_join(lock_bad, sizeof(lock_bad), lock_dir,
+                                    "../escape..lock"), FCI_OK);
+        fci_file_lock_t lk_bad;
+        memset(&lk_bad, 0, sizeof(lk_bad));
+        EXPECT_TRUE(!fci_file_lock_acquire(lock_bad, &lk_bad));
+    }
+
+    /* Dist worker allowlists validate exact segments, not substrings. */
+    EXPECT_TRUE(fci_dist_worker_arg_safe("-march=x86..64"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe("-march=../evil"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("c", "archive", "-Ilibfoo..a"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "archive", "-I.."));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "archive", "-I../evil"));
+    {
+        const char *sys_ok = "#include <libfoo..a.h>\n";
+        const char *sys_bad = "#include <a/../b.h>\n";
+        EXPECT_TRUE(fci_dist_worker_archive_source_safe(
+            (const uint8_t *)sys_ok, strlen(sys_ok), false));
+        EXPECT_TRUE(!fci_dist_worker_archive_source_safe(
+            (const uint8_t *)sys_bad, strlen(sys_bad), false));
+    }
+
+    /* 3. Statcache: cache root/file names with ".." substrings work; real ".."
+     * segments are rejected by fci_statcache_verify_record. */
+    {
+        char sc_dir[FCI_MAX_PATH], sc_path[FCI_MAX_PATH];
+        char work_dir[FCI_MAX_PATH], sc_file[FCI_MAX_PATH];
+        char bad_fwd[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(sc_dir, sizeof(sc_dir), root, "cache..v1"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(sc_path, sizeof(sc_path), sc_dir, "statcache.bin"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(work_dir, sizeof(work_dir), root, "work..dir"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(work_dir, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(sc_file, sizeof(sc_file), work_dir, "libfoo..a"), FCI_OK);
+        const char *spayload = "statcache-dotdot-payload-v1\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(sc_file, spayload, strlen(spayload), 0644U, &err),
+                      FCI_OK);
+
+        fci_statcache_t *sc = fci_statcache_open(sc_path);
+        EXPECT_TRUE(sc != NULL);
+        fci_digest_t sd;
+        bool shit = true;
+        EXPECT_EQ_U64(fci_statcache_hash_file_ex(sc, sc_file, FCI_STATCACHE_SAMPLE,
+                                                 &sd, NULL, &shit, &err), FCI_OK);
+        EXPECT_TRUE(!shit);
+        EXPECT_EQ_U64(fci_statcache_flush(sc, &err), FCI_OK);
+        fci_statcache_close(sc);
+
+        sc = fci_statcache_open(sc_path);
+        EXPECT_TRUE(sc != NULL);
+        fci_statcache_record_t rec;
+        memset(&rec, 0, sizeof(rec));
+        EXPECT_TRUE(fci_statcache_get_record(sc, sc_file, &rec));
+        uint8_t skey[FCI_BLAKE3_OUT_LEN];
+        memset(skey, 0, sizeof(skey));
+        fci_statcache_get_sample_key(sc, skey);
+        EXPECT_TRUE(fci_statcache_verify_record(sc_file, skey, FCI_STATCACHE_SAMPLE, &rec));
+        EXPECT_TRUE(fci_statcache_verify_record(sc_file, skey, FCI_STATCACHE_STRICT, &rec));
+
+        EXPECT_EQ_U64(fci_path_join(bad_fwd, sizeof(bad_fwd), work_dir,
+                                    "../libfoo..a"), FCI_OK);
+        const char *bad_bsl = "work..dir\\..\\libfoo..a";
+        EXPECT_TRUE(!fci_statcache_verify_record(bad_fwd, skey, FCI_STATCACHE_SAMPLE, &rec));
+        EXPECT_TRUE(!fci_statcache_verify_record(bad_fwd, skey, FCI_STATCACHE_STRICT, &rec));
+        EXPECT_TRUE(!fci_statcache_verify_record(bad_bsl, skey, FCI_STATCACHE_SAMPLE, &rec));
+        fci_statcache_close(sc);
+    }
+
+    /* 4. CAS blob/action/metadata paths and quarantine with ".." substrings. */
+    {
+        char cas_root[FCI_MAX_PATH], cas_src[FCI_MAX_PATH], restore_path[FCI_MAX_PATH];
+        char ws2[FCI_MAX_PATH], out2[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(cas_root, sizeof(cas_root), root,
+                                    "cache..v1/cas..store"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cas_src, sizeof(cas_src), root,
+                                    "work..dir/libfoo..a"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(restore_path, sizeof(restore_path), root,
+                                    "work..dir/restored..blob"), FCI_OK);
+
+        fci_cas_t cas;
+        EXPECT_EQ_U64(fci_cas_open(&cas, cas_root, 1U, &err), FCI_OK);
+
+        const char *bpayload = "cas-dotdot-blob-payload";
+        fci_digest_t bkey;
+        fci_blake3(bpayload, strlen(bpayload), &bkey);
+        EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas, &bkey, bpayload, strlen(bpayload), &err),
+                      FCI_OK);
+        EXPECT_TRUE(fci_cas_has_blob(&cas, &bkey));
+        bool bhit = false;
+        EXPECT_EQ_U64(fci_cas_get_blob(&cas, &bkey, restore_path, &bhit, &err), FCI_OK);
+        EXPECT_TRUE(bhit);
+        uint8_t *bd = NULL;
+        size_t   bl = 0U;
+        EXPECT_EQ_U64(fci_read_file(restore_path, 4096U, &bd, &bl, &err), FCI_OK);
+        EXPECT_TRUE(bd != NULL && bl == strlen(bpayload) &&
+                    memcmp(bd, bpayload, bl) == 0);
+        free(bd);
+
+        const char *fpayload = "cas-file-blob-payload-v1\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(cas_src, fpayload, strlen(fpayload), 0644U, &err),
+                      FCI_OK);
+        fci_digest_t fkey;
+        fci_blake3(fpayload, strlen(fpayload), &fkey);
+        EXPECT_EQ_U64(fci_cas_put_blob(&cas, &fkey, cas_src, &err), FCI_OK);
+        EXPECT_TRUE(fci_cas_has_blob(&cas, &fkey));
+
+        /* Action metadata + archive roundtrip and quarantine under cache..v1. */
+        const char *apayload = "cas-action-output-libfoo..a\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(cas_src, apayload, strlen(apayload), 0644U, &err),
+                      FCI_OK);
+        fci_digest_t akey;
+        fci_blake3("action..key", 10U, &akey);
+        const char *outs[1] = {"libfoo..a"};
+        char work_ws[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(work_ws, sizeof(work_ws), root, "work..dir"), FCI_OK);
+        EXPECT_EQ_U64(fci_cas_put(&cas, &akey, "job..id", work_ws,
+                                  outs, 1U, 0, 2ULL, "out..log", 8U, "err..log", 8U,
+                                  NULL, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(ws2, sizeof(ws2), root,
+                                    "cache..v1/restore..ws"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(ws2, &err), FCI_OK);
+        fci_cas_restore_t rest;
+        memset(&rest, 0, sizeof(rest));
+        EXPECT_EQ_U64(fci_cas_get(&cas, &akey, ws2, &rest, &err), FCI_OK);
+        EXPECT_TRUE(rest.hit);
+        EXPECT_EQ_U64(fci_path_join(out2, sizeof(out2), ws2, "libfoo..a"), FCI_OK);
+        uint8_t *ad = NULL;
+        size_t   al = 0U;
+        EXPECT_EQ_U64(fci_read_file(out2, 4096U, &ad, &al, &err), FCI_OK);
+        EXPECT_TRUE(ad != NULL && al == strlen(apayload) &&
+                    memcmp(ad, apayload, al) == 0);
+        free(ad);
+        fci_cas_restore_free(&rest);
+
+        EXPECT_EQ_U64(fci_cas_quarantine_key(&cas, &akey, "test..reason", &err), FCI_OK);
+        fci_cas_stats_t cstats;
+        EXPECT_EQ_U64(fci_cas_stats(&cas, &cstats, &err), FCI_OK);
+        EXPECT_EQ_U64(cstats.quarantined_entries, 1U);
+
+        /* Real ".." segments in CAS root/blob/action/metadata paths are rejected. */
+        fci_cas_t bad_cas;
+        memset(&bad_cas, 0, sizeof(bad_cas));
+        const char *bad_root = "cache..v1/../cas_escape";
+        EXPECT_TRUE(fci_cas_open(&bad_cas, bad_root, 1U, &err) != FCI_OK);
+        bad_cas = cas;
+        memcpy(bad_cas.root_dir, bad_root, strlen(bad_root) + 1U);
+        EXPECT_EQ_U64(fci_cas_put_blob_mem(&bad_cas, &bkey, bpayload, strlen(bpayload),
+                                           &err), FCI_ERR_INVAL);
+        EXPECT_TRUE(!fci_cas_has_blob(&bad_cas, &bkey));
+        EXPECT_EQ_U64(fci_cas_get_blob(&bad_cas, &bkey, restore_path, &bhit, &err),
+                      FCI_ERR_INVAL);
+        EXPECT_EQ_U64(fci_cas_put(&bad_cas, &akey, "job", work_ws,
+                                  outs, 1U, 0, 1ULL, "", 0U, "", 0U, NULL, &err),
+                      FCI_ERR_INVAL);
+        EXPECT_EQ_U64(fci_cas_quarantine_key(&bad_cas, &akey, "x", &err), FCI_ERR_INVAL);
+    }
+
+    /* 5. Remote CAS file:// URLs/options and paths with ".." substrings; real
+     * ".." URL segments are rejected at parse time. */
+    {
+        char remote_dir[FCI_MAX_PATH], remote_url[FCI_MAX_PATH + 16U];
+        char local_dir[FCI_MAX_PATH], fetch_dir[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(remote_dir, sizeof(remote_dir), root,
+                                    "cache..v1/remote..store"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(local_dir, sizeof(local_dir), root,
+                                    "work..dir/local..cas"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(fetch_dir, sizeof(fetch_dir), root,
+                                    "cache..v1/fetch..cas"), FCI_OK);
+        (void)snprintf(remote_url, sizeof(remote_url), "file://%s", remote_dir);
+
+        fci_cas_t lcas, fcas;
+        EXPECT_EQ_U64(fci_cas_open(&lcas, local_dir, 1U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_cas_open(&fcas, fetch_dir, 1U, &err), FCI_OK);
+        const char *rpayload = "remote-dotdot-blob-payload";
+        fci_digest_t rkey;
+        fci_blake3(rpayload, strlen(rpayload), &rkey);
+        EXPECT_EQ_U64(fci_cas_put_blob_mem(&lcas, &rkey, rpayload, strlen(rpayload), &err),
+                      FCI_OK);
+
+        fci_remote_cas_opts_t ropts;
+        memset(&ropts, 0, sizeof(ropts));
+        ropts.url        = remote_url;
+        ropts.timeout_ms = 5000U;
+        fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+        EXPECT_TRUE(rc != NULL);
+        EXPECT_EQ_U64(fci_remote_cas_push_blob_checked(rc, &lcas, &rkey), FCI_OK);
+        bool rhit = false;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &fcas, &rkey, &rhit), FCI_OK);
+        EXPECT_TRUE(rhit);
+        uint8_t *rd = NULL;
+        size_t   rl = 0U;
+        bool     rgot = false;
+        EXPECT_EQ_U64(fci_cas_read_blob(&fcas, &rkey, 4096U, &rd, &rl, &rgot, &err), FCI_OK);
+        EXPECT_TRUE(rgot && rd != NULL && rl == strlen(rpayload) &&
+                    memcmp(rd, rpayload, rl) == 0);
+        free(rd);
+        fci_remote_cas_close(rc);
+
+        fci_remote_cas_opts_t hopts;
+        memset(&hopts, 0, sizeof(hopts));
+        hopts.url = "http://127.0.0.1:1/cache..v1/libfoo..a";
+        fci_remote_cas_t *hc = fci_remote_cas_open(&hopts, &err);
+        EXPECT_TRUE(hc != NULL);
+        if (hc != NULL) fci_remote_cas_close(hc);
+
+        const char *bad_urls[] = {
+            "file:///tmp/cache/../escape",
+            "file:///tmp/cache\\..\\escape",
+            "file:///tmp/..",
+            "http://127.0.0.1:1/cache/../escape",
+            "https://127.0.0.1:1/cache/../escape",
+            "http://127.0.0.1:1/.."
+        };
+        for (size_t i = 0U; i < sizeof(bad_urls) / sizeof(bad_urls[0]); ++i) {
+            fci_remote_cas_opts_t bopts;
+            memset(&bopts, 0, sizeof(bopts));
+            bopts.url = bad_urls[i];
+            fci_err_clear(&err);
+            EXPECT_TRUE(fci_remote_cas_open(&bopts, &err) == NULL);
+        }
+        char rkind[16], rhex[65];
+        EXPECT_TRUE(!fci_remote_cas_validate_route("/cas/../../etc/passwd",
+                                                   rkind, sizeof(rkind), rhex, sizeof(rhex)));
+        EXPECT_TRUE(!fci_remote_cas_validate_route("/blobs/..",
+                                                   rkind, sizeof(rkind), rhex, sizeof(rhex)));
+    }
+
+    /* 6. Dist archive pack/unpack with ".." substrings; traversal entries rejected. */
+    {
+        char pack_root[FCI_MAX_PATH], pack_dir[FCI_MAX_PATH], pack_file[FCI_MAX_PATH];
+        char unpack_dir[FCI_MAX_PATH], unpacked_file[FCI_MAX_PATH], escaped_file[FCI_MAX_PATH];
+        char canon[FCI_DIST_ARCHIVE_PATH_MAX];
+        EXPECT_TRUE(fci_dist_archive_canonical_path("src/a..b.c", canon, sizeof(canon)));
+        EXPECT_STREQ(canon, "src/a..b.c");
+        EXPECT_TRUE(fci_dist_archive_canonical_path("inc/libfoo..a", canon, sizeof(canon)));
+        EXPECT_STREQ(canon, "inc/libfoo..a");
+        EXPECT_TRUE(fci_dist_archive_path_safe("src/libfoo..a"));
+        EXPECT_TRUE(fci_dist_archive_path_safe("src/a..b.c"));
+        EXPECT_TRUE(!fci_dist_archive_path_safe("../libfoo..a"));
+        EXPECT_TRUE(!fci_dist_archive_path_safe("src/../libfoo..a"));
+        EXPECT_TRUE(!fci_dist_archive_path_safe("src\\..\\libfoo..a"));
+        EXPECT_TRUE(!fci_dist_archive_path_safe("src/libfoo..a/"));
+
+        EXPECT_EQ_U64(fci_path_join(pack_root, sizeof(pack_root), root,
+                                    "work..dir/pack..root"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(pack_dir, sizeof(pack_dir), pack_root,
+                                    "libfoo..a"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(pack_dir, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(pack_file, sizeof(pack_file), pack_dir,
+                                    "a..b.c"), FCI_OK);
+        const char *apayload = "int dotdot_archive_value = 42;\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(pack_file, apayload, strlen(apayload),
+                                            0644U, &err), FCI_OK);
+        const char *rels[1] = {"libfoo..a/a..b.c"};
+        uint8_t *abuf = NULL;
+        size_t   alen = 0U;
+        EXPECT_EQ_U64(fci_dist_archive_pack_files(pack_root, rels, 1U, 1U << 20,
+                                                  &abuf, &alen, &err), FCI_OK);
+        EXPECT_TRUE(abuf != NULL && alen > 16U);
+        EXPECT_EQ_U64(fci_path_join(unpack_dir, sizeof(unpack_dir), root,
+                                    "cache..v1/unpack..dest"), FCI_OK);
+        size_t unpacked = 0U;
+        EXPECT_EQ_U64(fci_dist_archive_unpack(abuf, alen, unpack_dir, 1U << 20,
+                                              &unpacked, &err), FCI_OK);
+        EXPECT_EQ_U64(unpacked, 1U);
+        EXPECT_EQ_U64(fci_path_join(unpacked_file, sizeof(unpacked_file), unpack_dir,
+                                    "libfoo..a/a..b.c"), FCI_OK);
+        uint8_t *ad = NULL;
+        size_t   al = 0U;
+        EXPECT_EQ_U64(fci_read_file(unpacked_file, 4096U, &ad, &al, &err), FCI_OK);
+        EXPECT_TRUE(ad != NULL && al == strlen(apayload) &&
+                    memcmp(ad, apayload, al) == 0);
+        free(ad);
+
+        fci_dist_archive_entry_t trav[1] = {
+            {"src/../escape.c", (const uint8_t *)apayload, strlen(apayload)}
+        };
+        uint8_t *bad_buf = NULL;
+        size_t   bad_len = 0U;
+        EXPECT_TRUE(fci_dist_archive_pack(trav, 1U, 1U << 20, &bad_buf, &bad_len,
+                                          &err) != FCI_OK);
+        const char *bad_rel[1] = {"../escape.c"};
+        EXPECT_TRUE(fci_dist_archive_pack_files(pack_root, bad_rel, 1U, 1U << 20,
+                                                &bad_buf, &bad_len, &err) != FCI_OK);
+
+        /* Same-length path mutation turns a valid archive into a traversal one. */
+        fci_dist_archive_entry_t ok_ent[1] = {
+            {"aa/evil.c", (const uint8_t *)apayload, strlen(apayload)}
+        };
+        uint8_t *mut_buf = NULL;
+        size_t   mut_len = 0U;
+        EXPECT_EQ_U64(fci_dist_archive_pack(ok_ent, 1U, 1U << 20, &mut_buf, &mut_len,
+                                            &err), FCI_OK);
+        EXPECT_TRUE(mut_buf != NULL && mut_len > 28U + 9U);
+        memcpy(mut_buf + 28U, "../evil.c", 9U);
+        char bad_unpack_dir[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(bad_unpack_dir, sizeof(bad_unpack_dir), root,
+                                    "cache..v1/unpack..bad"), FCI_OK);
+        size_t bad_unpacked = 0U;
+        EXPECT_TRUE(fci_dist_archive_unpack(mut_buf, mut_len, bad_unpack_dir, 1U << 20,
+                                            &bad_unpacked, &err) != FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(escaped_file, sizeof(escaped_file), root,
+                                    "cache..v1/evil.c"), FCI_OK);
+        EXPECT_TRUE(!fci_file_exists(escaped_file));
+        free(abuf);
+        free(mut_buf);
+    }
+
+    /* 7. Ccache compile/cache dirs/source/header/response-file names with ".."
+     * substrings work and hit; parent-ref response paths stay rejected by
+     * FASTCI_RSP_WORKSPACE_ONLY. */
+    {
+        char cc_work[FCI_MAX_PATH], cc_cache[FCI_MAX_PATH];
+        char cc_src[FCI_MAX_PATH], cc_hdr[FCI_MAX_PATH], cc_obj[FCI_MAX_PATH];
+        char cc_rsp[FCI_MAX_PATH], cc_rsp_arg[FCI_MAX_PATH + 2U];
+        char cc_rsp_bad[FCI_MAX_PATH], cc_rsp_bad_arg[FCI_MAX_PATH + 2U];
+        EXPECT_EQ_U64(fci_path_join(cc_work, sizeof(cc_work), root, "work..dir"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cc_cache, sizeof(cc_cache), root,
+                                    "cache..v1/ccache..store"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cc_src, sizeof(cc_src), cc_work, "a..b.c"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cc_hdr, sizeof(cc_hdr), cc_work, "libfoo..a.h"), FCI_OK);
+#if defined(_MSC_VER)
+        EXPECT_EQ_U64(fci_path_join(cc_obj, sizeof(cc_obj), cc_work, "out..obj.obj"), FCI_OK);
+#else
+        EXPECT_EQ_U64(fci_path_join(cc_obj, sizeof(cc_obj), cc_work, "out..obj.o"), FCI_OK);
+#endif
+        EXPECT_EQ_U64(fci_mkdir_p(cc_work, &err), FCI_OK);
+        const char *hdr_body = "#define DOTDOT_VAL 42\n";
+        const char *src_body =
+            "#ifndef DOTDOT_RSP\n#error missing response define\n#endif\n"
+            "#include \"libfoo..a.h\"\n"
+            "int fci_dotdot_value(void) { return DOTDOT_VAL + DOTDOT_RSP; }\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(cc_hdr, hdr_body, strlen(hdr_body), 0644U, &err),
+                      FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(cc_src, src_body, strlen(src_body), 0644U, &err),
+                      FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cc_rsp, sizeof(cc_rsp), cc_work, "flags..rsp"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cc_rsp_bad, sizeof(cc_rsp_bad), cc_work,
+                                    "../flags..rsp"), FCI_OK);
+#if defined(_MSC_VER)
+        const char *rsp_body = "/DDOTDOT_RSP=1\n";
+#else
+        const char *rsp_body = "-DDOTDOT_RSP=1\n";
+#endif
+        EXPECT_EQ_U64(fci_write_file_atomic(cc_rsp, rsp_body, strlen(rsp_body), 0644U, &err),
+                      FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(cc_rsp_bad, rsp_body, strlen(rsp_body),
+                                            0644U, &err), FCI_OK);
+        (void)snprintf(cc_rsp_arg, sizeof(cc_rsp_arg), "@%s", cc_rsp);
+        (void)snprintf(cc_rsp_bad_arg, sizeof(cc_rsp_bad_arg), "@%s", cc_rsp_bad);
+
+        fci_ccache_opts_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.cache_dir = cc_cache;
+
+        test_env_slot_t rsp_env[1];
+        rsp_env[0].name = "FASTCI_RSP_WORKSPACE_ONLY";
+        test_env_save_all(rsp_env, 1U);
+        test_env_set_var("FASTCI_RSP_WORKSPACE_ONLY", "1");
+
+#if defined(_MSC_VER)
+        char fo_arg[FCI_MAX_PATH + 8U];
+        (void)snprintf(fo_arg, sizeof(fo_arg), "/Fo:%s", cc_obj);
+        const char *cargv[6] = {FASTCI_TEST_CC, "/nologo", "/c", cc_src, fo_arg, cc_rsp_arg};
+        const char *cargv_bad[6] = {FASTCI_TEST_CC, "/nologo", "/c", cc_src, fo_arg,
+                                    cc_rsp_bad_arg};
+#else
+        const char *cargv[6] = {FASTCI_TEST_CC, "-c", cc_src, "-o", cc_obj, cc_rsp_arg};
+        const char *cargv_bad[6] = {FASTCI_TEST_CC, "-c", cc_src, "-o", cc_obj,
+                                    cc_rsp_bad_arg};
+#endif
+        fci_ccache_stats_t cs1, cs2, csb;
+        memset(&cs1, 0, sizeof(cs1));
+        memset(&cs2, 0, sizeof(cs2));
+        memset(&csb, 0, sizeof(csb));
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cargv, 6U, &cs1, &err), FCI_OK);
+        EXPECT_TRUE(cs1.cacheable && !cs1.cache_hit && cs1.exit_code == 0);
+        EXPECT_TRUE(fci_file_exists(cc_obj));
+        EXPECT_EQ_U64(fci_remove_file(cc_obj), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cargv, 6U, &cs2, &err), FCI_OK);
+        EXPECT_TRUE(cs2.cacheable && cs2.cache_hit && cs2.exit_code == 0);
+        EXPECT_TRUE(fci_file_exists(cc_obj));
+
+        EXPECT_EQ_U64(fci_remove_file(cc_obj), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, cargv_bad, 6U, &csb, &err), FCI_OK);
+        EXPECT_TRUE(!csb.cacheable && !csb.cache_hit && csb.exit_code == 0);
+        test_env_restore_all(rsp_env, 1U);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -22773,6 +23255,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_perf_hotpath_manifest_statcache_and_simd);
     RUN_TEST(test_perf_bottlenecks_dag_cond_and_remote_pool);
     RUN_TEST(test_arch_security_hardening_all_five);
+    RUN_TEST(test_dotdot_path_false_positives_and_parent_refs);
     RUN_TEST(test_compiler_exact_deps_kbuild_and_cow);
     RUN_TEST(test_hooks_manifest_and_output_validation);
     RUN_TEST(test_hooks_execution_safety);

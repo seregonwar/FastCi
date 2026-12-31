@@ -1281,7 +1281,7 @@ bool fci_statcache_verify_record(const char *file_path,
                                  fci_statcache_verify_t verify,
                                  const fci_statcache_record_t *rec) {
     if (file_path == NULL || file_path[0] == '\0' || rec == NULL ||
-        strstr(file_path, "..") != NULL) {
+        fci_path_has_parent_ref(file_path)) {
         return false;
     }
     size_t plen_sz = strlen(file_path);
@@ -1450,7 +1450,7 @@ static void sc_rekey_slot(sc_slot_t *s,
     if (s == NULL || s->path == NULL || (s->flags & SC_FLAG_HAS_MAC) == 0U) {
         return;
     }
-    if (s->path[0] == '\0' || strstr(s->path, "..") != NULL) {
+    if (s->path[0] == '\0' || fci_path_has_parent_ref(s->path)) {
         memset(s->sample_mac, 0, (size_t)SC_MAC_LEN);
         s->flags &= ~(uint32_t)SC_FLAG_HAS_MAC;
         return;
