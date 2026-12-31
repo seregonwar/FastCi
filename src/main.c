@@ -1937,8 +1937,9 @@ int main(int argc, char **argv) {
      *   - Cargo: RUSTC_WRAPPER=fastci (`fastci /path/to/rustc <args...>`)
      *   - CMake: -DCMAKE_C_COMPILER_LAUNCHER=fastci (`fastci /usr/bin/cc <args...>`)
      *   - CMake: -DCMAKE_<LANG>_LINKER_LAUNCHER=fastci. GCC/Clang link through the compiler
-     *     driver; MSVC and clang-cl call link.exe / lld-link.exe directly, which run uncached
-     *     exactly as under `fastci wrap --`. */
+     *     driver; MSVC and clang-cl call link.exe / lld-link.exe directly. Safe MSVC
+     *     link.exe / lld-link.exe and cl link-mode steps are cached fail-closed (unmodeled
+     *     options or ambiguous inputs run direct exactly as under `fastci wrap --`). */
     {
         const char *slash  = strrchr(cmd, '/');
         const char *bslash = strrchr(cmd, '\\');
