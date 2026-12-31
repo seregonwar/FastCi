@@ -6,6 +6,7 @@
 //! `app`, `ui`).
 
 pub mod app;
+pub mod avatar;
 pub mod fleet;
 pub mod format;
 pub mod gh;
