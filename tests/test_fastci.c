@@ -22498,6 +22498,49 @@ static void test_init_scan_package_scripts(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+static void test_init_scan_package_script_order(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_init_report_t r;
+    init_test_root(root, sizeof(root), "pkgorder");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    /* "test" is declared before "build"; the generated js-test job must still
+     * depend on js-build just like the legacy init pair. */
+    init_test_write(root, "ws/package.json",
+                    "{\"scripts\":{\"test\":\"vitest run\",\"lint\":\"eslint .\","
+                    "\"build\":\"tsc -p tsconfig.json\"}}\n");
+    init_test_write(root, "ws/src/a.ts", "export const x = 1;\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(r.step_count, 3U);
+
+    char  *mj = NULL;
+    size_t mjl = 0U;
+    EXPECT_EQ_U64(fci_init_manifest_json(&r, &mj, &mjl, &err), FCI_OK);
+    fci_pipeline_t pipe;
+    memset(&pipe, 0, sizeof(pipe));
+    EXPECT_EQ_U64(fci_manifest_parse_mem(mj, mjl, ws, &pipe, &err), FCI_OK);
+    EXPECT_EQ_U64(pipe.job_count, 3U);
+    const fci_job_t *test_job = NULL;
+    size_t           build_idx = (size_t)-1;
+    for (size_t i = 0U; i < pipe.job_count; ++i) {
+        if (pipe.jobs[i].id == NULL) continue;
+        if (strcmp(pipe.jobs[i].id, "js-test") == 0) test_job = &pipe.jobs[i];
+        if (strcmp(pipe.jobs[i].id, "js-build") == 0) build_idx = i;
+    }
+    EXPECT_TRUE(test_job != NULL && build_idx != (size_t)-1);
+    if (test_job != NULL && build_idx != (size_t)-1) {
+        EXPECT_EQ_U64(test_job->dep_count, 1U);
+        if (test_job->dep_count == 1U) {
+            EXPECT_EQ_U64(test_job->dep_indices[0], build_idx);
+        }
+    }
+    fci_pipeline_destroy(&pipe);
+    free(mj);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
 static void test_init_scan_existing_manifest(void) {
     char root[FCI_MAX_PATH], ws[FCI_MAX_PATH], mpath[FCI_MAX_PATH], cpath[FCI_MAX_PATH];
     fci_err_t err;
@@ -25552,6 +25595,47 @@ static void test_hooks_ccache_e2e(void) {
     EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
     EXPECT_TRUE(st.cacheable && st.cache_hit && fci_file_exists(obj));
 
+    /* Side outputs requested by the wrapped tool (depfiles here) are cached
+     * and restored together with the primary output. */
+    {
+        char rel_depf[FCI_MAX_PATH], depf[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(rel_depf, sizeof(rel_depf), root, "unit.d"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(depf, sizeof(depf), cwd, rel_depf), FCI_OK);
+        const char *argv_dep[8] = {FASTCI_FAKE_CC, "-c", rel_src, "-o", rel_obj,
+                                   "-MMD", "-MF", rel_depf};
+        memset(&st, 0, sizeof(st));
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_dep, 8U, &st, &err), FCI_OK);
+        EXPECT_TRUE(st.cacheable && !st.cache_hit && st.exit_code == 0);
+        EXPECT_TRUE(strcmp(st.tool_kind, "hook") == 0);
+        EXPECT_TRUE(fci_file_exists(obj));
+        EXPECT_TRUE(fci_file_exists(depf));
+        uint8_t *dep_before = NULL;
+        size_t   dep_before_len = 0U;
+        EXPECT_EQ_U64(fci_read_file(depf, 4096U, &dep_before, &dep_before_len, &err),
+                      FCI_OK);
+        EXPECT_TRUE(dep_before != NULL && dep_before_len > 0U);
+        (void)fci_remove_file(obj);
+        (void)fci_remove_file(depf);
+        memset(&st, 0, sizeof(st));
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv_dep, 8U, &st, &err), FCI_OK);
+        EXPECT_TRUE(st.cacheable && st.cache_hit);
+        EXPECT_TRUE(fci_file_exists(obj));
+        EXPECT_TRUE(fci_file_exists(depf));
+        uint8_t *dep_after = NULL;
+        size_t   dep_after_len = 0U;
+        EXPECT_EQ_U64(fci_read_file(depf, 4096U, &dep_after, &dep_after_len, &err),
+                      FCI_OK);
+        EXPECT_EQ_U64(dep_after_len, dep_before_len);
+        EXPECT_TRUE(dep_before != NULL && dep_after != NULL &&
+                    memcmp(dep_before, dep_after, dep_before_len) == 0);
+        free(dep_before);
+        free(dep_after);
+        /* Restore the plain invocation for the remaining cache checks. */
+        memset(&st, 0, sizeof(st));
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+        EXPECT_TRUE(st.cacheable && st.cache_hit && fci_file_exists(obj));
+    }
+
     /* Hook-reported dependency change invalidates. */
     const char *dep_v2 = "dep-v2-changed\n";
     EXPECT_EQ_U64(fci_write_file_atomic(dep, dep_v2, strlen(dep_v2), 0644U, &err), FCI_OK);
@@ -27587,6 +27671,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_init_scan_make_meson_ninja_xcode);
     RUN_TEST(test_init_scan_other_ecosystems);
     RUN_TEST(test_init_scan_package_scripts);
+    RUN_TEST(test_init_scan_package_script_order);
     RUN_TEST(test_init_scan_existing_manifest);
     RUN_TEST(test_init_scan_estimate_and_stats);
     RUN_TEST(test_init_scan_json_escaping_and_cli);

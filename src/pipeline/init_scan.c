@@ -952,6 +952,10 @@ static bool iscan_detect_package_scripts(iscan_ctx_t *ctx) {
     char *text = iscan_read_text(ctx->root, "package.json", 2U * 1024U * 1024U);
     bool   parsed = false;
     bool   added_script = false;
+    bool   have_test_job = false;
+    bool   have_build_job = false;
+    size_t test_job_idx = 0U;
+    size_t build_job_idx = 0U;
     JsonArena *ja = NULL;
     JsonValue *root = NULL;
     JsonValue *scripts = NULL;
@@ -1001,17 +1005,6 @@ static bool iscan_detect_package_scripts(iscan_ctx_t *ctx) {
                             return false;
                         }
                         char *uncache_reason = iscan_classify_npm_script(name, cmd, (size_t)clen);
-                        const char *needs = NULL;
-                        if (strcmp(name, "test") == 0) {
-                            /* Legacy init chained js-test after js-build when build exists. */
-                            for (size_t ji = 0U; ji < r->manifest_job_count; ++ji) {
-                                if (r->manifest_jobs[ji].id != NULL &&
-                                    strcmp(r->manifest_jobs[ji].id, "js-build") == 0) {
-                                    needs = "js-build";
-                                    break;
-                                }
-                            }
-                        }
                         fci_init_job_t *j = iscan_report_add_job(r, id, command);
                         if (j == NULL) {
                             free(name);
@@ -1023,8 +1016,14 @@ static bool iscan_detect_package_scripts(iscan_ctx_t *ctx) {
                             return false;
                         }
                         added_script = true;
-                        if (!iscan_job_set_needs(j, needs) ||
-                            !iscan_job_set_lang(j, "js")) {
+                        if (strcmp(name, "test") == 0 && !have_test_job) {
+                            have_test_job = true;
+                            test_job_idx = r->manifest_job_count - 1U;
+                        } else if (strcmp(name, "build") == 0 && !have_build_job) {
+                            have_build_job = true;
+                            build_job_idx = r->manifest_job_count - 1U;
+                        }
+                        if (!iscan_job_set_lang(j, "js")) {
                             free(name);
                             free(command);
                             free(id);
@@ -1078,6 +1077,20 @@ static bool iscan_detect_package_scripts(iscan_ctx_t *ctx) {
     }
     if (ja != NULL) json_arena_destroy(ja);
     free(text);
+
+    /* Legacy init chained js-test after js-build whenever a build script
+     * exists, independent of the key order in package.json. */
+    if (have_test_job && have_build_job &&
+        test_job_idx < r->manifest_job_count &&
+        build_job_idx < r->manifest_job_count) {
+        fci_init_job_t *tj = &r->manifest_jobs[test_job_idx];
+        fci_init_job_t *bj = &r->manifest_jobs[build_job_idx];
+        if (tj->needs == NULL && bj->id != NULL) {
+            if (!iscan_job_set_needs(tj, bj->id)) {
+                return false;
+            }
+        }
+    }
 
     if (!parsed || !added_script) {
         /* Backward-compatible fallback: legacy js-build/js-test pair. */
