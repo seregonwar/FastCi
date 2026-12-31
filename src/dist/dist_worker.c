@@ -1609,6 +1609,14 @@ static bool dw_scan_rust_source(const uint8_t *buf, size_t len) {
                 size_t after = pos;
                 if (!dw_rs_skip_ws_comments(buf, len, &after)) return false;
 
+                /* Compile-time environment reads would execute against the worker's
+                 * sanitized environment instead of the client's. Runtime std::env
+                 * access remains allowed because it runs later on the user's machine. */
+                if ((strcmp(ident, "env") == 0 || strcmp(ident, "option_env") == 0) &&
+                    after < len && buf[after] == '!') {
+                    return false;
+                }
+
                 /* Reject `include` when invoked as macro, path-qualified, imported, or aliased. */
                 if (strcmp(ident, "include") == 0) {
                     if ((after < len && buf[after] == '!') ||

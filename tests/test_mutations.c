@@ -763,6 +763,67 @@ done:
     return res;
 }
 
+static mut_result_t cat_rust_option_env(mut_ctx_t *c) {
+    if (!c->has_rustc) return MUT_SKIP;
+    unsigned base = mut_value(c);
+    unsigned mut  = mut_other(c, base);
+    char src[FCI_MAX_PATH], outdir[FCI_MAX_PATH], exe[FCI_MAX_PATH], text[256];
+    char saved[512];
+    bool had = mut_env_save("FASTCI_MUT_OPT_ENV", saved, sizeof(saved));
+    mut_result_t res = MUT_FAIL;
+
+    if (!mut_work_path(c, src, sizeof(src), "opt_env.rs") ||
+        !mut_work_path(c, outdir, sizeof(outdir), "opt_env_out") ||
+        !mut_work_path(c, exe, sizeof(exe),
+                       "opt_env_out/fci_mut_opt_env" MUT_EXE_EXT)) goto done;
+    if (fci_mkdir_p(outdir, NULL) != FCI_OK) goto done;
+    const char *source =
+        "fn main() {\n"
+        "    match option_env!(\"FASTCI_MUT_OPT_ENV\") {\n"
+        "        Some(s) if !s.is_empty() => std::process::exit(s.as_bytes()[0] as i32),\n"
+        "        _ => std::process::exit(99),\n"
+        "    }\n"
+        "}\n";
+    if (!mut_write_text(src, source, 0644U)) goto done;
+
+    const char *argv[17] = {
+        c->rustc, "--crate-name", "fci_mut_opt_env", "--crate-type", "bin",
+        "--edition", "2021", "-C", "debuginfo=0", "--out-dir", "opt_env_out",
+        "opt_env.rs"
+    };
+    (void)snprintf(text, sizeof(text), "A%u", base);
+    mut_env_set("FASTCI_MUT_OPT_ENV", text);
+    int code = 0;
+    if (!mut_run_fastci(c, c->work, argv, 12U, &code) || code != 0) {
+        res = MUT_SKIP;
+        goto done;
+    }
+    {
+        const char *run_argv[1] = {exe};
+        if (!mut_run_proc(c->work, run_argv, 1U, &code, NULL, 0U) ||
+            code != (int)'A') {
+            goto done;
+        }
+    }
+    (void)snprintf(text, sizeof(text), "B%u", mut);
+    mut_env_set("FASTCI_MUT_OPT_ENV", text);
+    if (fci_remove_file(exe) != FCI_OK) goto done;
+    if (!mut_run_fastci(c, c->work, argv, 12U, &code) || code != 0) goto done;
+    {
+        const char *run_argv[1] = {exe};
+        if (!mut_run_proc(c->work, run_argv, 1U, &code, NULL, 0U) ||
+            code != (int)'B') {
+            (void)snprintf(c->detail, sizeof(c->detail),
+                           "stale cached rustc output after option_env! change");
+            goto done;
+        }
+    }
+    res = MUT_PASS;
+done:
+    mut_env_set("FASTCI_MUT_OPT_ENV", had ? saved : NULL);
+    return res;
+}
+
 static mut_result_t cat_embed(mut_ctx_t *c) {
     if (!c->has_cc) return MUT_SKIP;
     char data[FCI_MAX_PATH], src[FCI_MAX_PATH];
@@ -1510,6 +1571,7 @@ static const mut_category_t k_categories[] = {
     {"link_archive",  cat_link_archive},
     {"link_startfile", cat_link_startfile},
     {"rust_cargo",    cat_rust_cargo},
+    {"rust_option_env", cat_rust_option_env},
     {"embed",         cat_embed},
     {"wp_include",    cat_wp_include},
     {"listing",       cat_listing},

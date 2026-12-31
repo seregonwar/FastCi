@@ -1005,15 +1005,22 @@ static void test_phase2_args_and_archive_safety(void) {
     EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c4, strlen(bad_c4), false));
 
     const char *safe_rs = "mod helper;\npub fn f() -> i32 { 42 }\n";
+    const char *safe_rs2 =
+        "fn f() -> Result<String, std::env::VarError> { std::env::var(\"HOME\") }\n";
     const char *bad_rs1 = "const S: &str = include_str!(\"/etc/passwd\");\n";
     const char *bad_rs2 = "const B: &[u8] = include_bytes!(\"../secret\");\n";
     const char *bad_rs3 = "#[path = \"../evil.rs\"]\nmod evil;\n";
     const char *bad_rs4 = "core::arch::global_asm!(\".incbin \\\"/etc/passwd\\\"\");\n";
+    const char *bad_rs5 = "const H: &str = env!(\"HOME\");\n";
+    const char *bad_rs6 = "const H: Option<&str> = option_env!(\"HOME\");\n";
     EXPECT_TRUE(fci_dist_worker_archive_source_safe((const uint8_t *)safe_rs, strlen(safe_rs), true));
+    EXPECT_TRUE(fci_dist_worker_archive_source_safe((const uint8_t *)safe_rs2, strlen(safe_rs2), true));
     EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_rs1, strlen(bad_rs1), true));
     EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_rs2, strlen(bad_rs2), true));
     EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_rs3, strlen(bad_rs3), true));
     EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_rs4, strlen(bad_rs4), true));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_rs5, strlen(bad_rs5), true));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_rs6, strlen(bad_rs6), true));
 
     /* Extended language detection for MSVC and Rust drivers. */
     EXPECT_TRUE(strcmp(fci_dist_client_lang("cl.exe", "a.c"), "msvc-c") == 0);
@@ -1216,6 +1223,48 @@ static void test_phase2_archive_msvc_and_rust_e2e(const svc_fixture_t *svc,
         }
     }
     free(data);
+
+    /* 4b. Rust compile-time env reads are not reproducible on a worker with a
+     * sanitized environment: the client must decline archive mode and fall back
+     * to local compilation, and the worker must reject such archives too. */
+    char rs_env_src[FCI_MAX_PATH], rs_env_obj[FCI_MAX_PATH];
+    EXPECT_TRUE(fci_path_join(rs_env_src, sizeof(rs_env_src), src_dir, "rs_env.rs") == FCI_OK);
+    EXPECT_TRUE(fci_path_join(rs_env_obj, sizeof(rs_env_obj), g_root, "p2_rust_env.rlib") == FCI_OK);
+    const char *rs_env_txt = "pub const H: &str = env!(\"FASTCI_DIST_ENV_TEST\");\n";
+    EXPECT_TRUE(fci_write_file_atomic(rs_env_src, rs_env_txt, strlen(rs_env_txt), 0644U, &err) == FCI_OK);
+    (void)fci_remove_file(rs_env_obj);
+    const char *rs_env_argv[6] = {
+        FASTCI_FAKE_CC, "--edition=2021", "--crate-type=lib", rs_env_src, "-o", rs_env_obj
+    };
+    memset(&req, 0, sizeof(req));
+    req.argv         = rs_env_argv;
+    req.argc         = 6U;
+    req.src_file     = rs_env_src;
+    req.obj_file     = rs_env_obj;
+    req.lang         = "rust";
+    req.archive_root = proj;
+    fci_err_clear(&err);
+    st = fci_dist_client_compile(&copts, &req, &err);
+    EXPECT_TRUE(st != FCI_OK);
+    EXPECT_TRUE(strstr(err.msg, "unsupported directive") != NULL);
+    EXPECT_TRUE(!fci_file_exists(rs_env_obj));
+
+    /* Opaque compile-time operand is likewise rejected. */
+    const char *rs_opt_txt =
+        "pub const H: Option<&str> = option_env!(concat!(\"FASTCI_DIST_ENV_\", \"TEST\"));\n";
+    EXPECT_TRUE(fci_write_file_atomic(rs_env_src, rs_opt_txt, strlen(rs_opt_txt), 0644U, &err) == FCI_OK);
+    memset(&req, 0, sizeof(req));
+    req.argv         = rs_env_argv;
+    req.argc         = 6U;
+    req.src_file     = rs_env_src;
+    req.obj_file     = rs_env_obj;
+    req.lang         = "rust";
+    req.archive_root = proj;
+    fci_err_clear(&err);
+    st = fci_dist_client_compile(&copts, &req, &err);
+    EXPECT_TRUE(st != FCI_OK);
+    EXPECT_TRUE(strstr(err.msg, "unsupported directive") != NULL);
+    EXPECT_TRUE(!fci_file_exists(rs_env_obj));
 
     /* 5. Worker rejects malicious raw FCIA archives (C escaping #include & Rust include_str!). */
     fci_dist_http_client_t hc;
