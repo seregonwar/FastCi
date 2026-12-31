@@ -24,6 +24,8 @@
 #include "fastci/statcache.h"
 #include "fastci/types.h"
 
+#include "json_pal.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17906,6 +17908,499 @@ static void test_compiler_exact_deps_kbuild_and_cow(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- Issue #224: native Prometheus & OpenTelemetry-friendly metrics export ---- */
+static JsonValue *metrics_test_obj(JsonValue *obj, const char *key) {
+    JsonValue *v = NULL;
+    if (obj == NULL || json_obj_get(obj, key, &v) != JSON_OK) return NULL;
+    return v;
+}
+
+static bool metrics_test_json_string_eq(JsonValue *v, const char *expect) {
+    const char *s = NULL;
+    uint32_t    slen = 0U;
+    if (v == NULL || json_get_string(v, &s, &slen) != JSON_OK) return false;
+    size_t elen = strlen(expect);
+    return (size_t)slen == elen && memcmp(s, expect, elen) == 0;
+}
+
+static JsonValue *metrics_test_find_metric(JsonValue *metrics, const char *name) {
+    uint32_t count = 0U;
+    if (metrics == NULL || json_get_arr_len(metrics, &count) != JSON_OK) return NULL;
+    for (uint32_t i = 0U; i < count; ++i) {
+        JsonValue *m = NULL;
+        if (json_arr_get(metrics, i, &m) != JSON_OK) continue;
+        if (metrics_test_json_string_eq(metrics_test_obj(m, "name"), name)) return m;
+    }
+    return NULL;
+}
+
+static bool metrics_test_otel_as_int(JsonValue *metric, bool gauge, const char *expect) {
+    if (metric == NULL) return false;
+    JsonValue *box = metrics_test_obj(metric, gauge ? "gauge" : "sum");
+    if (box == NULL) return false;
+    /* Exactly one of sum/gauge must be present. */
+    if (metrics_test_obj(metric, gauge ? "sum" : "gauge") != NULL) return false;
+    JsonValue *dps = metrics_test_obj(box, "dataPoints");
+    JsonValue *dp  = NULL;
+    if (dps == NULL || json_arr_get(dps, 0U, &dp) != JSON_OK) return false;
+    return metrics_test_json_string_eq(metrics_test_obj(dp, "asInt"), expect);
+}
+
+static bool metrics_test_otel_unit(JsonValue *metric, const char *expect) {
+    return metric != NULL && metrics_test_json_string_eq(metrics_test_obj(metric, "unit"), expect);
+}
+
+static bool metrics_test_otel_attr(JsonValue *attrs, const char *key, const char *expect) {
+    uint32_t count = 0U;
+    if (attrs == NULL || json_get_arr_len(attrs, &count) != JSON_OK) return false;
+    for (uint32_t i = 0U; i < count; ++i) {
+        JsonValue *attr = NULL;
+        if (json_arr_get(attrs, i, &attr) != JSON_OK) continue;
+        if (!metrics_test_json_string_eq(metrics_test_obj(attr, "key"), key)) continue;
+        JsonValue *val = metrics_test_obj(attr, "value");
+        if (metrics_test_json_string_eq(metrics_test_obj(val, "stringValue"), expect)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#if defined(FASTCI_TEST_BIN)
+static void metrics_test_prom_escape(const char *s, char *out, size_t cap) {
+    if (cap == 0U) return;
+    size_t n = 0U;
+    out[0] = '\0';
+    for (const unsigned char *p = (const unsigned char *)s; p != NULL && *p != '\0'; ++p) {
+        const char *rep = NULL;
+        char single[2];
+        single[0] = (char)*p;
+        single[1] = '\0';
+        if (*p == '\\') rep = "\\\\";
+        else if (*p == '"') rep = "\\\"";
+        else if (*p == '\n') rep = "\\n";
+        else if (*p < 0x20U || *p == 0x7FU) rep = " ";
+        else rep = single;
+        size_t rl = strlen(rep);
+        if (n + rl >= cap) break;
+        memcpy(out + n, rep, rl);
+        n += rl;
+        out[n] = '\0';
+    }
+}
+
+static bool metrics_test_prom_line(const char *text, const char *name,
+                                   const char *esc_label, const char *esc_reason,
+                                   const char *value) {
+    char line[4096];
+    int  n;
+    if (esc_reason != NULL) {
+        n = snprintf(line, sizeof(line), "%s{cache_dir=\"%s\",reason=\"%s\"} %s\n",
+                     name, esc_label, esc_reason, value);
+    } else {
+        n = snprintf(line, sizeof(line), "%s{cache_dir=\"%s\"} %s\n",
+                     name, esc_label, value);
+    }
+    return n > 0 && (size_t)n < sizeof(line) && strstr(text, line) != NULL;
+}
+
+static bool metrics_test_run_cli(const char *const *argv, size_t argc,
+                                 fci_proc_result_t *res, fci_err_t *err) {
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = argc;
+    spec.timeout_ms       = 30000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    memset(res, 0, sizeof(*res));
+    return fci_proc_run(&spec, res, err) == FCI_OK && !res->timed_out;
+}
+#endif /* FASTCI_TEST_BIN */
+
+static void test_metrics_native_export_render(void) {
+    fci_ccache_summary_t sum;
+    memset(&sum, 0, sizeof(sum));
+    sum.calls           = 13U;
+    sum.hits            = 5U;
+    sum.remote_hits     = 2U;
+    sum.misses          = 3U;
+    sum.uncacheable     = 2U;
+    sum.failed          = 1U;
+    sum.miss_exec_ns    = 900000000ULL;
+    sum.hit_total_ns    = 150000000ULL;
+    sum.direct_exec_ns  = 400000000ULL;
+    const char *reason0 = "reason \"q\" \\ path\nline";
+    const char *reason1 = "unsupported invocation";
+    EXPECT_TRUE(strlen(reason0) < sizeof(sum.top_reasons[0]));
+    EXPECT_TRUE(strlen(reason1) < sizeof(sum.top_reasons[0]));
+    memcpy(sum.top_reasons[0], reason0, strlen(reason0) + 1U);
+    memcpy(sum.top_reasons[1], reason1, strlen(reason1) + 1U);
+    sum.top_reason_counts[0] = 2U;
+    sum.top_reason_counts[1] = 1U;
+    sum.top_reason_count     = 2U;
+
+    fci_cas_stats_t cas;
+    memset(&cas, 0, sizeof(cas));
+    cas.entry_count         = 4U;
+    cas.total_archive_bytes = 1000U;
+    cas.total_meta_bytes    = 250U;
+    cas.total_logical_bytes = 4096U;
+
+    const char *label = "cache \"q\" \\ dir\nline";
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* Format name parsing. */
+    fci_metrics_format_t fmt = FCI_METRICS_PROMETHEUS;
+    EXPECT_EQ_U64(fci_metrics_format_from_name("prometheus", &fmt), FCI_OK);
+    EXPECT_EQ_U64(fmt, FCI_METRICS_PROMETHEUS);
+    EXPECT_EQ_U64(fci_metrics_format_from_name("otel-json", &fmt), FCI_OK);
+    EXPECT_EQ_U64(fmt, FCI_METRICS_OTEL_JSON);
+    EXPECT_EQ_U64(fci_metrics_format_from_name("", &fmt), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_metrics_format_from_name("bogus", &fmt), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_metrics_format_from_name(NULL, &fmt), FCI_ERR_INVAL);
+
+    /* Exact Prometheus text 0.0.4 output, including label escaping/order. */
+    char  *prom = NULL;
+    size_t plen = 0U;
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, FCI_METRICS_PROMETHEUS,
+                                     &prom, &plen, &err), FCI_OK);
+    EXPECT_TRUE(prom != NULL && plen > 0U && strlen(prom) == plen);
+    EXPECT_TRUE(prom[plen - 1U] == '\n');
+    static const char *const expected_lines[] = {
+        "# HELP fastci_cache_calls_total Total compiler-cache wrapper invocations recorded in stats.log.",
+        "# TYPE fastci_cache_calls_total counter",
+        "fastci_cache_calls_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 13",
+        "# HELP fastci_cache_hits_total Local compiler-cache hits (excludes remote hits).",
+        "# TYPE fastci_cache_hits_total counter",
+        "fastci_cache_hits_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 5",
+        "# HELP fastci_cache_remote_hits_total Compiler-cache hits served from the remote cache.",
+        "# TYPE fastci_cache_remote_hits_total counter",
+        "fastci_cache_remote_hits_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 2",
+        "# HELP fastci_cache_misses_total Compiler-cache misses that executed the compiler.",
+        "# TYPE fastci_cache_misses_total counter",
+        "fastci_cache_misses_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 3",
+        "# HELP fastci_cache_uncacheable_total Compiler-cache calls that were bypassed as uncacheable.",
+        "# TYPE fastci_cache_uncacheable_total counter",
+        "fastci_cache_uncacheable_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 2",
+        "# HELP fastci_cache_failed_total Compiler-cache calls where the wrapped tool exited non-zero.",
+        "# TYPE fastci_cache_failed_total counter",
+        "fastci_cache_failed_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1",
+        "# HELP fastci_cache_miss_exec_ns_total Compiler execution time on cache misses, in nanoseconds.",
+        "# TYPE fastci_cache_miss_exec_ns_total counter",
+        "fastci_cache_miss_exec_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 900000000",
+        "# HELP fastci_cache_hit_time_ns_total Wall time spent serving cache hits (including restore), in nanoseconds.",
+        "# TYPE fastci_cache_hit_time_ns_total counter",
+        "fastci_cache_hit_time_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 150000000",
+        "# HELP fastci_cache_direct_exec_ns_total Compiler execution time on uncacheable calls, in nanoseconds.",
+        "# TYPE fastci_cache_direct_exec_ns_total counter",
+        "fastci_cache_direct_exec_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 400000000",
+        "# HELP fastci_cache_time_saved_ns_total Estimated time saved by cache hits in nanoseconds (hits x average miss compile time minus hit time).",
+        "# TYPE fastci_cache_time_saved_ns_total gauge",
+        "fastci_cache_time_saved_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1950000000",
+        "# HELP fastci_cache_cas_entries Number of entries in the local CAS (actions and blobs).",
+        "# TYPE fastci_cache_cas_entries gauge",
+        "fastci_cache_cas_entries{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 4",
+        "# HELP fastci_cache_cas_archive_bytes Total archive/blob bytes stored in the local CAS.",
+        "# TYPE fastci_cache_cas_archive_bytes gauge",
+        "fastci_cache_cas_archive_bytes{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1000",
+        "# HELP fastci_cache_cas_meta_bytes Total metadata bytes stored in the local CAS.",
+        "# TYPE fastci_cache_cas_meta_bytes gauge",
+        "fastci_cache_cas_meta_bytes{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 250",
+        "# HELP fastci_cache_cas_total_bytes Total archive/blob plus metadata bytes stored in the local CAS.",
+        "# TYPE fastci_cache_cas_total_bytes gauge",
+        "fastci_cache_cas_total_bytes{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1250",
+        "# HELP fastci_cache_uncacheable_reasons_total Uncacheable compiler-cache calls grouped by reason.",
+        "# TYPE fastci_cache_uncacheable_reasons_total counter",
+        "fastci_cache_uncacheable_reasons_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\",reason=\"reason \\\"q\\\" \\\\ path\\nline\"} 2",
+        "fastci_cache_uncacheable_reasons_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\",reason=\"unsupported invocation\"} 1"
+    };
+    char expected[8192];
+    size_t off = 0U;
+    for (size_t i = 0U; i < sizeof(expected_lines) / sizeof(expected_lines[0]); ++i) {
+        int n = snprintf(expected + off, sizeof(expected) - off, "%s\n", expected_lines[i]);
+        EXPECT_TRUE(n > 0 && (size_t)n < sizeof(expected) - off);
+        off += (size_t)n;
+    }
+    EXPECT_EQ_U64(plen, off);
+    EXPECT_TRUE(memcmp(prom, expected, off) == 0);
+    free(prom);
+
+    /* OTLP JSON output: parse with sJson and verify resource/scope/metrics. */
+    char  *otel = NULL;
+    size_t olen = 0U;
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, FCI_METRICS_OTEL_JSON,
+                                     &otel, &olen, &err), FCI_OK);
+    EXPECT_TRUE(otel != NULL && olen > 0U && strlen(otel) == olen);
+    EXPECT_TRUE(otel[olen - 1U] == '\n');
+
+    JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    JsonError jerr = JSON_OK;
+    JsonValue *root = json_parse(ja, otel, olen, &jerr);
+    EXPECT_TRUE(root != NULL && jerr == JSON_OK);
+    free(otel);
+
+    JsonValue *attrs = json_path(root, "resourceMetrics[0].resource.attributes", NULL);
+    JsonValue *metrics = json_path(root, "resourceMetrics[0].scopeMetrics[0].metrics", NULL);
+    EXPECT_TRUE(attrs != NULL && metrics != NULL);
+    EXPECT_TRUE(metrics_test_otel_attr(attrs, "service.name", "fastci"));
+    EXPECT_TRUE(metrics_test_otel_attr(attrs, "service.version", FCI_VERSION_STR));
+    EXPECT_TRUE(metrics_test_otel_attr(attrs, "fastci.cache_dir", label));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "resourceMetrics[0].scopeMetrics[0].scope.name", NULL), "fastci"));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "resourceMetrics[0].scopeMetrics[0].scope.version", NULL),
+        FCI_VERSION_STR));
+
+    uint32_t mcount = 0U;
+    EXPECT_EQ_U64(json_get_arr_len(metrics, &mcount), JSON_OK);
+    EXPECT_EQ_U64(mcount, 15U);
+
+    static const struct {
+        const char *name;
+        const char *unit;
+        const char *value;
+        bool        gauge;
+    } expm[] = {
+        {"fastci_cache_calls_total", "1", "13", false},
+        {"fastci_cache_hits_total", "1", "5", false},
+        {"fastci_cache_remote_hits_total", "1", "2", false},
+        {"fastci_cache_misses_total", "1", "3", false},
+        {"fastci_cache_uncacheable_total", "1", "2", false},
+        {"fastci_cache_failed_total", "1", "1", false},
+        {"fastci_cache_miss_exec_ns_total", "ns", "900000000", false},
+        {"fastci_cache_hit_time_ns_total", "ns", "150000000", false},
+        {"fastci_cache_direct_exec_ns_total", "ns", "400000000", false},
+        {"fastci_cache_time_saved_ns_total", "ns", "1950000000", true},
+        {"fastci_cache_cas_entries", "1", "4", true},
+        {"fastci_cache_cas_archive_bytes", "By", "1000", true},
+        {"fastci_cache_cas_meta_bytes", "By", "250", true},
+        {"fastci_cache_cas_total_bytes", "By", "1250", true}
+    };
+    for (size_t i = 0U; i < sizeof(expm) / sizeof(expm[0]); ++i) {
+        JsonValue *m = metrics_test_find_metric(metrics, expm[i].name);
+        EXPECT_TRUE(m != NULL);
+        EXPECT_TRUE(metrics_test_otel_unit(m, expm[i].unit));
+        EXPECT_TRUE(metrics_test_otel_as_int(m, expm[i].gauge, expm[i].value));
+        if (!expm[i].gauge) {
+            JsonValue *sbox = metrics_test_obj(m, "sum");
+            JsonValue *mono = metrics_test_obj(sbox, "isMonotonic");
+            JsonValue *temp = metrics_test_obj(sbox, "aggregationTemporality");
+            bool    bv = false;
+            int64_t iv = 0;
+            EXPECT_TRUE(mono != NULL && json_get_bool(mono, &bv) == JSON_OK && bv);
+            EXPECT_TRUE(temp != NULL && json_get_int(temp, &iv) == JSON_OK && iv == 2);
+        }
+    }
+
+    JsonValue *rmetric = metrics_test_find_metric(metrics, "fastci_cache_uncacheable_reasons_total");
+    EXPECT_TRUE(rmetric != NULL);
+    EXPECT_TRUE(metrics_test_otel_unit(rmetric, "1"));
+    JsonValue *rsum = metrics_test_obj(rmetric, "sum");
+    JsonValue *rdps = metrics_test_obj(rsum, "dataPoints");
+    uint32_t   rcount = 0U;
+    EXPECT_EQ_U64(json_get_arr_len(rdps, &rcount), JSON_OK);
+    EXPECT_EQ_U64(rcount, 2U);
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        JsonValue *dp = NULL;
+        EXPECT_EQ_U64(json_arr_get(rdps, i, &dp), JSON_OK);
+        EXPECT_TRUE(metrics_test_json_string_eq(metrics_test_obj(dp, "asInt"),
+                                                i == 0U ? "2" : "1"));
+        EXPECT_TRUE(metrics_test_otel_attr(metrics_test_obj(dp, "attributes"), "reason",
+                                           i == 0U ? reason0 : reason1));
+    }
+    json_arena_destroy(ja);
+
+    /* NULL snapshot renders zero metrics; invalid arguments/format error. */
+    char  *zero = NULL;
+    size_t zlen = 0U;
+    EXPECT_EQ_U64(fci_metrics_render(NULL, NULL, NULL, FCI_METRICS_PROMETHEUS,
+                                     &zero, &zlen, &err), FCI_OK);
+    EXPECT_TRUE(zero != NULL && zlen > 0U);
+    EXPECT_TRUE(strstr(zero, "fastci_cache_calls_total{cache_dir=\"\"} 0\n") != NULL);
+    EXPECT_TRUE(strstr(zero, "fastci_cache_cas_total_bytes{cache_dir=\"\"} 0\n") != NULL);
+    free(zero);
+    zero = NULL;
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, FCI_METRICS_PROMETHEUS,
+                                     NULL, &zlen, &err), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, (fci_metrics_format_t)99,
+                                     &zero, &zlen, &err), FCI_ERR_INVAL);
+    EXPECT_TRUE(zero == NULL);
+}
+
+static void test_metrics_cli_export(void) {
+#if defined(FASTCI_TEST_BIN)
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], missing[FCI_MAX_PATH];
+    char cache[FCI_MAX_PATH], slog[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_metrics_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing, sizeof(missing), root, "no-such-cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(slog, sizeof(slog), cache, "stats.log"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(cache, &err), FCI_OK);
+
+    fci_proc_result_t res;
+
+    /* Missing cache dir: zero metrics, exit 0, directory is not created. */
+    const char *margv[6] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", missing,
+                            "--format", "prometheus"};
+    EXPECT_TRUE(metrics_test_run_cli(margv, 6U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && res.stdout_len > 0U);
+    EXPECT_TRUE(res.stdout_buf[res.stdout_len - 1U] == '\n');
+    char esc_missing[FCI_MAX_PATH * 2U];
+    metrics_test_prom_escape(missing, esc_missing, sizeof(esc_missing));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_calls_total",
+                                       esc_missing, NULL, "0"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_misses_total",
+                                       esc_missing, NULL, "0"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_entries",
+                                       esc_missing, NULL, "0"));
+    EXPECT_TRUE(strstr(res.stdout_buf, "# HELP fastci_cache_calls_total ") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "# TYPE fastci_cache_calls_total counter\n") != NULL);
+    EXPECT_TRUE(!fci_file_exists(missing) && !fci_is_dir(missing));
+    fci_proc_result_free(&res);
+
+    /* Known stats.log + one 5-byte CAS blob. */
+    const char *log_text =
+        "v1\thit\tgcc\t5\t20\t\n"
+        "v1\thit\tgcc\t5\t20\t\n"
+        "v1\trhit\tgcc\t5\t30\t\n"
+        "v1\tmiss\tgcc\t1000\t1100\t\n"
+        "v1\tmiss\tgcc\t2000\t2100\t\n"
+        "v1\tdirect\tclang\t50\t60\tunsupported \"quoted\" reason\n"
+        "v1\tfail\tgcc\t10\t90\tcompiler failed\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(slog, log_text, strlen(log_text), 0644U, &err), FCI_OK);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cache, 1U, &err), FCI_OK);
+    fci_digest_t blob_key;
+    fci_blake3("metrics-blob", 12U, &blob_key);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas, &blob_key, "hello", 5U, &err), FCI_OK);
+
+    char esc_cache[FCI_MAX_PATH * 2U];
+    char esc_reason[512];
+    metrics_test_prom_escape(cache, esc_cache, sizeof(esc_cache));
+    metrics_test_prom_escape("unsupported \"quoted\" reason", esc_reason, sizeof(esc_reason));
+
+    const char *pargv[5] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", cache,
+                            "--format=prometheus"};
+    EXPECT_TRUE(metrics_test_run_cli(pargv, 5U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && res.stdout_len > 0U);
+    EXPECT_TRUE(res.stdout_buf[res.stdout_len - 1U] == '\n');
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_calls_total", esc_cache, NULL, "7"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_hits_total", esc_cache, NULL, "2"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_remote_hits_total", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_misses_total", esc_cache, NULL, "2"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_uncacheable_total", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_failed_total", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_miss_exec_ns_total", esc_cache, NULL, "3000"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_hit_time_ns_total", esc_cache, NULL, "70"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_direct_exec_ns_total", esc_cache, NULL, "50"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_time_saved_ns_total", esc_cache, NULL, "4430"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_entries", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_archive_bytes", esc_cache, NULL, "5"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_meta_bytes", esc_cache, NULL, "0"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_total_bytes", esc_cache, NULL, "5"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_uncacheable_reasons_total",
+                                       esc_cache, esc_reason, "1"));
+    fci_proc_result_free(&res);
+
+    /* OTLP JSON output from the same cache parses with sJson. */
+    const char *oargv[6] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", cache,
+                            "--format", "otel-json"};
+    EXPECT_TRUE(metrics_test_run_cli(oargv, 6U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && res.stdout_len > 0U);
+    EXPECT_TRUE(res.stdout_buf[res.stdout_len - 1U] == '\n');
+    JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    JsonError  jerr = JSON_OK;
+    JsonValue *proot = json_parse(ja, res.stdout_buf, res.stdout_len, &jerr);
+    EXPECT_TRUE(proot != NULL && jerr == JSON_OK);
+    JsonValue *oattrs = json_path(proot, "resourceMetrics[0].resource.attributes", NULL);
+    JsonValue *ometrics = json_path(proot, "resourceMetrics[0].scopeMetrics[0].metrics", NULL);
+    EXPECT_TRUE(oattrs != NULL && ometrics != NULL);
+    EXPECT_TRUE(metrics_test_otel_attr(oattrs, "fastci.cache_dir", cache));
+    JsonValue *om = metrics_test_find_metric(ometrics, "fastci_cache_calls_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, false, "7"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_misses_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, false, "2"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_remote_hits_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, false, "1"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_time_saved_ns_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, true, "4430"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_cas_entries");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, true, "1"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_cas_archive_bytes");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, true, "5"));
+    JsonValue *rompt = metrics_test_find_metric(ometrics, "fastci_cache_uncacheable_reasons_total");
+    EXPECT_TRUE(rompt != NULL);
+    JsonValue *rdps = metrics_test_obj(metrics_test_obj(rompt, "sum"), "dataPoints");
+    JsonValue *rdp  = NULL;
+    EXPECT_EQ_U64(json_arr_get(rdps, 0U, &rdp), JSON_OK);
+    EXPECT_TRUE(metrics_test_json_string_eq(metrics_test_obj(rdp, "asInt"), "1"));
+    EXPECT_TRUE(metrics_test_otel_attr(metrics_test_obj(rdp, "attributes"), "reason",
+                                       "unsupported \"quoted\" reason"));
+    json_arena_destroy(ja);
+    fci_proc_result_free(&res);
+
+    /* Invalid format and unknown option return usage errors. */
+    const char *bargv[6] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", cache,
+                            "--format", "xml"};
+    EXPECT_TRUE(metrics_test_run_cli(bargv, 6U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 2U);
+    EXPECT_TRUE(res.stderr_buf != NULL && strstr(res.stderr_buf, "invalid --format") != NULL);
+    EXPECT_TRUE(res.stdout_len == 0U);
+    fci_proc_result_free(&res);
+
+    const char *uargv[3] = {FASTCI_TEST_BIN, "metrics", "--bogus"};
+    EXPECT_TRUE(metrics_test_run_cli(uargv, 3U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 2U);
+    EXPECT_TRUE(res.stderr_buf != NULL && strstr(res.stderr_buf, "unknown option") != NULL);
+    fci_proc_result_free(&res);
+
+    const char *hargv[3] = {FASTCI_TEST_BIN, "metrics", "--help"};
+    EXPECT_TRUE(metrics_test_run_cli(hargv, 3U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL &&
+                strstr(res.stdout_buf, "Usage: fastci metrics") != NULL &&
+                strstr(res.stdout_buf, "prometheus") != NULL &&
+                strstr(res.stdout_buf, "otel-json") != NULL);
+    fci_proc_result_free(&res);
+
+    const char *tophelp[2] = {FASTCI_TEST_BIN, "--help"};
+    EXPECT_TRUE(metrics_test_run_cli(tophelp, 2U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && strstr(res.stdout_buf, "fastci metrics") != NULL);
+    fci_proc_result_free(&res);
+
+#if !defined(FCI_OS_WINDOWS)
+    /* POSIX allows quotes/backslashes in directory names: CLI label escaping. */
+    char special[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(special, sizeof(special), root, "cache \"q\" \\ dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(special, &err), FCI_OK);
+    char sesc[FCI_MAX_PATH * 2U];
+    metrics_test_prom_escape(special, sesc, sizeof(sesc));
+    const char *sargv[5] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", special,
+                            "--format=prometheus"};
+    EXPECT_TRUE(metrics_test_run_cli(sargv, 5U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL &&
+                metrics_test_prom_line(res.stdout_buf, "fastci_cache_calls_total",
+                                       sesc, NULL, "0"));
+    EXPECT_TRUE(strstr(res.stdout_buf, "cache \\\"q\\\" \\\\ dir") != NULL);
+    fci_proc_result_free(&res);
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -18246,6 +18741,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_dep_scan_audit_regressions);
     RUN_TEST(test_ccache_audit_regressions);
     RUN_TEST(test_sched_remote_report_bench_audit);
+    RUN_TEST(test_metrics_native_export_render);
+    RUN_TEST(test_metrics_cli_export);
     RUN_TEST(test_ccache_remote_cache_hit_and_integrity);
     RUN_TEST(test_proc_clear_env);
     RUN_TEST(test_proc_run_concurrent_no_pipe_leak);
