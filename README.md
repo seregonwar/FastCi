@@ -405,7 +405,7 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds (`-DFASTCI_SANITIZE=ON`), and 5 libFuzzer targets (`-DFASTCI_FUZZ=ON`) exercised by CI smoke runs plus a weekly scheduled continuous fuzzing workflow. See [`SECURITY.md`](SECURITY.md) for the full threat model and vulnerability reporting policy.
+Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds (`-DFASTCI_SANITIZE=ON`), and 6 libFuzzer targets (`-DFASTCI_FUZZ=ON`: manifest, statcache, dependency scanner, HTTP route, distributed HTTP and hook parsers) exercised by CI smoke runs plus a weekly scheduled continuous fuzzing workflow. See [`SECURITY.md`](SECURITY.md) for the full threat model and vulnerability reporting policy.
 
 ---
 

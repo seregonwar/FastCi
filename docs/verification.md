@@ -11,7 +11,7 @@ class of high-impact bug; gating tools must be green before an official release.
 | Fil-C | memory-safety violations at runtime on real builds | CI `filc-linux` x86_64/aarch64 |
 | MSVC + MinGW GCC/Clang | Windows path/PAL/compiler-specific behavior | CI `native-windows`, `native-mingw` |
 | Mutation engine | stale cache hits, side outputs, env/toolchain invalidation | `fastci_mutations --seed random` |
-| libFuzzer smoke | parser/framing crashes (manifest, statcache, dep_scan, HTTP routes, distributed HTTP head) | CI clang job (10 s/target); weekly `Fuzzing` workflow in `.github/workflows/fuzz.yml` runs longer with a persisted corpus |
+| libFuzzer smoke | parser/framing crashes (manifest, statcache, dep_scan, HTTP routes, distributed HTTP head, hook registry/output JSON) | CI clang job (10 s/target); weekly `Fuzzing` workflow in `.github/workflows/fuzz.yml` runs 300 s/target on schedule with a persisted corpus |
 | FFI ABI + bindings | C ABI layout/argument/truncation/concurrency, Python ctypes wrapper, Rust crate | `fastci_ffi_tests` (CTest), `bindings/python/tests`, `bindings/rust/fastci-ffi` in CI |
 | Contract mismatch tests | unsupported/mismatched manifest, FCDM, FCS2, CAS metadata, FCIA and FFI versions are rejected, never reinterpreted (`docs/CONTRACTS.md`) | C/FFI contract regression tests in `tests/test_fastci.c` and `tests/test_ffi.c` |
 | Upstream parity corpus | direct-vs-cached compiler contract (ccache/sccache scenarios) | `tests/upstream/parity.py` |

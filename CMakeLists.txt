@@ -428,7 +428,7 @@ endif()
 
 # ---- libFuzzer Harnesses (Clang + ASan/UBSan) ----
 if(FASTCI_FUZZ AND NOT MSVC AND NOT FASTCI_IS_FILC)
-  foreach(_fuzz_name manifest statcache dep_scan http_route dist_http)
+  foreach(_fuzz_name manifest statcache dep_scan http_route dist_http hooks)
     add_executable(fuzz_${_fuzz_name} fuzz/fuzz_${_fuzz_name}.c)
     target_link_libraries(fuzz_${_fuzz_name} PRIVATE fastci_core)
     target_compile_options(fuzz_${_fuzz_name} PRIVATE
