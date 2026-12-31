@@ -483,3 +483,381 @@ fci_status_t fci_report_emit_gha(const char *out_path,
     free(sb.buf);
     return st;
 }
+
+/* ---- Native cache/CAS metrics (Prometheus 0.0.4 & OpenTelemetry OTLP JSON) ----
+ * Both formats expose the same metric set derived from `fastci cache stats`:
+ *   counts: calls, hits (local), remote_hits, misses, uncacheable, failed
+ *   timing: miss_exec_ns, hit_time_ns, direct_exec_ns, estimated time_saved_ns
+ *   storage (gauges from local CAS): entries, archive_bytes, meta_bytes, total_bytes
+ *   uncacheable_reasons_total{reason="..."} (counter per reasons from stats.log)
+ * All values are non-negative integers: Prometheus prints plain integers (no
+ * locale-dependent decimal formatting); OTLP JSON uses proto3 int64 strings
+ * ("asInt": "...") inside resourceMetrics/scopeMetrics with cumulative (2)
+ * sums for counters and gauges for point-in-time values. No timestamps are
+ * emitted so output is deterministic across runs. */
+
+typedef struct {
+    const char *name;
+    const char *help;
+    const char *unit;
+    bool        gauge; /* false: monotonic counter -> OTLP sum, true: OTLP gauge */
+    uint64_t    value;
+} metrics_point_t;
+
+static uint64_t metrics_sat_add(uint64_t a, uint64_t b) {
+    return (a > UINT64_MAX - b) ? UINT64_MAX : (a + b);
+}
+
+static uint64_t metrics_sat_mul(uint64_t a, uint64_t b) {
+    if (a == 0U || b == 0U) return 0U;
+    return (a > UINT64_MAX / b) ? UINT64_MAX : (a * b);
+}
+
+static uint64_t metrics_estimated_time_saved_ns(const fci_ccache_summary_t *c) {
+    uint64_t hits = metrics_sat_add(c->hits, c->remote_hits);
+    if (c->misses == 0U || hits == 0U) return 0U;
+    uint64_t avg_miss_ns = c->miss_exec_ns / c->misses;
+    uint64_t gross       = metrics_sat_mul(avg_miss_ns, hits);
+    return (gross > c->hit_total_ns) ? (gross - c->hit_total_ns) : 0U;
+}
+
+static void metrics_set_point(metrics_point_t *pt, const char *name, const char *help,
+                              const char *unit, bool gauge, uint64_t value) {
+    pt->name  = name;
+    pt->help  = help;
+    pt->unit  = unit;
+    pt->gauge = gauge;
+    pt->value = value;
+}
+
+static size_t metrics_build_points(const fci_ccache_summary_t *c,
+                                   const fci_cas_stats_t *k,
+                                   metrics_point_t *pts) {
+    size_t n = 0U;
+    metrics_set_point(&pts[n++], "fastci_cache_calls_total",
+        "Total compiler-cache wrapper invocations recorded in stats.log.",
+        "1", false, c->calls);
+    metrics_set_point(&pts[n++], "fastci_cache_hits_total",
+        "Local compiler-cache hits (excludes remote hits).",
+        "1", false, c->hits);
+    metrics_set_point(&pts[n++], "fastci_cache_remote_hits_total",
+        "Compiler-cache hits served from the remote cache.",
+        "1", false, c->remote_hits);
+    metrics_set_point(&pts[n++], "fastci_cache_misses_total",
+        "Compiler-cache misses that executed the compiler.",
+        "1", false, c->misses);
+    metrics_set_point(&pts[n++], "fastci_cache_uncacheable_total",
+        "Compiler-cache calls that were bypassed as uncacheable.",
+        "1", false, c->uncacheable);
+    metrics_set_point(&pts[n++], "fastci_cache_failed_total",
+        "Compiler-cache calls where the wrapped tool exited non-zero.",
+        "1", false, c->failed);
+    metrics_set_point(&pts[n++], "fastci_cache_miss_exec_ns_total",
+        "Compiler execution time on cache misses, in nanoseconds.",
+        "ns", false, c->miss_exec_ns);
+    metrics_set_point(&pts[n++], "fastci_cache_hit_time_ns_total",
+        "Wall time spent serving cache hits (including restore), in nanoseconds.",
+        "ns", false, c->hit_total_ns);
+    metrics_set_point(&pts[n++], "fastci_cache_direct_exec_ns_total",
+        "Compiler execution time on uncacheable calls, in nanoseconds.",
+        "ns", false, c->direct_exec_ns);
+    metrics_set_point(&pts[n++], "fastci_cache_time_saved_ns_total",
+        "Estimated time saved by cache hits in nanoseconds "
+        "(hits x average miss compile time minus hit time).",
+        "ns", true, metrics_estimated_time_saved_ns(c));
+    metrics_set_point(&pts[n++], "fastci_cache_cas_entries",
+        "Number of entries in the local CAS (actions and blobs).",
+        "1", true, k->entry_count);
+    metrics_set_point(&pts[n++], "fastci_cache_cas_archive_bytes",
+        "Total archive/blob bytes stored in the local CAS.",
+        "By", true, k->total_archive_bytes);
+    metrics_set_point(&pts[n++], "fastci_cache_cas_meta_bytes",
+        "Total metadata bytes stored in the local CAS.",
+        "By", true, k->total_meta_bytes);
+    metrics_set_point(&pts[n++], "fastci_cache_cas_total_bytes",
+        "Total archive/blob plus metadata bytes stored in the local CAS.",
+        "By", true, metrics_sat_add(k->total_archive_bytes, k->total_meta_bytes));
+    return n;
+}
+
+/* Prometheus label escaping: backslash, double-quote and line feed are
+ * escaped; other C0/DEL control bytes are replaced by spaces so a value can
+ * never break the line-oriented text format. */
+static bool sb_append_prom_label_value(strbuf_t *sb, const char *s) {
+    if (s == NULL) return true;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        if (*p == '\\') {
+            if (!sb_append(sb, "\\\\", 2U)) return false;
+        } else if (*p == '"') {
+            if (!sb_append(sb, "\\\"", 2U)) return false;
+        } else if (*p == '\n') {
+            if (!sb_append(sb, "\\n", 2U)) return false;
+        } else if (*p < 0x20U || *p == 0x7FU) {
+            if (!sb_append(sb, " ", 1U)) return false;
+        } else {
+            char c = (char)*p;
+            if (!sb_append(sb, &c, 1U)) return false;
+        }
+    }
+    return true;
+}
+
+static void prometheus_write_sample(strbuf_t *sb, const char *name,
+                                    const char *cache_dir, uint64_t value) {
+    (void)sb_appendf(sb, "%s{cache_dir=\"", name);
+    (void)sb_append_prom_label_value(sb, cache_dir);
+    (void)sb_appendf(sb, "\"} %llu\n", (unsigned long long)value);
+}
+
+static fci_status_t metrics_render_prometheus(const fci_ccache_summary_t *c,
+                                              const fci_cas_stats_t *k,
+                                              const char *cache_dir,
+                                              char **out, size_t *out_len,
+                                              fci_err_t *err) {
+    metrics_point_t pts[16];
+    size_t          n = metrics_build_points(c, k, pts);
+    strbuf_t        sb;
+    memset(&sb, 0, sizeof(sb));
+
+    for (size_t i = 0U; i < n; ++i) {
+        (void)sb_appendf(&sb, "# HELP %s %s\n# TYPE %s %s\n",
+                         pts[i].name, pts[i].help, pts[i].name,
+                         pts[i].gauge ? "gauge" : "counter");
+        prometheus_write_sample(&sb, pts[i].name, cache_dir, pts[i].value);
+    }
+    (void)sb_appendf(&sb,
+        "# HELP fastci_cache_uncacheable_reasons_total Uncacheable compiler-cache calls grouped by reason.\n"
+        "# TYPE fastci_cache_uncacheable_reasons_total counter\n");
+    size_t max_reasons = sizeof(c->top_reasons) / sizeof(c->top_reasons[0]);
+    for (size_t i = 0U; i < c->top_reason_count && i < max_reasons; ++i) {
+        (void)sb_appendf(&sb, "fastci_cache_uncacheable_reasons_total{cache_dir=\"");
+        (void)sb_append_prom_label_value(&sb, cache_dir);
+        (void)sb_appendf(&sb, "\",reason=\"");
+        (void)sb_append_prom_label_value(&sb, c->top_reasons[i]);
+        (void)sb_appendf(&sb, "\"} %llu\n",
+                         (unsigned long long)c->top_reason_counts[i]);
+    }
+
+    if (sb.buf == NULL || sb.oom) {
+        free(sb.buf);
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM building Prometheus metrics");
+    }
+    *out     = sb.buf;
+    *out_len = sb.len;
+    return FCI_OK;
+}
+
+static JsonValue *metrics_otel_string_attr(JsonArena *ja, const char *key, const char *value) {
+    JsonValue *attr = json_make_object(ja);
+    (void)json_obj_setz(attr, ja, "key", json_make_stringz(ja, key));
+    JsonValue *val = json_make_object(ja);
+    (void)json_obj_setz(val, ja, "stringValue",
+                        json_make_stringz(ja, value != NULL ? value : ""));
+    (void)json_obj_setz(attr, ja, "value", val);
+    return attr;
+}
+
+static JsonValue *metrics_otel_datapoint(JsonArena *ja, uint64_t value, const char *reason) {
+    JsonValue *dp = json_make_object(ja);
+    if (reason != NULL) {
+        JsonValue *attrs = json_make_array(ja);
+        (void)json_arr_push(attrs, ja, metrics_otel_string_attr(ja, "reason", reason));
+        (void)json_obj_setz(dp, ja, "attributes", attrs);
+    }
+    char num[32];
+    int  n = snprintf(num, sizeof(num), "%llu", (unsigned long long)value);
+    if (n < 0 || (size_t)n >= sizeof(num)) n = 0;
+    (void)json_obj_setz(dp, ja, "asInt",
+                        json_make_string(ja, num, (uint32_t)n));
+    return dp;
+}
+
+static JsonValue *metrics_otel_metric(JsonArena *ja, const metrics_point_t *pt) {
+    JsonValue *m = json_make_object(ja);
+    (void)json_obj_setz(m, ja, "name", json_make_stringz(ja, pt->name));
+    (void)json_obj_setz(m, ja, "description", json_make_stringz(ja, pt->help));
+    (void)json_obj_setz(m, ja, "unit", json_make_stringz(ja, pt->unit));
+
+    JsonValue *dps = json_make_array(ja);
+    (void)json_arr_push(dps, ja, metrics_otel_datapoint(ja, pt->value, NULL));
+    if (pt->gauge) {
+        JsonValue *g = json_make_object(ja);
+        (void)json_obj_setz(g, ja, "dataPoints", dps);
+        (void)json_obj_setz(m, ja, "gauge", g);
+    } else {
+        JsonValue *s = json_make_object(ja);
+        (void)json_obj_setz(s, ja, "dataPoints", dps);
+        (void)json_obj_setz(s, ja, "aggregationTemporality", json_make_int(ja, 2));
+        (void)json_obj_setz(s, ja, "isMonotonic", json_make_bool(ja, true));
+        (void)json_obj_setz(m, ja, "sum", s);
+    }
+    return m;
+}
+
+static fci_status_t metrics_render_otel_json(const fci_ccache_summary_t *c,
+                                             const fci_cas_stats_t *k,
+                                             const char *cache_dir,
+                                             char **out, size_t *out_len,
+                                             fci_err_t *err) {
+    JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+    if (ja == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM creating sJson arena for metrics");
+    }
+    metrics_point_t pts[16];
+    size_t          n = metrics_build_points(c, k, pts);
+
+    JsonValue *metrics = json_make_array(ja);
+    for (size_t i = 0U; i < n; ++i) {
+        (void)json_arr_push(metrics, ja, metrics_otel_metric(ja, &pts[i]));
+    }
+
+    /* Per-reason uncacheable counter; dataPoints is empty when none exist. */
+    JsonValue *reason_m = json_make_object(ja);
+    (void)json_obj_setz(reason_m, ja, "name",
+                        json_make_stringz(ja, "fastci_cache_uncacheable_reasons_total"));
+    (void)json_obj_setz(reason_m, ja, "description",
+                        json_make_stringz(ja, "Uncacheable compiler-cache calls grouped by reason."));
+    (void)json_obj_setz(reason_m, ja, "unit", json_make_stringz(ja, "1"));
+    JsonValue *reason_dps   = json_make_array(ja);
+    size_t     max_reasons  = sizeof(c->top_reasons) / sizeof(c->top_reasons[0]);
+    for (size_t i = 0U; i < c->top_reason_count && i < max_reasons; ++i) {
+        (void)json_arr_push(reason_dps, ja,
+                            metrics_otel_datapoint(ja, c->top_reason_counts[i],
+                                                   c->top_reasons[i]));
+    }
+    JsonValue *reason_sum = json_make_object(ja);
+    (void)json_obj_setz(reason_sum, ja, "dataPoints", reason_dps);
+    (void)json_obj_setz(reason_sum, ja, "aggregationTemporality", json_make_int(ja, 2));
+    (void)json_obj_setz(reason_sum, ja, "isMonotonic", json_make_bool(ja, true));
+    (void)json_obj_setz(reason_m, ja, "sum", reason_sum);
+    (void)json_arr_push(metrics, ja, reason_m);
+
+    JsonValue *attrs = json_make_array(ja);
+    (void)json_arr_push(attrs, ja, metrics_otel_string_attr(ja, "service.name", "fastci"));
+    (void)json_arr_push(attrs, ja, metrics_otel_string_attr(ja, "service.version", FCI_VERSION_STR));
+    (void)json_arr_push(attrs, ja, metrics_otel_string_attr(ja, "fastci.cache_dir", cache_dir));
+    JsonValue *resource = json_make_object(ja);
+    (void)json_obj_setz(resource, ja, "attributes", attrs);
+
+    JsonValue *scope = json_make_object(ja);
+    (void)json_obj_setz(scope, ja, "name", json_make_stringz(ja, "fastci"));
+    (void)json_obj_setz(scope, ja, "version", json_make_stringz(ja, FCI_VERSION_STR));
+    JsonValue *scope_metrics = json_make_object(ja);
+    (void)json_obj_setz(scope_metrics, ja, "scope", scope);
+    (void)json_obj_setz(scope_metrics, ja, "metrics", metrics);
+    JsonValue *scope_arr = json_make_array(ja);
+    (void)json_arr_push(scope_arr, ja, scope_metrics);
+
+    JsonValue *rm = json_make_object(ja);
+    (void)json_obj_setz(rm, ja, "resource", resource);
+    (void)json_obj_setz(rm, ja, "scopeMetrics", scope_arr);
+    JsonValue *rm_arr = json_make_array(ja);
+    (void)json_arr_push(rm_arr, ja, rm);
+
+    JsonValue *root = json_make_object(ja);
+    (void)json_obj_setz(root, ja, "resourceMetrics", rm_arr);
+
+    JsonWriteOpts wopts;
+    memset(&wopts, 0, sizeof(wopts));
+    wopts.pretty      = true;
+    wopts.indent      = 2U;
+    wopts.trailing_nl = true;
+
+    char  *text = NULL;
+    size_t text_len = 0U;
+    JsonError je = json_write_arena(root, ja, &text, &text_len, &wopts);
+    if (je != JSON_OK || text == NULL) {
+        json_arena_destroy(ja);
+        return fci_err_set(err, FCI_ERR_IO, "sJson write failed for metrics");
+    }
+    char *copy = (char *)malloc(text_len + 1U);
+    if (copy == NULL) {
+        json_arena_destroy(ja);
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM copying OTLP metrics JSON");
+    }
+    memcpy(copy, text, text_len);
+    copy[text_len] = '\0';
+    json_arena_destroy(ja);
+
+    *out     = copy;
+    *out_len = text_len;
+    return FCI_OK;
+}
+
+fci_status_t fci_metrics_format_from_name(const char *name, fci_metrics_format_t *out) {
+    if (name == NULL || out == NULL) return FCI_ERR_INVAL;
+    if (strcmp(name, "prometheus") == 0) {
+        *out = FCI_METRICS_PROMETHEUS;
+        return FCI_OK;
+    }
+    if (strcmp(name, "otel-json") == 0) {
+        *out = FCI_METRICS_OTEL_JSON;
+        return FCI_OK;
+    }
+    return FCI_ERR_INVAL;
+}
+
+fci_status_t fci_metrics_render(const fci_ccache_summary_t *cache_in,
+                                const fci_cas_stats_t *cas_in,
+                                const char *cache_dir,
+                                fci_metrics_format_t format,
+                                char **out, size_t *out_len,
+                                fci_err_t *err) {
+    if (out == NULL || out_len == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid metrics_render arguments");
+    }
+    *out     = NULL;
+    *out_len = 0U;
+
+    fci_ccache_summary_t zero_cache;
+    const fci_ccache_summary_t *cache = cache_in;
+    if (cache == NULL) {
+        memset(&zero_cache, 0, sizeof(zero_cache));
+        cache = &zero_cache;
+    }
+    fci_cas_stats_t zero_cas;
+    const fci_cas_stats_t *cas = cas_in;
+    if (cas == NULL) {
+        memset(&zero_cas, 0, sizeof(zero_cas));
+        cas = &zero_cas;
+    }
+    const char *cdir = cache_dir != NULL ? cache_dir : "";
+
+    if (format == FCI_METRICS_PROMETHEUS) {
+        return metrics_render_prometheus(cache, cas, cdir, out, out_len, err);
+    }
+    if (format == FCI_METRICS_OTEL_JSON) {
+        return metrics_render_otel_json(cache, cas, cdir, out, out_len, err);
+    }
+    return fci_err_set(err, FCI_ERR_INVAL, "unsupported metrics format");
+}
+
+fci_status_t fci_metrics_collect(const char *cache_dir,
+                                 fci_metrics_format_t format,
+                                 char **out, size_t *out_len,
+                                 fci_err_t *err) {
+    const char *cdir = (cache_dir != NULL && cache_dir[0] != '\0')
+                       ? cache_dir
+                       : fci_ccache_default_cache_dir();
+
+    fci_ccache_summary_t cache;
+    fci_status_t st = fci_ccache_summary(cdir, &cache, err);
+    if (st != FCI_OK) return st;
+
+    fci_cas_stats_t cas;
+    memset(&cas, 0, sizeof(cas));
+    if (fci_is_dir(cdir)) {
+        fci_cas_t cas_ctx;
+        memset(&cas_ctx, 0, sizeof(cas_ctx));
+        size_t clen = strlen(cdir);
+        if (clen >= sizeof(cas_ctx.root_dir)) {
+            return fci_err_set(err, FCI_ERR_LIMIT, "cache path too long");
+        }
+        memcpy(cas_ctx.root_dir, cdir, clen + 1U);
+        /* fci_cas_stats only reads root_dir; skip fci_cas_open so collecting
+         * metrics never creates cache subdirectories in an empty directory. */
+        st = fci_cas_stats(&cas_ctx, &cas, err);
+        if (st != FCI_OK) return st;
+    }
+    return fci_metrics_render(&cache, &cas, cdir, format, out, out_len, err);
+}

@@ -138,8 +138,15 @@ runs:
           cp "$BUILD_DIR/fastci" "$INSTALL_DIR/fastci"
           chmod +x "$INSTALL_DIR/fastci"
           mkdir -p "$INSTALL_DIR/lib"
-          if [ -f "$BUILD_DIR/libfastci_ffi.so" ]; then cp "$BUILD_DIR/libfastci_ffi.so" "$INSTALL_DIR/lib/"; fi
-          if [ -f "$BUILD_DIR/libfastci_ffi.dylib" ]; then cp "$BUILD_DIR/libfastci_ffi.dylib" "$INSTALL_DIR/lib/"; fi
+          FFI_LIB="$BUILD_DIR/libfastci_ffi.so"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            FFI_LIB="$BUILD_DIR/libfastci_ffi.dylib"
+          fi
+          if [ ! -f "$FFI_LIB" ]; then
+            echo "::error::missing FastCi FFI shared library: $FFI_LIB" >&2
+            exit 1
+          fi
+          cp "$FFI_LIB" "$INSTALL_DIR/lib/"
           cp -R "$ACTION_PATH/include" "$INSTALL_DIR/"
         else
           OS_RAW="$(uname -s)"
@@ -264,11 +271,14 @@ runs:
           $buildDir = Join-Path $env:RUNNER_TEMP "fastci-src-build"
           cmake -S $env:ACTION_PATH -B $buildDir -DFASTCI_ASM=ON -DFASTCI_TESTS=OFF
           cmake --build $buildDir --config Release --parallel
-          Copy-Item (Join-Path $buildDir "Release\fastci.exe") (Join-Path $installDir "fastci.exe")
-          Copy-Item (Join-Path $buildDir "Release\fastci_ffi.dll") (Join-Path $installDir "fastci_ffi.dll")
-          if (Test-Path (Join-Path $buildDir "Release\fastci_ffi.lib")) {
-            Copy-Item (Join-Path $buildDir "Release\fastci_ffi.lib") (Join-Path $installDir "fastci_ffi.lib")
+          $ffiDll = Join-Path $buildDir "Release\fastci_ffi.dll"
+          $ffiLib = Join-Path $buildDir "Release\fastci_ffi.lib"
+          if (-not (Test-Path $ffiDll) -or -not (Test-Path $ffiLib)) {
+            throw "missing FastCi FFI artifacts in $buildDir\Release (expected fastci_ffi.dll and fastci_ffi.lib)"
           }
+          Copy-Item (Join-Path $buildDir "Release\fastci.exe") (Join-Path $installDir "fastci.exe")
+          Copy-Item $ffiDll (Join-Path $installDir "fastci_ffi.dll")
+          Copy-Item $ffiLib (Join-Path $installDir "fastci_ffi.lib")
           Copy-Item (Join-Path $env:ACTION_PATH "include") (Join-Path $installDir "include") -Recurse
         } else {
           $ver = $env:INPUT_VERSION

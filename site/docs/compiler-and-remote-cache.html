@@ -88,7 +88,7 @@
         <li><strong>Supported compilers:</strong> GCC, Clang, MSVC <code>cl.exe</code>, <code>clang-cl</code>, Fil-C, <code>rustc</code>, <code>zig</code>, <code>swiftc</code>, <code>nasm</code>, <code>yasm</code>, <code>as</code>, <code>ml64</code>.</li>
         <li><strong>Supported linkers:</strong> <code>ld</code>, <code>lld</code>, <code>gold</code>, <code>ar</code>, <code>llvm-ar</code>, <code>lib.exe</code>. MSVC <code>link.exe</code> steps pass through uncached.</li>
         <li><strong>Direct-Mode Manifest:</strong> On the first compile, FastCi parses compiler depfiles (<code>-MD</code> / <code>/showIncludes</code>) and records every header path and hash. On subsequent builds, FastCi verifies headers in-process via Statcache v5 (<code>FCS2</code>) / NTFS USN and restores the cached <code>.o</code>/<code>.obj</code> <strong>without ever spawning the compiler or preprocessor</strong>.</li>
-        <li><strong>Preprocessor Cache:</strong> Set <code>FASTCI_PP_CACHE=1</code> on Windows/MSVC to cache preprocessed output when direct mode misses.</li>
+        <li><strong>Link Cache:</strong> GCC/Clang/MinGW link invocations are keyed on every input object, archive, library, linker script, and resolved startup/runtime file; MSVC <code>link.exe</code> passes through uncached.</li>
       </ul>
 
 <pre data-label="CMake + Ninja (C / C++)"><code>export CMAKE_C_COMPILER_LAUNCHER=fastci
@@ -111,7 +111,7 @@ fastci stats</code></pre>
       </div>
 
       <h2 id="remote-cas">2. Shared Remote CAS Server (<code>remote-serve</code>)</h2>
-      <p>FastCi includes a lightweight, persistent-connection HTTP/1.1 Remote CAS server with bearer-token authentication and size-bounded LRU storage:</p>
+      <p>FastCi includes a lightweight, persistent-connection HTTP/1.1 Remote CAS server with bearer-token authentication and size-bounded oldest-mtime eviction:</p>
 
 <pre data-label="Server (self-hosted runner or build VM)"><code>export FASTCI_REMOTE_TOKEN="$SECRET_CAS_TOKEN"
 fastci remote-serve \
@@ -132,7 +132,7 @@ export FASTCI_REMOTE_READ_ONLY=1</code></pre>
       </div>
 
       <h2 id="distributed">3. Distributed Compilation (<code>dist-serve</code> &amp; <code>dist-worker</code>)</h2>
-      <p>For large C/C++ clean builds where even a warm cache is cold (e.g., editing a core header), FastCi's distributed mode dispatches preprocessed translation units across a pool of workers over HTTP/1.1 with <strong>FCIA v1</strong> archive framing and BLAKE3 integrity verification.</p>
+      <p>For large C/C++ clean builds where even a warm cache is cold (e.g., editing a core header), FastCi's distributed mode dispatches translation units across a pool of workers over HTTP/1.1 using <code>preproc</code> (C/C++) or <strong>FCIA v1</strong> archive transport with BLAKE3 integrity verification.</p>
 
 <pre data-label="1. Start the Coordinator (dist-serve)"><code>export FASTCI_DIST_TOKEN="$SECRET_DIST_TOKEN"
 fastci dist-serve --host 0.0.0.0 --port 8981</code></pre>
@@ -146,14 +146,14 @@ fastci dist-worker \
   --slots 8 \
   --sandbox bwrap</code></pre>
 
-<pre data-label="3. Point Clients at the Cluster"><code>export FASTCI_DIST_URL=http://coordinator.internal:9090
+<pre data-label="3. Point Clients at the Cluster"><code>export FASTCI_DIST_URL=http://coordinator.internal:8981
 export FASTCI_DIST_TOKEN="$FASTCI_DIST_TOKEN"
-export FASTCI_DIST_LOCAL_FALLBACK=1
+# Any network error or unsupported flag falls back to local compilation.
 cmake --build build --parallel 32</code></pre>
 
       <ul>
         <li><strong>Sandboxing:</strong> On Linux, workers isolate each compile task using Bubblewrap (<code>bwrap</code>) with unshared network/PID/IPC namespaces, read-only toolchain mounts, and strict <code>RLIMIT_CPU</code> / <code>RLIMIT_AS</code> / <code>RLIMIT_FSIZE</code> limits.</li>
-        <li><strong>Graceful Fallback:</strong> With <code>FASTCI_DIST_LOCAL_FALLBACK=1</code> (default), any network error or unsupported flag falls back transparently to local compilation so builds never flake.</li>
+        <li><strong>Graceful Fallback:</strong> Any network error or unsupported flag falls back transparently to local compilation so builds never flake (set <code>FASTCI_DIST=0</code> to disable distributed offload entirely).</li>
       </ul>
 
       <h2 id="cache-maintenance">4. Cache Inspection &amp; Garbage Collection</h2>
@@ -162,10 +162,10 @@ fastci stats
 fastci cache stats --json
 
 # Prune oldest artifacts down to 2 GiB
-fastci cache gc --max-size-mb 2048
+fastci cache gc --max-mb 2048
 
 # Reset everything cleanly
-fastci cache clean</code></pre>
+fastci cache clear</code></pre>
 
       <div class="docs-pager">
         <a class="pager-card" href="./manifest-reference.html">

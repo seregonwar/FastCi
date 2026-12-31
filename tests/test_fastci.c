@@ -24,6 +24,8 @@
 #include "fastci/statcache.h"
 #include "fastci/types.h"
 
+#include "json_pal.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,9 +46,11 @@
 #  include <arpa/inet.h>
 #  include <poll.h>
 #  include <pthread.h>
+#  include <signal.h>
 #  include <sys/socket.h>
 #  include <sys/stat.h>
 #  include <sys/time.h>
+#  include <sys/wait.h>
 #  include <time.h>
 #  include <unistd.h>
 #endif
@@ -722,15 +726,24 @@ static void test_cas_roundtrip_and_gc(void) {
     free(rd1);
     free(rd2);
 
-    /* Tampering with .slz archive must cause BLAKE3 verification to treat entry as miss */
+    /* Tampering with .slz archive must cause BLAKE3 verification to treat entry as miss
+     * and quarantine both metadata and archive. */
     char hex[65];
     char obj_path[FCI_MAX_PATH + 128U];
+    char meta_path[FCI_MAX_PATH + 128U];
     fci_digest_to_hex(&key, hex);
     (void)snprintf(obj_path, sizeof(obj_path), "%s/objects/%.2s/%s.slz", cdir, hex, hex);
+    (void)snprintf(meta_path, sizeof(meta_path), "%s/meta/%.2s/%s.json", cdir, hex, hex);
     EXPECT_EQ_U64(fci_write_file_atomic(obj_path, "CORRUPT", 7U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
     EXPECT_TRUE(!rest.hit);
     fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    fci_cas_stats_t qst;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &qst, &err), FCI_OK);
+    EXPECT_EQ_U64(qst.quarantined_entries, 1U);
+    EXPECT_TRUE(qst.quarantined_bytes > 0U);
 
     /* LRU GC with 0 byte budget evicts everything. Stale tmp staging files are
      * also reclaimed; fresh in-flight temp files are preserved. */
@@ -744,8 +757,9 @@ static void test_cas_roundtrip_and_gc(void) {
                                               old_mtime_ms * 1000000LL));
     fci_cas_stats_t gs;
     EXPECT_EQ_U64(fci_cas_gc(&cas, 0ULL, &gs, &err), FCI_OK);
-    EXPECT_EQ_U64(gs.evicted_entries, 1U);
+    EXPECT_EQ_U64(gs.evicted_entries, 0U);
     EXPECT_EQ_U64(gs.entry_count, 0U);
+    EXPECT_EQ_U64(gs.quarantined_entries, 1U);
     EXPECT_TRUE(!fci_file_exists(tmp_stale));
     EXPECT_TRUE(fci_file_exists(tmp_fresh));
 
@@ -1809,6 +1823,232 @@ static void test_link_cache(void) {
     EXPECT_EQ_U64(st4.exit_code, 0);
     EXPECT_TRUE(st4.cacheable && !st4.cache_hit && fci_file_exists(app));
 
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 8b2. Linker file inputs in -Wl, segments and -Xlinker values ---- */
+static void test_link_cache_linker_arg_inputs(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *ar = fci_getenv("AR");
+    if (ar == NULL || ar[0] == '\0') ar = "ar";
+    const char *probe_cc[2] = {cc, "--version"};
+    const char *probe_ar[2] = {ar, "--version"};
+    if (!link_test_run(probe_cc, 2U) || !link_test_run(probe_ar, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], dep_src[FCI_MAX_PATH];
+    char dep_obj[FCI_MAX_PATH], main_src[FCI_MAX_PATH], main_obj[FCI_MAX_PATH];
+    char lib[FCI_MAX_PATH], libimpl[FCI_MAX_PATH], script[FCI_MAX_PATH];
+    char app[FCI_MAX_PATH], direct[FCI_MAX_PATH];
+    char wl_whole[FCI_MAX_PATH * 2U], wl_plain[FCI_MAX_PATH + 16U];
+    char wl_script[FCI_MAX_PATH + 16U];
+    (void)snprintf(root, sizeof(root), ".fastci_t_linkargs_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), root, "dep.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_obj, sizeof(dep_obj), root, "dep.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lib, sizeof(lib), root, "libdep.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(libimpl, sizeof(libimpl), root, "libimpl.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(script, sizeof(script), root, "dep.ld"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct, sizeof(direct), root, "direct"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *dep1 = "int fci_dep(void) { return 17; }\n";
+    const char *dep2 = "int fci_dep(void) { return 29; }\n";
+    const char *main_text = "int fci_dep(void); int main(void) { return fci_dep(); }\n";
+    const char *script_text = "GROUP ( \"libimpl.a\" )\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_text, strlen(main_text),
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(script, script_text, strlen(script_text),
+                                        0644U, &err), FCI_OK);
+    const char *cc_dep[5] = {cc, "-c", dep_src, "-o", dep_obj};
+    const char *cc_main[5] = {cc, "-c", main_src, "-o", main_obj};
+    EXPECT_TRUE(link_test_run(cc_main, 5U));
+
+    (void)snprintf(wl_whole, sizeof(wl_whole),
+                   "-Wl,--whole-archive,%s,--no-whole-archive", lib);
+    (void)snprintf(wl_plain, sizeof(wl_plain), "-Wl,%s", lib);
+    (void)snprintf(wl_script, sizeof(wl_script), "-Wl,%s", script);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *run_app[1] = {app};
+    int code = -1;
+
+    for (unsigned form = 0U; form < 3U; ++form) {
+        const char *extra[2];
+        size_t      extra_n = 1U;
+        if (form == 0U) {
+            extra[0] = wl_whole;
+        } else if (form == 1U) {
+            extra[0] = wl_plain;
+        } else {
+            extra[0] = "-Xlinker";
+            extra[1] = lib;
+            extra_n  = 2U;
+        }
+        const char *link_argv[8];
+        size_t      n = 0U;
+        link_argv[n++] = cc;
+        link_argv[n++] = main_obj;
+        for (size_t i = 0U; i < extra_n; ++i) link_argv[n++] = extra[i];
+        link_argv[n++] = "-o";
+        link_argv[n++] = app;
+        link_argv[n]   = NULL;
+
+        EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err),
+                      FCI_OK);
+        EXPECT_TRUE(link_test_run(cc_dep, 5U));
+        const char *ar_argv[5] = {ar, "rcs", lib, dep_obj};
+        EXPECT_TRUE(link_test_run(ar_argv, 4U));
+
+        const char *probe_argv[8];
+        size_t      pn = 0U;
+        probe_argv[pn++] = cc;
+        probe_argv[pn++] = main_obj;
+        for (size_t i = 0U; i < extra_n; ++i) probe_argv[pn++] = extra[i];
+        probe_argv[pn++] = "-o";
+        probe_argv[pn++] = direct;
+        probe_argv[pn]   = NULL;
+        if (!link_test_run(probe_argv, pn)) {
+            continue;
+        }
+
+        (void)fci_remove_file(app);
+        fci_ccache_stats_t st1, st2, st3;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, n, &st1, &err), FCI_OK);
+        EXPECT_EQ_U64(st1.exit_code, 0);
+        EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 17);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep2, strlen(dep2), 0644U, &err),
+                      FCI_OK);
+        EXPECT_TRUE(link_test_run(cc_dep, 5U));
+        EXPECT_TRUE(link_test_run(ar_argv, 4U));
+        EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, n, &st2, &err), FCI_OK);
+        EXPECT_EQ_U64(st2.exit_code, 0);
+        EXPECT_TRUE(st2.cacheable && !st2.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 29);
+
+        EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, n, &st3, &err), FCI_OK);
+        EXPECT_EQ_U64(st3.exit_code, 0);
+        EXPECT_TRUE(st3.cacheable && st3.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 29);
+    }
+
+    /* A GNU ld script passed through -Wl, must recurse into its archive. */
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err),
+                  FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    const char *arl_argv[5] = {ar, "rcs", libimpl, dep_obj};
+    EXPECT_TRUE(link_test_run(arl_argv, 4U));
+    const char *script_probe[7] = {cc, main_obj, "-L", root, wl_script, "-o", direct};
+    if (link_test_run(script_probe, 7U)) {
+        const char *script_argv[7] = {cc, main_obj, "-L", root, wl_script, "-o", app};
+        (void)fci_remove_file(app);
+        fci_ccache_stats_t s1, s2;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, script_argv, 7U, &s1, &err), FCI_OK);
+        EXPECT_EQ_U64(s1.exit_code, 0);
+        EXPECT_TRUE(s1.cacheable && !s1.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 17);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep2, strlen(dep2), 0644U, &err),
+                      FCI_OK);
+        EXPECT_TRUE(link_test_run(cc_dep, 5U));
+        EXPECT_TRUE(link_test_run(arl_argv, 4U));
+        EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, script_argv, 7U, &s2, &err), FCI_OK);
+        EXPECT_EQ_U64(s2.exit_code, 0);
+        EXPECT_TRUE(s2.cacheable && !s2.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 29);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 8b3. Link key includes LD_RUN_PATH and diagnostic/locale env ---- */
+static void test_link_cache_env_key(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe_cc[2] = {cc, "--version"};
+    if (!link_test_run(probe_cc, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    char app[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_linkenv_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int main(void) { return 0; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    const char *cc_src[5] = {cc, "-c", src, "-o", obj};
+    EXPECT_TRUE(link_test_run(cc_src, 5U));
+
+    test_env_slot_t slot[2];
+    slot[0].name = "LD_RUN_PATH";
+    slot[1].name = "LANG";
+    test_env_save_all(slot, 2U);
+    test_env_set_var("LD_RUN_PATH", "/opt/fastci_rpath_one");
+    test_env_set_var("LANG", "C");
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[4] = {cc, obj, "-o", app};
+    fci_ccache_stats_t st1, st2, st3, st4, st5;
+
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LD_RUN_PATH", "/opt/fastci_rpath_two");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && !st2.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LD_RUN_PATH", "/opt/fastci_rpath_one");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && st3.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LANG", "it_IT.UTF-8");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st4, &err), FCI_OK);
+    EXPECT_EQ_U64(st4.exit_code, 0);
+    EXPECT_TRUE(st4.cacheable && !st4.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LANG", "C");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st5, &err), FCI_OK);
+    EXPECT_EQ_U64(st5.exit_code, 0);
+    EXPECT_TRUE(st5.cacheable && st5.cache_hit && fci_file_exists(app));
+
+    test_env_restore_all(slot, 2U);
     (void)fci_remove_tree(root, NULL);
 #endif
 }
@@ -12323,6 +12563,223 @@ static void test_job_timeout_background_children(void) {
     fci_proc_result_free(&res);
 }
 
+#if !defined(FCI_OS_WINDOWS)
+/* POSIX spawn setup failures (chdir/execve) must surface as FCI_ERR_SPAWN
+ * rather than FCI_OK with exit code 126/127; sandbox timeout stays bounded. */
+static void test_posix_proc_spawn_errors(void) {
+    char root[FCI_MAX_PATH], missing_cwd[FCI_MAX_PATH], script[FCI_MAX_PATH];
+    char missing_exe[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_posixspawn_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing_cwd, sizeof(missing_cwd), root, "no_such_dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(script, sizeof(script), root, "bad_interp.sh"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing_exe, sizeof(missing_exe), root, "missing_exe"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* Executable resolves (/bin/sh), but child chdir fails. */
+    const char *argv_sh[3] = {"/bin/sh", "-c", "exit 0"};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv_sh;
+    spec.argc = 3U;
+    spec.cwd  = missing_cwd;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* Same failure with sandbox enabled exercises the sandbox handshake path. */
+    memset(&spec, 0, sizeof(spec));
+    spec.argv                = argv_sh;
+    spec.argc                = 3U;
+    spec.cwd                 = missing_cwd;
+    spec.sandbox.enable      = true;
+    spec.sandbox.disable_core = true;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* Nonexistent executable. */
+    const char *argv_missing[1] = {missing_exe};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv_missing;
+    spec.argc = 1U;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* File exists and is executable at resolve time, but execve fails with
+     * ENOENT due to a missing shebang interpreter. Must not become exit 127. */
+    const char *bad_script = "#!/nonexistent/fastci-test-interpreter\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(script, bad_script, strlen(bad_script), 0755U, &err), FCI_OK);
+    const char *argv_script[1] = {"./bad_interp.sh"};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv_script;
+    spec.argc = 1U;
+    spec.cwd  = root;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* Sandbox status handshake must honor the spawn deadline. */
+    const char *argv_sleep[3] = {"/bin/sh", "-c", "exec sleep 5"};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv                 = argv_sleep;
+    spec.argc                 = 3U;
+    spec.timeout_ms           = 250U;
+    spec.sandbox.enable       = true;
+    spec.sandbox.disable_core = true;
+    memset(&res, 0, sizeof(res));
+    uint64_t t0 = fci_now_ns();
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    EXPECT_TRUE(res.timed_out);
+    EXPECT_TRUE(fci_now_ns() - t0 < 3000000000ULL);
+    fci_proc_result_free(&res);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* With SIGCHLD ignored (or SA_NOCLDWAIT) the child is auto-reaped and its
+ * status cannot be collected; fci_proc_run must never silently report 0. */
+static void test_posix_proc_sigchld_ignored(void) {
+    for (int mode = 0; mode < 2; ++mode) {
+#if !defined(SA_NOCLDWAIT)
+        if (mode == 1) break;
+#endif
+        pid_t child = fork();
+        EXPECT_TRUE(child >= 0);
+        if (child == 0) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            if (sigemptyset(&sa.sa_mask) != 0) _exit(2);
+            if (mode == 0) {
+                sa.sa_handler = SIG_IGN;
+            } else {
+                sa.sa_handler = SIG_DFL;
+#if defined(SA_NOCLDWAIT)
+                sa.sa_flags = SA_NOCLDWAIT;
+#endif
+            }
+            if (sigaction(SIGCHLD, &sa, NULL) != 0) _exit(3);
+
+            const char *argv[3] = {"/bin/sh", "-c", "exit 7"};
+            fci_proc_spec_t spec;
+            memset(&spec, 0, sizeof(spec));
+            spec.argv       = argv;
+            spec.argc       = 3U;
+            spec.timeout_ms = 5000U;
+            fci_proc_result_t res;
+            memset(&res, 0, sizeof(res));
+            fci_err_t err;
+            fci_err_clear(&err);
+            fci_status_t st = fci_proc_run(&spec, &res, &err);
+            bool ok = (st == FCI_ERR_SPAWN);
+            if (!ok && st == FCI_OK && res.exit_code == 7) {
+                ok = true; /* acceptable if waitability was safely preserved */
+            }
+            if (st == FCI_OK && res.exit_code == 0) {
+                ok = false;
+            }
+            fci_proc_result_free(&res);
+            _exit(ok ? 0 : 1);
+        }
+        int wst = 0;
+        pid_t w = -1;
+        do {
+            w = waitpid(child, &wst, 0);
+        } while (w < 0 && errno == EINTR);
+        EXPECT_TRUE(w == child);
+        EXPECT_TRUE(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+    }
+}
+
+static bool posix_read_pid_pgrp(const char *path, long *pid_out, long *pgrp_out) {
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    if (fci_read_file(path, 256U, &data, &len, NULL) != FCI_OK || data == NULL || len == 0U) {
+        free(data);
+        return false;
+    }
+    char buf[257];
+    if (len > 256U) len = 256U;
+    memcpy(buf, data, len);
+    buf[len] = '\0';
+    free(data);
+    long p = -1, g = -1;
+    if (sscanf(buf, "%ld %ld", &p, &g) != 2) {
+        return false;
+    }
+    *pid_out  = p;
+    *pgrp_out = g;
+    return true;
+}
+
+/* inherit_stdio children must stay in the caller's process group; capture
+ * children stay in their own group so timeouts can kill descendants. */
+static void test_posix_proc_inherit_stdio_pgrp(void) {
+    if (g_test_self[0] == '\0') return;
+    char root[FCI_MAX_PATH], out_inh[FCI_MAX_PATH], out_cap[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_posixpgrp_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_inh, sizeof(out_inh), root, "pgrp_inherit.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_cap, sizeof(out_cap), root, "pgrp_capture.txt"), FCI_OK);
+
+    const char *argv_inh[3] = {g_test_self, "--proc-pgrp-file", out_inh};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv          = argv_inh;
+    spec.argc          = 3U;
+    spec.inherit_stdio = true;
+    spec.timeout_ms    = 10000U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, NULL), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    fci_proc_result_free(&res);
+
+    long pid_inh = 0, pgrp_inh = 0;
+    EXPECT_TRUE(posix_read_pid_pgrp(out_inh, &pid_inh, &pgrp_inh));
+    EXPECT_EQ_U64((uint64_t)pgrp_inh, (uint64_t)getpgrp());
+    EXPECT_TRUE(pid_inh != (long)getpid());
+
+    const char *argv_cap[3] = {g_test_self, "--proc-pgrp-file", out_cap};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv          = argv_cap;
+    spec.argc          = 3U;
+    spec.inherit_stdio = false;
+    spec.timeout_ms    = 10000U;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, NULL), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    fci_proc_result_free(&res);
+
+    long pid_cap = 0, pgrp_cap = 0;
+    EXPECT_TRUE(posix_read_pid_pgrp(out_cap, &pid_cap, &pgrp_cap));
+    EXPECT_EQ_U64((uint64_t)pid_cap, (uint64_t)pgrp_cap);
+    EXPECT_TRUE(pid_cap != (long)getpid());
+
+    /* inherit_stdio timeout kills the child directly without group signals. */
+    const char *argv_to[3] = {"/bin/sh", "-c", "exec sleep 5"};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv          = argv_to;
+    spec.argc          = 3U;
+    spec.inherit_stdio = true;
+    spec.timeout_ms    = 250U;
+    memset(&res, 0, sizeof(res));
+    uint64_t t0 = fci_now_ns();
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, NULL), FCI_OK);
+    EXPECT_TRUE(res.timed_out);
+    EXPECT_TRUE(fci_now_ns() - t0 < 3000000000ULL);
+    fci_proc_result_free(&res);
+
+    (void)fci_remove_tree(root, NULL);
+}
+#endif
+
 /* Clang -MJ produces a side file that must be restored on a cache hit. */
 static void test_ccache_mj_side_output(void) {
     const char *probe_argv[2] = {"clang", "--version"};
@@ -13909,6 +14366,494 @@ static void test_cas_gc_staging_and_reclaimed_bytes(void) {
     EXPECT_EQ_U64(gc2.evicted_entries, 0U);
     EXPECT_EQ_U64(gc2.reclaimed_bytes, 0U);
 
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* ---- Issue #223: CAS quarantine + self-healing ---- */
+static void test_cas_active_paths(const char *cdir, const fci_digest_t *key,
+                                  char *obj_path, size_t obj_cap,
+                                  char *meta_path, size_t meta_cap) {
+    char hex[65];
+    fci_digest_to_hex(key, hex);
+    (void)snprintf(obj_path, obj_cap, "%s/objects/%.2s/%s.slz", cdir, hex, hex);
+    (void)snprintf(meta_path, meta_cap, "%s/meta/%.2s/%s.json", cdir, hex, hex);
+}
+
+static size_t test_quarantine_file_count(const char *cdir) {
+    char qroot[FCI_MAX_PATH];
+    if (fci_path_join(qroot, sizeof(qroot), cdir, "quarantine") != FCI_OK ||
+        !fci_is_dir(qroot)) {
+        return 0U;
+    }
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files(qroot, false, &files, NULL) != FCI_OK) {
+        fci_str_list_free(&files);
+        return 0U;
+    }
+    size_t count = files.count;
+    fci_str_list_free(&files);
+    return count;
+}
+
+static bool test_quarantine_file_contains(const char *cdir, const char *suffix,
+                                          const char *needle) {
+    char qroot[FCI_MAX_PATH];
+    if (fci_path_join(qroot, sizeof(qroot), cdir, "quarantine") != FCI_OK ||
+        !fci_is_dir(qroot)) {
+        return false;
+    }
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files(qroot, false, &files, NULL) != FCI_OK) {
+        fci_str_list_free(&files);
+        return false;
+    }
+    bool   found = false;
+    size_t slen  = strlen(suffix);
+    for (size_t i = 0U; i < files.count && !found; ++i) {
+        const char *rel = files.paths[i];
+        size_t      rlen = strlen(rel);
+        if (rlen < slen || strcmp(rel + rlen - slen, suffix) != 0) {
+            continue;
+        }
+        char full[FCI_MAX_PATH];
+        if (fci_path_join(full, sizeof(full), qroot, rel) != FCI_OK) {
+            continue;
+        }
+        uint8_t *data = NULL;
+        size_t   len  = 0U;
+        if (fci_read_file(full, 65536U, &data, &len, NULL) == FCI_OK && data != NULL) {
+            if (strstr((const char *)data, needle) != NULL) {
+                found = true;
+            }
+            free(data);
+        }
+    }
+    fci_str_list_free(&files);
+    return found;
+}
+
+static size_t test_cas_make_meta_json(char *buf, size_t cap, int schema,
+                                      bool has_archive, const char *blake_hex) {
+    int n = snprintf(buf, cap,
+                     "{\"schema\":%d,\"exit_code\":0,\"duration_ns\":1,"
+                     "\"has_archive\":%s,\"archive_bytes\":1,\"logical_bytes\":1,"
+                     "\"archive_blake3\":\"%s\",\"stdout_b64\":\"\",\"stderr_b64\":\"\"}",
+                     schema, has_archive ? "true" : "false", blake_hex);
+    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0U;
+}
+
+static void test_cas_quarantine_corrupt_archive_and_self_heal(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], ws[FCI_MAX_PATH], out[FCI_MAX_PATH];
+    char out_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_qarch_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out, sizeof(out), ws, "out/a.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dir, sizeof(out_dir), ws, "out"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 2U, &err), FCI_OK);
+
+    const char *body_v1 = "quarantine-archive-v1-payload";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body_v1, strlen(body_v1), 0644U, &err), FCI_OK);
+    const char *key_text = "quarantine-archive-key";
+    fci_digest_t key;
+    fci_blake3(key_text, strlen(key_text), &key);
+    const char *outs[1] = {"out/a.txt"};
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job", ws, outs, 1U, 0, 100ULL,
+                              "stdout-v1", 9U, "", 0U, NULL, &err), FCI_OK);
+
+    char obj_path[FCI_MAX_PATH + 128U];
+    char meta_path[FCI_MAX_PATH + 128U];
+    test_cas_active_paths(cdir, &key, obj_path, sizeof(obj_path),
+                          meta_path, sizeof(meta_path));
+    EXPECT_TRUE(fci_is_regular_file(obj_path));
+    EXPECT_TRUE(fci_is_regular_file(meta_path));
+
+    fci_cas_stats_t before;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &before, &err), FCI_OK);
+    EXPECT_EQ_U64(before.entry_count, 1U);
+    EXPECT_EQ_U64(before.quarantined_entries, 0U);
+    EXPECT_EQ_U64(before.quarantined_bytes, 0U);
+
+    /* Corrupt the .slz archive (BLAKE3 mismatch) and remove workspace outputs. */
+    EXPECT_EQ_U64(fci_write_file_atomic(obj_path, "CORRUPT", 7U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_tree(out_dir, &err), FCI_OK);
+    fci_cas_restore_t rest;
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(out));
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+
+    fci_cas_stats_t after;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &after, &err), FCI_OK);
+    EXPECT_EQ_U64(after.entry_count, 0U);
+    EXPECT_EQ_U64(after.quarantined_entries, before.quarantined_entries + 1U);
+    EXPECT_TRUE(after.quarantined_bytes > before.quarantined_bytes);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "archive.slz", "CORRUPT"));
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "meta.json", "\"schema\""));
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "archive_blake3_mismatch"));
+    size_t qfiles = test_quarantine_file_count(cdir);
+    EXPECT_TRUE(qfiles >= 3U);
+
+    /* Self-heal: a subsequent valid put with the same key must hit cleanly. */
+    const char *body_v2 = "quarantine-archive-healed-v2";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body_v2, strlen(body_v2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job2", ws, outs, 1U, 0, 200ULL,
+                              "stdout-v2", 9U, "err-v2", 6U, NULL, &err), FCI_OK);
+    EXPECT_TRUE(fci_is_regular_file(obj_path));
+    EXPECT_TRUE(fci_is_regular_file(meta_path));
+    EXPECT_EQ_U64(fci_remove_tree(out_dir, &err), FCI_OK);
+
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit);
+    EXPECT_EQ_U64(rest.unpacked_files, 1U);
+    EXPECT_STREQ(rest.stdout_buf, "stdout-v2");
+    EXPECT_STREQ(rest.stderr_buf, "err-v2");
+    fci_cas_restore_free(&rest);
+
+    uint8_t *got = NULL;
+    size_t   glen = 0U;
+    EXPECT_EQ_U64(fci_read_file(out, 1024U, &got, &glen, &err), FCI_OK);
+    EXPECT_EQ_U64(glen, strlen(body_v2));
+    EXPECT_TRUE(got != NULL && memcmp(got, body_v2, strlen(body_v2)) == 0);
+    free(got);
+
+    fci_cas_stats_t healed;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &healed, &err), FCI_OK);
+    EXPECT_EQ_U64(healed.entry_count, 1U);
+    EXPECT_EQ_U64(healed.quarantined_entries, after.quarantined_entries);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_cas_quarantine_corrupt_metadata_and_mismatch(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], ws[FCI_MAX_PATH], out[FCI_MAX_PATH];
+    char out_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_qmeta_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out, sizeof(out), ws, "out/a.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dir, sizeof(out_dir), ws, "out"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 2U, &err), FCI_OK);
+
+    const char *key_text = "quarantine-metadata-key";
+    fci_digest_t key;
+    fci_blake3(key_text, strlen(key_text), &key);
+    const char *outs[1] = {"out/a.txt"};
+    char obj_path[FCI_MAX_PATH + 128U];
+    char meta_path[FCI_MAX_PATH + 128U];
+    test_cas_active_paths(cdir, &key, obj_path, sizeof(obj_path),
+                          meta_path, sizeof(meta_path));
+
+    const char *body = "metadata-body-v1";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body, strlen(body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job", ws, outs, 1U, 0, 10ULL,
+                              "out-v1", 6U, "", 0U, NULL, &err), FCI_OK);
+    fci_cas_stats_t st;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.quarantined_entries, 0U);
+
+    /* 1. Invalid JSON metadata -> quarantine both files, clean miss. */
+    const char *bad_json = "{ broken metadata";
+    EXPECT_EQ_U64(fci_write_file_atomic(meta_path, bad_json, strlen(bad_json), 0644U, &err),
+                  FCI_OK);
+    fci_cas_restore_t rest;
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.quarantined_entries, 1U);
+    EXPECT_EQ_U64(st.entry_count, 0U);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "metadata_json_invalid"));
+
+    /* Heal after corrupt JSON. */
+    const char *body2 = "metadata-body-v2";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body2, strlen(body2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job2", ws, outs, 1U, 0, 20ULL,
+                              "out-v2", 6U, "", 0U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_tree(out_dir, &err), FCI_OK);
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit && rest.unpacked_files == 1U);
+    fci_cas_restore_free(&rest);
+
+    /* 2. Valid JSON but unsupported schema -> quarantine. */
+    char meta_buf[1024];
+    char zero64[65];
+    memset(zero64, '0', 64U);
+    zero64[64] = '\0';
+    size_t mlen = test_cas_make_meta_json(meta_buf, sizeof(meta_buf), 2, true, zero64);
+    EXPECT_TRUE(mlen > 0U);
+    EXPECT_EQ_U64(fci_write_file_atomic(meta_path, meta_buf, mlen, 0644U, &err), FCI_OK);
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.quarantined_entries, 2U);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "metadata_schema_invalid"));
+
+    /* 3. Metadata/object mismatch: metadata expects archive but .slz is missing. */
+    const char *body3 = "metadata-body-v3";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body3, strlen(body3), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job3", ws, outs, 1U, 0, 30ULL,
+                              "out-v3", 6U, "", 0U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(obj_path), FCI_OK);
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.quarantined_entries, 3U);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "archive_missing"));
+
+    /* 4. Metadata/object mismatch: metadata says no archive but .slz exists. */
+    const char *body4 = "metadata-body-v4";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body4, strlen(body4), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job4", ws, outs, 1U, 0, 40ULL,
+                              "out-v4", 6U, "", 0U, NULL, &err), FCI_OK);
+    mlen = test_cas_make_meta_json(meta_buf, sizeof(meta_buf), 1, false, "");
+    EXPECT_TRUE(mlen > 0U);
+    EXPECT_EQ_U64(fci_write_file_atomic(meta_path, meta_buf, mlen, 0644U, &err), FCI_OK);
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.quarantined_entries, 4U);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "archive_unexpected"));
+
+    /* Final heal after all corruption modes. */
+    const char *body5 = "metadata-body-healed";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body5, strlen(body5), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job5", ws, outs, 1U, 0, 50ULL,
+                              "out-v5", 6U, "", 0U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_tree(out_dir, &err), FCI_OK);
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit && rest.unpacked_files == 1U);
+    fci_cas_restore_free(&rest);
+    uint8_t *got = NULL;
+    size_t   glen = 0U;
+    EXPECT_EQ_U64(fci_read_file(out, 1024U, &got, &glen, &err), FCI_OK);
+    EXPECT_EQ_U64(glen, strlen(body5));
+    EXPECT_TRUE(got != NULL && memcmp(got, body5, strlen(body5)) == 0);
+    free(got);
+    (void)fci_remove_tree(root, NULL);
+}
+
+typedef struct {
+    fci_cas_t          *cas;
+    const fci_digest_t *key;
+    const char         *reason;
+    bool                ok;
+} test_cas_q_worker_t;
+
+static void test_cas_q_worker(void *arg) {
+    test_cas_q_worker_t *w = (test_cas_q_worker_t *)arg;
+    fci_err_t err;
+    fci_err_clear(&err);
+    w->ok = (fci_cas_quarantine_key(w->cas, w->key, w->reason, &err) == FCI_OK);
+}
+
+static void test_cas_quarantine_explicit_and_idempotent(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], ws[FCI_MAX_PATH], out[FCI_MAX_PATH];
+    char out_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_qkey_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out, sizeof(out), ws, "out/a.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dir, sizeof(out_dir), ws, "out"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 2U, &err), FCI_OK);
+    const char *body = "explicit-quarantine-body";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body, strlen(body), 0644U, &err), FCI_OK);
+    const char *key_text = "explicit-quarantine-key";
+    fci_digest_t key;
+    fci_blake3(key_text, strlen(key_text), &key);
+    const char *outs[1] = {"out/a.txt"};
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job", ws, outs, 1U, 0, 1ULL,
+                              "", 0U, "", 0U, NULL, &err), FCI_OK);
+
+    char obj_path[FCI_MAX_PATH + 128U];
+    char meta_path[FCI_MAX_PATH + 128U];
+    test_cas_active_paths(cdir, &key, obj_path, sizeof(obj_path),
+                          meta_path, sizeof(meta_path));
+    EXPECT_TRUE(fci_is_regular_file(obj_path));
+    EXPECT_TRUE(fci_is_regular_file(meta_path));
+    fci_cas_stats_t before;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &before, &err), FCI_OK);
+    EXPECT_EQ_U64(before.quarantined_entries, 0U);
+
+    /* Concurrent explicit quarantines must produce one event, not split the pair. */
+    const char *reason = "restore-integrity-failed\n../escape";
+    enum { QTHREADS = 4 };
+    test_cas_q_worker_t args[QTHREADS];
+    fci_thread_t       *threads[QTHREADS];
+    memset(args, 0, sizeof(args));
+    memset(threads, 0, sizeof(threads));
+    for (unsigned i = 0U; i < QTHREADS; ++i) {
+        args[i].cas    = &cas;
+        args[i].key    = &key;
+        args[i].reason = reason;
+        threads[i]     = fci_thread_create(test_cas_q_worker, &args[i]);
+        EXPECT_TRUE(threads[i] != NULL);
+    }
+    for (unsigned i = 0U; i < QTHREADS; ++i) {
+        fci_thread_join(threads[i]);
+        EXPECT_TRUE(args[i].ok);
+    }
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    fci_cas_stats_t once;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &once, &err), FCI_OK);
+    EXPECT_EQ_U64(once.entry_count, 0U);
+    EXPECT_EQ_U64(once.quarantined_entries, before.quarantined_entries + 1U);
+    EXPECT_TRUE(once.quarantined_bytes > before.quarantined_bytes);
+    size_t qfiles = test_quarantine_file_count(cdir);
+    EXPECT_TRUE(qfiles >= 3U);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "restore-integrity-failed"));
+    char key_hex[65];
+    fci_digest_to_hex(&key, key_hex);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", key_hex));
+
+    /* Repeated call is idempotent: no new event/bytes/files. */
+    EXPECT_EQ_U64(fci_cas_quarantine_key(&cas, &key, "second-call", &err), FCI_OK);
+    fci_cas_stats_t twice;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &twice, &err), FCI_OK);
+    EXPECT_EQ_U64(twice.quarantined_entries, once.quarantined_entries);
+    EXPECT_EQ_U64(twice.quarantined_bytes, once.quarantined_bytes);
+    EXPECT_EQ_U64(test_quarantine_file_count(cdir), qfiles);
+
+    /* Unknown key is a safe no-op; NULL arguments are rejected. */
+    const char *missing_text = "never-stored-key";
+    fci_digest_t missing_key;
+    fci_blake3(missing_text, strlen(missing_text), &missing_key);
+    EXPECT_EQ_U64(fci_cas_quarantine_key(&cas, &missing_key, "absent", &err), FCI_OK);
+    fci_cas_stats_t after_missing;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &after_missing, &err), FCI_OK);
+    EXPECT_EQ_U64(after_missing.quarantined_entries, once.quarantined_entries);
+    EXPECT_EQ_U64(after_missing.quarantined_bytes, once.quarantined_bytes);
+    EXPECT_EQ_U64((uint64_t)fci_cas_quarantine_key(NULL, &key, "x", &err),
+                  (uint64_t)FCI_ERR_INVAL);
+    EXPECT_EQ_U64((uint64_t)fci_cas_quarantine_key(&cas, NULL, "x", &err),
+                  (uint64_t)FCI_ERR_INVAL);
+
+    /* Quarantined key misses; a fresh valid put heals it. */
+    fci_cas_restore_t rest;
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+
+    const char *body2 = "explicit-quarantine-healed";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body2, strlen(body2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job2", ws, outs, 1U, 0, 2ULL,
+                              "", 0U, "", 0U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_tree(out_dir, &err), FCI_OK);
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit && rest.unpacked_files == 1U);
+    fci_cas_restore_free(&rest);
+    uint8_t *got = NULL;
+    size_t   glen = 0U;
+    EXPECT_EQ_U64(fci_read_file(out, 1024U, &got, &glen, &err), FCI_OK);
+    EXPECT_EQ_U64(glen, strlen(body2));
+    EXPECT_TRUE(got != NULL && memcmp(got, body2, strlen(body2)) == 0);
+    free(got);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_cas_gc_preserves_quarantine(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], ws[FCI_MAX_PATH], out[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_qgc_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out, sizeof(out), ws, "a.bin"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 1U, &err), FCI_OK);
+    const char *body = "gc-quarantine-live-body";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body, strlen(body), 0644U, &err), FCI_OK);
+    const char *outs[1] = {"a.bin"};
+    const char *k1t = "qgc-key-one";
+    const char *k2t = "qgc-key-two";
+    fci_digest_t k1, k2;
+    fci_blake3(k1t, strlen(k1t), &k1);
+    fci_blake3(k2t, strlen(k2t), &k2);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &k1, "j1", ws, outs, 1U, 0, 1ULL,
+                              "", 0U, "", 0U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &k2, "j2", ws, outs, 1U, 0, 1ULL,
+                              "", 0U, "", 0U, NULL, &err), FCI_OK);
+
+    /* Explicitly quarantine k1 while k2 remains live. */
+    EXPECT_EQ_U64(fci_cas_quarantine_key(&cas, &k1, "gc-quarantine-test", &err), FCI_OK);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "gc-quarantine-test"));
+    fci_cas_stats_t before;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &before, &err), FCI_OK);
+    EXPECT_EQ_U64(before.entry_count, 1U);
+    EXPECT_EQ_U64(before.quarantined_entries, 1U);
+    EXPECT_TRUE(before.quarantined_bytes > 0U);
+    size_t qfiles = test_quarantine_file_count(cdir);
+    EXPECT_TRUE(qfiles >= 3U);
+
+    /* Delete k2's archive before GC to also cover a missing active object file. */
+    char k2_obj[FCI_MAX_PATH + 128U];
+    char k2_meta[FCI_MAX_PATH + 128U];
+    test_cas_active_paths(cdir, &k2, k2_obj, sizeof(k2_obj), k2_meta, sizeof(k2_meta));
+    EXPECT_TRUE(fci_is_regular_file(k2_obj));
+    EXPECT_EQ_U64(fci_remove_file(k2_obj), FCI_OK);
+
+    fci_cas_stats_t gs;
+    EXPECT_EQ_U64(fci_cas_gc(&cas, 0ULL, &gs, &err), FCI_OK);
+    EXPECT_EQ_U64(gs.evicted_entries, 1U);
+    EXPECT_EQ_U64(gs.entry_count, 0U);
+    EXPECT_EQ_U64(gs.quarantined_entries, before.quarantined_entries);
+    EXPECT_EQ_U64(gs.quarantined_bytes, before.quarantined_bytes);
+    EXPECT_TRUE(!fci_file_exists(k2_meta));
+    EXPECT_EQ_U64(test_quarantine_file_count(cdir), qfiles);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "meta.json", "\"schema\""));
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "gc-quarantine-test"));
+
+    /* Second GC over empty active CAS keeps quarantine intact and does not crash. */
+    fci_cas_stats_t gs2;
+    EXPECT_EQ_U64(fci_cas_gc(&cas, 0ULL, &gs2, &err), FCI_OK);
+    EXPECT_EQ_U64(gs2.evicted_entries, 0U);
+    EXPECT_EQ_U64(gs2.entry_count, 0U);
+    EXPECT_EQ_U64(gs2.quarantined_entries, before.quarantined_entries);
+    EXPECT_EQ_U64(gs2.quarantined_bytes, before.quarantined_bytes);
+    EXPECT_EQ_U64(test_quarantine_file_count(cdir), qfiles);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "gc-quarantine-test"));
     (void)fci_remove_tree(root, NULL);
 }
 
@@ -17864,6 +18809,499 @@ static void test_compiler_exact_deps_kbuild_and_cow(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- Issue #224: native Prometheus & OpenTelemetry-friendly metrics export ---- */
+static JsonValue *metrics_test_obj(JsonValue *obj, const char *key) {
+    JsonValue *v = NULL;
+    if (obj == NULL || json_obj_get(obj, key, &v) != JSON_OK) return NULL;
+    return v;
+}
+
+static bool metrics_test_json_string_eq(JsonValue *v, const char *expect) {
+    const char *s = NULL;
+    uint32_t    slen = 0U;
+    if (v == NULL || json_get_string(v, &s, &slen) != JSON_OK) return false;
+    size_t elen = strlen(expect);
+    return (size_t)slen == elen && memcmp(s, expect, elen) == 0;
+}
+
+static JsonValue *metrics_test_find_metric(JsonValue *metrics, const char *name) {
+    uint32_t count = 0U;
+    if (metrics == NULL || json_get_arr_len(metrics, &count) != JSON_OK) return NULL;
+    for (uint32_t i = 0U; i < count; ++i) {
+        JsonValue *m = NULL;
+        if (json_arr_get(metrics, i, &m) != JSON_OK) continue;
+        if (metrics_test_json_string_eq(metrics_test_obj(m, "name"), name)) return m;
+    }
+    return NULL;
+}
+
+static bool metrics_test_otel_as_int(JsonValue *metric, bool gauge, const char *expect) {
+    if (metric == NULL) return false;
+    JsonValue *box = metrics_test_obj(metric, gauge ? "gauge" : "sum");
+    if (box == NULL) return false;
+    /* Exactly one of sum/gauge must be present. */
+    if (metrics_test_obj(metric, gauge ? "sum" : "gauge") != NULL) return false;
+    JsonValue *dps = metrics_test_obj(box, "dataPoints");
+    JsonValue *dp  = NULL;
+    if (dps == NULL || json_arr_get(dps, 0U, &dp) != JSON_OK) return false;
+    return metrics_test_json_string_eq(metrics_test_obj(dp, "asInt"), expect);
+}
+
+static bool metrics_test_otel_unit(JsonValue *metric, const char *expect) {
+    return metric != NULL && metrics_test_json_string_eq(metrics_test_obj(metric, "unit"), expect);
+}
+
+static bool metrics_test_otel_attr(JsonValue *attrs, const char *key, const char *expect) {
+    uint32_t count = 0U;
+    if (attrs == NULL || json_get_arr_len(attrs, &count) != JSON_OK) return false;
+    for (uint32_t i = 0U; i < count; ++i) {
+        JsonValue *attr = NULL;
+        if (json_arr_get(attrs, i, &attr) != JSON_OK) continue;
+        if (!metrics_test_json_string_eq(metrics_test_obj(attr, "key"), key)) continue;
+        JsonValue *val = metrics_test_obj(attr, "value");
+        if (metrics_test_json_string_eq(metrics_test_obj(val, "stringValue"), expect)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#if defined(FASTCI_TEST_BIN)
+static void metrics_test_prom_escape(const char *s, char *out, size_t cap) {
+    if (cap == 0U) return;
+    size_t n = 0U;
+    out[0] = '\0';
+    for (const unsigned char *p = (const unsigned char *)s; p != NULL && *p != '\0'; ++p) {
+        const char *rep = NULL;
+        char single[2];
+        single[0] = (char)*p;
+        single[1] = '\0';
+        if (*p == '\\') rep = "\\\\";
+        else if (*p == '"') rep = "\\\"";
+        else if (*p == '\n') rep = "\\n";
+        else if (*p < 0x20U || *p == 0x7FU) rep = " ";
+        else rep = single;
+        size_t rl = strlen(rep);
+        if (n + rl >= cap) break;
+        memcpy(out + n, rep, rl);
+        n += rl;
+        out[n] = '\0';
+    }
+}
+
+static bool metrics_test_prom_line(const char *text, const char *name,
+                                   const char *esc_label, const char *esc_reason,
+                                   const char *value) {
+    char line[4096];
+    int  n;
+    if (esc_reason != NULL) {
+        n = snprintf(line, sizeof(line), "%s{cache_dir=\"%s\",reason=\"%s\"} %s\n",
+                     name, esc_label, esc_reason, value);
+    } else {
+        n = snprintf(line, sizeof(line), "%s{cache_dir=\"%s\"} %s\n",
+                     name, esc_label, value);
+    }
+    return n > 0 && (size_t)n < sizeof(line) && strstr(text, line) != NULL;
+}
+
+static bool metrics_test_run_cli(const char *const *argv, size_t argc,
+                                 fci_proc_result_t *res, fci_err_t *err) {
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = argc;
+    spec.timeout_ms       = 30000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    memset(res, 0, sizeof(*res));
+    return fci_proc_run(&spec, res, err) == FCI_OK && !res->timed_out;
+}
+#endif /* FASTCI_TEST_BIN */
+
+static void test_metrics_native_export_render(void) {
+    fci_ccache_summary_t sum;
+    memset(&sum, 0, sizeof(sum));
+    sum.calls           = 13U;
+    sum.hits            = 5U;
+    sum.remote_hits     = 2U;
+    sum.misses          = 3U;
+    sum.uncacheable     = 2U;
+    sum.failed          = 1U;
+    sum.miss_exec_ns    = 900000000ULL;
+    sum.hit_total_ns    = 150000000ULL;
+    sum.direct_exec_ns  = 400000000ULL;
+    const char *reason0 = "reason \"q\" \\ path\nline";
+    const char *reason1 = "unsupported invocation";
+    EXPECT_TRUE(strlen(reason0) < sizeof(sum.top_reasons[0]));
+    EXPECT_TRUE(strlen(reason1) < sizeof(sum.top_reasons[0]));
+    memcpy(sum.top_reasons[0], reason0, strlen(reason0) + 1U);
+    memcpy(sum.top_reasons[1], reason1, strlen(reason1) + 1U);
+    sum.top_reason_counts[0] = 2U;
+    sum.top_reason_counts[1] = 1U;
+    sum.top_reason_count     = 2U;
+
+    fci_cas_stats_t cas;
+    memset(&cas, 0, sizeof(cas));
+    cas.entry_count         = 4U;
+    cas.total_archive_bytes = 1000U;
+    cas.total_meta_bytes    = 250U;
+    cas.total_logical_bytes = 4096U;
+
+    const char *label = "cache \"q\" \\ dir\nline";
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* Format name parsing. */
+    fci_metrics_format_t fmt = FCI_METRICS_PROMETHEUS;
+    EXPECT_EQ_U64(fci_metrics_format_from_name("prometheus", &fmt), FCI_OK);
+    EXPECT_EQ_U64(fmt, FCI_METRICS_PROMETHEUS);
+    EXPECT_EQ_U64(fci_metrics_format_from_name("otel-json", &fmt), FCI_OK);
+    EXPECT_EQ_U64(fmt, FCI_METRICS_OTEL_JSON);
+    EXPECT_EQ_U64(fci_metrics_format_from_name("", &fmt), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_metrics_format_from_name("bogus", &fmt), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_metrics_format_from_name(NULL, &fmt), FCI_ERR_INVAL);
+
+    /* Exact Prometheus text 0.0.4 output, including label escaping/order. */
+    char  *prom = NULL;
+    size_t plen = 0U;
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, FCI_METRICS_PROMETHEUS,
+                                     &prom, &plen, &err), FCI_OK);
+    EXPECT_TRUE(prom != NULL && plen > 0U && strlen(prom) == plen);
+    EXPECT_TRUE(prom[plen - 1U] == '\n');
+    static const char *const expected_lines[] = {
+        "# HELP fastci_cache_calls_total Total compiler-cache wrapper invocations recorded in stats.log.",
+        "# TYPE fastci_cache_calls_total counter",
+        "fastci_cache_calls_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 13",
+        "# HELP fastci_cache_hits_total Local compiler-cache hits (excludes remote hits).",
+        "# TYPE fastci_cache_hits_total counter",
+        "fastci_cache_hits_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 5",
+        "# HELP fastci_cache_remote_hits_total Compiler-cache hits served from the remote cache.",
+        "# TYPE fastci_cache_remote_hits_total counter",
+        "fastci_cache_remote_hits_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 2",
+        "# HELP fastci_cache_misses_total Compiler-cache misses that executed the compiler.",
+        "# TYPE fastci_cache_misses_total counter",
+        "fastci_cache_misses_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 3",
+        "# HELP fastci_cache_uncacheable_total Compiler-cache calls that were bypassed as uncacheable.",
+        "# TYPE fastci_cache_uncacheable_total counter",
+        "fastci_cache_uncacheable_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 2",
+        "# HELP fastci_cache_failed_total Compiler-cache calls where the wrapped tool exited non-zero.",
+        "# TYPE fastci_cache_failed_total counter",
+        "fastci_cache_failed_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1",
+        "# HELP fastci_cache_miss_exec_ns_total Compiler execution time on cache misses, in nanoseconds.",
+        "# TYPE fastci_cache_miss_exec_ns_total counter",
+        "fastci_cache_miss_exec_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 900000000",
+        "# HELP fastci_cache_hit_time_ns_total Wall time spent serving cache hits (including restore), in nanoseconds.",
+        "# TYPE fastci_cache_hit_time_ns_total counter",
+        "fastci_cache_hit_time_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 150000000",
+        "# HELP fastci_cache_direct_exec_ns_total Compiler execution time on uncacheable calls, in nanoseconds.",
+        "# TYPE fastci_cache_direct_exec_ns_total counter",
+        "fastci_cache_direct_exec_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 400000000",
+        "# HELP fastci_cache_time_saved_ns_total Estimated time saved by cache hits in nanoseconds (hits x average miss compile time minus hit time).",
+        "# TYPE fastci_cache_time_saved_ns_total gauge",
+        "fastci_cache_time_saved_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1950000000",
+        "# HELP fastci_cache_cas_entries Number of entries in the local CAS (actions and blobs).",
+        "# TYPE fastci_cache_cas_entries gauge",
+        "fastci_cache_cas_entries{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 4",
+        "# HELP fastci_cache_cas_archive_bytes Total archive/blob bytes stored in the local CAS.",
+        "# TYPE fastci_cache_cas_archive_bytes gauge",
+        "fastci_cache_cas_archive_bytes{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1000",
+        "# HELP fastci_cache_cas_meta_bytes Total metadata bytes stored in the local CAS.",
+        "# TYPE fastci_cache_cas_meta_bytes gauge",
+        "fastci_cache_cas_meta_bytes{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 250",
+        "# HELP fastci_cache_cas_total_bytes Total archive/blob plus metadata bytes stored in the local CAS.",
+        "# TYPE fastci_cache_cas_total_bytes gauge",
+        "fastci_cache_cas_total_bytes{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1250",
+        "# HELP fastci_cache_uncacheable_reasons_total Uncacheable compiler-cache calls grouped by reason.",
+        "# TYPE fastci_cache_uncacheable_reasons_total counter",
+        "fastci_cache_uncacheable_reasons_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\",reason=\"reason \\\"q\\\" \\\\ path\\nline\"} 2",
+        "fastci_cache_uncacheable_reasons_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\",reason=\"unsupported invocation\"} 1"
+    };
+    char expected[8192];
+    size_t off = 0U;
+    for (size_t i = 0U; i < sizeof(expected_lines) / sizeof(expected_lines[0]); ++i) {
+        int n = snprintf(expected + off, sizeof(expected) - off, "%s\n", expected_lines[i]);
+        EXPECT_TRUE(n > 0 && (size_t)n < sizeof(expected) - off);
+        off += (size_t)n;
+    }
+    EXPECT_EQ_U64(plen, off);
+    EXPECT_TRUE(memcmp(prom, expected, off) == 0);
+    free(prom);
+
+    /* OTLP JSON output: parse with sJson and verify resource/scope/metrics. */
+    char  *otel = NULL;
+    size_t olen = 0U;
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, FCI_METRICS_OTEL_JSON,
+                                     &otel, &olen, &err), FCI_OK);
+    EXPECT_TRUE(otel != NULL && olen > 0U && strlen(otel) == olen);
+    EXPECT_TRUE(otel[olen - 1U] == '\n');
+
+    JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    JsonError jerr = JSON_OK;
+    JsonValue *root = json_parse(ja, otel, olen, &jerr);
+    EXPECT_TRUE(root != NULL && jerr == JSON_OK);
+    free(otel);
+
+    JsonValue *attrs = json_path(root, "resourceMetrics[0].resource.attributes", NULL);
+    JsonValue *metrics = json_path(root, "resourceMetrics[0].scopeMetrics[0].metrics", NULL);
+    EXPECT_TRUE(attrs != NULL && metrics != NULL);
+    EXPECT_TRUE(metrics_test_otel_attr(attrs, "service.name", "fastci"));
+    EXPECT_TRUE(metrics_test_otel_attr(attrs, "service.version", FCI_VERSION_STR));
+    EXPECT_TRUE(metrics_test_otel_attr(attrs, "fastci.cache_dir", label));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "resourceMetrics[0].scopeMetrics[0].scope.name", NULL), "fastci"));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "resourceMetrics[0].scopeMetrics[0].scope.version", NULL),
+        FCI_VERSION_STR));
+
+    uint32_t mcount = 0U;
+    EXPECT_EQ_U64(json_get_arr_len(metrics, &mcount), JSON_OK);
+    EXPECT_EQ_U64(mcount, 15U);
+
+    static const struct {
+        const char *name;
+        const char *unit;
+        const char *value;
+        bool        gauge;
+    } expm[] = {
+        {"fastci_cache_calls_total", "1", "13", false},
+        {"fastci_cache_hits_total", "1", "5", false},
+        {"fastci_cache_remote_hits_total", "1", "2", false},
+        {"fastci_cache_misses_total", "1", "3", false},
+        {"fastci_cache_uncacheable_total", "1", "2", false},
+        {"fastci_cache_failed_total", "1", "1", false},
+        {"fastci_cache_miss_exec_ns_total", "ns", "900000000", false},
+        {"fastci_cache_hit_time_ns_total", "ns", "150000000", false},
+        {"fastci_cache_direct_exec_ns_total", "ns", "400000000", false},
+        {"fastci_cache_time_saved_ns_total", "ns", "1950000000", true},
+        {"fastci_cache_cas_entries", "1", "4", true},
+        {"fastci_cache_cas_archive_bytes", "By", "1000", true},
+        {"fastci_cache_cas_meta_bytes", "By", "250", true},
+        {"fastci_cache_cas_total_bytes", "By", "1250", true}
+    };
+    for (size_t i = 0U; i < sizeof(expm) / sizeof(expm[0]); ++i) {
+        JsonValue *m = metrics_test_find_metric(metrics, expm[i].name);
+        EXPECT_TRUE(m != NULL);
+        EXPECT_TRUE(metrics_test_otel_unit(m, expm[i].unit));
+        EXPECT_TRUE(metrics_test_otel_as_int(m, expm[i].gauge, expm[i].value));
+        if (!expm[i].gauge) {
+            JsonValue *sbox = metrics_test_obj(m, "sum");
+            JsonValue *mono = metrics_test_obj(sbox, "isMonotonic");
+            JsonValue *temp = metrics_test_obj(sbox, "aggregationTemporality");
+            bool    bv = false;
+            int64_t iv = 0;
+            EXPECT_TRUE(mono != NULL && json_get_bool(mono, &bv) == JSON_OK && bv);
+            EXPECT_TRUE(temp != NULL && json_get_int(temp, &iv) == JSON_OK && iv == 2);
+        }
+    }
+
+    JsonValue *rmetric = metrics_test_find_metric(metrics, "fastci_cache_uncacheable_reasons_total");
+    EXPECT_TRUE(rmetric != NULL);
+    EXPECT_TRUE(metrics_test_otel_unit(rmetric, "1"));
+    JsonValue *rsum = metrics_test_obj(rmetric, "sum");
+    JsonValue *rdps = metrics_test_obj(rsum, "dataPoints");
+    uint32_t   rcount = 0U;
+    EXPECT_EQ_U64(json_get_arr_len(rdps, &rcount), JSON_OK);
+    EXPECT_EQ_U64(rcount, 2U);
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        JsonValue *dp = NULL;
+        EXPECT_EQ_U64(json_arr_get(rdps, i, &dp), JSON_OK);
+        EXPECT_TRUE(metrics_test_json_string_eq(metrics_test_obj(dp, "asInt"),
+                                                i == 0U ? "2" : "1"));
+        EXPECT_TRUE(metrics_test_otel_attr(metrics_test_obj(dp, "attributes"), "reason",
+                                           i == 0U ? reason0 : reason1));
+    }
+    json_arena_destroy(ja);
+
+    /* NULL snapshot renders zero metrics; invalid arguments/format error. */
+    char  *zero = NULL;
+    size_t zlen = 0U;
+    EXPECT_EQ_U64(fci_metrics_render(NULL, NULL, NULL, FCI_METRICS_PROMETHEUS,
+                                     &zero, &zlen, &err), FCI_OK);
+    EXPECT_TRUE(zero != NULL && zlen > 0U);
+    EXPECT_TRUE(strstr(zero, "fastci_cache_calls_total{cache_dir=\"\"} 0\n") != NULL);
+    EXPECT_TRUE(strstr(zero, "fastci_cache_cas_total_bytes{cache_dir=\"\"} 0\n") != NULL);
+    free(zero);
+    zero = NULL;
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, FCI_METRICS_PROMETHEUS,
+                                     NULL, &zlen, &err), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, (fci_metrics_format_t)99,
+                                     &zero, &zlen, &err), FCI_ERR_INVAL);
+    EXPECT_TRUE(zero == NULL);
+}
+
+static void test_metrics_cli_export(void) {
+#if defined(FASTCI_TEST_BIN)
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], missing[FCI_MAX_PATH];
+    char cache[FCI_MAX_PATH], slog[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_metrics_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing, sizeof(missing), root, "no-such-cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(slog, sizeof(slog), cache, "stats.log"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(cache, &err), FCI_OK);
+
+    fci_proc_result_t res;
+
+    /* Missing cache dir: zero metrics, exit 0, directory is not created. */
+    const char *margv[6] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", missing,
+                            "--format", "prometheus"};
+    EXPECT_TRUE(metrics_test_run_cli(margv, 6U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && res.stdout_len > 0U);
+    EXPECT_TRUE(res.stdout_buf[res.stdout_len - 1U] == '\n');
+    char esc_missing[FCI_MAX_PATH * 2U];
+    metrics_test_prom_escape(missing, esc_missing, sizeof(esc_missing));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_calls_total",
+                                       esc_missing, NULL, "0"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_misses_total",
+                                       esc_missing, NULL, "0"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_entries",
+                                       esc_missing, NULL, "0"));
+    EXPECT_TRUE(strstr(res.stdout_buf, "# HELP fastci_cache_calls_total ") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "# TYPE fastci_cache_calls_total counter\n") != NULL);
+    EXPECT_TRUE(!fci_file_exists(missing) && !fci_is_dir(missing));
+    fci_proc_result_free(&res);
+
+    /* Known stats.log + one 5-byte CAS blob. */
+    const char *log_text =
+        "v1\thit\tgcc\t5\t20\t\n"
+        "v1\thit\tgcc\t5\t20\t\n"
+        "v1\trhit\tgcc\t5\t30\t\n"
+        "v1\tmiss\tgcc\t1000\t1100\t\n"
+        "v1\tmiss\tgcc\t2000\t2100\t\n"
+        "v1\tdirect\tclang\t50\t60\tunsupported \"quoted\" reason\n"
+        "v1\tfail\tgcc\t10\t90\tcompiler failed\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(slog, log_text, strlen(log_text), 0644U, &err), FCI_OK);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cache, 1U, &err), FCI_OK);
+    fci_digest_t blob_key;
+    fci_blake3("metrics-blob", 12U, &blob_key);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas, &blob_key, "hello", 5U, &err), FCI_OK);
+
+    char esc_cache[FCI_MAX_PATH * 2U];
+    char esc_reason[512];
+    metrics_test_prom_escape(cache, esc_cache, sizeof(esc_cache));
+    metrics_test_prom_escape("unsupported \"quoted\" reason", esc_reason, sizeof(esc_reason));
+
+    const char *pargv[5] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", cache,
+                            "--format=prometheus"};
+    EXPECT_TRUE(metrics_test_run_cli(pargv, 5U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && res.stdout_len > 0U);
+    EXPECT_TRUE(res.stdout_buf[res.stdout_len - 1U] == '\n');
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_calls_total", esc_cache, NULL, "7"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_hits_total", esc_cache, NULL, "2"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_remote_hits_total", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_misses_total", esc_cache, NULL, "2"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_uncacheable_total", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_failed_total", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_miss_exec_ns_total", esc_cache, NULL, "3000"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_hit_time_ns_total", esc_cache, NULL, "70"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_direct_exec_ns_total", esc_cache, NULL, "50"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_time_saved_ns_total", esc_cache, NULL, "4430"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_entries", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_archive_bytes", esc_cache, NULL, "5"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_meta_bytes", esc_cache, NULL, "0"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_total_bytes", esc_cache, NULL, "5"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_uncacheable_reasons_total",
+                                       esc_cache, esc_reason, "1"));
+    fci_proc_result_free(&res);
+
+    /* OTLP JSON output from the same cache parses with sJson. */
+    const char *oargv[6] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", cache,
+                            "--format", "otel-json"};
+    EXPECT_TRUE(metrics_test_run_cli(oargv, 6U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && res.stdout_len > 0U);
+    EXPECT_TRUE(res.stdout_buf[res.stdout_len - 1U] == '\n');
+    JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    JsonError  jerr = JSON_OK;
+    JsonValue *proot = json_parse(ja, res.stdout_buf, res.stdout_len, &jerr);
+    EXPECT_TRUE(proot != NULL && jerr == JSON_OK);
+    JsonValue *oattrs = json_path(proot, "resourceMetrics[0].resource.attributes", NULL);
+    JsonValue *ometrics = json_path(proot, "resourceMetrics[0].scopeMetrics[0].metrics", NULL);
+    EXPECT_TRUE(oattrs != NULL && ometrics != NULL);
+    EXPECT_TRUE(metrics_test_otel_attr(oattrs, "fastci.cache_dir", cache));
+    JsonValue *om = metrics_test_find_metric(ometrics, "fastci_cache_calls_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, false, "7"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_misses_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, false, "2"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_remote_hits_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, false, "1"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_time_saved_ns_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, true, "4430"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_cas_entries");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, true, "1"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_cas_archive_bytes");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, true, "5"));
+    JsonValue *rompt = metrics_test_find_metric(ometrics, "fastci_cache_uncacheable_reasons_total");
+    EXPECT_TRUE(rompt != NULL);
+    JsonValue *rdps = metrics_test_obj(metrics_test_obj(rompt, "sum"), "dataPoints");
+    JsonValue *rdp  = NULL;
+    EXPECT_EQ_U64(json_arr_get(rdps, 0U, &rdp), JSON_OK);
+    EXPECT_TRUE(metrics_test_json_string_eq(metrics_test_obj(rdp, "asInt"), "1"));
+    EXPECT_TRUE(metrics_test_otel_attr(metrics_test_obj(rdp, "attributes"), "reason",
+                                       "unsupported \"quoted\" reason"));
+    json_arena_destroy(ja);
+    fci_proc_result_free(&res);
+
+    /* Invalid format and unknown option return usage errors. */
+    const char *bargv[6] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", cache,
+                            "--format", "xml"};
+    EXPECT_TRUE(metrics_test_run_cli(bargv, 6U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 2U);
+    EXPECT_TRUE(res.stderr_buf != NULL && strstr(res.stderr_buf, "invalid --format") != NULL);
+    EXPECT_TRUE(res.stdout_len == 0U);
+    fci_proc_result_free(&res);
+
+    const char *uargv[3] = {FASTCI_TEST_BIN, "metrics", "--bogus"};
+    EXPECT_TRUE(metrics_test_run_cli(uargv, 3U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 2U);
+    EXPECT_TRUE(res.stderr_buf != NULL && strstr(res.stderr_buf, "unknown option") != NULL);
+    fci_proc_result_free(&res);
+
+    const char *hargv[3] = {FASTCI_TEST_BIN, "metrics", "--help"};
+    EXPECT_TRUE(metrics_test_run_cli(hargv, 3U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL &&
+                strstr(res.stdout_buf, "Usage: fastci metrics") != NULL &&
+                strstr(res.stdout_buf, "prometheus") != NULL &&
+                strstr(res.stdout_buf, "otel-json") != NULL);
+    fci_proc_result_free(&res);
+
+    const char *tophelp[2] = {FASTCI_TEST_BIN, "--help"};
+    EXPECT_TRUE(metrics_test_run_cli(tophelp, 2U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && strstr(res.stdout_buf, "fastci metrics") != NULL);
+    fci_proc_result_free(&res);
+
+#if !defined(FCI_OS_WINDOWS)
+    /* POSIX allows quotes/backslashes in directory names: CLI label escaping. */
+    char special[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(special, sizeof(special), root, "cache \"q\" \\ dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(special, &err), FCI_OK);
+    char sesc[FCI_MAX_PATH * 2U];
+    metrics_test_prom_escape(special, sesc, sizeof(sesc));
+    const char *sargv[5] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", special,
+                            "--format=prometheus"};
+    EXPECT_TRUE(metrics_test_run_cli(sargv, 5U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL &&
+                metrics_test_prom_line(res.stdout_buf, "fastci_cache_calls_total",
+                                       sesc, NULL, "0"));
+    EXPECT_TRUE(strstr(res.stdout_buf, "cache \\\"q\\\" \\\\ dir") != NULL);
+    fci_proc_result_free(&res);
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -17879,6 +19317,16 @@ int main(int argc, char **argv) {
         (void)fflush(stdout);
         return 0;
     }
+#if !defined(FCI_OS_WINDOWS)
+    if (argc == 3 && strcmp(argv[1], "--proc-pgrp-file") == 0) {
+        char buf[128];
+        int  n = snprintf(buf, sizeof(buf), "%ld %ld\n",
+                          (long)getpid(), (long)getpgrp());
+        if (n <= 0 || (size_t)n >= sizeof(buf)) return 1;
+        if (fci_write_file_atomic(argv[2], buf, (size_t)n, 0644U, NULL) != FCI_OK) return 1;
+        return 0;
+    }
+#endif
     if (argc == 4 && strcmp(argv[1], "--atomic-writer") == 0) {
         size_t len = strlen(argv[3]);
         for (unsigned i = 0U; i < 200U; ++i) {
@@ -18059,6 +19507,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ccache_mj_side_output);
     RUN_TEST(test_preprocessed_computed_include_cache);
     RUN_TEST(test_link_cache);
+    RUN_TEST(test_link_cache_linker_arg_inputs);
+    RUN_TEST(test_link_cache_env_key);
 #if defined(FCI_OS_WINDOWS) && !defined(_MSC_VER)
     RUN_TEST(test_link_cache_mingw_dll_implib);
 #endif
@@ -18129,6 +19579,11 @@ int main(int argc, char **argv) {
     RUN_TEST(test_windows_relative_path_with_long_cwd);
 #endif
     RUN_TEST(test_job_timeout_background_children);
+#if !defined(FCI_OS_WINDOWS)
+    RUN_TEST(test_posix_proc_spawn_errors);
+    RUN_TEST(test_posix_proc_sigchld_ignored);
+    RUN_TEST(test_posix_proc_inherit_stdio_pgrp);
+#endif
     RUN_TEST(test_multilang_wrap_cache);
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);
     RUN_TEST(test_statcache_recent_fast_guards);
@@ -18189,6 +19644,10 @@ int main(int argc, char **argv) {
     RUN_TEST(test_windows_path_long_normalize_and_cas_open);
 #endif
     RUN_TEST(test_cas_gc_staging_and_reclaimed_bytes);
+    RUN_TEST(test_cas_quarantine_corrupt_archive_and_self_heal);
+    RUN_TEST(test_cas_quarantine_corrupt_metadata_and_mismatch);
+    RUN_TEST(test_cas_quarantine_explicit_and_idempotent);
+    RUN_TEST(test_cas_gc_preserves_quarantine);
     RUN_TEST(test_restore_file_atomic_preserves_hardlink);
     RUN_TEST(test_proc_run_env_path_and_cwd_resolution);
     RUN_TEST(test_dep_scan_asm_transitive_headers);
@@ -18201,6 +19660,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_dep_scan_audit_regressions);
     RUN_TEST(test_ccache_audit_regressions);
     RUN_TEST(test_sched_remote_report_bench_audit);
+    RUN_TEST(test_metrics_native_export_render);
+    RUN_TEST(test_metrics_cli_export);
     RUN_TEST(test_ccache_remote_cache_hit_and_integrity);
     RUN_TEST(test_proc_clear_env);
     RUN_TEST(test_proc_run_concurrent_no_pipe_leak);

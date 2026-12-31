@@ -267,7 +267,7 @@ Share build outputs and compiler-cache entries across ephemeral GitHub Actions, 
 | No inline ASM on MSVC x64 | Dedicated **MASM64** kernels (`src/asm/x86_64_win64.asm`, SEH `PROC FRAME`) |
 | Repeated full-file hashing on NTFS | Persistent **`statcache.bin` v5 (`FCS2`)** with NTFS USN identity + keyed BLAKE3-256 sample MAC |
 | Heavy NTFS copy & AV I/O churn | Zero-copy **`CreateHardLinkA`** staging + **`MoveFileExA`** restore + `FILE_FLAG_SEQUENTIAL_SCAN` |
-| `cmd.exe /d /c` process spawn tax | **Direct-spawn** `CreateProcessA` (`CREATE_NO_WINDOW`) for metachar-free commands, with automatic `.cmd`/`.bat` fallback |
+| `cmd.exe /d /c` process spawn tax | **Direct-spawn** `CreateProcessW` (`CREATE_NO_WINDOW`) for metachar-free commands, with automatic `.cmd`/`.bat` fallback |
 | Windows Defender exclusions | **Off by default** — opt-in via `fastci emit-gha --unsafe-win-defender-exclude`, always gated by `github.event_name != 'pull_request'` |
 
 Reports (`--report`, `--summary`) track runner-weighted billed milliseconds saved (`1x` Linux / `2x` Windows / `10x` macOS), statcache tamper detections, and Remote CAS transfer volume.

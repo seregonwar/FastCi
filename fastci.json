@@ -20,20 +20,7 @@
       "id": "pack-headers",
       "cmd": ["${env.FASTCI_BIN}", "pack", ".fastci-dogfood/headers.slz", "include", "--codec", "lz4"],
       "inputs": [
-        "include/fastci/types.h",
-        "include/fastci/err.h",
-        "include/fastci/cpu.h",
-        "include/fastci/asm_kernels.h",
-        "include/fastci/arena.h",
-        "include/fastci/hash.h",
-        "include/fastci/os.h",
-        "include/fastci/manifest.h",
-        "include/fastci/dep_scan.h",
-        "include/fastci/cas.h",
-        "include/fastci/sched.h",
-        "include/fastci/ccache.h",
-        "include/fastci/report.h",
-        "include/fastci/bench.h"
+        "include"
       ],
       "outputs": [".fastci-dogfood/headers.slz"],
       "cpu_slots": 1,
