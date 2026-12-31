@@ -46,9 +46,11 @@
 #  include <arpa/inet.h>
 #  include <poll.h>
 #  include <pthread.h>
+#  include <signal.h>
 #  include <sys/socket.h>
 #  include <sys/stat.h>
 #  include <sys/time.h>
+#  include <sys/wait.h>
 #  include <time.h>
 #  include <unistd.h>
 #endif
@@ -1811,6 +1813,232 @@ static void test_link_cache(void) {
     EXPECT_EQ_U64(st4.exit_code, 0);
     EXPECT_TRUE(st4.cacheable && !st4.cache_hit && fci_file_exists(app));
 
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 8b2. Linker file inputs in -Wl, segments and -Xlinker values ---- */
+static void test_link_cache_linker_arg_inputs(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *ar = fci_getenv("AR");
+    if (ar == NULL || ar[0] == '\0') ar = "ar";
+    const char *probe_cc[2] = {cc, "--version"};
+    const char *probe_ar[2] = {ar, "--version"};
+    if (!link_test_run(probe_cc, 2U) || !link_test_run(probe_ar, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], dep_src[FCI_MAX_PATH];
+    char dep_obj[FCI_MAX_PATH], main_src[FCI_MAX_PATH], main_obj[FCI_MAX_PATH];
+    char lib[FCI_MAX_PATH], libimpl[FCI_MAX_PATH], script[FCI_MAX_PATH];
+    char app[FCI_MAX_PATH], direct[FCI_MAX_PATH];
+    char wl_whole[FCI_MAX_PATH * 2U], wl_plain[FCI_MAX_PATH + 16U];
+    char wl_script[FCI_MAX_PATH + 16U];
+    (void)snprintf(root, sizeof(root), ".fastci_t_linkargs_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), root, "dep.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_obj, sizeof(dep_obj), root, "dep.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lib, sizeof(lib), root, "libdep.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(libimpl, sizeof(libimpl), root, "libimpl.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(script, sizeof(script), root, "dep.ld"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct, sizeof(direct), root, "direct"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *dep1 = "int fci_dep(void) { return 17; }\n";
+    const char *dep2 = "int fci_dep(void) { return 29; }\n";
+    const char *main_text = "int fci_dep(void); int main(void) { return fci_dep(); }\n";
+    const char *script_text = "GROUP ( \"libimpl.a\" )\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_text, strlen(main_text),
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(script, script_text, strlen(script_text),
+                                        0644U, &err), FCI_OK);
+    const char *cc_dep[5] = {cc, "-c", dep_src, "-o", dep_obj};
+    const char *cc_main[5] = {cc, "-c", main_src, "-o", main_obj};
+    EXPECT_TRUE(link_test_run(cc_main, 5U));
+
+    (void)snprintf(wl_whole, sizeof(wl_whole),
+                   "-Wl,--whole-archive,%s,--no-whole-archive", lib);
+    (void)snprintf(wl_plain, sizeof(wl_plain), "-Wl,%s", lib);
+    (void)snprintf(wl_script, sizeof(wl_script), "-Wl,%s", script);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *run_app[1] = {app};
+    int code = -1;
+
+    for (unsigned form = 0U; form < 3U; ++form) {
+        const char *extra[2];
+        size_t      extra_n = 1U;
+        if (form == 0U) {
+            extra[0] = wl_whole;
+        } else if (form == 1U) {
+            extra[0] = wl_plain;
+        } else {
+            extra[0] = "-Xlinker";
+            extra[1] = lib;
+            extra_n  = 2U;
+        }
+        const char *link_argv[8];
+        size_t      n = 0U;
+        link_argv[n++] = cc;
+        link_argv[n++] = main_obj;
+        for (size_t i = 0U; i < extra_n; ++i) link_argv[n++] = extra[i];
+        link_argv[n++] = "-o";
+        link_argv[n++] = app;
+        link_argv[n]   = NULL;
+
+        EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err),
+                      FCI_OK);
+        EXPECT_TRUE(link_test_run(cc_dep, 5U));
+        const char *ar_argv[5] = {ar, "rcs", lib, dep_obj};
+        EXPECT_TRUE(link_test_run(ar_argv, 4U));
+
+        const char *probe_argv[8];
+        size_t      pn = 0U;
+        probe_argv[pn++] = cc;
+        probe_argv[pn++] = main_obj;
+        for (size_t i = 0U; i < extra_n; ++i) probe_argv[pn++] = extra[i];
+        probe_argv[pn++] = "-o";
+        probe_argv[pn++] = direct;
+        probe_argv[pn]   = NULL;
+        if (!link_test_run(probe_argv, pn)) {
+            continue;
+        }
+
+        (void)fci_remove_file(app);
+        fci_ccache_stats_t st1, st2, st3;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, n, &st1, &err), FCI_OK);
+        EXPECT_EQ_U64(st1.exit_code, 0);
+        EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 17);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep2, strlen(dep2), 0644U, &err),
+                      FCI_OK);
+        EXPECT_TRUE(link_test_run(cc_dep, 5U));
+        EXPECT_TRUE(link_test_run(ar_argv, 4U));
+        EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, n, &st2, &err), FCI_OK);
+        EXPECT_EQ_U64(st2.exit_code, 0);
+        EXPECT_TRUE(st2.cacheable && !st2.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 29);
+
+        EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, n, &st3, &err), FCI_OK);
+        EXPECT_EQ_U64(st3.exit_code, 0);
+        EXPECT_TRUE(st3.cacheable && st3.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 29);
+    }
+
+    /* A GNU ld script passed through -Wl, must recurse into its archive. */
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err),
+                  FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    const char *arl_argv[5] = {ar, "rcs", libimpl, dep_obj};
+    EXPECT_TRUE(link_test_run(arl_argv, 4U));
+    const char *script_probe[7] = {cc, main_obj, "-L", root, wl_script, "-o", direct};
+    if (link_test_run(script_probe, 7U)) {
+        const char *script_argv[7] = {cc, main_obj, "-L", root, wl_script, "-o", app};
+        (void)fci_remove_file(app);
+        fci_ccache_stats_t s1, s2;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, script_argv, 7U, &s1, &err), FCI_OK);
+        EXPECT_EQ_U64(s1.exit_code, 0);
+        EXPECT_TRUE(s1.cacheable && !s1.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 17);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep2, strlen(dep2), 0644U, &err),
+                      FCI_OK);
+        EXPECT_TRUE(link_test_run(cc_dep, 5U));
+        EXPECT_TRUE(link_test_run(arl_argv, 4U));
+        EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, script_argv, 7U, &s2, &err), FCI_OK);
+        EXPECT_EQ_U64(s2.exit_code, 0);
+        EXPECT_TRUE(s2.cacheable && !s2.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 29);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 8b3. Link key includes LD_RUN_PATH and diagnostic/locale env ---- */
+static void test_link_cache_env_key(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe_cc[2] = {cc, "--version"};
+    if (!link_test_run(probe_cc, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    char app[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_linkenv_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int main(void) { return 0; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    const char *cc_src[5] = {cc, "-c", src, "-o", obj};
+    EXPECT_TRUE(link_test_run(cc_src, 5U));
+
+    test_env_slot_t slot[2];
+    slot[0].name = "LD_RUN_PATH";
+    slot[1].name = "LANG";
+    test_env_save_all(slot, 2U);
+    test_env_set_var("LD_RUN_PATH", "/opt/fastci_rpath_one");
+    test_env_set_var("LANG", "C");
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[4] = {cc, obj, "-o", app};
+    fci_ccache_stats_t st1, st2, st3, st4, st5;
+
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LD_RUN_PATH", "/opt/fastci_rpath_two");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && !st2.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LD_RUN_PATH", "/opt/fastci_rpath_one");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && st3.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LANG", "it_IT.UTF-8");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st4, &err), FCI_OK);
+    EXPECT_EQ_U64(st4.exit_code, 0);
+    EXPECT_TRUE(st4.cacheable && !st4.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LANG", "C");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st5, &err), FCI_OK);
+    EXPECT_EQ_U64(st5.exit_code, 0);
+    EXPECT_TRUE(st5.cacheable && st5.cache_hit && fci_file_exists(app));
+
+    test_env_restore_all(slot, 2U);
     (void)fci_remove_tree(root, NULL);
 #endif
 }
@@ -12325,6 +12553,223 @@ static void test_job_timeout_background_children(void) {
     fci_proc_result_free(&res);
 }
 
+#if !defined(FCI_OS_WINDOWS)
+/* POSIX spawn setup failures (chdir/execve) must surface as FCI_ERR_SPAWN
+ * rather than FCI_OK with exit code 126/127; sandbox timeout stays bounded. */
+static void test_posix_proc_spawn_errors(void) {
+    char root[FCI_MAX_PATH], missing_cwd[FCI_MAX_PATH], script[FCI_MAX_PATH];
+    char missing_exe[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_posixspawn_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing_cwd, sizeof(missing_cwd), root, "no_such_dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(script, sizeof(script), root, "bad_interp.sh"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing_exe, sizeof(missing_exe), root, "missing_exe"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* Executable resolves (/bin/sh), but child chdir fails. */
+    const char *argv_sh[3] = {"/bin/sh", "-c", "exit 0"};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv_sh;
+    spec.argc = 3U;
+    spec.cwd  = missing_cwd;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* Same failure with sandbox enabled exercises the sandbox handshake path. */
+    memset(&spec, 0, sizeof(spec));
+    spec.argv                = argv_sh;
+    spec.argc                = 3U;
+    spec.cwd                 = missing_cwd;
+    spec.sandbox.enable      = true;
+    spec.sandbox.disable_core = true;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* Nonexistent executable. */
+    const char *argv_missing[1] = {missing_exe};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv_missing;
+    spec.argc = 1U;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* File exists and is executable at resolve time, but execve fails with
+     * ENOENT due to a missing shebang interpreter. Must not become exit 127. */
+    const char *bad_script = "#!/nonexistent/fastci-test-interpreter\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(script, bad_script, strlen(bad_script), 0755U, &err), FCI_OK);
+    const char *argv_script[1] = {"./bad_interp.sh"};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv_script;
+    spec.argc = 1U;
+    spec.cwd  = root;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* Sandbox status handshake must honor the spawn deadline. */
+    const char *argv_sleep[3] = {"/bin/sh", "-c", "exec sleep 5"};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv                 = argv_sleep;
+    spec.argc                 = 3U;
+    spec.timeout_ms           = 250U;
+    spec.sandbox.enable       = true;
+    spec.sandbox.disable_core = true;
+    memset(&res, 0, sizeof(res));
+    uint64_t t0 = fci_now_ns();
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    EXPECT_TRUE(res.timed_out);
+    EXPECT_TRUE(fci_now_ns() - t0 < 3000000000ULL);
+    fci_proc_result_free(&res);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* With SIGCHLD ignored (or SA_NOCLDWAIT) the child is auto-reaped and its
+ * status cannot be collected; fci_proc_run must never silently report 0. */
+static void test_posix_proc_sigchld_ignored(void) {
+    for (int mode = 0; mode < 2; ++mode) {
+#if !defined(SA_NOCLDWAIT)
+        if (mode == 1) break;
+#endif
+        pid_t child = fork();
+        EXPECT_TRUE(child >= 0);
+        if (child == 0) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            if (sigemptyset(&sa.sa_mask) != 0) _exit(2);
+            if (mode == 0) {
+                sa.sa_handler = SIG_IGN;
+            } else {
+                sa.sa_handler = SIG_DFL;
+#if defined(SA_NOCLDWAIT)
+                sa.sa_flags = SA_NOCLDWAIT;
+#endif
+            }
+            if (sigaction(SIGCHLD, &sa, NULL) != 0) _exit(3);
+
+            const char *argv[3] = {"/bin/sh", "-c", "exit 7"};
+            fci_proc_spec_t spec;
+            memset(&spec, 0, sizeof(spec));
+            spec.argv       = argv;
+            spec.argc       = 3U;
+            spec.timeout_ms = 5000U;
+            fci_proc_result_t res;
+            memset(&res, 0, sizeof(res));
+            fci_err_t err;
+            fci_err_clear(&err);
+            fci_status_t st = fci_proc_run(&spec, &res, &err);
+            bool ok = (st == FCI_ERR_SPAWN);
+            if (!ok && st == FCI_OK && res.exit_code == 7) {
+                ok = true; /* acceptable if waitability was safely preserved */
+            }
+            if (st == FCI_OK && res.exit_code == 0) {
+                ok = false;
+            }
+            fci_proc_result_free(&res);
+            _exit(ok ? 0 : 1);
+        }
+        int wst = 0;
+        pid_t w = -1;
+        do {
+            w = waitpid(child, &wst, 0);
+        } while (w < 0 && errno == EINTR);
+        EXPECT_TRUE(w == child);
+        EXPECT_TRUE(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+    }
+}
+
+static bool posix_read_pid_pgrp(const char *path, long *pid_out, long *pgrp_out) {
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    if (fci_read_file(path, 256U, &data, &len, NULL) != FCI_OK || data == NULL || len == 0U) {
+        free(data);
+        return false;
+    }
+    char buf[257];
+    if (len > 256U) len = 256U;
+    memcpy(buf, data, len);
+    buf[len] = '\0';
+    free(data);
+    long p = -1, g = -1;
+    if (sscanf(buf, "%ld %ld", &p, &g) != 2) {
+        return false;
+    }
+    *pid_out  = p;
+    *pgrp_out = g;
+    return true;
+}
+
+/* inherit_stdio children must stay in the caller's process group; capture
+ * children stay in their own group so timeouts can kill descendants. */
+static void test_posix_proc_inherit_stdio_pgrp(void) {
+    if (g_test_self[0] == '\0') return;
+    char root[FCI_MAX_PATH], out_inh[FCI_MAX_PATH], out_cap[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_posixpgrp_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_inh, sizeof(out_inh), root, "pgrp_inherit.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_cap, sizeof(out_cap), root, "pgrp_capture.txt"), FCI_OK);
+
+    const char *argv_inh[3] = {g_test_self, "--proc-pgrp-file", out_inh};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv          = argv_inh;
+    spec.argc          = 3U;
+    spec.inherit_stdio = true;
+    spec.timeout_ms    = 10000U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, NULL), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    fci_proc_result_free(&res);
+
+    long pid_inh = 0, pgrp_inh = 0;
+    EXPECT_TRUE(posix_read_pid_pgrp(out_inh, &pid_inh, &pgrp_inh));
+    EXPECT_EQ_U64((uint64_t)pgrp_inh, (uint64_t)getpgrp());
+    EXPECT_TRUE(pid_inh != (long)getpid());
+
+    const char *argv_cap[3] = {g_test_self, "--proc-pgrp-file", out_cap};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv          = argv_cap;
+    spec.argc          = 3U;
+    spec.inherit_stdio = false;
+    spec.timeout_ms    = 10000U;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, NULL), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    fci_proc_result_free(&res);
+
+    long pid_cap = 0, pgrp_cap = 0;
+    EXPECT_TRUE(posix_read_pid_pgrp(out_cap, &pid_cap, &pgrp_cap));
+    EXPECT_EQ_U64((uint64_t)pid_cap, (uint64_t)pgrp_cap);
+    EXPECT_TRUE(pid_cap != (long)getpid());
+
+    /* inherit_stdio timeout kills the child directly without group signals. */
+    const char *argv_to[3] = {"/bin/sh", "-c", "exec sleep 5"};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv          = argv_to;
+    spec.argc          = 3U;
+    spec.inherit_stdio = true;
+    spec.timeout_ms    = 250U;
+    memset(&res, 0, sizeof(res));
+    uint64_t t0 = fci_now_ns();
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, NULL), FCI_OK);
+    EXPECT_TRUE(res.timed_out);
+    EXPECT_TRUE(fci_now_ns() - t0 < 3000000000ULL);
+    fci_proc_result_free(&res);
+
+    (void)fci_remove_tree(root, NULL);
+}
+#endif
+
 /* Clang -MJ produces a side file that must be restored on a cache hit. */
 static void test_ccache_mj_side_output(void) {
     const char *probe_argv[2] = {"clang", "--version"};
@@ -18142,6 +18587,16 @@ int main(int argc, char **argv) {
         (void)fflush(stdout);
         return 0;
     }
+#if !defined(FCI_OS_WINDOWS)
+    if (argc == 3 && strcmp(argv[1], "--proc-pgrp-file") == 0) {
+        char buf[128];
+        int  n = snprintf(buf, sizeof(buf), "%ld %ld\n",
+                          (long)getpid(), (long)getpgrp());
+        if (n <= 0 || (size_t)n >= sizeof(buf)) return 1;
+        if (fci_write_file_atomic(argv[2], buf, (size_t)n, 0644U, NULL) != FCI_OK) return 1;
+        return 0;
+    }
+#endif
     if (argc == 4 && strcmp(argv[1], "--atomic-writer") == 0) {
         size_t len = strlen(argv[3]);
         for (unsigned i = 0U; i < 200U; ++i) {
@@ -18322,6 +18777,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ccache_mj_side_output);
     RUN_TEST(test_preprocessed_computed_include_cache);
     RUN_TEST(test_link_cache);
+    RUN_TEST(test_link_cache_linker_arg_inputs);
+    RUN_TEST(test_link_cache_env_key);
 #if defined(FCI_OS_WINDOWS) && !defined(_MSC_VER)
     RUN_TEST(test_link_cache_mingw_dll_implib);
 #endif
@@ -18393,6 +18850,9 @@ int main(int argc, char **argv) {
 #endif
     RUN_TEST(test_job_timeout_background_children);
 #if !defined(FCI_OS_WINDOWS)
+    RUN_TEST(test_posix_proc_spawn_errors);
+    RUN_TEST(test_posix_proc_sigchld_ignored);
+    RUN_TEST(test_posix_proc_inherit_stdio_pgrp);
     RUN_TEST(test_posix_nonregular_file_guard);
     RUN_TEST(test_posix_file_lock_serializes_threads);
     RUN_TEST(test_posix_fopen_exclusive_fdopen_failure_cleanup);

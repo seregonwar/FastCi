@@ -4445,6 +4445,104 @@ static uint64_t os_linux_count_uid_tasks(void) {
 }
 #endif
 
+typedef struct {
+    int stage;
+    int err;
+} posix_spawn_status_t;
+
+enum {
+    POSIX_SPAWN_STAGE_UNKNOWN = 0,
+    POSIX_SPAWN_STAGE_SANDBOX = 1,
+    POSIX_SPAWN_STAGE_STDIO   = 2,
+    POSIX_SPAWN_STAGE_CHDIR   = 3,
+    POSIX_SPAWN_STAGE_EXEC    = 4
+};
+
+enum {
+    POSIX_STATUS_PENDING = 0,
+    POSIX_STATUS_OK      = 1,
+    POSIX_STATUS_FAILED  = 2,
+    POSIX_STATUS_IOERR   = 3
+};
+
+static const char *posix_spawn_stage_label(int stage) {
+    switch (stage) {
+        case POSIX_SPAWN_STAGE_SANDBOX: return "sandbox setup failed";
+        case POSIX_SPAWN_STAGE_STDIO:   return "stdio setup failed";
+        case POSIX_SPAWN_STAGE_CHDIR:   return "chdir failed";
+        case POSIX_SPAWN_STAGE_EXEC:    return "execve failed";
+        default:                        return "subprocess setup failed";
+    }
+}
+
+/* Async-signal-safe child -> parent status report (8 bytes <= PIPE_BUF). */
+static void posix_child_report_status(int fd, int stage, int err) {
+    if (fd < 0) return;
+    posix_spawn_status_t st;
+    st.stage = stage;
+    st.err   = err;
+    const unsigned char *p    = (const unsigned char *)&st;
+    size_t               left = sizeof(st);
+    while (left > 0U) {
+        ssize_t n = write(fd, p, left);
+        if (n > 0) {
+            p += (size_t)n;
+            left -= (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+static int posix_status_read(int fd, unsigned char *raw, size_t *got, size_t need,
+                             posix_spawn_status_t *out, int *io_errno) {
+    for (;;) {
+        if (*got >= need) {
+            memcpy(out, raw, need);
+            return POSIX_STATUS_FAILED;
+        }
+        ssize_t r = read(fd, raw + *got, need - *got);
+        if (r > 0) {
+            *got += (size_t)r;
+            if (*got >= need) {
+                memcpy(out, raw, need);
+                return POSIX_STATUS_FAILED;
+            }
+            continue;
+        }
+        if (r == 0) {
+            if (*got != 0U) {
+                *io_errno = EIO;
+                return POSIX_STATUS_IOERR;
+            }
+            return POSIX_STATUS_OK;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return POSIX_STATUS_PENDING;
+        *io_errno = errno;
+        return POSIX_STATUS_IOERR;
+    }
+}
+
+static bool posix_sigchld_unwaitable(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    if (sigaction(SIGCHLD, NULL, &sa) != 0) {
+        return false;
+    }
+    if (sa.sa_handler == SIG_IGN) {
+        return true;
+    }
+#if defined(SA_NOCLDWAIT)
+    if ((sa.sa_flags & SA_NOCLDWAIT) != 0) {
+        return true;
+    }
+#endif
+    return false;
+}
+
 fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, fci_err_t *err) {
     if (spec == NULL || res == NULL || spec->argv == NULL || spec->argc == 0 || spec->argv[0] == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid subprocess spec");
@@ -4491,10 +4589,18 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         }
     }
 
-    int out_pipe[2] = {-1, -1};
-    int err_pipe[2] = {-1, -1};
-    int sb_pipe[2] = {-1, -1};
+    int out_pipe[2]    = {-1, -1};
+    int err_pipe[2]    = {-1, -1};
+    int status_pipe[2] = {-1, -1};
     (void)pthread_mutex_lock(&g_posix_spawn_mu);
+    if (posix_sigchld_unwaitable()) {
+        (void)pthread_mutex_unlock(&g_posix_spawn_mu);
+        for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
+        free(child_argv);
+        free_posix_env(child_env);
+        return fci_err_set(err, FCI_ERR_SPAWN,
+                           "cannot wait for child: SIGCHLD is ignored or SA_NOCLDWAIT is set");
+    }
     if (!spec->inherit_stdio) {
         if (os_pipe_cloexec(out_pipe) != 0 ||
             os_move_fd_above_stdio(&out_pipe[1]) != 0) {
@@ -4522,20 +4628,21 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             }
         }
     }
-    if (spec->sandbox.enable) {
-        if (os_pipe_cloexec(sb_pipe) != 0 ||
-            os_move_fd_above_stdio(&sb_pipe[1]) != 0) {
-            int saved_errno = errno;
-            if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
-            if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
-            if (sb_pipe[0] >= 0) close(sb_pipe[0]);
-            if (sb_pipe[1] >= 0) close(sb_pipe[1]);
-            (void)pthread_mutex_unlock(&g_posix_spawn_mu);
-            for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
-            free(child_argv);
-            free_posix_env(child_env);
-            return fci_err_set(err, FCI_ERR_SPAWN, "sandbox pipe failed: %s", strerror(saved_errno));
-        }
+    /* Status pipe is always created so chdir/execve failures (and sandbox
+     * setup errors when enabled) reach the parent as FCI_ERR_SPAWN instead of
+     * being indistinguishable from a child exiting 126/127. */
+    if (os_pipe_cloexec(status_pipe) != 0 ||
+        os_move_fd_above_stdio(&status_pipe[1]) != 0) {
+        int saved_errno = errno;
+        if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+        if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+        if (status_pipe[0] >= 0) close(status_pipe[0]);
+        if (status_pipe[1] >= 0) close(status_pipe[1]);
+        (void)pthread_mutex_unlock(&g_posix_spawn_mu);
+        for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
+        free(child_argv);
+        free_posix_env(child_env);
+        return fci_err_set(err, FCI_ERR_SPAWN, "status pipe failed: %s", strerror(saved_errno));
     }
 
     struct rlimit rl_core, rl_fsize, rl_cpu, rl_nofile;
@@ -4634,7 +4741,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         int saved_errno = errno;
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
-        if (sb_pipe[0] >= 0) { close(sb_pipe[0]); close(sb_pipe[1]); }
+        if (status_pipe[0] >= 0) { close(status_pipe[0]); close(status_pipe[1]); }
         (void)pthread_mutex_unlock(&g_posix_spawn_mu);
         for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
         free(child_argv);
@@ -4643,17 +4750,30 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     }
 
     if (pid == 0) {
-        /* Async-signal-safe child path only. Put the job in its own process group
-         * so a timeout can terminate descendants that inherit stdout/stderr. */
-        (void)setpgid(0, 0);
-        if (sb_pipe[0] >= 0) close(sb_pipe[0]);
+        /* Async-signal-safe child path only. Capture mode puts the job in its
+         * own process group so a timeout can terminate descendants that inherit
+         * stdout/stderr. inherit_stdio stays in the caller's group to preserve
+         * terminal/job control and signal semantics. */
         if (!spec->inherit_stdio) {
-            if (dup2(out_pipe[1], STDOUT_FILENO) < 0) _exit(126);
-            if (spec->merge_stderr) {
-                if (dup2(out_pipe[1], STDERR_FILENO) < 0) _exit(126);
-            } else {
-                if (dup2(err_pipe[1], STDERR_FILENO) < 0) _exit(126);
+            (void)setpgid(0, 0);
+        }
+        if (out_pipe[0] >= 0) close(out_pipe[0]);
+        if (err_pipe[0] >= 0) close(err_pipe[0]);
+        if (status_pipe[0] >= 0) close(status_pipe[0]);
+        if (!spec->inherit_stdio) {
+            if (dup2(out_pipe[1], STDOUT_FILENO) < 0) {
+                int dup_errno = errno;
+                posix_child_report_status(status_pipe[1], POSIX_SPAWN_STAGE_STDIO, dup_errno);
+                _exit(126);
             }
+            int err_src = spec->merge_stderr ? out_pipe[1] : err_pipe[1];
+            if (dup2(err_src, STDERR_FILENO) < 0) {
+                int dup_errno = errno;
+                posix_child_report_status(status_pipe[1], POSIX_SPAWN_STAGE_STDIO, dup_errno);
+                _exit(126);
+            }
+            if (out_pipe[1] >= 0) close(out_pipe[1]);
+            if (err_pipe[1] >= 0) close(err_pipe[1]);
         }
         if (spec->sandbox.enable) {
             int sb_fail_errno = 0;
@@ -4683,53 +4803,41 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             }
 #endif
             if (sb_fail_errno != 0) {
-                if (sb_pipe[1] >= 0) {
-                    ssize_t wr = write(sb_pipe[1], &sb_fail_errno, sizeof(sb_fail_errno));
-                    (void)wr;
-                }
+                posix_child_report_status(status_pipe[1], POSIX_SPAWN_STAGE_SANDBOX,
+                                          sb_fail_errno);
                 _exit(126);
             }
         }
         if (spec->cwd != NULL && spec->cwd[0] != '\0') {
             if (chdir(spec->cwd) != 0) {
+                int chdir_errno = errno;
+                posix_child_report_status(status_pipe[1], POSIX_SPAWN_STAGE_CHDIR,
+                                          chdir_errno);
                 _exit(126);
             }
         }
         (void)execve(exe_path, child_argv, child_env);
+        {
+            int exec_errno = errno;
+            posix_child_report_status(status_pipe[1], POSIX_SPAWN_STAGE_EXEC, exec_errno);
+        }
         _exit(127);
     }
 
     /* Parent: close our write ends before releasing the spawn lock so a
      * concurrent fork cannot inherit them. */
-    (void)setpgid(pid, pid);
+    bool own_pgid = !spec->inherit_stdio;
+    if (own_pgid) {
+        (void)setpgid(pid, pid);
+    }
     if (out_pipe[1] >= 0) { close(out_pipe[1]); out_pipe[1] = -1; }
     if (err_pipe[1] >= 0) { close(err_pipe[1]); err_pipe[1] = -1; }
-    if (sb_pipe[1] >= 0)  { close(sb_pipe[1]);  sb_pipe[1]  = -1; }
+    if (status_pipe[1] >= 0) { close(status_pipe[1]); status_pipe[1] = -1; }
     (void)pthread_mutex_unlock(&g_posix_spawn_mu);
 
-    /* Fail closed if sandbox setup failed in child before execve(). */
-    if (sb_pipe[0] >= 0) {
-        int sb_err = 0;
-        ssize_t sr = -1;
-        do {
-            sr = read(sb_pipe[0], &sb_err, sizeof(sb_err));
-        } while (sr < 0 && errno == EINTR);
-        close(sb_pipe[0]);
-        sb_pipe[0] = -1;
-        if (sr == (ssize_t)sizeof(sb_err) && sb_err != 0) {
-            if (out_pipe[0] >= 0) close(out_pipe[0]);
-            if (err_pipe[0] >= 0) close(err_pipe[0]);
-            int sb_status = 0;
-            while (wait4(pid, &sb_status, 0, NULL) < 0 && errno == EINTR) {}
-            for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
-            free(child_argv);
-            free_posix_env(child_env);
-            return fci_err_set(err, FCI_ERR_SPAWN,
-                               "sandbox setup failed: %s", strerror(sb_err));
-        }
-    }
     if (out_pipe[0] >= 0) set_nonblock(out_pipe[0]);
     if (err_pipe[0] >= 0) set_nonblock(err_pipe[0]);
+    if (status_pipe[0] >= 0) set_nonblock(status_pipe[0]);
 
     size_t    limit   = (spec->max_output_bytes > 0) ? spec->max_output_bytes : FCI_MAX_LOG_BYTES;
     cap_buf_t out_buf = {NULL, 0, 0, limit, false};
@@ -4743,7 +4851,16 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     int           status = 0;
     struct rusage ru;
     memset(&ru, 0, sizeof(ru));
-    bool reaped = false;
+    bool reaped       = false;
+    int  wait_errno   = 0;
+    bool spawn_failed = false;
+    int  spawn_stage  = POSIX_SPAWN_STAGE_UNKNOWN;
+    int  spawn_errno  = 0;
+    bool status_done  = (status_pipe[0] < 0);
+    unsigned char status_raw[sizeof(posix_spawn_status_t)];
+    size_t        status_got = 0U;
+    posix_spawn_status_t status_msg;
+    memset(&status_msg, 0, sizeof(status_msg));
 
     while (!reaped || out_pipe[0] >= 0 || err_pipe[0] >= 0) {
         if (deadline_ns > 0) {
@@ -4755,12 +4872,12 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
                      * the OS may have recycled pid. Drop open pipes directly. */
                     hard_stop = true;
                 } else if (!killed_term) {
-                    (void)kill(-pid, SIGTERM);
+                    if (own_pgid) (void)kill(-pid, SIGTERM);
                     (void)kill(pid, SIGTERM);
                     killed_term = true;
                     kill_at_ns  = now + 200000000ULL; /* 200ms grace */
                 } else if (now >= kill_at_ns) {
-                    (void)kill(-pid, SIGKILL);
+                    if (own_pgid) (void)kill(-pid, SIGKILL);
                     (void)kill(pid, SIGKILL);
                     if (now >= kill_at_ns + 200000000ULL) hard_stop = true;
                 }
@@ -4773,9 +4890,9 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             break;
         }
 
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         nfds_t        nfds = 0;
-        int           out_idx = -1, err_idx = -1;
+        int           out_idx = -1, err_idx = -1, status_idx = -1;
         if (out_pipe[0] >= 0) {
             out_idx           = (int)nfds;
             pfds[nfds].fd     = out_pipe[0];
@@ -4788,13 +4905,39 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             pfds[nfds].events = POLLIN;
             nfds++;
         }
+        if (!status_done && status_pipe[0] >= 0) {
+            status_idx        = (int)nfds;
+            pfds[nfds].fd     = status_pipe[0];
+            pfds[nfds].events = POLLIN;
+            nfds++;
+        }
 
         if (nfds > 0) {
             int pto = (deadline_ns > 0) ? 25 : 100;
             int pr  = poll(pfds, nfds, pto);
             if (pr > 0) {
                 char chunk[8192];
-                if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+                if (status_idx >= 0 &&
+                    (pfds[status_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+                    int io_err = 0;
+                    int sr = posix_status_read(status_pipe[0], status_raw, &status_got,
+                                               sizeof(status_raw), &status_msg, &io_err);
+                    if (sr == POSIX_STATUS_OK) {
+                        close(status_pipe[0]);
+                        status_pipe[0] = -1;
+                        status_done = true;
+                    } else if (sr == POSIX_STATUS_FAILED) {
+                        spawn_failed = true;
+                        spawn_stage  = status_msg.stage;
+                        spawn_errno  = status_msg.err;
+                    } else if (sr == POSIX_STATUS_IOERR) {
+                        spawn_failed = true;
+                        spawn_stage  = POSIX_SPAWN_STAGE_UNKNOWN;
+                        spawn_errno  = io_err;
+                    }
+                }
+                if (!spawn_failed && out_idx >= 0 &&
+                    (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
                     for (;;) {
                         ssize_t r = read(out_pipe[0], chunk, sizeof(chunk));
                         if (r > 0) {
@@ -4812,7 +4955,8 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
                         }
                     }
                 }
-                if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+                if (!spawn_failed && err_idx >= 0 &&
+                    (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
                     for (;;) {
                         ssize_t r = read(err_pipe[0], chunk, sizeof(chunk));
                         if (r > 0) {
@@ -4836,23 +4980,58 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             (void)nanosleep(&nap, NULL);
         }
 
+        if (spawn_failed) {
+            break;
+        }
         if (!reaped) {
             int   wflags = (nfds > 0 || deadline_ns > 0) ? WNOHANG : 0;
             pid_t w      = wait4(pid, &status, wflags, &ru);
             if (w == pid) {
                 reaped = true;
             } else if (w < 0 && errno != EINTR) {
-                reaped = true;
+                wait_errno = errno;
+                break;
             }
         }
     }
 
     if (out_pipe[0] >= 0) close(out_pipe[0]);
     if (err_pipe[0] >= 0) close(err_pipe[0]);
+    if (status_pipe[0] >= 0) {
+        if (!spawn_failed && !status_done) {
+            int io_err = 0;
+            int sr = posix_status_read(status_pipe[0], status_raw, &status_got,
+                                       sizeof(status_raw), &status_msg, &io_err);
+            if (sr == POSIX_STATUS_FAILED) {
+                spawn_failed = true;
+                spawn_stage  = status_msg.stage;
+                spawn_errno  = status_msg.err;
+            } else if (sr == POSIX_STATUS_IOERR && status_got > 0U) {
+                spawn_failed = true;
+                spawn_stage  = POSIX_SPAWN_STAGE_UNKNOWN;
+                spawn_errno  = io_err;
+            }
+        }
+        close(status_pipe[0]);
+        status_pipe[0] = -1;
+    }
 
-    if (!reaped) {
+    if (spawn_failed) {
+        /* Child reports setup/chdir/exec failures immediately before exiting. */
+        int tmp_status = 0;
+        while (wait4(pid, &tmp_status, 0, NULL) < 0 && errno == EINTR) {}
+        free(out_buf.data);
+        free(err_buf.data);
+        for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
+        free(child_argv);
+        free_posix_env(child_env);
+        return fci_err_set(err, FCI_ERR_SPAWN, "%s: %s",
+                           posix_spawn_stage_label(spawn_stage), strerror(spawn_errno));
+    }
+
+    if (!reaped && wait_errno == 0) {
         if (hard_stop) {
-            (void)kill(-pid, SIGKILL);
+            if (own_pgid) (void)kill(-pid, SIGKILL);
             (void)kill(pid, SIGKILL);
         }
         for (;;) {
@@ -4864,8 +5043,18 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
             if (w < 0 && errno == EINTR) {
                 continue;
             }
+            wait_errno = (w < 0) ? errno : ECHILD;
             break;
         }
+    }
+    if (wait_errno != 0) {
+        free(out_buf.data);
+        free(err_buf.data);
+        for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
+        free(child_argv);
+        free_posix_env(child_env);
+        return fci_err_set(err, FCI_ERR_SPAWN, "wait for child failed: %s",
+                           strerror(wait_errno));
     }
 
     for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
