@@ -77,14 +77,14 @@ irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1
 
 ```bash
 # Drop-in compiler + link cache for CMake + Ninja
-# (GCC, Clang, MinGW; MSVC cl.exe compiler cache only — link steps pass through)
+# (GCC, Clang, MinGW and safe MSVC link.exe / lld-link / cl link-mode steps)
 cmake -S . -B build -G Ninja \
   -DCMAKE_C_COMPILER_LAUNCHER=fastci -DCMAKE_CXX_COMPILER_LAUNCHER=fastci \
   -DCMAKE_C_LINKER_LAUNCHER=fastci -DCMAKE_CXX_LINKER_LAUNCHER=fastci
 cmake --build build --parallel
 ```
 
-> **MSVC link steps** are transparent pass-throughs (not cached): the MSVC CRT/import-library set is not fingerprinted yet. The compiler cache for `cl.exe` works normally, and the link cache covers GCC, Clang and MinGW.
+> **MSVC link steps** (`link.exe`, `lld-link.exe`, and `cl.exe` link mode) are cached fail-closed: simple EXE/DLL links fingerprint input objects, resources, `.drectve`-resolved CRT/SDK/static libraries, response files, toolchain identity and linker environment. Options or inputs that are ambiguous or unmodeled (incremental links, `/MAP`, `/DEBUG:FASTLINK`, `/PDBSTRIPPED`, `/ORDER`, signing/assembly inputs, unknown flags, unresolved default libraries) stay transparent direct pass-throughs. The compiler cache for `cl.exe` works normally and the link cache also covers GCC, Clang and MinGW.
 
 ```bash
 # Drop-in compiler cache for Rust / Cargo
@@ -225,7 +225,7 @@ Additional correctness guarantees:
 - **Globs & exclusions**: Pure C17 `*`, `?`, `**`, and `!exclude` pattern matching in `inputs` and `critical_inputs`.
 - **Shim-resilient compiler fingerprinting**: Caches real compiler identity (`rustc -vV`, `zig version`, MSVC `cl` banner, `--version`) rather than hashing proxy wrappers like `rustup` or `xcrun`.
 - **Response-file expansion (`@file.rsp`)**: Bounded recursive parsing in `fastci wrap` for cache keying while passing original unexpanded `argv` to the compiler (respecting Windows' 32 KiB command-line limit).
-- **Final link cache**: Set `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.21+) to reuse executables/shared libraries. Link keys hash every object/library by content and ignore build-directory paths; MinGW `--out-implib` side outputs are restored too. MSVC `cl.exe` link steps are transparent pass-throughs (not cached) until the CRT/import-library set is fingerprinted; the compiler cache still applies.
+- **Final link cache**: Set `CMAKE_<LANG>_LINKER_LAUNCHER=fastci` (CMake 3.21+) to reuse executables/shared libraries. Link keys hash every object/library by content and ignore build-directory paths; MinGW `--out-implib` side outputs are restored too. MSVC `link.exe`/`lld-link.exe` and `cl.exe` link mode cache safe links with `.drectve` `/DEFAULTLIB` closure over CRT/SDK/static libraries, toolchain identity and linker environment (`LIB`, `/LIBPATH`, `INCLUDE`, `LINK`/`_LINK_`, VC/SDK vars); DLL import-library/export, PDB and manifest side outputs are restored, and unmodeled links fall back directly.
 - **Compiler-exact dependency discovery**: `fastci cc` does **not** guess C/C++ `#include` resolution by hand. On a cache miss it runs the real compiler once (reusing existing `-MD`/`-MMD -MF` flags, injecting `-MD -MF` on GCC/Clang, or `/showIncludes` on MSVC, plus a `/clang:-MD` depfile on clang-cl because `/showIncludes` omits `#embed` files), parses the compiler's exact resolved header list, and saves a self-contained manifest for sub-millisecond direct-mode warm hits — including computed `#include` macros (e.g. Linux kernel `kconfig`, Lua `LUA_USER_H`) natively.
 
 ### Differential Test Against ccache and sccache (`tools/cachefuzz`)

@@ -65,6 +65,8 @@ struct mut_ctx {
     bool        has_ar;
     bool        has_rustc;
     bool        has_cl;
+    bool        has_link;
+    bool        has_lib;
     bool        verbose;
     char        detail[256];
 };
@@ -1578,6 +1580,83 @@ static mut_result_t cat_link_startfile(mut_ctx_t *c) {
 #endif
 }
 
+static mut_result_t cat_msvc_link(mut_ctx_t *c) {
+#if defined(FCI_OS_WINDOWS)
+    if (!c->has_cl || !c->has_link || !c->has_lib) return MUT_SKIP;
+    unsigned base = mut_value(c);
+    unsigned mut  = mut_other(c, base);
+    char src[FCI_MAX_PATH], dep[FCI_MAX_PATH], app[FCI_MAX_PATH], lib[FCI_MAX_PATH];
+    char val_arg[64];
+    mut_result_t res = MUT_FAIL;
+    if (!mut_work_path(c, src, sizeof(src), "ml_main.c") ||
+        !mut_work_path(c, dep, sizeof(dep), "ml_dep.c") ||
+        !mut_work_path(c, app, sizeof(app), "ml_app.exe") ||
+        !mut_work_path(c, lib, sizeof(lib), "fci_mut.lib")) {
+        return MUT_FAIL;
+    }
+    const char *main_src =
+        "#pragma comment(lib, \"fci_mut\")\n"
+        "int fci_dep(void);\n"
+        "int main(void) { return fci_dep(); }\n";
+    const char *dep_src = "int fci_dep(void) { return MUTVAL; }\n";
+    if (!mut_write_text(src, main_src, 0644U) ||
+        !mut_write_text(dep, dep_src, 0644U)) {
+        return MUT_FAIL;
+    }
+
+    const char *compile_main[5] = {"cl", "/nologo", "/c", "ml_main.c", "/Fo:ml_main.obj"};
+    (void)snprintf(val_arg, sizeof(val_arg), "/DMUTVAL=%u", base);
+    const char *compile_dep_a[7] = {"cl", "/nologo", "/Zl", "/c", val_arg,
+                                    "/Fo:ml_dep_a.obj", "ml_dep.c"};
+    const char *compile_dep_b[7] = {"cl", "/nologo", "/Zl", "/c", val_arg,
+                                    "/Fo:ml_dep_b.obj", "ml_dep.c"};
+    const char *lib_a[4]  = {"lib", "/nologo", "/OUT:fci_mut.lib", "ml_dep_a.obj"};
+    const char *lib_b[4]  = {"lib", "/nologo", "/OUT:fci_mut.lib", "ml_dep_b.obj"};
+    const char *link_argv[6] = {"link", "/nologo", "/INCREMENTAL:NO", "/LIBPATH:.",
+                                "/OUT:ml_app.exe", "ml_main.obj"};
+    const char *run_app[1] = {app};
+    int code = 0;
+
+    if (!mut_run_proc(c->work, compile_main, 5U, &code, NULL, 0U) || code != 0 ||
+        !mut_run_proc(c->work, compile_dep_a, 7U, &code, NULL, 0U) || code != 0 ||
+        !mut_run_proc(c->work, lib_a, 4U, &code, NULL, 0U) || code != 0) {
+        res = MUT_SKIP;
+        goto done;
+    }
+    if (!mut_run_fastci(c, c->work, link_argv, 6U, &code) || code != 0 ||
+        !mut_run_proc(c->work, run_app, 1U, &code, NULL, 0U) || code != (int)base) {
+        res = MUT_SKIP;
+        goto done;
+    }
+
+    /* Change the .drectve /DEFAULTLIB fixture library in place while the
+     * command line stays identical. A stale link cache entry returns base. */
+    (void)snprintf(val_arg, sizeof(val_arg), "/DMUTVAL=%u", mut);
+    if (!mut_run_proc(c->work, compile_dep_b, 7U, &code, NULL, 0U) || code != 0 ||
+        fci_remove_file(lib) != FCI_OK ||
+        !mut_run_proc(c->work, lib_b, 4U, &code, NULL, 0U) || code != 0) {
+        goto done;
+    }
+    (void)fci_remove_file(app);
+    if (!mut_run_fastci(c, c->work, link_argv, 6U, &code) || code != 0) {
+        (void)snprintf(c->detail, sizeof(c->detail), "relink failed code=%d", code);
+        goto done;
+    }
+    if (!mut_run_proc(c->work, run_app, 1U, &code, NULL, 0U) || code != (int)mut) {
+        (void)snprintf(c->detail, sizeof(c->detail),
+                       "stale cached MSVC link after library mutation (code=%d want=%u)",
+                       code, mut);
+        goto done;
+    }
+    res = MUT_PASS;
+done:
+    return res;
+#else
+    (void)c;
+    return MUT_SKIP;
+#endif
+}
+
 static mut_result_t cat_msvc_cl(mut_ctx_t *c) {
 #if defined(FCI_OS_WINDOWS)
     if (!c->has_cl) return MUT_SKIP;
@@ -1920,6 +1999,7 @@ static const mut_category_t k_categories[] = {
     {"wp_include",    cat_wp_include},
     {"listing",       cat_listing},
     {"msvc_cl",       cat_msvc_cl},
+    {"msvc_link",     cat_msvc_link},
     {"framework",     cat_framework},
     {"sysroot",       cat_sysroot},
     {"dep_scan",      cat_dep_scan},
@@ -1933,9 +2013,9 @@ static bool mut_probe(const char *tool) {
     return mut_run_proc(NULL, argv, 2U, &code, NULL, 0U) && code == 0;
 }
 
-static bool mut_probe_cl(void) {
+static bool mut_probe_msvc_tool(const char *tool) {
 #if defined(FCI_OS_WINDOWS)
-    const char *argv[1] = {"cl"};
+    const char *argv[1] = {tool};
     fci_proc_spec_t spec;
     memset(&spec, 0, sizeof(spec));
     spec.argv             = argv;
@@ -1949,8 +2029,13 @@ static bool mut_probe_cl(void) {
     fci_proc_result_free(&res);
     return ok;
 #else
+    (void)tool;
     return false;
 #endif
+}
+
+static bool mut_probe_cl(void) {
+    return mut_probe_msvc_tool("cl");
 }
 
 static void mut_usage(const char *prog) {
@@ -2035,6 +2120,8 @@ int main(int argc, char **argv) {
     ctx.has_ar    = mut_probe(ctx.ar);
     ctx.has_rustc = mut_probe(ctx.rustc);
     ctx.has_cl    = mut_probe_cl();
+    ctx.has_link  = mut_probe_msvc_tool("link");
+    ctx.has_lib   = mut_probe_msvc_tool("lib");
 
     char base[FCI_MAX_PATH], root_leaf[96];
     if (fci_getcwd(base, sizeof(base), NULL) != FCI_OK) {
