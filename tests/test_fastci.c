@@ -13,7 +13,9 @@
 #include "fastci/ccache.h"
 #include "fastci/cpu.h"
 #include "fastci/dep_scan.h"
+#include "fastci/dist_archive.h"
 #include "fastci/err.h"
+#include "fastci/ffi.h"
 #include "fastci/hash.h"
 #include "fastci/hooks.h"
 #include "fastci/init_scan.h"
@@ -63,6 +65,18 @@
 #  else
 #    define FASTCI_TEST_CC "cc"
 #  endif
+#endif
+
+/* FFI ABI v1 freeze (mirrors tests/test_ffi.c): the public structs and ABI
+ * version are a compile-time contract even in the core test binary. */
+_Static_assert(FASTCI_FFI_ABI_VERSION == 1U, "FFI ABI version must stay 1");
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(fastci_ffi_ccache_opts_t) == 56U, "FFI opts ABI v1 size");
+_Static_assert(offsetof(fastci_ffi_ccache_opts_t, struct_size) == 0U, "opts.struct_size");
+_Static_assert(offsetof(fastci_ffi_ccache_opts_t, verify_mode) == 44U, "opts.verify_mode");
+_Static_assert(sizeof(fastci_ffi_ccache_result_t) == 752U, "FFI result ABI v1 size");
+_Static_assert(sizeof(fastci_ffi_reason_count_t) == 72U, "FFI reason ABI v1 size");
+_Static_assert(sizeof(fastci_ffi_ccache_summary_t) == 1200U, "FFI summary ABI v1 size");
 #endif
 
 static int g_passed = 0;
@@ -371,6 +385,90 @@ static void test_manifest_and_dag(void) {
     fci_err_clear(&err);
     EXPECT_EQ_U64(fci_manifest_parse_mem(k_unsafe_json, sizeof(k_unsafe_json) - 1U, ".", &p, &err),
                   FCI_ERR_UNSAFE);
+}
+
+/* v1 manifest contract: accept exact version "1" (or absent legacy default),
+ * reject wrong types/old/future versions and oversized documents/counts with
+ * a clean error instead of silently defaulting or partially parsing. */
+static void test_manifest_version_and_size_contract(void) {
+    static const char k_v1[] =
+        "{\"version\":\"1\",\"jobs\":[{\"id\":\"j\",\"cmd\":[\"true\"]}]}";
+    static const char k_legacy[] =
+        "{\"jobs\":[{\"id\":\"j\",\"cmd\":[\"true\"]}]}";
+    static const char k_bad_type[] =
+        "{\"version\":1,\"jobs\":[{\"id\":\"j\",\"cmd\":[\"true\"]}]}";
+    static const char k_future[] =
+        "{\"version\":\"2\",\"jobs\":[{\"id\":\"j\",\"cmd\":[\"true\"]}]}";
+    static const char k_old[] =
+        "{\"version\":\"0\",\"jobs\":[{\"id\":\"j\",\"cmd\":[\"true\"]}]}";
+    static const char k_semver[] =
+        "{\"version\":\"0.5.0\",\"jobs\":[{\"id\":\"j\",\"cmd\":[\"true\"]}]}";
+    static const char k_empty_ver[] =
+        "{\"version\":\"\",\"jobs\":[{\"id\":\"j\",\"cmd\":[\"true\"]}]}";
+    static const char k_truncated[] =
+        "{\"version\":\"1\",\"jobs\":[{\"id\":\"j\"";
+
+    fci_pipeline_t p;
+    fci_err_t      err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_v1, sizeof(k_v1) - 1U, ".", &p, &err), FCI_OK);
+    EXPECT_STREQ(p.version, "1");
+    EXPECT_EQ_U64(p.job_count, 1U);
+    fci_pipeline_destroy(&p);
+
+    /* Missing version is the legacy v1 form and still accepted. */
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_legacy, sizeof(k_legacy) - 1U, ".", &p, &err), FCI_OK);
+    EXPECT_STREQ(p.version, "1");
+    fci_pipeline_destroy(&p);
+
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_bad_type, sizeof(k_bad_type) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+    EXPECT_TRUE(strstr(err.msg, "version") != NULL);
+
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_future, sizeof(k_future) - 1U, ".", &p, &err),
+                  FCI_ERR_UNSUP);
+    EXPECT_TRUE(strstr(err.msg, "version") != NULL);
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_old, sizeof(k_old) - 1U, ".", &p, &err),
+                  FCI_ERR_UNSUP);
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_semver, sizeof(k_semver) - 1U, ".", &p, &err),
+                  FCI_ERR_UNSUP);
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_empty_ver, sizeof(k_empty_ver) - 1U, ".", &p, &err),
+                  FCI_ERR_UNSUP);
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_truncated, sizeof(k_truncated) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+
+    /* Size limit is enforced before parsing, including memory callers. */
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_v1, (size_t)FCI_MAX_MANIFEST_BYTES + 1U, ".",
+                                         &p, &err),
+                  FCI_ERR_LIMIT);
+    EXPECT_TRUE(strstr(err.msg, "FCI_MAX_MANIFEST_BYTES") != NULL);
+
+    /* Job count is bounded by FCI_MAX_JOBS. */
+    size_t cap = (size_t)FCI_MAX_JOBS * 48U + 128U;
+    char  *buf = (char *)malloc(cap);
+    EXPECT_TRUE(buf != NULL);
+    size_t pos = (size_t)snprintf(buf, cap, "{\"version\":\"1\",\"jobs\":[");
+    for (unsigned i = 0U; i <= (unsigned)FCI_MAX_JOBS && pos + 64U < cap; ++i) {
+        int w = snprintf(buf + pos, cap - pos,
+                         "%s{\"id\":\"j%u\",\"cmd\":[\"true\"]}",
+                         (i == 0U) ? "" : ",", i);
+        EXPECT_TRUE(w > 0);
+        pos += (size_t)w;
+    }
+    int tail = snprintf(buf + pos, cap - pos, "]}");
+    EXPECT_TRUE(tail > 0);
+    pos += (size_t)tail;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(buf, pos, ".", &p, &err), FCI_ERR_LIMIT);
+    free(buf);
 }
 
 static bool test_buf_append(char *buf, size_t cap, size_t *pos, const char *s) {
@@ -836,6 +934,315 @@ static void test_cas_roundtrip_and_gc(void) {
     EXPECT_TRUE(fci_file_exists(paired_obj));
     EXPECT_TRUE(fci_file_exists(paired_meta));
 
+    (void)fci_remove_tree(root, NULL);
+}
+
+static char *test_dup_text(const char *data, size_t len) {
+    char *out = (char *)malloc(len + 1U);
+    if (out == NULL) {
+        return NULL;
+    }
+    if (len > 0U) {
+        memcpy(out, data, len);
+    }
+    out[len] = '\0';
+    return out;
+}
+
+static char *test_replace_text(const char *src, const char *needle, const char *repl,
+                               size_t *out_len) {
+    const char *hit = strstr(src, needle);
+    if (hit == NULL) {
+        return NULL;
+    }
+    size_t slen = strlen(src);
+    size_t nlen = strlen(needle);
+    size_t rlen = strlen(repl);
+    size_t plen = (size_t)(hit - src);
+    size_t total = slen - nlen + rlen;
+    char  *out = (char *)malloc(total + 1U);
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(out, src, plen);
+    memcpy(out + plen, repl, rlen);
+    memcpy(out + plen + rlen, hit + nlen, slen - plen - nlen + 1U);
+    if (out_len != NULL) {
+        *out_len = total;
+    }
+    return out;
+}
+
+static bool test_cas_meta_rejected(const fci_cas_t *cas, const fci_digest_t *key,
+                                   const char *meta_path, const char *ws,
+                                   const char *out_path,
+                                   const char *json, size_t json_len) {
+    fci_err_t err;
+    fci_err_clear(&err);
+    if (fci_write_file_atomic(meta_path, json, json_len, 0644U, &err) != FCI_OK) {
+        return false;
+    }
+    if (out_path != NULL) {
+        (void)fci_remove_file(out_path);
+    }
+    fci_cas_restore_t rest;
+    memset(&rest, 0, sizeof(rest));
+    bool ok = fci_cas_get(cas, key, ws, &rest, &err) == FCI_OK && !rest.hit &&
+              (out_path == NULL || !fci_file_exists(out_path)) &&
+              rest.stdout_buf == NULL && rest.stderr_buf == NULL &&
+              rest.unpacked_files == 0U;
+    fci_cas_restore_free(&rest);
+    return ok;
+}
+
+/* Local CAS action metadata schema 1: all 11 fields required with exact JSON
+ * types, closed object, valid archive digest/base64 and truncation/size
+ * bounds. Any mismatch is a clean miss with no partial restore. */
+static void test_cas_metadata_schema_contract(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH], cdir[FCI_MAX_PATH], out[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_casmeta_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out, sizeof(out), ws, "out/artifact.txt"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 1U, &err), FCI_OK);
+    const char *body = "schema-contract-artifact\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body, strlen(body), 0644U, &err), FCI_OK);
+
+    fci_digest_t key;
+    fci_blake3("cas-schema-contract-key", 23U, &key);
+    const char *outs[1] = {"out/artifact.txt"};
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "contract-job", ws, outs, 1U, 7, 42ULL,
+                              "contract-stdout", 15U, "contract-stderr", 15U,
+                              NULL, &err), FCI_OK);
+
+    char hex[65], meta_path[FCI_MAX_PATH], fn[80], shard[3];
+    fci_digest_to_hex(&key, hex);
+    shard[0] = hex[0];
+    shard[1] = hex[1];
+    shard[2] = '\0';
+    (void)snprintf(fn, sizeof(fn), "%s.json", hex);
+    EXPECT_EQ_U64(fci_path_join(meta_path, sizeof(meta_path), cdir, "meta"), FCI_OK);
+    {
+        char tmp[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(tmp, sizeof(tmp), meta_path, shard), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(meta_path, sizeof(meta_path), tmp, fn), FCI_OK);
+    }
+
+    uint8_t *raw = NULL;
+    size_t   raw_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(meta_path, 4U * 1024U * 1024U, &raw, &raw_len, &err), FCI_OK);
+    EXPECT_TRUE(raw != NULL && raw_len > 0U);
+    char *orig = test_dup_text((const char *)raw, raw_len);
+    free(raw);
+    EXPECT_TRUE(orig != NULL);
+    if (orig == NULL) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    /* Valid schema 1 restores fully. */
+    (void)fci_remove_file(out);
+    fci_cas_restore_t rest;
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit && rest.exit_code == 7 && rest.original_duration_ns == 42ULL &&
+                rest.unpacked_files == 1U && rest.stdout_buf != NULL &&
+                rest.stderr_buf != NULL);
+    if (rest.stdout_buf != NULL) {
+        EXPECT_EQ_U64(strlen(rest.stdout_buf), 15U);
+        EXPECT_STREQ(rest.stdout_buf, "contract-stdout");
+    }
+    if (rest.stderr_buf != NULL) {
+        EXPECT_EQ_U64(strlen(rest.stderr_buf), 15U);
+        EXPECT_STREQ(rest.stderr_buf, "contract-stderr");
+    }
+    fci_cas_restore_free(&rest);
+
+    struct {
+        const char *needle;
+        const char *repl;
+        const char *label;
+    } replacements[] = {
+        {"\"schema\":1", "\"schema\":2", "future schema"},
+        {"\"schema\":1", "\"schema\":0", "old schema"},
+        {"\"schema\":1", "\"schema\":\"1\"", "schema wrong type"},
+        {"\"schema\":1", "\"schema\":1,\"future_field\":true", "unknown future field"},
+        {"\"job_id\":\"contract-job\"", "\"renamed_job_id\":\"contract-job\"", "missing job_id"},
+        {"\"exit_code\":7", "\"exit_code\":\"7\"", "exit_code wrong type"},
+        {"\"duration_ns\":42", "\"duration_ns\":-1", "negative duration"},
+        {"\"has_archive\":true", "\"has_archive\":\"true\"", "has_archive wrong type"},
+        {"\"archive_blake3\":\"", "\"archive_blake3\":\"ZZ", "archive_blake3 bad length"}
+    };
+    for (size_t i = 0U; i < sizeof(replacements) / sizeof(replacements[0]); ++i) {
+        size_t mlen = 0U;
+        char  *mut = test_replace_text(orig, replacements[i].needle,
+                                       replacements[i].repl, &mlen);
+        EXPECT_TRUE(mut != NULL);
+        if (mut != NULL) {
+            bool rejected = test_cas_meta_rejected(&cas, &key, meta_path, ws, out,
+                                                   mut, mlen);
+            if (!rejected) {
+                fprintf(stderr, "CAS meta mutation '%s' was not rejected\n",
+                        replacements[i].label);
+            }
+            EXPECT_TRUE(rejected);
+            free(mut);
+        }
+    }
+
+    /* Invalid hex character in archive_blake3 (same length). */
+    {
+        char *mut = test_dup_text(orig, strlen(orig));
+        EXPECT_TRUE(mut != NULL);
+        char *p = strstr(mut, "\"archive_blake3\":\"");
+        EXPECT_TRUE(p != NULL);
+        if (p != NULL) {
+            p += strlen("\"archive_blake3\":\"");
+            p[0] = 'g'; /* invalid lowercase hex digit */
+        }
+        EXPECT_TRUE(test_cas_meta_rejected(&cas, &key, meta_path, ws, out,
+                                           mut, strlen(mut)));
+        free(mut);
+    }
+
+    /* Invalid base64 character in stdout_b64 (same length). */
+    {
+        char *mut = test_dup_text(orig, strlen(orig));
+        EXPECT_TRUE(mut != NULL);
+        char *p = strstr(mut, "\"stdout_b64\":\"");
+        EXPECT_TRUE(p != NULL);
+        if (p != NULL) {
+            p += strlen("\"stdout_b64\":\"");
+            p[0] = '!';
+        }
+        EXPECT_TRUE(test_cas_meta_rejected(&cas, &key, meta_path, ws, out,
+                                           mut, strlen(mut)));
+        free(mut);
+    }
+
+    /* Truncated JSON document. */
+    {
+        char *mut = test_dup_text(orig, raw_len / 2U);
+        EXPECT_TRUE(mut != NULL);
+        EXPECT_TRUE(test_cas_meta_rejected(&cas, &key, meta_path, ws, out,
+                                           mut, raw_len / 2U));
+        free(mut);
+    }
+
+    /* Oversized metadata file (> 4 MiB read cap) is a clean miss. */
+    {
+        size_t big_len = 4U * 1024U * 1024U + 1U;
+        char  *big = (char *)malloc(big_len);
+        EXPECT_TRUE(big != NULL);
+        if (big != NULL) {
+            memset(big, ' ', big_len);
+            EXPECT_TRUE(test_cas_meta_rejected(&cas, &key, meta_path, ws, out,
+                                               big, big_len));
+            free(big);
+        }
+    }
+
+    /* No-archive metadata contract: has_archive=false requires empty digest. */
+    fci_digest_t key2;
+    fci_blake3("cas-schema-noarchive-key", 24U, &key2);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key2, "contract-noarch", ws, NULL, 0U, 3, 5ULL,
+                              "no-out", 6U, "no-err", 6U, NULL, &err), FCI_OK);
+    char hex2[65], meta2[FCI_MAX_PATH], fn2[80], shard2[3];
+    fci_digest_to_hex(&key2, hex2);
+    shard2[0] = hex2[0];
+    shard2[1] = hex2[1];
+    shard2[2] = '\0';
+    (void)snprintf(fn2, sizeof(fn2), "%s.json", hex2);
+    {
+        char tmp[FCI_MAX_PATH], tmp2[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(tmp, sizeof(tmp), cdir, "meta"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(tmp2, sizeof(tmp2), tmp, shard2), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(meta2, sizeof(meta2), tmp2, fn2), FCI_OK);
+    }
+    uint8_t *raw2 = NULL;
+    size_t   raw2_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(meta2, 4U * 1024U * 1024U, &raw2, &raw2_len, &err), FCI_OK);
+    char *orig2 = test_dup_text((const char *)raw2, raw2_len);
+    free(raw2);
+    EXPECT_TRUE(orig2 != NULL);
+    if (orig2 != NULL) {
+        fci_cas_restore_t r2;
+        memset(&r2, 0, sizeof(r2));
+        EXPECT_EQ_U64(fci_cas_get(&cas, &key2, ws, &r2, &err), FCI_OK);
+        EXPECT_TRUE(r2.hit && r2.exit_code == 3 && r2.stdout_buf != NULL &&
+                    r2.stderr_buf != NULL && r2.unpacked_files == 0U);
+        fci_cas_restore_free(&r2);
+
+        size_t mlen = 0U;
+        char *mut = test_replace_text(orig2, "\"archive_blake3\":\"\"",
+                                      "\"archive_blake3\":\"0000000000000000000000000000000000000000000000000000000000000000\"",
+                                      &mlen);
+        EXPECT_TRUE(mut != NULL);
+        if (mut != NULL) {
+            EXPECT_TRUE(test_cas_meta_rejected(&cas, &key2, meta2, ws, NULL, mut, mlen));
+            free(mut);
+        }
+        mut = test_replace_text(orig2, "\"archive_bytes\":0", "\"archive_bytes\":false",
+                                &mlen);
+        EXPECT_TRUE(mut != NULL);
+        if (mut != NULL) {
+            EXPECT_TRUE(test_cas_meta_rejected(&cas, &key2, meta2, ws, NULL, mut, mlen));
+            free(mut);
+        }
+        mut = test_replace_text(orig2, "\"archive_bytes\":0", "\"archive_bytes\":5",
+                                &mlen);
+        EXPECT_TRUE(mut != NULL);
+        if (mut != NULL) {
+            EXPECT_TRUE(test_cas_meta_rejected(&cas, &key2, meta2, ws, NULL, mut, mlen));
+            free(mut);
+        }
+        mut = test_replace_text(orig2, "\"logical_bytes\":0", "\"logical_bytes\":9",
+                                &mlen);
+        EXPECT_TRUE(mut != NULL);
+        if (mut != NULL) {
+            EXPECT_TRUE(test_cas_meta_rejected(&cas, &key2, meta2, ws, NULL, mut, mlen));
+            free(mut);
+        }
+        mut = test_replace_text(orig2, "\"logical_bytes\":0", "\"logical_bytes\":\"0\"",
+                                &mlen);
+        EXPECT_TRUE(mut != NULL);
+        if (mut != NULL) {
+            EXPECT_TRUE(test_cas_meta_rejected(&cas, &key2, meta2, ws, NULL, mut, mlen));
+            free(mut);
+        }
+    }
+    free(orig2);
+
+    /* Quarantine removed the corrupt entry during mutation checks; recreate
+     * the declared output and a fresh valid put self-heals and restores. */
+    EXPECT_EQ_U64(fci_mkdir_p(ws, &err), FCI_OK);
+    {
+        char outdir[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(outdir, sizeof(outdir), ws, "out"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(outdir, &err), FCI_OK);
+    }
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body, strlen(body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "contract-job", ws, outs, 1U, 7, 42ULL,
+                              "contract-stdout", 15U, "contract-stderr", 15U,
+                              NULL, &err), FCI_OK);
+    (void)fci_remove_file(out);
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit && rest.exit_code == 7);
+    fci_cas_restore_free(&rest);
+    uint8_t *back = NULL;
+    size_t   back_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(out, 1024U, &back, &back_len, &err), FCI_OK);
+    EXPECT_TRUE(back != NULL && back_len == strlen(body) &&
+                memcmp(back, body, back_len) == 0);
+    free(back);
+
+    free(orig);
     (void)fci_remove_tree(root, NULL);
 }
 
@@ -7064,6 +7471,164 @@ static void test_statcache_reject_malformed_framing(void) {
     EXPECT_TRUE(!hit);
     fci_statcache_close(sc);
 
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_statcache_crc_seal(uint8_t *buf, size_t len) {
+    if (len < 16U) {
+        return;
+    }
+    uint32_t crc = fci_crc32c(buf + 16U, len - 16U);
+    fci_store_le32(buf + 12U, crc);
+}
+
+static bool test_statcache_buffer_rejected(const char *sc_path,
+                                           const uint8_t *buf, size_t len,
+                                           const char *file_path) {
+    fci_err_t err;
+    fci_err_clear(&err);
+    if (fci_write_file_atomic(sc_path, buf, len, 0600U, &err) != FCI_OK) {
+        return false;
+    }
+    fci_statcache_t *sc = fci_statcache_open(sc_path);
+    if (sc == NULL) {
+        return false;
+    }
+    fci_digest_t d;
+    bool         hit = true;
+    bool ok = fci_statcache_hash_file(sc, file_path, &d, NULL, &hit, &err) == FCI_OK &&
+              !hit;
+    fci_statcache_close(sc);
+    return ok;
+}
+
+/* FCS2 v5 contract: wrong magic/version, bad CRC, truncated/trailing records,
+ * invalid path framing and reserved flag bits must discard the whole cache;
+ * current v5 framing plus user flags must still be accepted. */
+static void test_v1_statcache_contract_framing(void) {
+    char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_sccontract_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(sc_path, sizeof(sc_path), root, "statcache.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f1, sizeof(f1), root, "input.bin"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *payload = "fcs2-contract-payload-0123456789";
+    EXPECT_EQ_U64(fci_write_file_atomic(f1, payload, strlen(payload), 0644U, &err), FCI_OK);
+
+    fci_statcache_t *sc = fci_statcache_open(sc_path);
+    EXPECT_TRUE(sc != NULL);
+    fci_digest_t d;
+    bool hit = false;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_EQ_U64(fci_statcache_flush(sc, &err), FCI_OK);
+    fci_statcache_close(sc);
+
+    uint8_t *raw = NULL;
+    size_t   raw_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(sc_path, 1024U * 1024U, &raw, &raw_len, &err), FCI_OK);
+    EXPECT_TRUE(raw != NULL && raw_len >= 48U + 96U);
+
+    /* Baseline current v5 accepted. */
+    sc = fci_statcache_open(sc_path);
+    hit = false;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(hit);
+    fci_statcache_close(sc);
+
+    uint8_t *mut = (uint8_t *)malloc(raw_len + 1U);
+    EXPECT_TRUE(mut != NULL);
+    if (mut == NULL) {
+        free(raw);
+        return;
+    }
+    uint32_t plen = fci_load_le32(raw + 48U);
+    EXPECT_TRUE(plen > 1U && plen < FCI_MAX_PATH);
+    uint32_t rflags = fci_load_le32(raw + 48U + 44U);
+
+    /* Wrong magic (even with recalculated payload CRC). */
+    memcpy(mut, raw, raw_len);
+    mut[0] = (uint8_t)'X';
+    test_statcache_crc_seal(mut, raw_len);
+    EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, raw_len, f1));
+
+    /* Old (4) and future (6) versions must never be reinterpreted as v5. */
+    uint32_t bad_versions[2] = {4U, 6U};
+    for (size_t i = 0U; i < 2U; ++i) {
+        memcpy(mut, raw, raw_len);
+        fci_store_le32(mut + 4U, bad_versions[i]);
+        test_statcache_crc_seal(mut, raw_len);
+        EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, raw_len, f1));
+    }
+
+    /* Truncated header, truncated record and trailing byte with valid CRC. */
+    memcpy(mut, raw, 47U);
+    EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, 47U, f1));
+    memcpy(mut, raw, raw_len - 1U);
+    test_statcache_crc_seal(mut, raw_len - 1U);
+    EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, raw_len - 1U, f1));
+    memcpy(mut, raw, raw_len);
+    mut[raw_len] = 0xAAU;
+    test_statcache_crc_seal(mut, raw_len + 1U);
+    EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, raw_len + 1U, f1));
+
+    /* Header count 0 / above SC_MAX_ENTRIES. */
+    memcpy(mut, raw, raw_len);
+    fci_store_le32(mut + 8U, 0U);
+    test_statcache_crc_seal(mut, raw_len);
+    EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, raw_len, f1));
+    memcpy(mut, raw, raw_len);
+    fci_store_le32(mut + 8U, 65537U);
+    test_statcache_crc_seal(mut, raw_len);
+    EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, raw_len, f1));
+
+    /* Record path length bounds and embedded NUL rejection. */
+    memcpy(mut, raw, raw_len);
+    fci_store_le32(mut + 48U, 0U);
+    test_statcache_crc_seal(mut, raw_len);
+    EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, raw_len, f1));
+    memcpy(mut, raw, raw_len);
+    fci_store_le32(mut + 48U, FCI_MAX_PATH);
+    test_statcache_crc_seal(mut, raw_len);
+    EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, raw_len, f1));
+    memcpy(mut, raw, raw_len);
+    mut[48U + 96U + 1U] = 0U;
+    test_statcache_crc_seal(mut, raw_len);
+    EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, raw_len, f1));
+
+    /* Reserved flag bits (mask 0x0000FFFC) reject; user flags (upper 16) stay valid. */
+    memcpy(mut, raw, raw_len);
+    fci_store_le32(mut + 48U + 44U, rflags | 4U);
+    test_statcache_crc_seal(mut, raw_len);
+    EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, raw_len, f1));
+
+    /* Bad body CRC (digest byte flipped without updating CRC). */
+    memcpy(mut, raw, raw_len);
+    mut[raw_len - 1U] ^= 0x01U;
+    EXPECT_TRUE(test_statcache_buffer_rejected(sc_path, mut, raw_len, f1));
+
+    /* Valid v5 with a caller user flag bit still loads and hits. */
+    memcpy(mut, raw, raw_len);
+    fci_store_le32(mut + 48U + 44U, rflags | FCI_SC_USER_FLAG_MASK);
+    test_statcache_crc_seal(mut, raw_len);
+    EXPECT_EQ_U64(fci_write_file_atomic(sc_path, mut, raw_len, 0600U, &err), FCI_OK);
+    sc = fci_statcache_open(sc_path);
+    hit = false;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(hit);
+    fci_statcache_close(sc);
+
+    /* Restoring the exact original v5 file accepts it again. */
+    EXPECT_EQ_U64(fci_write_file_atomic(sc_path, raw, raw_len, 0600U, &err), FCI_OK);
+    sc = fci_statcache_open(sc_path);
+    hit = false;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(hit);
+    fci_statcache_close(sc);
+
+    free(mut);
+    free(raw);
     (void)fci_remove_tree(root, NULL);
 }
 
@@ -15204,10 +15769,12 @@ static bool test_quarantine_file_contains(const char *cdir, const char *suffix,
 static size_t test_cas_make_meta_json(char *buf, size_t cap, int schema,
                                       bool has_archive, const char *blake_hex) {
     int n = snprintf(buf, cap,
-                     "{\"schema\":%d,\"exit_code\":0,\"duration_ns\":1,"
-                     "\"has_archive\":%s,\"archive_bytes\":1,\"logical_bytes\":1,"
-                     "\"archive_blake3\":\"%s\",\"stdout_b64\":\"\",\"stderr_b64\":\"\"}",
-                     schema, has_archive ? "true" : "false", blake_hex);
+                     "{\"schema\":%d,\"job_id\":\"q-job\",\"exit_code\":0,"
+                     "\"duration_ns\":1,\"timestamp_ms\":1,\"has_archive\":%s,"
+                     "\"archive_blake3\":\"%s\",\"archive_bytes\":%d,"
+                     "\"logical_bytes\":%d,\"stdout_b64\":\"\",\"stderr_b64\":\"\"}",
+                     schema, has_archive ? "true" : "false", blake_hex,
+                     has_archive ? 1 : 0, has_archive ? 1 : 0);
     return (n > 0 && (size_t)n < cap) ? (size_t)n : 0U;
 }
 
@@ -18356,9 +18923,94 @@ static void test_audit_regressions_128_core(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
-/* Corrupting covered FCDM header fields (combined_digest or version) must
- * invalidate the direct-mode manifest and force a recompile; a fresh compile
- * rewrites a valid manifest that hits again. */
+/* Test-side FCDM v3 structural validator matching the contract in
+ * docs/CONTRACTS.md, used only to prove a rejected manifest was rewritten. */
+static bool test_fcdm_buffer_valid(const uint8_t *data, size_t len) {
+    if (data == NULL || len < 88U || memcmp(data, "FCDM", 4U) != 0 ||
+        fci_load_le32(data + 4U) != 3U) {
+        return false;
+    }
+    uint32_t dirs  = fci_load_le32(data + 8U);
+    uint32_t files = fci_load_le32(data + 12U);
+    if (dirs > 1024U || files == 0U || files > 4096U) {
+        return false;
+    }
+    static const uint8_t k_zero_crc[4] = {0U, 0U, 0U, 0U};
+    uint32_t crc = fci_crc32c(data, 48U);
+    crc = fci_crc32c_update(crc, k_zero_crc, 4U);
+    crc = fci_crc32c_update(crc, data + 52U, len - 52U);
+    if (crc != fci_load_le32(data + 48U)) {
+        return false;
+    }
+    size_t off = 88U;
+    for (uint32_t i = 0U; i < dirs; ++i) {
+        if (len - off < 24U) {
+            return false;
+        }
+        uint32_t plen = fci_load_le32(data + off);
+        off += 24U;
+        if (plen == 0U || plen >= FCI_MAX_PATH || (size_t)plen > len - off ||
+            memchr(data + off, '\0', (size_t)plen) != NULL) {
+            return false;
+        }
+        off += (size_t)plen;
+    }
+    for (uint32_t i = 0U; i < files; ++i) {
+        if (len - off < 96U) {
+            return false;
+        }
+        uint32_t plen = fci_load_le32(data + off);
+        off += 96U;
+        if (plen == 0U || plen >= FCI_MAX_PATH || (size_t)plen > len - off ||
+            memchr(data + off, '\0', (size_t)plen) != NULL) {
+            return false;
+        }
+        off += (size_t)plen;
+    }
+    return off == len;
+}
+
+static void test_fcdm_fix_crc(uint8_t *data, size_t len) {
+    if (data == NULL || len < 56U) {
+        return;
+    }
+    static const uint8_t k_zero_crc[4] = {0U, 0U, 0U, 0U};
+    uint32_t crc = fci_crc32c(data, 48U);
+    crc = fci_crc32c_update(crc, k_zero_crc, 4U);
+    crc = fci_crc32c_update(crc, data + 52U, len - 52U);
+    fci_store_le32(data + 48U, crc);
+}
+
+static bool test_fcdm_reject_case(const fci_ccache_opts_t *copts,
+                                  const char *mpath, const char *obj,
+                                  const char *const *argv, size_t argc,
+                                  const uint8_t *mut, size_t mut_len) {
+    fci_err_t err;
+    fci_err_clear(&err);
+    if (fci_write_file_atomic(mpath, mut, mut_len, 0644U, &err) != FCI_OK) {
+        return false;
+    }
+    (void)fci_remove_file(obj);
+    fci_ccache_stats_t st;
+    if (fci_ccache_exec(copts, argv, argc, &st, &err) != FCI_OK ||
+        st.exit_code != 0 || !st.cache_hit) {
+        return false;
+    }
+    uint8_t *fresh = NULL;
+    size_t   fresh_len = 0U;
+    if (fci_read_file(mpath, 4U * 1024U * 1024U, &fresh, &fresh_len, &err) != FCI_OK ||
+        fresh == NULL) {
+        free(fresh);
+        return false;
+    }
+    bool ok = test_fcdm_buffer_valid(fresh, fresh_len);
+    free(fresh);
+    return ok;
+}
+
+/* Corrupting FCDM v3 magic, version, counts, framing or CRC must invalidate
+ * the direct-mode manifest and rewrite a valid one; a valid v3 manifest is
+ * accepted and hits again. */
 static bool test_direct_manifest_crc_roundtrip(const fci_ccache_opts_t *copts,
                                                const char *cdir, const char *obj,
                                                const char *const *argv, size_t argc) {
@@ -18380,33 +19032,112 @@ static bool test_direct_manifest_crc_roundtrip(const fci_ccache_opts_t *copts,
 
     uint8_t *raw = NULL;
     size_t   raw_len = 0U;
-    if (fci_read_file(mpath, 1024U * 1024U, &raw, &raw_len, &err) != FCI_OK ||
+    if (fci_read_file(mpath, 4U * 1024U * 1024U, &raw, &raw_len, &err) != FCI_OK ||
         raw == NULL || raw_len < 88U) {
         free(raw);
         return false;
     }
-    /* New manifests carry FCDM v3 with CRC over the full header. */
+    /* New manifests carry FCDM v3 with CRC over the full record. */
     if (raw[0] != 'F' || raw[1] != 'C' || raw[2] != 'D' || raw[3] != 'M' ||
         raw[4] != 3U || raw[5] != 0U || raw[6] != 0U || raw[7] != 0U) {
         free(raw);
         return false;
     }
-    /* Tamper with combined_digest without updating the CRC. A loader that
-     * accepted it would use the corrupted digest and miss the object cache;
-     * CRC rejection falls back to compiler scanning and still hits. */
-    raw[16] ^= 0xFFU;
-    if (fci_write_file_atomic(mpath, raw, raw_len, 0644U, &err) != FCI_OK) {
+    if (!test_fcdm_buffer_valid(raw, raw_len)) {
         free(raw);
         return false;
     }
     free(raw);
+
+    enum {
+        FCDM_CASE_DIGEST_NO_CRC = 0,
+        FCDM_CASE_MAGIC,
+        FCDM_CASE_VERSION_OLD,
+        FCDM_CASE_VERSION_FUTURE,
+        FCDM_CASE_DIR_COUNT,
+        FCDM_CASE_FILE_ZERO,
+        FCDM_CASE_FILE_MAX,
+        FCDM_CASE_TRUNCATED,
+        FCDM_CASE_TRAILING,
+        FCDM_CASE_COUNT
+    };
+    for (int c = 0; c < (int)FCDM_CASE_COUNT; ++c) {
+        uint8_t *cur = NULL;
+        size_t   cur_len = 0U;
+        if (fci_read_file(mpath, 4U * 1024U * 1024U, &cur, &cur_len, &err) != FCI_OK ||
+            cur == NULL || cur_len < 88U) {
+            free(cur);
+            return false;
+        }
+        if (c == (int)FCDM_CASE_TRUNCATED) {
+            uint8_t *t = (uint8_t *)malloc(cur_len - 1U);
+            if (t == NULL) {
+                free(cur);
+                return false;
+            }
+            memcpy(t, cur, cur_len - 1U);
+            test_fcdm_fix_crc(t, cur_len - 1U);
+            bool ok = test_fcdm_reject_case(copts, mpath, obj, argv, argc, t, cur_len - 1U);
+            free(t);
+            free(cur);
+            if (!ok) return false;
+            continue;
+        }
+        if (c == (int)FCDM_CASE_TRAILING) {
+            uint8_t *t = (uint8_t *)malloc(cur_len + 1U);
+            if (t == NULL) {
+                free(cur);
+                return false;
+            }
+            memcpy(t, cur, cur_len);
+            t[cur_len] = 0xAAU;
+            test_fcdm_fix_crc(t, cur_len + 1U);
+            bool ok = test_fcdm_reject_case(copts, mpath, obj, argv, argc, t, cur_len + 1U);
+            free(t);
+            free(cur);
+            if (!ok) return false;
+            continue;
+        }
+        switch (c) {
+            case FCDM_CASE_DIGEST_NO_CRC:
+                /* Tamper combined_digest without updating the CRC. */
+                cur[16] ^= 0xFFU;
+                break;
+            case FCDM_CASE_MAGIC:
+                cur[0] = (uint8_t)'X';
+                test_fcdm_fix_crc(cur, cur_len);
+                break;
+            case FCDM_CASE_VERSION_OLD:
+                fci_store_le32(cur + 4U, 2U);
+                test_fcdm_fix_crc(cur, cur_len);
+                break;
+            case FCDM_CASE_VERSION_FUTURE:
+                fci_store_le32(cur + 4U, 4U);
+                test_fcdm_fix_crc(cur, cur_len);
+                break;
+            case FCDM_CASE_DIR_COUNT:
+                fci_store_le32(cur + 8U, 1025U);
+                test_fcdm_fix_crc(cur, cur_len);
+                break;
+            case FCDM_CASE_FILE_ZERO:
+                fci_store_le32(cur + 12U, 0U);
+                test_fcdm_fix_crc(cur, cur_len);
+                break;
+            case FCDM_CASE_FILE_MAX:
+                fci_store_le32(cur + 12U, 4097U);
+                test_fcdm_fix_crc(cur, cur_len);
+                break;
+            default:
+                break;
+        }
+        bool ok = test_fcdm_reject_case(copts, mpath, obj, argv, argc, cur, cur_len);
+        free(cur);
+        if (!ok) return false;
+    }
+
+    /* Valid rewritten manifest hits again without recompiling. */
     (void)fci_remove_file(obj);
     fci_ccache_stats_t st;
-    if (fci_ccache_exec(copts, argv, argc, &st, &err) != FCI_OK ||
-        st.exit_code != 0 || !st.cache_hit) {
-        return false;
-    }
-    (void)fci_remove_file(obj);
     if (fci_ccache_exec(copts, argv, argc, &st, &err) != FCI_OK ||
         st.exit_code != 0 || !st.cache_hit) {
         return false;
@@ -20291,6 +21022,305 @@ static void test_metrics_cli_export(void) {
 
     (void)fci_remove_tree(root, NULL);
 #endif
+}
+
+/* FCIA v1 deterministic input-tree archive contract: header magic/version/
+ * count/flags, entry framing and exact-size validation. */
+typedef struct {
+    size_t count;
+    size_t bytes;
+    bool   saw_a;
+} fcia_visit_ctx_t;
+
+static bool test_fcia_visit_cb(const char *rel_path, const uint8_t *data,
+                               size_t len, void *ctx) {
+    fcia_visit_ctx_t *v = (fcia_visit_ctx_t *)ctx;
+    v->count++;
+    v->bytes += len;
+    if (rel_path != NULL && strcmp(rel_path, "src/a.c") == 0 &&
+        len == 7U && data != NULL && memcmp(data, "int a;\n", 7U) == 0) {
+        v->saw_a = true;
+    }
+    return true;
+}
+
+static bool test_fcia_visit_rejects(const uint8_t *buf, size_t len) {
+    fcia_visit_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    fci_err_t err;
+    fci_err_clear(&err);
+    return fci_dist_archive_visit(buf, len, FCI_DIST_ARCHIVE_MAX_BYTES,
+                                  test_fcia_visit_cb, &ctx, &err) != FCI_OK;
+}
+
+static void test_v1_dist_archive_contract(void) {
+    const char *data = "int a;\n";
+    fci_dist_archive_entry_t entry = {"src/a.c", (const uint8_t *)data, 7U};
+    fci_err_t err;
+    fci_err_clear(&err);
+    uint8_t *buf = NULL;
+    size_t   len = 0U;
+    EXPECT_EQ_U64(fci_dist_archive_pack(&entry, 1U, 4096U, &buf, &len, &err), FCI_OK);
+    EXPECT_TRUE(buf != NULL && len == 16U + 12U + 7U + 7U);
+    EXPECT_TRUE(memcmp(buf, "FCIA", 4U) == 0);
+    EXPECT_EQ_U64(fci_load_le32(buf + 4U), 1U);
+    EXPECT_EQ_U64(fci_load_le32(buf + 8U), 1U);
+    EXPECT_EQ_U64(fci_load_le32(buf + 12U), 0U);
+
+    fcia_visit_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    EXPECT_EQ_U64(fci_dist_archive_visit(buf, len, FCI_DIST_ARCHIVE_MAX_BYTES,
+                                         test_fcia_visit_cb, &ctx, &err), FCI_OK);
+    EXPECT_TRUE(ctx.count == 1U && ctx.bytes == 7U && ctx.saw_a);
+
+    uint8_t *mut = (uint8_t *)malloc(len + 1U);
+    EXPECT_TRUE(mut != NULL);
+    if (mut == NULL) {
+        free(buf);
+        return;
+    }
+
+    /* Wrong magic. */
+    memcpy(mut, buf, len);
+    mut[0] = (uint8_t)'X';
+    EXPECT_TRUE(test_fcia_visit_rejects(mut, len));
+
+    /* Old/unknown versions. */
+    uint32_t versions[3] = {0U, 2U, 0xFFFFFFFFU};
+    for (size_t i = 0U; i < 3U; ++i) {
+        memcpy(mut, buf, len);
+        fci_store_le32(mut + 4U, versions[i]);
+        EXPECT_TRUE(test_fcia_visit_rejects(mut, len));
+    }
+
+    /* Non-zero flags, zero/oversized counts. */
+    memcpy(mut, buf, len);
+    fci_store_le32(mut + 12U, 1U);
+    EXPECT_TRUE(test_fcia_visit_rejects(mut, len));
+    memcpy(mut, buf, len);
+    fci_store_le32(mut + 8U, 0U);
+    EXPECT_TRUE(test_fcia_visit_rejects(mut, len));
+    memcpy(mut, buf, len);
+    fci_store_le32(mut + 8U, FCI_DIST_ARCHIVE_MAX_FILES + 1U);
+    EXPECT_TRUE(test_fcia_visit_rejects(mut, len));
+
+    /* Entry framing: path_len bounds, entry flags, embedded NUL, data_len overflow. */
+    memcpy(mut, buf, len);
+    mut[16] = 0U;
+    mut[17] = 0U;
+    EXPECT_TRUE(test_fcia_visit_rejects(mut, len));
+    memcpy(mut, buf, len);
+    mut[16] = 0U;
+    mut[17] = 1U; /* 256 == FCI_DIST_ARCHIVE_PATH_MAX */
+    EXPECT_TRUE(test_fcia_visit_rejects(mut, len));
+    memcpy(mut, buf, len);
+    mut[18] = 1U;
+    EXPECT_TRUE(test_fcia_visit_rejects(mut, len));
+    memcpy(mut, buf, len);
+    mut[16U + 12U + 1U] = 0U;
+    EXPECT_TRUE(test_fcia_visit_rejects(mut, len));
+    memcpy(mut, buf, len);
+    mut[16U + 4U] = 0xFFU;
+    mut[16U + 5U] = 0xFFU;
+    EXPECT_TRUE(test_fcia_visit_rejects(mut, len));
+
+    /* Truncated tail and trailing byte. */
+    memcpy(mut, buf, len - 1U);
+    EXPECT_TRUE(test_fcia_visit_rejects(mut, len - 1U));
+    memcpy(mut, buf, len);
+    mut[len] = 0xAAU;
+    EXPECT_TRUE(test_fcia_visit_rejects(mut, len + 1U));
+    free(mut);
+
+    /* Pack-time count/path limits reject malformed inputs. */
+    uint8_t *bad_buf = NULL;
+    size_t   bad_len = 0U;
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_archive_pack(NULL, 0U, 4096U, &bad_buf, &bad_len, &err) != FCI_OK);
+    fci_dist_archive_entry_t bad_path = {"../escape.c", (const uint8_t *)data, 7U};
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_dist_archive_pack(&bad_path, 1U, 4096U, &bad_buf, &bad_len, &err) != FCI_OK);
+    free(bad_buf);
+
+    /* Valid current v1 archive unpacks end-to-end. */
+    char root[FCI_MAX_PATH], out_file[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_fcia_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_dist_archive_unpack(buf, len, root, 4096U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_file, sizeof(out_file), root, "src/a.c"), FCI_OK);
+    uint8_t *got = NULL;
+    size_t   got_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(out_file, 1024U, &got, &got_len, &err), FCI_OK);
+    EXPECT_TRUE(got != NULL && got_len == 7U && memcmp(got, data, 7U) == 0);
+    free(got);
+    (void)fci_remove_tree(root, NULL);
+    free(buf);
+}
+
+/* Remote CAS HTTP protocol v1 contract: fixed route grammar, Bearer auth,
+ * strict framing/headers, protocol-version mismatch stays 404, and valid
+ * header/body digest pairs are accepted and re-served. */
+static void test_v1_remote_protocol_contract(void) {
+    char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rproto_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+
+    uint16_t       bound_port = 0U;
+    volatile int   ready      = 0;
+    test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.workers        = 2U;
+    srv_arg.opts.bearer_token   = "contract-token-42";
+    srv_arg.opts.max_requests   = 9U;
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+#else
+    pthread_t sth;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&sth, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+    for (uint32_t w = 0U; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    const char *body = "data";
+    fci_digest_t d;
+    char         hex_body[65];
+    fci_blake3(body, 4U, &d);
+    fci_digest_to_hex(&d, hex_body);
+    char hex_key[65];
+    memset(hex_key, 'a', 64U);
+    hex_key[64] = '\0';
+    char bad_hex[65];
+    memset(bad_hex, 'g', 64U);
+    bad_hex[64] = '\0';
+    char zeros[65];
+    memset(zeros, '0', 64U);
+    zeros[64] = '\0';
+
+    char req[2048], resp[4096];
+    size_t rlen = 0U;
+    bool   ok   = true;
+    int    rn   = 0;
+
+    /* 1. /healthz advertises service/version and requires no auth. */
+    rn = snprintf(req, sizeof(req),
+                  "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Connection: close\r\n\r\n");
+    ok = ok && (rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn, resp,
+                                            sizeof(resp), &rlen));
+    ok = ok && (test_http_status(resp, rlen) == 200 &&
+           strstr(resp, "\"service\":\"fastci-remote-cas\"") != NULL &&
+           strstr(resp, "\"version\":\"") != NULL);
+
+    /* 2. Future/unknown protocol path prefix is rejected (404), not reinterpreted. */
+    rn = snprintf(req, sizeof(req),
+                  "GET /v2/cas/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Authorization: Bearer contract-token-42\r\n"
+                  "Connection: close\r\n\r\n", hex_key);
+    ok = ok && (rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn, resp,
+                                            sizeof(resp), &rlen));
+    ok = ok && (test_http_status(resp, rlen) == 404);
+
+    /* 3. Wrong Bearer token -> 401. */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Authorization: Bearer wrong-token\r\n"
+                  "Content-Length: 4\r\nConnection: close\r\n\r\n%s",
+                  hex_key, body);
+    ok = ok && (rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn, resp,
+                                            sizeof(resp), &rlen));
+    ok = ok && (test_http_status(resp, rlen) == 401);
+
+    /* 4. PUT without Content-Length -> 411. */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Authorization: Bearer contract-token-42\r\n"
+                  "Connection: close\r\n\r\n", hex_key);
+    ok = ok && (rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn, resp,
+                                            sizeof(resp), &rlen));
+    ok = ok && (test_http_status(resp, rlen) == 411);
+
+    /* 5. X-FastCi-Blake3 wrong length -> 400. */
+    char short_hex[64];
+    memset(short_hex, 'a', 63U);
+    short_hex[63] = '\0';
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Authorization: Bearer contract-token-42\r\n"
+                  "Content-Length: 4\r\n"
+                  "X-FastCi-Blake3: %s\r\nConnection: close\r\n\r\n%s",
+                  hex_key, short_hex, body);
+    ok = ok && (rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn, resp,
+                                            sizeof(resp), &rlen));
+    ok = ok && (test_http_status(resp, rlen) == 400);
+
+    /* 6. X-FastCi-Blake3 non-hex 64 bytes -> 400. */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Authorization: Bearer contract-token-42\r\n"
+                  "Content-Length: 4\r\n"
+                  "X-FastCi-Blake3: %s\r\nConnection: close\r\n\r\n%s",
+                  hex_key, bad_hex, body);
+    ok = ok && (rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn, resp,
+                                            sizeof(resp), &rlen));
+    ok = ok && (test_http_status(resp, rlen) == 400);
+
+    /* 7. X-FastCi-Blake3 mismatch -> 400 and nothing stored. */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Authorization: Bearer contract-token-42\r\n"
+                  "Content-Length: 4\r\n"
+                  "X-FastCi-Blake3: %s\r\nConnection: close\r\n\r\n%s",
+                  hex_key, zeros, body);
+    ok = ok && (rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn, resp,
+                                            sizeof(resp), &rlen));
+    ok = ok && (test_http_status(resp, rlen) == 400);
+
+    /* 8. Valid PUT with matching X-FastCi-Blake3 -> 201. */
+    rn = snprintf(req, sizeof(req),
+                  "PUT /cas/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Authorization: Bearer contract-token-42\r\n"
+                  "Content-Length: 4\r\n"
+                  "X-FastCi-Blake3: %s\r\nConnection: close\r\n\r\n%s",
+                  hex_body, hex_body, body);
+    ok = ok && (rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn, resp,
+                                            sizeof(resp), &rlen));
+    ok = ok && (test_http_status(resp, rlen) == 201);
+
+    /* 9. GET returns stored bytes and the X-FastCi-Blake3 digest header. */
+    rn = snprintf(req, sizeof(req),
+                  "GET /cas/%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                  "Authorization: Bearer contract-token-42\r\n"
+                  "Connection: close\r\n\r\n", hex_body);
+    ok = ok && (rn > 0 && test_raw_http_exchange(bound_port, req, (size_t)rn, resp,
+                                            sizeof(resp), &rlen));
+    char bhdr[128];
+    (void)snprintf(bhdr, sizeof(bhdr), "X-FastCi-Blake3: %s", hex_body);
+    ok = ok && (test_http_status(resp, rlen) == 200 && strstr(resp, bhdr) != NULL &&
+           rlen >= 4U && memcmp(resp + rlen - 4U, body, 4U) == 0);
+
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)sth, 5000U);
+    CloseHandle((HANDLE)sth);
+#else
+    (void)pthread_join(sth, NULL);
+#endif
+    if (!ok) {
+        fprintf(stderr, "remote protocol contract mismatch failed\n");
+    }
+    EXPECT_TRUE(ok);
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+    (void)fci_remove_tree(root, NULL);
 }
 
 /* ---- 50. fastci init auto-discovery, cacheability analysis & impact estimate ---- */
@@ -23762,6 +24792,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_asm_differential_kernels);
     RUN_TEST(test_arena_and_safety);
     RUN_TEST(test_manifest_and_dag);
+    RUN_TEST(test_manifest_version_and_size_contract);
     RUN_TEST(test_manifest_expansion_limits);
     RUN_TEST(test_manifest_canonical_output_overlap);
     RUN_TEST(test_manifest_many_outputs_overlap);
@@ -23772,6 +24803,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_dep_scan_digraph_trigraph_directives);
     RUN_TEST(test_dep_scan_incbin_variants);
     RUN_TEST(test_cas_roundtrip_and_gc);
+    RUN_TEST(test_cas_metadata_schema_contract);
     RUN_TEST(test_read_file_meta_matches_stat);
     RUN_TEST(test_cas_concurrent_same_key);
     RUN_TEST(test_e2e_parallel_dag_and_cache);
@@ -23824,6 +24856,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_toolchain_prefix_not_stale);
     RUN_TEST(test_statcache_and_fast_io);
     RUN_TEST(test_statcache_reject_malformed_framing);
+    RUN_TEST(test_v1_statcache_contract_framing);
     RUN_TEST(test_windows_long_cache_path);
     RUN_TEST(test_cross_process_cache_gc_stress);
     RUN_TEST(test_compile_cache_cross_process_gc);
@@ -23892,6 +24925,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_http_concurrent_consistency);
     RUN_TEST(test_globs_exclusions_and_toolchain_cmd);
     RUN_TEST(test_security_route_and_exclusion_guards);
+    RUN_TEST(test_v1_dist_archive_contract);
+    RUN_TEST(test_v1_remote_protocol_contract);
     RUN_TEST(test_blake3_hash4_and_multichunk);
     RUN_TEST(test_os_cas_blob_mem_and_depscan_statcache);
     RUN_TEST(test_remote_cas_http_framing_security);
@@ -23963,10 +24998,6 @@ int main(int argc, char **argv) {
     RUN_TEST(test_perf_bottlenecks_dag_cond_and_remote_pool);
     RUN_TEST(test_arch_security_hardening_all_five);
     RUN_TEST(test_compiler_exact_deps_kbuild_and_cow);
-    RUN_TEST(test_hooks_manifest_and_output_validation);
-    RUN_TEST(test_hooks_execution_safety);
-    RUN_TEST(test_hooks_pipeline_e2e);
-    RUN_TEST(test_hooks_ccache_e2e);
     RUN_TEST(test_init_scan_empty_and_errors);
     RUN_TEST(test_init_scan_cmake_and_manifest_builder);
     RUN_TEST(test_init_scan_make_meson_ninja_xcode);
@@ -23975,6 +25006,10 @@ int main(int argc, char **argv) {
     RUN_TEST(test_init_scan_existing_manifest);
     RUN_TEST(test_init_scan_estimate_and_stats);
     RUN_TEST(test_init_scan_json_escaping_and_cli);
+    RUN_TEST(test_hooks_manifest_and_output_validation);
+    RUN_TEST(test_hooks_execution_safety);
+    RUN_TEST(test_hooks_pipeline_e2e);
+    RUN_TEST(test_hooks_ccache_e2e);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());
