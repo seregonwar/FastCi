@@ -513,7 +513,8 @@ static uint64_t metrics_sat_mul(uint64_t a, uint64_t b) {
     return (a > UINT64_MAX / b) ? UINT64_MAX : (a * b);
 }
 
-static uint64_t metrics_estimated_time_saved_ns(const fci_ccache_summary_t *c) {
+uint64_t fci_report_estimated_time_saved_ns(const fci_ccache_summary_t *c) {
+    if (c == NULL) return 0U;
     uint64_t hits = metrics_sat_add(c->hits, c->remote_hits);
     if (c->misses == 0U || hits == 0U) return 0U;
     uint64_t avg_miss_ns = c->miss_exec_ns / c->misses;
@@ -564,7 +565,7 @@ static size_t metrics_build_points(const fci_ccache_summary_t *c,
     metrics_set_point(&pts[n++], "fastci_cache_time_saved_ns_total",
         "Estimated time saved by cache hits in nanoseconds "
         "(hits x average miss compile time minus hit time).",
-        "ns", true, metrics_estimated_time_saved_ns(c));
+        "ns", true, fci_report_estimated_time_saved_ns(c));
     metrics_set_point(&pts[n++], "fastci_cache_cas_entries",
         "Number of entries in the local CAS (actions and blobs).",
         "1", true, k->entry_count);
@@ -860,4 +861,1013 @@ fci_status_t fci_metrics_collect(const char *cache_dir,
         if (st != FCI_OK) return st;
     }
     return fci_metrics_render(&cache, &cas, cdir, format, out, out_len, err);
+}
+
+/* ---- Rich local cache report (issue #220) ----
+ * Deterministic, read-only snapshot of:
+ *  - stats.log compiler cache breakdown (overall + per tool + shared time saved)
+ *  - heaviest entries: local CAS action archives (object + metadata), CAS blobs
+ *    and ccache dependency manifests (manifests/<xx>/<key>.man)
+ *  - near-hits: valid FCDM v3 manifests whose recorded input files mostly still
+ *    match the current workspace (>= 50% unchanged by default, at least one
+ *    changed/missing input and at least one unchanged input).
+ * Directory walks use fci_walk_files() which sorts paths, skips symlinks,
+ * bounds depth to 64 and never follows links out of the cache. Missing/corrupt
+ * files are tolerated; unreadable/corrupt manifests are counted and skipped. */
+
+enum {
+    REPORT_MAX_SCAN_FILES        = 50000,
+    REPORT_MAX_MANIFESTS         = 4096,
+    REPORT_MANIFEST_MAX_BYTES    = 4 * 1024 * 1024,
+    REPORT_MANIFEST_HEADER_BYTES = 88,
+    REPORT_MANIFEST_DIR_FIXED    = 24,
+    REPORT_MANIFEST_FILE_FIXED   = 96,
+    REPORT_MANIFEST_MAX_DIRS     = 1024,
+    REPORT_MANIFEST_MAX_FILES    = 4096,
+    REPORT_NEAR_MAX_FILE_BYTES   = 16 * 1024 * 1024,
+    REPORT_DIGEST_CACHE_MAX      = 2048,
+    REPORT_MAX_HASH_BYTES        = 256 * 1024 * 1024
+};
+
+static bool report_sb_lit(strbuf_t *sb, const char *s) {
+    return sb_append(sb, s, strlen(s));
+}
+
+static char *report_dup(const char *s) {
+    if (s == NULL) s = "";
+    size_t n = strlen(s);
+    char *p = (char *)malloc(n + 1U);
+    if (p != NULL) {
+        memcpy(p, s, n + 1U);
+    }
+    return p;
+}
+
+static const char *report_basename(const char *rel) {
+    const char *b = rel;
+    for (const char *p = rel; p != NULL && *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') {
+            b = p + 1;
+        }
+    }
+    return b;
+}
+
+static bool report_has_suffix(const char *s, const char *suffix) {
+    if (s == NULL || suffix == NULL) return false;
+    size_t n = strlen(s);
+    size_t m = strlen(suffix);
+    return n >= m && memcmp(s + n - m, suffix, m) == 0;
+}
+
+static bool report_is_stale_name(const char *base) {
+    if (base == NULL) return true;
+    if (strstr(base, ".tmp.") != NULL || strstr(base, ".cp.") != NULL) {
+        return true;
+    }
+    size_t n = strlen(base);
+    return n >= 5U && strcmp(base + n - 5U, ".part") == 0;
+}
+
+/* Copy base without the given extension into key (NUL-terminated). */
+static bool report_stem_copy(const char *base, const char *ext, char *key, size_t cap) {
+    size_t bl = strlen(base);
+    size_t el = strlen(ext);
+    if (bl <= el || bl - el >= cap) return false;
+    size_t kl = bl - el;
+    memcpy(key, base, kl);
+    key[kl] = '\0';
+    return true;
+}
+
+static int report_entry_cmp(uint64_t asize, const char *akey, const char *atype,
+                            uint64_t bsize, const char *bkey, const char *btype) {
+    if (asize != bsize) return (asize > bsize) ? -1 : 1;
+    int kc = strcmp(akey, bkey);
+    if (kc != 0) return kc;
+    return strcmp(atype, btype);
+}
+
+static bool report_entries_add(fci_report_snapshot_t *out, size_t top_n, size_t *cap,
+                               const char *type, const char *key,
+                               uint64_t size_bytes, uint64_t meta_bytes) {
+    size_t pos = 0U;
+    while (pos < out->entry_count &&
+           report_entry_cmp(size_bytes, key, type,
+                            out->entries[pos].size_bytes,
+                            out->entries[pos].key,
+                            out->entries[pos].type) > 0) {
+        ++pos;
+    }
+    if (out->entry_count == top_n && pos >= top_n) {
+        return true; /* does not make the top-N cut */
+    }
+    if (out->entry_count < top_n && out->entry_count == *cap) {
+        size_t ncap = (*cap == 0U) ? 16U : (*cap * 2U);
+        if (ncap > top_n) ncap = top_n;
+        if (ncap <= *cap) ncap = out->entry_count + 1U;
+        fci_report_entry_t *ne = (fci_report_entry_t *)realloc(
+            out->entries, ncap * sizeof(fci_report_entry_t));
+        if (ne == NULL) return false;
+        out->entries = ne;
+        *cap = ncap;
+    }
+    char *tcopy = report_dup(type);
+    char *kcopy = report_dup(key);
+    if (tcopy == NULL || kcopy == NULL) {
+        free(tcopy);
+        free(kcopy);
+        return false;
+    }
+    fci_report_entry_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.type       = tcopy;
+    rec.key        = kcopy;
+    rec.size_bytes = size_bytes;
+    rec.meta_bytes = meta_bytes;
+
+    if (out->entry_count == top_n) {
+        free(out->entries[top_n - 1U].type);
+        free(out->entries[top_n - 1U].key);
+        for (size_t i = top_n - 1U; i > pos; --i) {
+            out->entries[i] = out->entries[i - 1U];
+        }
+        out->entries[pos] = rec;
+    } else {
+        for (size_t i = out->entry_count; i > pos; --i) {
+            out->entries[i] = out->entries[i - 1U];
+        }
+        out->entries[pos] = rec;
+        out->entry_count++;
+    }
+    return true;
+}
+
+static int report_near_cmp(uint32_t auch, uint32_t atot, const char *akey,
+                           uint32_t buch, uint32_t btot, const char *bkey) {
+    uint64_t lhs = (uint64_t)auch * (uint64_t)btot;
+    uint64_t rhs = (uint64_t)buch * (uint64_t)atot;
+    if (lhs != rhs) return (lhs > rhs) ? -1 : 1;
+    return strcmp(akey, bkey);
+}
+
+static bool report_near_add(fci_report_snapshot_t *out, size_t top_n, size_t *cap,
+                            const fci_report_near_hit_t *rec) {
+    size_t pos = 0U;
+    while (pos < out->near_hit_count &&
+           report_near_cmp(rec->inputs_unchanged, rec->inputs_total, rec->key,
+                           out->near_hits[pos].inputs_unchanged,
+                           out->near_hits[pos].inputs_total,
+                           out->near_hits[pos].key) > 0) {
+        ++pos;
+    }
+    if (out->near_hit_count == top_n && pos >= top_n) {
+        return true;
+    }
+    if (out->near_hit_count < top_n && out->near_hit_count == *cap) {
+        size_t ncap = (*cap == 0U) ? 8U : (*cap * 2U);
+        if (ncap > top_n) ncap = top_n;
+        if (ncap <= *cap) ncap = out->near_hit_count + 1U;
+        fci_report_near_hit_t *nh = (fci_report_near_hit_t *)realloc(
+            out->near_hits, ncap * sizeof(fci_report_near_hit_t));
+        if (nh == NULL) return false;
+        out->near_hits = nh;
+        *cap = ncap;
+    }
+    fci_report_near_hit_t copy = *rec;
+    copy.key          = report_dup(rec->key);
+    copy.changed_path = report_dup(rec->changed_path);
+    if (copy.key == NULL || copy.changed_path == NULL) {
+        free(copy.key);
+        free(copy.changed_path);
+        return false;
+    }
+    if (out->near_hit_count == top_n) {
+        free(out->near_hits[top_n - 1U].key);
+        free(out->near_hits[top_n - 1U].changed_path);
+        for (size_t i = top_n - 1U; i > pos; --i) {
+            out->near_hits[i] = out->near_hits[i - 1U];
+        }
+        out->near_hits[pos] = copy;
+    } else {
+        for (size_t i = out->near_hit_count; i > pos; --i) {
+            out->near_hits[i] = out->near_hits[i - 1U];
+        }
+        out->near_hits[pos] = copy;
+        out->near_hit_count++;
+    }
+    return true;
+}
+
+static bool report_stat_regular(const char *path, uint64_t *size_out) {
+    fci_stat_t st;
+    memset(&st, 0, sizeof(st));
+    if (fci_stat(path, &st) != FCI_OK || !st.exists || st.is_dir || st.is_symlink) {
+        return false;
+    }
+    if (size_out != NULL) *size_out = st.size;
+    return true;
+}
+
+static void report_walk_list_free(fci_str_list_t *list) {
+    if (list == NULL) return;
+    fci_str_list_free(list);
+    memset(list, 0, sizeof(*list));
+}
+
+static fci_status_t report_walk_dir(const char *root, fci_str_list_t *list,
+                                    fci_err_t *err) {
+    memset(list, 0, sizeof(*list));
+    if (!fci_is_dir(root)) return FCI_OK;
+    fci_err_t werr;
+    fci_err_clear(&werr);
+    fci_status_t st = fci_walk_files(root, false, list, &werr);
+    if (st == FCI_OK) return FCI_OK;
+    report_walk_list_free(list);
+    if (st == FCI_ERR_NOMEM) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM walking cache directory");
+    }
+    return FCI_OK; /* tolerate unreadable/vanished/corrupt cache trees */
+}
+
+static fci_status_t report_scan_entries(fci_report_snapshot_t *out, const char *cache_dir,
+                                        size_t top_n, size_t *entries_cap,
+                                        fci_err_t *err) {
+    char blobs_root[FCI_MAX_PATH], meta_root[FCI_MAX_PATH];
+    char objects_root[FCI_MAX_PATH], man_root[FCI_MAX_PATH];
+    if (fci_path_join(blobs_root, sizeof(blobs_root), cache_dir, "blobs") != FCI_OK ||
+        fci_path_join(meta_root, sizeof(meta_root), cache_dir, "meta") != FCI_OK ||
+        fci_path_join(objects_root, sizeof(objects_root), cache_dir, "objects") != FCI_OK ||
+        fci_path_join(man_root, sizeof(man_root), cache_dir, "manifests") != FCI_OK) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "cache path too long");
+    }
+
+    fci_str_list_t list;
+    char keybuf[FCI_MAX_PATH];
+    char full[FCI_MAX_PATH];
+
+    /* 1. CAS blobs: blobs/<xx>/<key>.blob */
+    fci_status_t st = report_walk_dir(blobs_root, &list, err);
+    if (st != FCI_OK) return st;
+    size_t limit = list.count;
+    if (limit > (size_t)REPORT_MAX_SCAN_FILES) {
+        limit = (size_t)REPORT_MAX_SCAN_FILES;
+        out->entries_truncated = true;
+    }
+    for (size_t i = 0U; i < limit; ++i) {
+        const char *rel = list.paths[i];
+        const char *base = report_basename(rel);
+        if (report_is_stale_name(base) || !report_has_suffix(base, ".blob")) continue;
+        if (!report_stem_copy(base, ".blob", keybuf, sizeof(keybuf))) continue;
+        if (fci_path_join(full, sizeof(full), blobs_root, rel) != FCI_OK) continue;
+        uint64_t sz = 0U;
+        if (!report_stat_regular(full, &sz)) continue;
+        out->entries_total++;
+        out->blob_entries++;
+        out->bytes_total = metrics_sat_add(out->bytes_total, sz);
+        if (!report_entries_add(out, top_n, entries_cap, "blob", keybuf, sz, 0U)) {
+            report_walk_list_free(&list);
+            return fci_err_set(err, FCI_ERR_NOMEM, "OOM recording cache report entries");
+        }
+    }
+    report_walk_list_free(&list);
+
+    /* 2. CAS action archives: meta/<xx>/<key>.json + objects/<xx>/<key>.slz */
+    st = report_walk_dir(meta_root, &list, err);
+    if (st != FCI_OK) return st;
+    limit = list.count;
+    if (limit > (size_t)REPORT_MAX_SCAN_FILES) {
+        limit = (size_t)REPORT_MAX_SCAN_FILES;
+        out->entries_truncated = true;
+    }
+    for (size_t i = 0U; i < limit; ++i) {
+        const char *rel = list.paths[i];
+        const char *base = report_basename(rel);
+        if (report_is_stale_name(base) || !report_has_suffix(base, ".json")) continue;
+        if (!report_stem_copy(base, ".json", keybuf, sizeof(keybuf))) continue;
+        if (fci_path_join(full, sizeof(full), meta_root, rel) != FCI_OK) continue;
+        uint64_t meta_sz = 0U;
+        if (!report_stat_regular(full, &meta_sz)) continue;
+
+        uint64_t obj_sz = 0U;
+        size_t rlen = strlen(rel);
+        if (rlen > 5U && rlen < FCI_MAX_PATH) {
+            char obj_rel[FCI_MAX_PATH];
+            memcpy(obj_rel, rel, rlen + 1U);
+            memcpy(obj_rel + rlen - 5U, ".slz", 4U);
+            obj_rel[rlen - 1U] = '\0';
+            char obj_full[FCI_MAX_PATH];
+            if (fci_path_join(obj_full, sizeof(obj_full), objects_root, obj_rel) == FCI_OK) {
+                (void)report_stat_regular(obj_full, &obj_sz);
+            }
+        }
+        uint64_t total = metrics_sat_add(meta_sz, obj_sz);
+        out->entries_total++;
+        out->archive_entries++;
+        out->bytes_total = metrics_sat_add(out->bytes_total, total);
+        if (!report_entries_add(out, top_n, entries_cap, "archive", keybuf,
+                                total, meta_sz)) {
+            report_walk_list_free(&list);
+            return fci_err_set(err, FCI_ERR_NOMEM, "OOM recording cache report entries");
+        }
+    }
+    report_walk_list_free(&list);
+
+    /* 3. ccache dependency manifests: manifests/<xx>/<key>.man */
+    st = report_walk_dir(man_root, &list, err);
+    if (st != FCI_OK) return st;
+    limit = list.count;
+    if (limit > (size_t)REPORT_MAX_SCAN_FILES) {
+        limit = (size_t)REPORT_MAX_SCAN_FILES;
+        out->entries_truncated = true;
+    }
+    for (size_t i = 0U; i < limit; ++i) {
+        const char *rel = list.paths[i];
+        const char *base = report_basename(rel);
+        if (report_is_stale_name(base) || !report_has_suffix(base, ".man")) continue;
+        if (!report_stem_copy(base, ".man", keybuf, sizeof(keybuf))) continue;
+        if (fci_path_join(full, sizeof(full), man_root, rel) != FCI_OK) continue;
+        uint64_t sz = 0U;
+        if (!report_stat_regular(full, &sz)) continue;
+        out->entries_total++;
+        out->manifest_entries++;
+        out->bytes_total = metrics_sat_add(out->bytes_total, sz);
+        if (!report_entries_add(out, top_n, entries_cap, "manifest", keybuf, sz, 0U)) {
+            report_walk_list_free(&list);
+            return fci_err_set(err, FCI_ERR_NOMEM, "OOM recording cache report entries");
+        }
+    }
+    report_walk_list_free(&list);
+    return FCI_OK;
+}
+
+typedef struct {
+    uint32_t file_count;
+    char   **paths;
+    uint8_t *digests;
+} report_manifest_t;
+
+static void report_manifest_free(report_manifest_t *m) {
+    if (m == NULL) return;
+    if (m->paths != NULL) {
+        for (uint32_t i = 0U; i < m->file_count; ++i) {
+            free(m->paths[i]);
+        }
+        free(m->paths);
+    }
+    free(m->digests);
+    memset(m, 0, sizeof(*m));
+}
+
+static bool report_manifest_parse(const uint8_t *data, size_t len,
+                                  report_manifest_t *out, bool *oom) {
+    *oom = false;
+    memset(out, 0, sizeof(*out));
+    if (data == NULL || len < (size_t)REPORT_MANIFEST_HEADER_BYTES) return false;
+    uint32_t magic      = fci_load_le32(data + 0U);
+    uint32_t version    = fci_load_le32(data + 4U);
+    uint32_t dir_count  = fci_load_le32(data + 8U);
+    uint32_t file_count = fci_load_le32(data + 12U);
+    uint32_t exp_crc    = fci_load_le32(data + 48U);
+    if (magic != 0x4D444346U || version != 3U ||
+        dir_count > (uint32_t)REPORT_MANIFEST_MAX_DIRS ||
+        file_count == 0U || file_count > (uint32_t)REPORT_MANIFEST_MAX_FILES) {
+        return false;
+    }
+    static const uint8_t zero_crc[4] = {0U, 0U, 0U, 0U};
+    uint32_t crc = fci_crc32c(data, 48U);
+    crc = fci_crc32c_update(crc, zero_crc, sizeof(zero_crc));
+    crc = fci_crc32c_update(crc, data + 52U, len - 52U);
+    if (crc != exp_crc) return false;
+
+    size_t off = (size_t)REPORT_MANIFEST_HEADER_BYTES;
+    char pbuf[FCI_MAX_PATH];
+    for (uint32_t i = 0U; i < dir_count; ++i) {
+        if (off + (size_t)REPORT_MANIFEST_DIR_FIXED > len) return false;
+        uint32_t plen = fci_load_le32(data + off);
+        off += (size_t)REPORT_MANIFEST_DIR_FIXED;
+        if (plen == 0U || plen >= (uint32_t)FCI_MAX_PATH ||
+            off + (size_t)plen > len ||
+            memchr(data + off, '\0', (size_t)plen) != NULL) {
+            return false;
+        }
+        memcpy(pbuf, data + off, (size_t)plen);
+        pbuf[plen] = '\0';
+        off += (size_t)plen;
+        if (strstr(pbuf, "..") != NULL) return false;
+    }
+
+    out->paths = (char **)calloc((size_t)file_count, sizeof(char *));
+    out->digests = (uint8_t *)calloc((size_t)file_count * 32U, 1U);
+    if (out->paths == NULL || out->digests == NULL) {
+        report_manifest_free(out);
+        *oom = true;
+        return false;
+    }
+    for (uint32_t i = 0U; i < file_count; ++i) {
+        if (off + (size_t)REPORT_MANIFEST_FILE_FIXED > len) {
+            report_manifest_free(out);
+            return false;
+        }
+        uint32_t plen = fci_load_le32(data + off);
+        const uint8_t *dig = data + off + 64U;
+        off += (size_t)REPORT_MANIFEST_FILE_FIXED;
+        if (plen == 0U || plen >= (uint32_t)FCI_MAX_PATH ||
+            off + (size_t)plen > len ||
+            memchr(data + off, '\0', (size_t)plen) != NULL) {
+            report_manifest_free(out);
+            return false;
+        }
+        memcpy(pbuf, data + off, (size_t)plen);
+        pbuf[plen] = '\0';
+        if (strstr(pbuf, "..") != NULL) {
+            report_manifest_free(out);
+            return false;
+        }
+        char *path = (char *)malloc((size_t)plen + 1U);
+        if (path == NULL) {
+            report_manifest_free(out);
+            *oom = true;
+            return false;
+        }
+        memcpy(path, pbuf, (size_t)plen + 1U);
+        out->paths[i] = path;
+        out->file_count = i + 1U;
+        memcpy(out->digests + (size_t)i * 32U, dig, 32U);
+        off += (size_t)plen;
+    }
+    if (off != len) {
+        report_manifest_free(out);
+        return false;
+    }
+    return true;
+}
+
+typedef struct {
+    char    *path;
+    uint64_t size;
+    int64_t  mtime_ns;
+    uint8_t  digest[32];
+} report_digest_entry_t;
+
+typedef struct {
+    report_digest_entry_t *entries;
+    size_t                 count;
+    size_t                 cap;
+    uint64_t               hashed_bytes;
+} report_digest_cache_t;
+
+static void report_digest_cache_free(report_digest_cache_t *c) {
+    if (c == NULL) return;
+    for (size_t i = 0U; i < c->count; ++i) {
+        free(c->entries[i].path);
+    }
+    free(c->entries);
+    memset(c, 0, sizeof(*c));
+}
+
+static report_digest_entry_t *report_digest_cache_find(report_digest_cache_t *c,
+                                                       const char *path,
+                                                       const fci_stat_t *st) {
+    for (size_t i = 0U; i < c->count; ++i) {
+        report_digest_entry_t *e = &c->entries[i];
+        if (e->size == st->size && e->mtime_ns == st->mtime_ns &&
+            strcmp(e->path, path) == 0) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static void report_digest_cache_store(report_digest_cache_t *c, const char *path,
+                                      const fci_stat_t *st, const uint8_t digest[32]) {
+    if (c->count >= (size_t)REPORT_DIGEST_CACHE_MAX) return;
+    if (c->count == c->cap) {
+        size_t ncap = (c->cap == 0U) ? 64U : (c->cap * 2U);
+        if (ncap > (size_t)REPORT_DIGEST_CACHE_MAX) {
+            ncap = (size_t)REPORT_DIGEST_CACHE_MAX;
+        }
+        report_digest_entry_t *ne = (report_digest_entry_t *)realloc(
+            c->entries, ncap * sizeof(report_digest_entry_t));
+        if (ne == NULL) return;
+        c->entries = ne;
+        c->cap = ncap;
+    }
+    char *pcopy = report_dup(path);
+    if (pcopy == NULL) return;
+    report_digest_entry_t *e = &c->entries[c->count++];
+    e->path = pcopy;
+    e->size = st->size;
+    e->mtime_ns = st->mtime_ns;
+    memcpy(e->digest, digest, 32U);
+}
+
+static bool report_current_digest(const char *path, const fci_stat_t *st,
+                                  report_digest_cache_t *cache, uint8_t out[32]) {
+    report_digest_entry_t *cached = report_digest_cache_find(cache, path, st);
+    if (cached != NULL) {
+        memcpy(out, cached->digest, 32U);
+        return true;
+    }
+    if (st->size > (uint64_t)REPORT_NEAR_MAX_FILE_BYTES) return false;
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    fci_err_t rerr;
+    fci_err_clear(&rerr);
+    if (fci_read_file(path, (size_t)REPORT_NEAR_MAX_FILE_BYTES + 1U,
+                      &data, &len, &rerr) != FCI_OK || data == NULL) {
+        free(data);
+        return false;
+    }
+    if (len > (size_t)REPORT_NEAR_MAX_FILE_BYTES) {
+        free(data);
+        return false;
+    }
+    fci_digest_t dig;
+    fci_blake3(data, len, &dig);
+    free(data);
+    memcpy(out, dig.bytes, 32U);
+    cache->hashed_bytes = metrics_sat_add(cache->hashed_bytes, (uint64_t)len);
+    report_digest_cache_store(cache, path, st, out);
+    return true;
+}
+
+static void report_note_changed_path(char *first, size_t cap, const char *path) {
+    if (first == NULL || cap == 0U || path == NULL) return;
+    if (first[0] == '\0' || strcmp(path, first) < 0) {
+        size_t n = strlen(path);
+        if (n >= cap) n = cap - 1U;
+        memcpy(first, path, n);
+        first[n] = '\0';
+    }
+}
+
+static fci_status_t report_scan_near_hits(fci_report_snapshot_t *out,
+                                          const char *cache_dir, size_t top_n,
+                                          unsigned threshold_pct,
+                                          size_t *near_cap, fci_err_t *err) {
+    char man_root[FCI_MAX_PATH];
+    if (fci_path_join(man_root, sizeof(man_root), cache_dir, "manifests") != FCI_OK) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "cache path too long");
+    }
+    fci_str_list_t list;
+    fci_status_t st = report_walk_dir(man_root, &list, err);
+    if (st != FCI_OK) return st;
+
+    size_t limit = list.count;
+    if (limit > (size_t)REPORT_MAX_MANIFESTS) {
+        limit = (size_t)REPORT_MAX_MANIFESTS;
+        out->near_scan_truncated = true;
+    }
+
+    report_digest_cache_t dcache;
+    memset(&dcache, 0, sizeof(dcache));
+    char full[FCI_MAX_PATH];
+    char keybuf[FCI_MAX_PATH];
+
+    for (size_t i = 0U; i < limit; ++i) {
+        if (dcache.hashed_bytes >= (uint64_t)REPORT_MAX_HASH_BYTES) {
+            out->near_scan_truncated = true;
+            break;
+        }
+        const char *rel = list.paths[i];
+        const char *base = report_basename(rel);
+        if (report_is_stale_name(base) || !report_has_suffix(base, ".man")) continue;
+        if (!report_stem_copy(base, ".man", keybuf, sizeof(keybuf))) continue;
+        if (fci_path_join(full, sizeof(full), man_root, rel) != FCI_OK) continue;
+
+        uint8_t *data = NULL;
+        size_t   len  = 0U;
+        fci_err_t rerr;
+        fci_err_clear(&rerr);
+        if (fci_read_file(full, (size_t)REPORT_MANIFEST_MAX_BYTES,
+                          &data, &len, &rerr) != FCI_OK || data == NULL) {
+            free(data);
+            out->manifests_invalid++;
+            continue;
+        }
+        report_manifest_t man;
+        bool oom = false;
+        bool valid = report_manifest_parse(data, len, &man, &oom);
+        free(data);
+        if (oom) {
+            report_walk_list_free(&list);
+            report_digest_cache_free(&dcache);
+            return fci_err_set(err, FCI_ERR_NOMEM, "OOM parsing cache manifest");
+        }
+        if (!valid) {
+            out->manifests_invalid++;
+            continue;
+        }
+        out->manifests_scanned++;
+
+        uint32_t unchanged = 0U, changed = 0U, missing = 0U;
+        char first_changed[FCI_MAX_PATH];
+        first_changed[0] = '\0';
+        for (uint32_t f = 0U; f < man.file_count; ++f) {
+            const char *ipath = man.paths[f];
+            fci_stat_t fst;
+            memset(&fst, 0, sizeof(fst));
+            uint8_t cur[32];
+            bool avail = false;
+            if (fci_stat(ipath, &fst) == FCI_OK && fst.exists && !fst.is_dir) {
+                avail = report_current_digest(ipath, &fst, &dcache, cur);
+            }
+            if (!avail) {
+                missing++;
+                report_note_changed_path(first_changed, sizeof(first_changed), ipath);
+            } else if (memcmp(cur, man.digests + (size_t)f * 32U, 32U) == 0) {
+                unchanged++;
+            } else {
+                changed++;
+                report_note_changed_path(first_changed, sizeof(first_changed), ipath);
+            }
+        }
+        uint32_t total = man.file_count;
+        bool has_diff = (changed + missing) > 0U;
+        bool near = has_diff && unchanged > 0U &&
+                    (uint64_t)unchanged * 100ULL >=
+                        (uint64_t)total * (uint64_t)threshold_pct;
+        if (near) {
+            out->near_hits_total++;
+            fci_report_near_hit_t rec;
+            memset(&rec, 0, sizeof(rec));
+            rec.key              = keybuf;
+            rec.changed_path     = first_changed;
+            rec.inputs_total     = total;
+            rec.inputs_unchanged = unchanged;
+            rec.inputs_changed   = changed;
+            rec.inputs_missing   = missing;
+            rec.similarity       = (double)unchanged / (double)total;
+            if (!report_near_add(out, top_n, near_cap, &rec)) {
+                report_manifest_free(&man);
+                report_walk_list_free(&list);
+                report_digest_cache_free(&dcache);
+                return fci_err_set(err, FCI_ERR_NOMEM, "OOM recording near-hit");
+            }
+        }
+        report_manifest_free(&man);
+    }
+
+    report_walk_list_free(&list);
+    report_digest_cache_free(&dcache);
+    return FCI_OK;
+}
+
+void fci_report_snapshot_free(fci_report_snapshot_t *snap) {
+    if (snap == NULL) return;
+    free(snap->cache_dir);
+    if (snap->entries != NULL) {
+        for (size_t i = 0U; i < snap->entry_count; ++i) {
+            free(snap->entries[i].type);
+            free(snap->entries[i].key);
+        }
+        free(snap->entries);
+    }
+    if (snap->near_hits != NULL) {
+        for (size_t i = 0U; i < snap->near_hit_count; ++i) {
+            free(snap->near_hits[i].key);
+            free(snap->near_hits[i].changed_path);
+        }
+        free(snap->near_hits);
+    }
+    memset(snap, 0, sizeof(*snap));
+}
+
+fci_status_t fci_report_collect_with_threshold(const char *cache_dir, size_t top_n,
+                                               unsigned near_min_similarity_pct,
+                                               fci_report_snapshot_t *out,
+                                               fci_err_t *err) {
+    if (out == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid report_collect arguments");
+    }
+    memset(out, 0, sizeof(*out));
+    if (top_n == 0U || top_n > (size_t)FCI_REPORT_MAX_TOP ||
+        near_min_similarity_pct > 100U) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid report_collect options");
+    }
+    const char *cdir = (cache_dir != NULL && cache_dir[0] != '\0')
+                       ? cache_dir
+                       : fci_ccache_default_cache_dir();
+    if (cdir == NULL || strlen(cdir) >= (size_t)FCI_MAX_PATH) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "cache path too long");
+    }
+    out->top_n = top_n;
+    out->near_threshold_pct = near_min_similarity_pct;
+    out->cache_dir = report_dup(cdir);
+    if (out->cache_dir == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM collecting cache report");
+    }
+    fci_status_t st = fci_ccache_summary(cdir, &out->stats, err);
+    if (st != FCI_OK) {
+        fci_report_snapshot_free(out);
+        return st;
+    }
+    out->estimated_time_saved_ns = fci_report_estimated_time_saved_ns(&out->stats);
+    out->total_exec_ns = metrics_sat_add(out->stats.miss_exec_ns,
+                                         out->stats.direct_exec_ns);
+
+    size_t entries_cap = 0U;
+    st = report_scan_entries(out, cdir, top_n, &entries_cap, err);
+    if (st != FCI_OK) {
+        fci_report_snapshot_free(out);
+        return st;
+    }
+    size_t near_cap = 0U;
+    st = report_scan_near_hits(out, cdir, top_n, near_min_similarity_pct,
+                               &near_cap, err);
+    if (st != FCI_OK) {
+        fci_report_snapshot_free(out);
+        return st;
+    }
+    return FCI_OK;
+}
+
+fci_status_t fci_report_collect(const char *cache_dir, size_t top_n,
+                                fci_report_snapshot_t *out, fci_err_t *err) {
+    return fci_report_collect_with_threshold(cache_dir, top_n,
+                                             FCI_REPORT_NEAR_DEFAULT_PCT,
+                                             out, err);
+}
+
+static bool report_json_string(strbuf_t *sb, const char *s) {
+    if (!sb_append(sb, "\"", 1U)) return false;
+    if (s != NULL) {
+        for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+            switch (*p) {
+                case '\\': if (!sb_append(sb, "\\\\", 2U)) return false; break;
+                case '"':  if (!sb_append(sb, "\\\"", 2U)) return false; break;
+                case '\b': if (!sb_append(sb, "\\b", 2U)) return false; break;
+                case '\f': if (!sb_append(sb, "\\f", 2U)) return false; break;
+                case '\n': if (!sb_append(sb, "\\n", 2U)) return false; break;
+                case '\r': if (!sb_append(sb, "\\r", 2U)) return false; break;
+                case '\t': if (!sb_append(sb, "\\t", 2U)) return false; break;
+                default:
+                    if (*p < 0x20U) {
+                        if (!sb_appendf(sb, "\\u%04x", (unsigned)*p)) return false;
+                    } else {
+                        char c = (char)*p;
+                        if (!sb_append(sb, &c, 1U)) return false;
+                    }
+                    break;
+            }
+        }
+    }
+    return sb_append(sb, "\"", 1U);
+}
+
+fci_status_t fci_report_render_json(const fci_report_snapshot_t *snap,
+                                    char **out, size_t *out_len, fci_err_t *err) {
+    if (snap == NULL || out == NULL || out_len == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid report_render_json arguments");
+    }
+    *out = NULL;
+    *out_len = 0U;
+    strbuf_t sb;
+    memset(&sb, 0, sizeof(sb));
+
+    const fci_ccache_summary_t *s = &snap->stats;
+    uint64_t hits = metrics_sat_add(s->hits, s->remote_hits);
+    uint64_t cacheable = metrics_sat_add(hits, s->misses);
+    double hit_rate = cacheable == 0U ? 0.0 : (double)hits / (double)cacheable;
+
+    (void)report_sb_lit(&sb, "{\"cache_dir\":");
+    (void)report_json_string(&sb, snap->cache_dir);
+    (void)sb_appendf(&sb,
+        ",\"stats\":{\"calls\":%llu,\"local_hits\":%llu,\"remote_hits\":%llu,"
+        "\"misses\":%llu,\"uncacheable\":%llu,\"failed\":%llu,\"hit_rate\":%.4f,"
+        "\"miss_exec_ns\":%llu,\"direct_exec_ns\":%llu,\"hit_time_ns\":%llu,"
+        "\"total_exec_ns\":%llu,\"estimated_time_saved_ns\":%llu,"
+        "\"uncacheable_reasons\":[",
+        (unsigned long long)s->calls, (unsigned long long)s->hits,
+        (unsigned long long)s->remote_hits, (unsigned long long)s->misses,
+        (unsigned long long)s->uncacheable, (unsigned long long)s->failed,
+        hit_rate,
+        (unsigned long long)s->miss_exec_ns,
+        (unsigned long long)s->direct_exec_ns,
+        (unsigned long long)s->hit_total_ns,
+        (unsigned long long)metrics_sat_add(s->miss_exec_ns, s->direct_exec_ns),
+        (unsigned long long)fci_report_estimated_time_saved_ns(s));
+    size_t max_reasons = sizeof(s->top_reasons) / sizeof(s->top_reasons[0]);
+    for (size_t i = 0U; i < s->top_reason_count && i < max_reasons; ++i) {
+        if (i > 0U) (void)report_sb_lit(&sb, ",");
+        (void)report_sb_lit(&sb, "{\"reason\":");
+        (void)report_json_string(&sb, s->top_reasons[i]);
+        (void)sb_appendf(&sb, ",\"count\":%llu}",
+                         (unsigned long long)s->top_reason_counts[i]);
+    }
+    (void)report_sb_lit(&sb, "],\"tools\":[");
+    size_t max_tools = sizeof(s->tools) / sizeof(s->tools[0]);
+    for (size_t i = 0U; i < s->tool_count && i < max_tools; ++i) {
+        const fci_ccache_tool_stats_t *t = &s->tools[i];
+        uint64_t th = metrics_sat_add(t->hits, t->remote_hits);
+        uint64_t tc = metrics_sat_add(th, t->misses);
+        double thr = tc == 0U ? 0.0 : (double)th / (double)tc;
+        if (i > 0U) (void)report_sb_lit(&sb, ",");
+        (void)report_sb_lit(&sb, "{\"tool\":");
+        (void)report_json_string(&sb, t->tool);
+        (void)sb_appendf(&sb,
+            ",\"calls\":%llu,\"local_hits\":%llu,\"remote_hits\":%llu,"
+            "\"misses\":%llu,\"uncacheable\":%llu,\"failed\":%llu,"
+            "\"hit_rate\":%.4f}",
+            (unsigned long long)t->calls, (unsigned long long)t->hits,
+            (unsigned long long)t->remote_hits, (unsigned long long)t->misses,
+            (unsigned long long)t->uncacheable, (unsigned long long)t->failed,
+            thr);
+    }
+    (void)sb_appendf(&sb,
+        "]},\"cache\":{\"entries_total\":%llu,\"bytes_total\":%llu,"
+        "\"entries_truncated\":%s,\"archives\":%llu,\"blobs\":%llu,"
+        "\"manifests\":%llu,\"top_entries\":[",
+        (unsigned long long)snap->entries_total,
+        (unsigned long long)snap->bytes_total,
+        snap->entries_truncated ? "true" : "false",
+        (unsigned long long)snap->archive_entries,
+        (unsigned long long)snap->blob_entries,
+        (unsigned long long)snap->manifest_entries);
+    for (size_t i = 0U; i < snap->entry_count; ++i) {
+        const fci_report_entry_t *e = &snap->entries[i];
+        if (i > 0U) (void)report_sb_lit(&sb, ",");
+        (void)report_sb_lit(&sb, "{\"type\":");
+        (void)report_json_string(&sb, e->type);
+        (void)report_sb_lit(&sb, ",\"key\":");
+        (void)report_json_string(&sb, e->key);
+        (void)sb_appendf(&sb, ",\"size_bytes\":%llu,\"meta_bytes\":%llu}",
+                         (unsigned long long)e->size_bytes,
+                         (unsigned long long)e->meta_bytes);
+    }
+    (void)sb_appendf(&sb,
+        "]},\"near_hits\":{\"threshold_pct\":%u,\"manifests_scanned\":%llu,"
+        "\"manifests_invalid\":%llu,\"truncated\":%s,\"total\":%llu,\"items\":[",
+        snap->near_threshold_pct,
+        (unsigned long long)snap->manifests_scanned,
+        (unsigned long long)snap->manifests_invalid,
+        snap->near_scan_truncated ? "true" : "false",
+        (unsigned long long)snap->near_hits_total);
+    for (size_t i = 0U; i < snap->near_hit_count; ++i) {
+        const fci_report_near_hit_t *n = &snap->near_hits[i];
+        if (i > 0U) (void)report_sb_lit(&sb, ",");
+        (void)report_sb_lit(&sb, "{\"key\":");
+        (void)report_json_string(&sb, n->key);
+        (void)sb_appendf(&sb,
+            ",\"inputs_total\":%u,\"inputs_unchanged\":%u,"
+            "\"inputs_changed\":%u,\"inputs_missing\":%u,"
+            "\"similarity\":%.4f,\"changed_path\":",
+            n->inputs_total, n->inputs_unchanged, n->inputs_changed,
+            n->inputs_missing, n->similarity);
+        (void)report_json_string(&sb, n->changed_path);
+        (void)report_sb_lit(&sb, "}");
+    }
+    (void)report_sb_lit(&sb, "]}}\n");
+
+    if (sb.buf == NULL || sb.oom) {
+        free(sb.buf);
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM rendering report JSON");
+    }
+    *out = sb.buf;
+    *out_len = sb.len;
+    return FCI_OK;
+}
+
+static double report_ms(uint64_t ns) {
+    return (double)ns / 1e6;
+}
+
+fci_status_t fci_report_render_text(const fci_report_snapshot_t *snap,
+                                    char **out, size_t *out_len, fci_err_t *err) {
+    if (snap == NULL || out == NULL || out_len == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid report_render_text arguments");
+    }
+    *out = NULL;
+    *out_len = 0U;
+    strbuf_t sb;
+    memset(&sb, 0, sizeof(sb));
+
+    const fci_ccache_summary_t *s = &snap->stats;
+    uint64_t hits = metrics_sat_add(s->hits, s->remote_hits);
+    uint64_t cacheable = metrics_sat_add(hits, s->misses);
+    double hit_rate = cacheable == 0U ? 0.0 : (double)hits / (double)cacheable;
+
+    (void)sb_appendf(&sb,
+        "FastCi local cache report\n"
+        "Cache directory: %s\n\n"
+        "Compiler cache (hit/miss breakdown)\n"
+        "  calls: %llu\n"
+        "  local hits: %llu\n"
+        "  remote hits: %llu\n"
+        "  misses: %llu\n"
+        "  uncacheable: %llu\n"
+        "  failed: %llu\n"
+        "  hit rate: %.2f%% (%llu hits / %llu cacheable)\n"
+        "  miss compile time: %.3f ms\n"
+        "  direct compile time: %.3f ms\n"
+        "  hit restore time: %.3f ms\n"
+        "  total compiler time: %.3f ms\n"
+        "  estimated time saved: %.3f ms\n",
+        snap->cache_dir != NULL ? snap->cache_dir : "",
+        (unsigned long long)s->calls,
+        (unsigned long long)s->hits,
+        (unsigned long long)s->remote_hits,
+        (unsigned long long)s->misses,
+        (unsigned long long)s->uncacheable,
+        (unsigned long long)s->failed,
+        hit_rate * 100.0,
+        (unsigned long long)hits, (unsigned long long)cacheable,
+        report_ms(s->miss_exec_ns), report_ms(s->direct_exec_ns),
+        report_ms(s->hit_total_ns),
+        report_ms(metrics_sat_add(s->miss_exec_ns, s->direct_exec_ns)),
+        report_ms(fci_report_estimated_time_saved_ns(s)));
+    if (s->top_reason_count == 0U) {
+        (void)report_sb_lit(&sb, "  uncacheable reasons: (none)\n");
+    } else {
+        (void)report_sb_lit(&sb, "  uncacheable reasons:\n");
+        size_t max_reasons = sizeof(s->top_reasons) / sizeof(s->top_reasons[0]);
+        for (size_t i = 0U; i < s->top_reason_count && i < max_reasons; ++i) {
+            (void)sb_appendf(&sb, "    - %s: %llu\n", s->top_reasons[i],
+                             (unsigned long long)s->top_reason_counts[i]);
+        }
+    }
+    if (s->tool_count == 0U) {
+        (void)report_sb_lit(&sb, "  per-tool breakdown: (none)\n");
+    } else {
+        (void)report_sb_lit(&sb, "  per-tool breakdown:\n");
+        size_t max_tools = sizeof(s->tools) / sizeof(s->tools[0]);
+        for (size_t i = 0U; i < s->tool_count && i < max_tools; ++i) {
+            const fci_ccache_tool_stats_t *t = &s->tools[i];
+            uint64_t th = metrics_sat_add(t->hits, t->remote_hits);
+            uint64_t tc = metrics_sat_add(th, t->misses);
+            double thr = tc == 0U ? 0.0 : (double)th / (double)tc;
+            (void)sb_appendf(&sb,
+                "    - %s: calls=%llu local_hits=%llu remote_hits=%llu "
+                "misses=%llu uncacheable=%llu failed=%llu hit_rate=%.2f%%\n",
+                t->tool, (unsigned long long)t->calls,
+                (unsigned long long)t->hits, (unsigned long long)t->remote_hits,
+                (unsigned long long)t->misses, (unsigned long long)t->uncacheable,
+                (unsigned long long)t->failed, thr * 100.0);
+        }
+    }
+
+    (void)sb_appendf(&sb,
+        "\nHeaviest cache entries (top %zu of %llu, %llu bytes total; "
+        "%llu archives, %llu blobs, %llu manifests)\n",
+        snap->entry_count, (unsigned long long)snap->entries_total,
+        (unsigned long long)snap->bytes_total,
+        (unsigned long long)snap->archive_entries,
+        (unsigned long long)snap->blob_entries,
+        (unsigned long long)snap->manifest_entries);
+    if (snap->entries_truncated) {
+        (void)report_sb_lit(&sb, "  (scan capped; totals cover processed entries)\n");
+    }
+    if (snap->entry_count == 0U) {
+        (void)report_sb_lit(&sb, "  (none)\n");
+    } else {
+        for (size_t i = 0U; i < snap->entry_count; ++i) {
+            const fci_report_entry_t *e = &snap->entries[i];
+            (void)sb_appendf(&sb, "  %zu. %s %s %llu bytes", i + 1U,
+                             e->type != NULL ? e->type : "",
+                             e->key != NULL ? e->key : "",
+                             (unsigned long long)e->size_bytes);
+            if (e->meta_bytes != 0U) {
+                (void)sb_appendf(&sb, " (meta %llu bytes)",
+                                 (unsigned long long)e->meta_bytes);
+            }
+            (void)report_sb_lit(&sb, "\n");
+        }
+    }
+
+    (void)sb_appendf(&sb,
+        "\nNear-hits (>= %u%% unchanged inputs; showing %zu of %llu; "
+        "scanned %llu manifests, %llu invalid)\n",
+        snap->near_threshold_pct, snap->near_hit_count,
+        (unsigned long long)snap->near_hits_total,
+        (unsigned long long)snap->manifests_scanned,
+        (unsigned long long)snap->manifests_invalid);
+    if (snap->near_scan_truncated) {
+        (void)report_sb_lit(&sb, "  (near-hit scan truncated)\n");
+    }
+    if (snap->near_hit_count == 0U) {
+        (void)report_sb_lit(&sb, "  (none)\n");
+    } else {
+        for (size_t i = 0U; i < snap->near_hit_count; ++i) {
+            const fci_report_near_hit_t *n = &snap->near_hits[i];
+            (void)sb_appendf(&sb,
+                "  %zu. %s similarity %.2f%% (%u/%u unchanged, %u changed, "
+                "%u missing)",
+                i + 1U, n->key != NULL ? n->key : "", n->similarity * 100.0,
+                n->inputs_unchanged, n->inputs_total, n->inputs_changed,
+                n->inputs_missing);
+            if (n->changed_path != NULL && n->changed_path[0] != '\0') {
+                (void)sb_appendf(&sb, " changed: %s", n->changed_path);
+            }
+            (void)report_sb_lit(&sb, "\n");
+        }
+    }
+
+    if (sb.buf == NULL || sb.oom) {
+        free(sb.buf);
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM rendering report text");
+    }
+    *out = sb.buf;
+    *out_len = sb.len;
+    return FCI_OK;
 }

@@ -11371,6 +11371,31 @@ static void summary_count_reason(const char *r, size_t len,
     }
 }
 
+static fci_ccache_tool_stats_t *summary_tool_entry(fci_ccache_summary_t *out,
+                                                   const char *tool, size_t len) {
+    if (tool == NULL || len == 0U) {
+        tool = "direct";
+        len  = 6U;
+    }
+    if (len >= sizeof(out->tools[0].tool)) {
+        len = sizeof(out->tools[0].tool) - 1U;
+    }
+    for (size_t i = 0U; i < out->tool_count; ++i) {
+        if (strlen(out->tools[i].tool) == len &&
+            memcmp(out->tools[i].tool, tool, len) == 0) {
+            return &out->tools[i];
+        }
+    }
+    if (out->tool_count >= FCI_CCACHE_MAX_TOOLS) {
+        return NULL;
+    }
+    fci_ccache_tool_stats_t *ts = &out->tools[out->tool_count++];
+    memset(ts, 0, sizeof(*ts));
+    memcpy(ts->tool, tool, len);
+    ts->tool[len] = '\0';
+    return ts;
+}
+
 fci_status_t fci_ccache_summary(const char *cache_dir, fci_ccache_summary_t *out, fci_err_t *err) {
     if (out == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid stats arguments");
@@ -11421,24 +11446,48 @@ fci_status_t fci_ccache_summary(const char *cache_dir, fci_ccache_summary_t *out
             uint64_t    exec  = parse_u64(f[3], fe[3]);
             uint64_t    total = parse_u64(f[4], fe[4]);
             out->calls++;
+            fci_ccache_tool_stats_t *ts =
+                summary_tool_entry(out, f[2], (size_t)(fe[2] - f[2]));
+            if (ts != NULL) {
+                ts->calls++;
+            }
             if (rl == 3U && memcmp(f[1], "hit", 3U) == 0) {
                 out->hits++;
                 out->hit_total_ns += total;
+                if (ts != NULL) {
+                    ts->hits++;
+                    ts->hit_total_ns += total;
+                }
             } else if (rl == 4U && memcmp(f[1], "rhit", 4U) == 0) {
                 out->remote_hits++;
                 out->hit_total_ns += total;
+                if (ts != NULL) {
+                    ts->remote_hits++;
+                    ts->hit_total_ns += total;
+                }
             } else if (rl == 4U && memcmp(f[1], "miss", 4U) == 0) {
                 out->misses++;
                 out->miss_exec_ns += exec;
+                if (ts != NULL) {
+                    ts->misses++;
+                    ts->miss_exec_ns += exec;
+                }
             } else if (rl == 6U && memcmp(f[1], "direct", 6U) == 0) {
                 out->uncacheable++;
                 out->direct_exec_ns += exec;
+                if (ts != NULL) {
+                    ts->uncacheable++;
+                    ts->direct_exec_ns += exec;
+                }
                 if (nf >= 6U) {
                     summary_count_reason(f[5], (size_t)(fe[5] - f[5]), names, counts,
                                          &used, REASON_CAP);
                 }
             } else if (rl == 4U && memcmp(f[1], "fail", 4U) == 0) {
                 out->failed++;
+                if (ts != NULL) {
+                    ts->failed++;
+                }
             }
         }
         p = eol + 1;
@@ -11464,6 +11513,20 @@ fci_status_t fci_ccache_summary(const char *cache_dir, fci_ccache_summary_t *out
         memcpy(out->top_reasons[k], names[k], sizeof(out->top_reasons[k]));
         out->top_reason_counts[k] = counts[k];
         out->top_reason_count     = k + 1U;
+    }
+
+    /* Deterministic per-tool order: calls descending, then tool name ascending. */
+    for (size_t i = 1U; i < out->tool_count; ++i) {
+        fci_ccache_tool_stats_t key = out->tools[i];
+        size_t j = i;
+        while (j > 0U &&
+               (out->tools[j - 1U].calls < key.calls ||
+                (out->tools[j - 1U].calls == key.calls &&
+                 strcmp(out->tools[j - 1U].tool, key.tool) > 0))) {
+            out->tools[j] = out->tools[j - 1U];
+            --j;
+        }
+        out->tools[j] = key;
     }
     return FCI_OK;
 }
