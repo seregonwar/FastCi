@@ -1,6 +1,6 @@
 # FastCi
 
-> Hardened C17 + optional Assembly CI/CD acceleration engine with BLAKE3-256 content-addressable storage, Statcache v5 (FCS2), compiler-exact dependency caching, GCC/Clang/MinGW and safe MSVC link caching, CAS quarantine/self-heal, external dependency hooks, Prometheus/OTLP metrics, Remote CAS (including Redis and S3-compatible gateways), and distributed compilation. Pre-v1.0.0 (`v0.5.0`), licensed exclusively under GPL-3.0-only (no CLA).
+> Hardened C17 + optional Assembly CI/CD acceleration engine with BLAKE3-256 content-addressable storage, Statcache v5 (FCS2), compiler-exact dependency caching, GCC/Clang/MinGW and safe MSVC link caching, CAS quarantine/self-heal, external dependency hooks, Prometheus/OTLP metrics, Remote CAS (including Redis and S3-compatible gateways), and distributed compilation. Pre-v1.0.0 (`v0.6.0`), licensed exclusively under GPL-3.0-only (no CLA).
 
 FastCi accelerates existing CI systems (GitHub Actions, GitLab CI, local builds) without replacing them. It operates in three complementary modes:
 1. Drop-in compiler & link cache (`CMAKE_C/CXX_COMPILER_LAUNCHER=fastci`, `CMAKE_C/CXX_LINKER_LAUNCHER=fastci`, `RUSTC_WRAPPER=fastci`, `fastci wrap -- <cmd>`), with optional external scanner hooks (`hooks`/`dep_hook` or `FASTCI_HOOKS_FILE`/`FASTCI_DEP_HOOK`).

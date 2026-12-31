@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build (e.g. v0.5.0); defaults to github.ref_name'
+        description: 'Release tag to build (e.g. v0.6.0); defaults to github.ref_name'
         required: false
         default: ''
       nightly:

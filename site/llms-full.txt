@@ -1,4 +1,4 @@
-# FastCi — Complete Technical & AI Authoring Reference (v0.5.0)
+# FastCi — Complete Technical & AI Authoring Reference (v0.6.0)
 
 > Single-file, authoritative documentation for writing high-performance, cache-sound CI/CD pipelines with FastCi.
 > Repository: https://github.com/seregonwar/FastCi
@@ -33,10 +33,10 @@ Three complementary acceleration layers:
 
 ---
 
-## 2. Verified GitHub Actions Integration (`seregonwar/FastCi@v0.5.0`)
+## 2. Verified GitHub Actions Integration (`seregonwar/FastCi@v0.6.0`)
 
 Exact inputs defined in `action.yml`:
-- `version`: release tag (`v0.5.0`, `latest`, or `source`). Default: `v0.5.0`.
+- `version`: release tag (`v0.6.0`, `latest`, or `source`). Default: `v0.6.0`.
 - `variant`: `auto` (native everywhere), `native`, or `filc` (memory-safe Fil-C bundle on Linux x86_64/aarch64; auto-falls back to `native` on macOS). Default: `auto`.
 - `cache-dir`: local CAS/statcache path. Default: `${{ runner.temp }}/fastci-cache`.
 - `cache-enable`: auto restore/save `cache-dir` via `actions/cache@v4`. Default: `true`.
@@ -67,7 +67,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: seregonwar/FastCi@v0.5.0
+      - uses: seregonwar/FastCi@v0.6.0
         with:
           enable-cmake-launcher: true
           verify-inputs: sample
@@ -87,7 +87,7 @@ jobs:
 
 ### Recommended GitHub Actions Recipe (Rust / Cargo)
 ```yaml
-      - uses: seregonwar/FastCi@v0.5.0
+      - uses: seregonwar/FastCi@v0.6.0
         with:
           enable-rustc-wrapper: true
           verify-inputs: sample
@@ -207,7 +207,7 @@ Matrix IDs: if `id` does not contain `${matrix.*}`, FastCi appends `-<value>` fo
 - Run `fastci doctor --json` to check CPU SIMD features (AVX2/SSE4.2/NEON/ARM-CRC32), cache directory health, statcache version, and Remote CAS latency.
 
 ### Rule 6: Security & Cache Poisoning Prevention
-- NEVER give pull requests from forks write access to a shared Remote CAS. Always set `FASTCI_REMOTE_READ_ONLY=1` (or `remote-read-only: true`, which `seregonwar/FastCi@v0.5.0` sets automatically on `pull_request` / `pull_request_target`).
+- NEVER give pull requests from forks write access to a shared Remote CAS. Always set `FASTCI_REMOTE_READ_ONLY=1` (or `remote-read-only: true`, which `seregonwar/FastCi@v0.6.0` sets automatically on `pull_request` / `pull_request_target`).
 - Always authenticate `fastci remote-serve` and `fastci dist-serve` using `FASTCI_REMOTE_TOKEN` / `FASTCI_REMOTE_READ_TOKEN` / `FASTCI_DIST_TOKEN` environment variables (preferred over CLI `--token`/`--remote-token`, which are exposed in `ps` before process startup) behind TLS (Caddy/Nginx reverse proxy).
 - Never enable `--unsafe-win-defender-exclude` on untrusted PR workflows.
 

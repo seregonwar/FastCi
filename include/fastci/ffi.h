@@ -130,7 +130,7 @@ typedef struct {
 /* ABI version implemented by this library (currently FASTCI_FFI_ABI_VERSION). */
 FASTCI_FFI_API uint32_t fastci_ffi_abi_version(void);
 
-/* FastCi version string, e.g. "0.5.0". Static storage. */
+/* FastCi version string, e.g. "0.6.0". Static storage. */
 FASTCI_FFI_API const char *fastci_ffi_version(void);
 
 /* Default cache directory selected by FastCi (CLI equivalent). */

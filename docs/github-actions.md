@@ -6,7 +6,7 @@ FastCi integrates into existing GitHub Actions workflows with a single step — 
 
 ```yaml
 - name: Setup FastCi
-  uses: seregonwar/FastCi@v0.5.0
+  uses: seregonwar/FastCi@v0.6.0
   with:
     cache-key-prefix: my-app
 ```
@@ -24,7 +24,7 @@ By default, the Action:
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `version` | `v0.5.0` | Release tag to install (e.g. `v0.5.0`, `latest`, or `source`). |
+| `version` | `v0.6.0` | Release tag to install (e.g. `v0.6.0`, `latest`, or `source`). |
 | `variant` | `auto` | Binary variant: `auto` (`native` everywhere), `native`, or `filc` (memory-safe Fil-C bundle on Linux `x86_64`/`aarch64`). |
 | `cache-dir` | `${{ runner.temp }}/fastci-cache` | Local CAS + Statcache v5 (`FCS2`) storage directory (exported as `FASTCI_CACHE_DIR`). |
 | `cache-enable` | `true` | Automatically restore/save `cache-dir` with `actions/cache@v4`. |
@@ -59,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: seregonwar/FastCi@v0.5.0
+      - uses: seregonwar/FastCi@v0.6.0
         with:
           enable-cmake-launcher: 'true'
           verify-inputs: sample
@@ -74,7 +74,7 @@ jobs:
 ## Recipe 2: Rust / Cargo (`RUSTC_WRAPPER`)
 
 ```yaml
-      - uses: seregonwar/FastCi@v0.5.0
+      - uses: seregonwar/FastCi@v0.6.0
         with:
           enable-rustc-wrapper: 'true'
           cache-key-prefix: cargo
@@ -86,7 +86,7 @@ jobs:
 ## Recipe 3: Multi-Job DAG Pipeline + Shared Remote CAS (Safe for Fork PRs)
 
 ```yaml
-      - uses: seregonwar/FastCi@v0.5.0
+      - uses: seregonwar/FastCi@v0.6.0
         with:
           variant: filc # Memory-safe Fil-C build on Linux
           remote-cache: ${{ vars.FASTCI_REMOTE_CACHE }}
@@ -111,4 +111,4 @@ jobs:
 
 - Tagged releases are built from the requested tag after a preflight version/tag check and publish checksums, SPDX SBOM, attestations, Python wheel and Rust crate.
 - The release workflow also runs daily at 02:00 UTC as a **change-gated nightly**: if `main` has no commits since the latest published release, every job is skipped; otherwise it publishes a unique prerelease `vX.Y.Z-nightly.<UTC-date>.<run>` (with its own tag target and assets/attestations). `workflow_dispatch` has an explicit nightly mode for testing.
-- Keep using a pinned release tag in production; `v0.5.0` remains the current stable pin in this documentation.
+- Keep using a pinned release tag in production; `v0.6.0` remains the current stable pin in this documentation.

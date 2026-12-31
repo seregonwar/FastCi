@@ -134,11 +134,11 @@ Verify a downloaded release with the GitHub CLI (`gh`):
 sha256sum -c SHA256SUMS.txt
 
 # 2. Verify build provenance for an asset (default predicate)
-gh attestation verify fastci-v0.5.0-linux-x86_64-native.tar.gz \
+gh attestation verify fastci-v0.6.0-linux-x86_64-native.tar.gz \
   --repo seregonwar/FastCi
 
 # 3. Verify the SPDX SBOM attestation for an asset
-gh attestation verify fastci-v0.5.0-linux-x86_64-native.tar.gz \
+gh attestation verify fastci-v0.6.0-linux-x86_64-native.tar.gz \
   --repo seregonwar/FastCi \
   --predicate-type https://spdx.dev/Document/v2.3
 ```

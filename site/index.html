@@ -44,7 +44,7 @@
     <h1>Stop compiling the same code twice</h1>
     <p class="lead">FastCi is one small native binary that remembers every compile and link your CI has done, on Linux, macOS and Windows. Keep your build system. Add two lines.</p>
     <div class="acts"><a class="btn btn-dark" href="./docs/index.html">Get started</a><a class="btn" href="https://github.com/seregonwar/FastCi">View on GitHub</a></div>
-    <div class="tabs" data-tabs="install"><div class="tool-tabs" role="tablist" aria-label="Install"><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="gha" aria-selected="true">GitHub Actions</button><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="unix" aria-selected="false">Linux and macOS</button><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="win" aria-selected="false">Windows</button></div><div class="tab-pane active" data-pane-group="install" data-pane="gha"><pre data-label=".github/workflows/ci.yml"><code>- uses: seregonwar/FastCi@v0.5.0
+    <div class="tabs" data-tabs="install"><div class="tool-tabs" role="tablist" aria-label="Install"><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="gha" aria-selected="true">GitHub Actions</button><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="unix" aria-selected="false">Linux and macOS</button><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="win" aria-selected="false">Windows</button></div><div class="tab-pane active" data-pane-group="install" data-pane="gha"><pre data-label=".github/workflows/ci.yml"><code>- uses: seregonwar/FastCi@v0.6.0
   with:
     enable-cmake-launcher: 'true'</code></pre></div><div class="tab-pane" data-pane-group="install" data-pane="unix"><pre data-label="Shell, checks SHA-256"><code>curl -fsSL https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.sh | sh</code></pre></div><div class="tab-pane" data-pane-group="install" data-pane="win"><pre data-label="PowerShell, checks SHA-256"><code>irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1 | iex</code></pre></div></div>
   </div>
@@ -100,7 +100,7 @@
 <section class="band"><div class="wrap">
   <div class="intro"><h2>Start small, add more when you need it</h2></div>
   <div class="ways"><article><h3>Compiler cache</h3><p>Put <code>fastci</code> in front of your compiler. C, C++, Rust, Zig and Swift builds reuse any object that has already been built, and Linux, macOS and MinGW links are cached too.</p><a class="more" href="./docs/compiler-and-remote-cache.html">Set up the cache</a></article><article><h3>Pipeline runner</h3><p>Describe build, test and package jobs in <code>fastci.json</code>. FastCi runs the longest path first, respects memory limits and skips every job whose inputs are unchanged.</p><a class="more" href="./docs/manifest-reference.html">Write a manifest</a></article><article><h3>Shared cache and workers</h3><p>Run <code>fastci remote-serve</code> so every runner shares one cache, then add worker machines when compiling is still the bottleneck.</p><a class="more" href="./docs/compiler-and-remote-cache.html#remote-cas">Host it yourself</a></article></div>
-  <p class="early"><strong>Early stage.</strong> FastCi is at v0.5.0. Flags and cache formats can still change before v1.0.0, so try it on non-critical pipelines first. <a href="https://github.com/seregonwar/FastCi/blob/main/CHANGELOG.md">Changelog</a></p>
+  <p class="early"><strong>Early stage.</strong> FastCi is at v0.6.0. Flags and cache formats can still change before v1.0.0, so try it on non-critical pipelines first. <a href="https://github.com/seregonwar/FastCi/blob/main/CHANGELOG.md">Changelog</a></p>
 </div></section>
 
 <section class="band cream" id="benchmarks"><div class="wrap">
@@ -112,7 +112,7 @@
 <section class="band ink" id="quick-start"><div class="wrap split">
   <div><h2>Running in about two minutes</h2><p style="margin-top:16px">Pick your build tool. Run <code>fastci stats</code> afterwards to see what was reused and what could not be cached.</p></div>
   <div class="tabs" data-tabs="quick"><div class="tool-tabs" role="tablist" aria-label="Build tool"><button type="button" class="tool-tab" role="tab" data-tab-group="quick" data-tab="gha" aria-selected="true">GitHub Actions</button><button type="button" class="tool-tab" role="tab" data-tab-group="quick" data-tab="cmake" aria-selected="false">CMake</button><button type="button" class="tool-tab" role="tab" data-tab-group="quick" data-tab="cargo" aria-selected="false">Cargo</button><button type="button" class="tool-tab" role="tab" data-tab-group="quick" data-tab="dag" aria-selected="false">Pipeline</button></div><div class="tab-pane active" data-pane-group="quick" data-pane="gha"><pre data-label=".github/workflows/ci.yml"><code>- uses: actions/checkout@v4
-- uses: seregonwar/FastCi@v0.5.0
+- uses: seregonwar/FastCi@v0.6.0
   with:
     enable-cmake-launcher: 'true'
     enable-rustc-wrapper: 'true'
@@ -162,7 +162,7 @@ fastci run -f fastci.json --trace trace.json</code></pre><p class="pane-note"><c
 - Authoritative spec: https://fastci.dev/llms-full.txt
 - Manifest schema: https://fastci.dev/schema/fastci.schema.json
 - Prefer direct-spawn `"cmd": [...]` over `"shell"`, put lockfiles/build files in `"critical_inputs"`, and declare `"toolchain_cmd"`.
-- On Windows CMake builds, use `-G Ninja` with `/Z7` (never `/Zi`) and `seregonwar/FastCi@v0.5.0`.
+- On Windows CMake builds, use `-G Ninja` with `/Z7` (never `/Zi`) and `seregonwar/FastCi@v0.6.0`.
 - Keep Remote CAS read-only on untrusted PRs (`FASTCI_REMOTE_READ_ONLY=1`).
 - Always verify edits with: `fastci validate -f fastci.json &amp;&amp; fastci plan -f fastci.json`.</code></pre>
       </div>
@@ -203,7 +203,7 @@ curl -fsSL https://fastci.dev/llms-full.txt</code></pre>
 
 <section class="band end"><div class="wrap"><h2>Free software, GPL-3.0-only</h2><p>Source, checksums, benchmarks and security scans are all public. No contributor agreement to sign.</p><div class="acts"><a class="btn btn-dark" href="./docs/index.html">Get started</a><a class="btn" href="https://github.com/seregonwar/FastCi">View on GitHub</a><a class="btn" href="https://ko-fi.com/seregon">Support on Ko-fi</a></div></div></section>
 </main>
-<footer class="site-footer"><div class="footer-inner"><span>&copy; 2026 Seregon. FastCi v0.5.0, GPL-3.0-only</span><div class="footer-links">
+<footer class="site-footer"><div class="footer-inner"><span>&copy; 2026 Seregon. FastCi v0.6.0, GPL-3.0-only</span><div class="footer-links">
 <a href="./docs/index.html">Docs</a><a href="./llms.txt">llms.txt</a><a href="./llms-full.txt">llms-full.txt</a><a href="./schema/fastci.schema.json">Schema</a><a href="https://github.com/seregonwar/FastCi">GitHub</a><a href="https://github.com/seregonwar/FastCi/blob/main/LICENSE">License</a><a href="https://github.com/seregonwar/FastCi/blob/main/SECURITY.md">Report a vulnerability</a><a href="https://ko-fi.com/seregon">Ko-fi</a><a href="https://paypal.me/seregonwar">PayPal</a><a href="https://www.seregonwar.com/donations">Donations</a></div></div></footer>
 <script>
 {
