@@ -1,0 +1,28 @@
+[package]
+name = "fastci-dashboard"
+version = "0.5.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Native GPUI dashboard for GitHub Actions runs that use FastCi"
+repository = "https://github.com/seregonwar/FastCi"
+publish = false
+
+[lib]
+name = "fastci_dashboard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fastci-dashboard"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+open = "5"
+regex = "1"
+serde_json = "1"
+unicode-segmentation = "1"
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }

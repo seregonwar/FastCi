@@ -31,3 +31,4 @@ __pycache__/
 *.pyc
 *.egg-info/
 bindings/rust/**/target/
+/tools/dashboard/target

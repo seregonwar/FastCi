@@ -1,0 +1,1242 @@
+//! GitHub access through the `gh` command line tool.
+//!
+//! Every account gets its own token, fetched from `gh auth token --user <login>`
+//! and passed only to the child `gh` process through `GH_TOKEN`. The ambient
+//! `GH_TOKEN` / `GITHUB_TOKEN` variables are removed so an active terminal
+//! account can never leak into another account's view.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value};
+
+use crate::log_parser::parse_log;
+use crate::model::{Account, Job, ParsedLog, RawJob, Repo, RunDetail, RunInfo, RunsPage};
+
+/// Error raised while talking to GitHub through `gh`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GhError {
+    NotInstalled,
+    Timeout,
+    TooOld,
+    Failed(String),
+    Protocol(String),
+    InvalidInput(String),
+    Auth(String),
+}
+
+impl fmt::Display for GhError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GhError::NotInstalled => write!(
+                f,
+                "GitHub CLI (gh) is not installed. Get it from https://cli.github.com."
+            ),
+            GhError::Timeout => write!(f, "GitHub did not answer within 90 seconds."),
+            GhError::TooOld => write!(
+                f,
+                "This GitHub CLI is too old. Update gh to 2.81 or later."
+            ),
+            GhError::Failed(message) | GhError::Protocol(message) | GhError::Auth(message) => {
+                write!(f, "{message}")
+            }
+            GhError::InvalidInput(name) => write!(f, "invalid {name}"),
+        }
+    }
+}
+
+impl std::error::Error for GhError {}
+
+fn protocol(message: impl Into<String>) -> GhError {
+    GhError::Protocol(message.into())
+}
+
+/// Runs `gh` with an explicit token (or none) and returns its standard output.
+pub trait GhRunner: Send + Sync {
+    fn run(&self, args: &[&str], token: Option<&str>) -> Result<String, GhError>;
+}
+
+/// Production runner that spawns the `gh` executable with a timeout.
+pub struct CommandGhRunner {
+    program: String,
+    timeout: Duration,
+}
+
+impl CommandGhRunner {
+    pub fn new() -> Self {
+        Self {
+            program: "gh".to_owned(),
+            timeout: Duration::from_secs(90),
+        }
+    }
+
+    pub fn with_program(program: impl Into<String>, timeout: Duration) -> Self {
+        Self {
+            program: program.into(),
+            timeout,
+        }
+    }
+}
+
+impl Default for CommandGhRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GhRunner for CommandGhRunner {
+    fn run(&self, args: &[&str], token: Option<&str>) -> Result<String, GhError> {
+        let mut command = Command::new(&self.program);
+        command
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GH_HOST")
+            .env_remove("GH_DEBUG")
+            .env_remove("GH_ENTERPRISE_TOKEN")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("NO_COLOR", "1");
+        if let Some(token) = token {
+            command.env("GH_TOKEN", token);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = command.spawn().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                GhError::NotInstalled
+            } else {
+                GhError::Failed(format!("Could not start GitHub CLI: {error}"))
+            }
+        })?;
+
+        let mut stdout_pipe = child
+            .stdout
+            .take()
+            .ok_or_else(|| GhError::Failed("Could not read GitHub CLI output".into()))?;
+        let mut stderr_pipe = child
+            .stderr
+            .take()
+            .ok_or_else(|| GhError::Failed("Could not read GitHub CLI errors".into()))?;
+        let stdout_thread = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buffer);
+            buffer
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buffer);
+            buffer
+        });
+
+        let deadline = Instant::now() + self.timeout;
+        let mut timed_out = false;
+        let mut status = None;
+        let mut wait_error = None;
+        loop {
+            match child.try_wait() {
+                Ok(Some(finished)) => {
+                    status = Some(finished);
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => {
+                    wait_error = Some(error);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+
+        if let Some(error) = wait_error {
+            return Err(GhError::Failed(format!(
+                "Could not wait for GitHub CLI: {error}"
+            )));
+        }
+        if timed_out {
+            return Err(GhError::Timeout);
+        }
+        let stdout = stdout_thread.join().unwrap_or_default();
+        let stderr = stderr_thread.join().unwrap_or_default();
+        let status = status.expect("status set unless timed out or errored");
+        if !status.success() {
+            let message = String::from_utf8_lossy(&stderr).trim().to_owned();
+            return Err(GhError::Failed(if message.is_empty() {
+                format!("gh exited with code {}", status.code().unwrap_or(-1))
+            } else {
+                message
+            }));
+        }
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+}
+
+/// Validates a GitHub login before putting it into `gh` arguments.
+pub fn validate_account(login: &str) -> Result<(), GhError> {
+    if login.is_empty() || login.len() > 100 {
+        return Err(GhError::InvalidInput("account".into()));
+    }
+    let mut chars = login.chars();
+    let Some(first) = chars.next() else {
+        return Err(GhError::InvalidInput("account".into()));
+    };
+    let valid_first = first.is_ascii_alphanumeric();
+    let valid_rest = chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !valid_first || !valid_rest {
+        return Err(GhError::InvalidInput("account".into()));
+    }
+    Ok(())
+}
+
+/// Validates an `owner/name` repository identifier.
+pub fn validate_repo(repo: &str) -> Result<(), GhError> {
+    let invalid = || GhError::InvalidInput("repo".into());
+    let Some((owner, name)) = repo.split_once('/') else {
+        return Err(invalid());
+    };
+    if name.contains('/') || owner.is_empty() || name.is_empty() {
+        return Err(invalid());
+    }
+    if owner.len() > 100 || name.len() > 100 || repo.len() > 201 {
+        return Err(invalid());
+    }
+    let mut owner_chars = owner.chars();
+    let Some(owner_first) = owner_chars.next() else {
+        return Err(invalid());
+    };
+    if !owner_first.is_ascii_alphanumeric()
+        || !owner_chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(invalid());
+    }
+    if name == "." || name == ".." {
+        return Err(invalid());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn parse_json(text: &str, context: &str) -> Result<Value, GhError> {
+    serde_json::from_str(text).map_err(|error| protocol(format!("{context}: {error}")))
+}
+
+fn required_str<'a>(
+    object: &'a Map<String, Value>,
+    key: &str,
+    context: &str,
+) -> Result<&'a str, GhError> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| protocol(format!("{context}: missing or invalid {key}")))
+}
+
+fn required_u64(object: &Map<String, Value>, key: &str, context: &str) -> Result<u64, GhError> {
+    object
+        .get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| protocol(format!("{context}: missing or invalid {key}")))
+}
+
+fn required_bool(object: &Map<String, Value>, key: &str, context: &str) -> Result<bool, GhError> {
+    object
+        .get(key)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| protocol(format!("{context}: missing or invalid {key}")))
+}
+
+fn optional_str(object: &Map<String, Value>, key: &str) -> Result<Option<String>, GhError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(protocol(format!("missing or invalid {key}"))),
+    }
+}
+
+fn parse_run(value: &Value) -> Result<RunInfo, GhError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| protocol("run: expected an object"))?;
+    Ok(RunInfo {
+        id: required_u64(object, "id", "run")?,
+        title: required_str(object, "display_title", "run")?.to_owned(),
+        workflow: required_str(object, "name", "run")?.to_owned(),
+        number: required_u64(object, "run_number", "run")?,
+        branch: optional_str(object, "head_branch")?,
+        event: required_str(object, "event", "run")?.to_owned(),
+        status: required_str(object, "status", "run")?.to_owned(),
+        conclusion: optional_str(object, "conclusion")?,
+        started: required_str(object, "run_started_at", "run")?.to_owned(),
+        updated: required_str(object, "updated_at", "run")?.to_owned(),
+        url: required_str(object, "html_url", "run")?.to_owned(),
+    })
+}
+
+fn parse_raw_job(value: &Value) -> Result<RawJob, GhError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| protocol("job: expected an object"))?;
+    Ok(RawJob {
+        id: required_u64(object, "id", "job")?,
+        name: required_str(object, "name", "job")?.to_owned(),
+        status: required_str(object, "status", "job")?.to_owned(),
+        conclusion: optional_str(object, "conclusion")?,
+        started: optional_str(object, "started_at")?,
+        completed: optional_str(object, "completed_at")?,
+        url: required_str(object, "html_url", "job")?.to_owned(),
+    })
+}
+
+type JobKey = (String, String, u64);
+
+/// Client for the GitHub API endpoints the dashboard needs.
+///
+/// Parsed job logs are cached in memory because logs of finished jobs never
+/// change. The cache is bounded so a long-running session cannot grow without
+/// limit.
+pub struct GithubClient {
+    runner: Arc<dyn GhRunner>,
+    parsed: Mutex<HashMap<JobKey, ParsedLog>>,
+    cache_capacity: usize,
+}
+
+impl GithubClient {
+    pub fn new(runner: Arc<dyn GhRunner>) -> Self {
+        Self::with_cache_capacity(runner, 4096)
+    }
+
+    pub fn with_cache_capacity(runner: Arc<dyn GhRunner>, cache_capacity: usize) -> Self {
+        Self {
+            runner,
+            parsed: Mutex::new(HashMap::new()),
+            cache_capacity: cache_capacity.max(1),
+        }
+    }
+
+    fn run(&self, args: &[&str], token: Option<&str>) -> Result<String, GhError> {
+        self.runner.run(args, token)
+    }
+
+    fn token_for(&self, login: &str) -> Result<String, GhError> {
+        validate_account(login)?;
+        let output = self.run(
+            &[
+                "auth",
+                "token",
+                "--hostname",
+                "github.com",
+                "--user",
+                login,
+            ],
+            None,
+        )?;
+        let token = output.trim().to_owned();
+        if token.is_empty() {
+            return Err(GhError::Auth(format!(
+                "GitHub CLI returned an empty token for account {login}."
+            )));
+        }
+        Ok(token)
+    }
+
+    /// Lists the github.com accounts stored in `gh`.
+    pub fn accounts(&self) -> Result<Vec<Account>, GhError> {
+        let output = match self.run(&["auth", "status", "--json", "hosts"], None) {
+            Ok(output) => output,
+            Err(GhError::Failed(message))
+                if message.to_ascii_lowercase().contains("unknown flag") =>
+            {
+                return Err(GhError::TooOld);
+            }
+            Err(other) => return Err(other),
+        };
+        let root = parse_json(&output, "accounts")?;
+        let hosts = root
+            .get("hosts")
+            .and_then(Value::as_object)
+            .ok_or_else(|| protocol("accounts: missing hosts object"))?;
+        let Some(entries_value) = hosts.get("github.com") else {
+            return Ok(Vec::new());
+        };
+        let entries = entries_value
+            .as_array()
+            .ok_or_else(|| protocol("accounts: github.com is not an array"))?;
+        let mut accounts = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let object = entry
+                .as_object()
+                .ok_or_else(|| protocol("accounts: entry is not an object"))?;
+            let login = required_str(object, "login", "account")?.to_owned();
+            if login.is_empty() {
+                return Err(protocol("accounts: empty login"));
+            }
+            let active = required_bool(object, "active", "account")?;
+            let state = required_str(object, "state", "account")?;
+            accounts.push(Account {
+                login,
+                active,
+                ok: state == "success",
+            });
+        }
+        Ok(accounts)
+    }
+
+    /// Lists every repository visible to `login`, newest push first.
+    pub fn repos(&self, login: &str) -> Result<Vec<Repo>, GhError> {
+        validate_account(login)?;
+        let token = self.token_for(login)?;
+        let output = self.run(
+            &[
+                "api",
+                "--paginate",
+                "--slurp",
+                "user/repos?per_page=100&sort=pushed",
+            ],
+            Some(&token),
+        )?;
+        let root = parse_json(&output, "repos")?;
+        let pages = root
+            .as_array()
+            .ok_or_else(|| protocol("repos: expected an array of pages"))?;
+        let mut seen = HashSet::new();
+        let mut repos = Vec::new();
+        for page in pages {
+            let items = page
+                .as_array()
+                .ok_or_else(|| protocol("repos: page is not an array"))?;
+            for item in items {
+                let object = item
+                    .as_object()
+                    .ok_or_else(|| protocol("repos: repository is not an object"))?;
+                let name = required_str(object, "full_name", "repo")?.to_owned();
+                let private = required_bool(object, "private", "repo")?;
+                if seen.insert(name.clone()) {
+                    repos.push(Repo { name, private });
+                }
+            }
+        }
+        Ok(repos)
+    }
+
+    /// Fetches one page of 50 workflow runs.
+    pub fn runs(&self, login: &str, repo: &str, page: u32) -> Result<RunsPage, GhError> {
+        validate_account(login)?;
+        validate_repo(repo)?;
+        if !(1..=9999).contains(&page) {
+            return Err(GhError::InvalidInput("page".into()));
+        }
+        let token = self.token_for(login)?;
+        let path = format!("repos/{repo}/actions/runs?per_page=50&page={page}");
+        let output = self.run(&["api", &path], Some(&token))?;
+        let root = parse_json(&output, "runs")?;
+        let object = root
+            .as_object()
+            .ok_or_else(|| protocol("runs: response is not an object"))?;
+        let runs_value = object
+            .get("workflow_runs")
+            .and_then(Value::as_array)
+            .ok_or_else(|| protocol("runs: workflow_runs missing or invalid"))?;
+        let total_count = required_u64(object, "total_count", "runs")?;
+        let mut runs = Vec::with_capacity(runs_value.len());
+        for value in runs_value {
+            runs.push(parse_run(value)?);
+        }
+        let more = (page as u64).saturating_mul(50) < total_count;
+        Ok(RunsPage { runs, more })
+    }
+
+    /// Fetches one run, its jobs and parsed job logs.
+    pub fn run_detail(&self, login: &str, repo: &str, run_id: u64) -> Result<RunDetail, GhError> {
+        validate_account(login)?;
+        validate_repo(repo)?;
+        let token = self.token_for(login)?;
+        let run_path = format!("repos/{repo}/actions/runs/{run_id}");
+        let run_output = self.run(&["api", &run_path], Some(&token))?;
+        let run = parse_run(&parse_json(&run_output, "run detail")?)?;
+
+        let jobs_path = format!("repos/{repo}/actions/runs/{run_id}/jobs?per_page=100");
+        let jobs_output = self.run(&["api", "--paginate", "--slurp", &jobs_path], Some(&token))?;
+        let jobs_root = parse_json(&jobs_output, "jobs")?;
+        let pages = jobs_root
+            .as_array()
+            .ok_or_else(|| protocol("jobs: expected an array of pages"))?;
+        let mut raw_jobs = Vec::new();
+        for page in pages {
+            let object = page
+                .as_object()
+                .ok_or_else(|| protocol("jobs: page is not an object"))?;
+            let jobs = object
+                .get("jobs")
+                .and_then(Value::as_array)
+                .ok_or_else(|| protocol("jobs: jobs missing or invalid"))?;
+            for job in jobs {
+                raw_jobs.push(parse_raw_job(job)?);
+            }
+        }
+
+        let jobs = self.fetch_jobs(login, repo, &raw_jobs, &token);
+        Ok(RunDetail { run, jobs })
+    }
+
+    fn fetch_jobs(&self, login: &str, repo: &str, raw_jobs: &[RawJob], token: &str) -> Vec<Job> {
+        if raw_jobs.is_empty() {
+            return Vec::new();
+        }
+        let worker_count = raw_jobs.len().min(8);
+        if worker_count == 1 {
+            return raw_jobs
+                .iter()
+                .map(|raw| self.job_data(login, repo, raw, token))
+                .collect();
+        }
+        let next = AtomicUsize::new(0);
+        let collected: Mutex<Vec<(usize, Job)>> = Mutex::new(Vec::with_capacity(raw_jobs.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(raw) = raw_jobs.get(index) else {
+                        break;
+                    };
+                    let job = self.job_data(login, repo, raw, token);
+                    collected
+                        .lock()
+                        .expect("collected job mutex")
+                        .push((index, job));
+                });
+            }
+        });
+        let mut slots: Vec<Option<Job>> = (0..raw_jobs.len()).map(|_| None).collect();
+        for (index, job) in collected.into_inner().expect("collected job mutex") {
+            slots[index] = Some(job);
+        }
+        slots
+            .into_iter()
+            .map(|job| job.expect("every job index has a result"))
+            .collect()
+    }
+
+    fn job_data(&self, login: &str, repo: &str, raw: &RawJob, token: &str) -> Job {
+        let base = Job::from_raw(raw.clone());
+        if raw.status != "completed" || raw.conclusion.as_deref() == Some("skipped") {
+            return base;
+        }
+        let key: JobKey = (login.to_owned(), repo.to_owned(), raw.id);
+        if let Some(parsed) = self
+            .parsed
+            .lock()
+            .expect("parsed log cache")
+            .get(&key)
+            .cloned()
+        {
+            return base.with_parsed(parsed);
+        }
+
+        let path = format!("repos/{repo}/actions/jobs/{}/logs", raw.id);
+        let log_result = match self.run(&["api", &path], Some(token)) {
+            Err(GhError::Failed(message)) if message.contains("--allow-escape-sequences") => {
+                self.run(&["api", "--allow-escape-sequences", &path], Some(token))
+            }
+            other => other,
+        };
+        match log_result {
+            Ok(log) => {
+                let parsed = parse_log(&log);
+                let mut cache = self.parsed.lock().expect("parsed log cache");
+                if cache.len() >= self.cache_capacity {
+                    cache.clear();
+                }
+                cache.insert(key, parsed.clone());
+                drop(cache);
+                base.with_parsed(parsed)
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let lower = message.to_ascii_lowercase();
+                let error = if lower.contains("http 404") || lower.contains("http 410") {
+                    "Log no longer available on GitHub.".to_owned()
+                } else {
+                    message
+                };
+                Job {
+                    error: Some(error),
+                    ..base
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Call = (Vec<String>, Option<String>);
+
+    struct MockRunner {
+        calls: Arc<Mutex<Vec<Call>>>,
+        handler: Box<dyn Fn(&[String], Option<&str>) -> Result<String, GhError> + Send + Sync>,
+    }
+
+    impl GhRunner for MockRunner {
+        fn run(&self, args: &[&str], token: Option<&str>) -> Result<String, GhError> {
+            let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            self.calls
+                .lock()
+                .unwrap()
+                .push((owned.clone(), token.map(str::to_owned)));
+            (self.handler)(&owned, token)
+        }
+    }
+
+    fn mock<F>(handler: F, capacity: usize) -> (Arc<GithubClient>, Arc<Mutex<Vec<Call>>>)
+    where
+        F: Fn(&[String], Option<&str>) -> Result<String, GhError> + Send + Sync + 'static,
+    {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runner = Arc::new(MockRunner {
+            calls: calls.clone(),
+            handler: Box::new(handler),
+        });
+        (
+            Arc::new(GithubClient::with_cache_capacity(runner, capacity)),
+            calls,
+        )
+    }
+
+    fn join(args: &[String]) -> String {
+        args.join(" ")
+    }
+
+    fn token_login(args: &[String]) -> Option<&str> {
+        args.last().map(String::as_str)
+    }
+
+    fn account_json() -> &'static str {
+        r#"{"hosts":{"github.com":[{"state":"success","active":false,"login":"one"},{"state":"error","active":true,"login":"two"}]}}"#
+    }
+
+    fn run_json(id: u64) -> Value {
+        serde_json::json!({
+            "id": id,
+            "display_title": "Fix the build",
+            "name": "CI",
+            "run_number": 7,
+            "head_branch": "main",
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+            "run_started_at": "2026-12-31T16:00:00Z",
+            "updated_at": "2026-12-31T16:01:00Z",
+            "html_url": format!("https://github.com/owner/repo/actions/runs/{id}")
+        })
+    }
+
+    fn job_json(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> Value {
+        serde_json::json!({
+            "id": id,
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "started_at": "2026-12-31T16:00:00Z",
+            "completed_at": if status == "completed" { Some("2026-12-31T16:00:10Z") } else { None },
+            "html_url": format!("https://github.com/owner/repo/actions/runs/1/job/{id}")
+        })
+    }
+
+    const T: &str = "2026-12-31T16:12:28.0445320Z ";
+
+    fn stats_line(hits: u64, misses: u64, miss_s: f64, hit_s: f64) -> String {
+        let avg = if misses == 0 {
+            0.0
+        } else {
+            miss_s / misses as f64
+        };
+        let saved = (avg * hits as f64 - hit_s).max(0.0);
+        format!(
+            "{T}{{\"cache_dir\":\"/c\",\"hits\":{hits},\"remote_hits\":0,\"misses\":{misses},\"uncacheable\":0,\"failed\":0,\"miss_compile_s\":{miss_s},\"estimated_saved_s\":{saved},\"uncacheable_reasons\":{{}}}}"
+        )
+    }
+
+    #[test]
+    fn accounts_are_parsed_and_old_gh_is_detected() {
+        let (client, calls) = mock(
+            |args, token| {
+                assert_eq!(token, None);
+                assert_eq!(join(args), "auth status --json hosts");
+                Ok(account_json().to_owned())
+            },
+            16,
+        );
+        let accounts = client.accounts().unwrap();
+        assert_eq!(
+            accounts,
+            vec![
+                Account {
+                    login: "one".into(),
+                    active: false,
+                    ok: true
+                },
+                Account {
+                    login: "two".into(),
+                    active: true,
+                    ok: false
+                }
+            ]
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        let (old, _) = mock(
+            |_, _| Err(GhError::Failed("unknown flag: --json".into())),
+            16,
+        );
+        assert_eq!(old.accounts().unwrap_err(), GhError::TooOld);
+        let (old_case, _) = mock(
+            |_, _| Err(GhError::Failed("Unknown Flag: --json".into())),
+            16,
+        );
+        assert_eq!(old_case.accounts().unwrap_err(), GhError::TooOld);
+        let (no_hosts, _) = mock(|_, _| Ok("{\"hosts\":{}}".into()), 16);
+        assert_eq!(no_hosts.accounts().unwrap(), Vec::new());
+
+        for bad in [
+            "not json",
+            "{}",
+            "{\"hosts\":[]}",
+            "{\"hosts\":{\"github.com\":[{\"login\":\"a\"}]}}",
+            "{\"hosts\":{\"github.com\":[{\"login\":\"a\",\"active\":\"yes\",\"state\":\"ok\"}]}}",
+        ] {
+            let (client, _) = mock(move |_, _| Ok(bad.to_owned()), 16);
+            assert!(
+                matches!(client.accounts(), Err(GhError::Protocol(_))),
+                "expected protocol error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_account_uses_its_own_token() {
+        let (client, calls) = mock(
+            |args, token| {
+                if args.first().map(String::as_str) == Some("auth") {
+                    assert_eq!(args[1], "token");
+                    assert_eq!(args[2], "--hostname");
+                    assert_eq!(args[3], "github.com");
+                    assert_eq!(args[4], "--user");
+                    return Ok(format!("token-of-{}\n", token_login(args).unwrap()));
+                }
+                assert_eq!(args[0], "api");
+                assert_eq!(
+                    join(args),
+                    "api --paginate --slurp user/repos?per_page=100&sort=pushed"
+                );
+                let token = token.expect("token passed to api");
+                Ok(format!(
+                    "[[{{\"full_name\":\"{token}/repo\",\"private\":false}}]]"
+                ))
+            },
+            16,
+        );
+        for login in ["one", "two"] {
+            let repos = client.repos(login).unwrap();
+            assert_eq!(repos[0].name, format!("token-of-{login}/repo"));
+        }
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(|(args, _)| !args.iter().any(|a| a == "switch")));
+        assert!(calls.iter().any(|(args, token)| {
+            join(args) == "auth token --hostname github.com --user one" && token.is_none()
+        }));
+        assert!(calls.iter().any(|(args, token)| {
+            args.first().map(String::as_str) == Some("api")
+                && token.as_deref() == Some("token-of-one")
+        }));
+        assert!(calls.iter().any(|(args, token)| {
+            args.first().map(String::as_str) == Some("api")
+                && token.as_deref() == Some("token-of-two")
+        }));
+    }
+
+    #[test]
+    fn empty_token_is_an_error_not_a_fallback() {
+        let (client, calls) = mock(
+            |args, _| {
+                if args[0] == "auth" {
+                    Ok("  \r\n".into())
+                } else {
+                    panic!("api must not be called with an empty token");
+                }
+            },
+            16,
+        );
+        let error = client.repos("one").unwrap_err();
+        assert!(matches!(error, GhError::Auth(_)));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bad_parameters_never_reach_gh() {
+        let (client, calls) = mock(
+            |_, _| panic!("gh must not be called for invalid parameters"),
+            16,
+        );
+        assert!(client.repos("--help").is_err());
+        assert!(client.repos("").is_err());
+        assert!(client.repos("a/b").is_err());
+        assert!(client.runs("a", "a/..", 1).is_err());
+        assert!(client.runs("a", "a/b/c", 1).is_err());
+        assert!(client.runs("a", "a/b", 0).is_err());
+        assert!(client.runs("a", "a/b", 10_000).is_err());
+        assert!(client.run_detail("a", "a/../b", 1).is_err());
+        assert!(client.run_detail("bad account", "a/b", 1).is_err());
+        assert!(client.run_detail("a", "a/.", 1).is_err());
+        for (account, repo) in [
+            ("--help", "a/b"),
+            ("a", "a/.."),
+            ("a", "a/b/c"),
+            ("a", "../b"),
+            ("a", "a/b c"),
+            ("a", "a/"),
+        ] {
+            assert!(client.runs(account, repo, 1).is_err(), "{account} {repo}");
+        }
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn repo_validation_edge_cases() {
+        assert!(validate_account("one").is_ok());
+        assert!(validate_account("a-b_c9").is_ok());
+        assert!(validate_account("-abc").is_err());
+        assert!(validate_account("a b").is_err());
+        assert!(validate_account(&"a".repeat(101)).is_err());
+        assert!(validate_repo("owner/repo").is_ok());
+        assert!(validate_repo("owner/repo.name-1_x").is_ok());
+        assert!(validate_repo("owner/...").is_ok());
+        assert!(validate_repo("owner/.").is_err());
+        assert!(validate_repo("owner/..").is_err());
+        assert!(validate_repo("/repo").is_err());
+        assert!(validate_repo("owner/").is_err());
+        assert!(validate_repo("owner/repo/extra").is_err());
+        assert!(validate_repo("-owner/repo").is_err());
+        assert!(validate_repo("owner/repo name").is_err());
+    }
+
+    #[test]
+    fn repos_slurp_all_pages_and_deduplicate() {
+        let (client, calls) = mock(
+            |args, token| {
+                if args[0] == "auth" {
+                    return Ok("t\n".into());
+                }
+                assert_eq!(
+                    join(args),
+                    "api --paginate --slurp user/repos?per_page=100&sort=pushed"
+                );
+                assert_eq!(token, Some("t"));
+                Ok(r#"[ [{"full_name":"a/one","private":false},{"full_name":"a/two","private":true}], [{"full_name":"a/two","private":true},{"full_name":"a/three","private":false}] ]"#.into())
+            },
+            16,
+        );
+        let repos = client.repos("a").unwrap();
+        let names: Vec<&str> = repos.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["a/one", "a/two", "a/three"]);
+        assert!(repos[1].private);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+
+        let (empty_client, _) = mock(
+            |args, _| {
+                if args[0] == "auth" {
+                    Ok("t".into())
+                } else {
+                    Ok("[[]]".into())
+                }
+            },
+            16,
+        );
+        assert_eq!(empty_client.repos("a").unwrap(), Vec::new());
+
+        for bad in [
+            "{}",
+            "[1]",
+            "[[null]]",
+            "[[{\"full_name\":\"a/b\"}]]",
+            "[[{\"full_name\":\"a/b\",\"private\":\"yes\"}]]",
+        ] {
+            let (client, _) = mock(
+                move |args, _| {
+                    if args[0] == "auth" {
+                        Ok("t".into())
+                    } else {
+                        Ok(bad.to_owned())
+                    }
+                },
+                16,
+            );
+            assert!(
+                matches!(client.repos("a"), Err(GhError::Protocol(_))),
+                "expected protocol error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn runs_parsing_and_pagination_flag() {
+        let (client, calls) = mock(
+            |args, token| {
+                if args[0] == "auth" {
+                    return Ok("t".into());
+                }
+                assert_eq!(token, Some("t"));
+                assert_eq!(args[1], "repos/owner/repo/actions/runs?per_page=50&page=2");
+                Ok(serde_json::json!({
+                    "total_count": 150,
+                    "workflow_runs": [run_json(11), {
+                        "id": 12,
+                        "display_title": "Tag run",
+                        "name": "Release",
+                        "run_number": 3,
+                        "head_branch": null,
+                        "event": "workflow_dispatch",
+                        "status": "in_progress",
+                        "conclusion": null,
+                        "run_started_at": "2026-12-31T16:00:00Z",
+                        "updated_at": "2026-12-31T16:01:00Z",
+                        "html_url": "https://github.com/owner/repo/actions/runs/12"
+                    }]
+                })
+                .to_string())
+            },
+            16,
+        );
+        let page = client.runs("one", "owner/repo", 2).unwrap();
+        assert_eq!(page.runs.len(), 2);
+        assert!(page.more);
+        assert_eq!(page.runs[0].branch.as_deref(), Some("main"));
+        assert_eq!(page.runs[1].branch, None);
+        assert_eq!(page.runs[1].conclusion, None);
+        assert_eq!(page.runs[1].event, "workflow_dispatch");
+        assert_eq!(calls.lock().unwrap().len(), 2);
+
+        let (client, _) = mock(
+            |args, _| {
+                if args[0] == "auth" {
+                    Ok("t".into())
+                } else {
+                    Ok(serde_json::json!({"total_count": 100, "workflow_runs": []}).to_string())
+                }
+            },
+            16,
+        );
+        assert!(!client.runs("one", "owner/repo", 2).unwrap().more);
+
+        for payload in [
+            "[]",
+            "{\"workflow_runs\":[]}",
+            "{\"total_count\":1}",
+            "{\"total_count\":-1,\"workflow_runs\":[]}",
+            "{\"total_count\":1,\"workflow_runs\":[{\"id\":1}]}",
+            "{\"total_count\":1,\"workflow_runs\":[{\"id\":1,\"display_title\":\"t\",\"name\":\"n\",\"run_number\":1,\"head_branch\":5,\"event\":\"push\",\"status\":\"completed\",\"conclusion\":null,\"run_started_at\":\"x\",\"updated_at\":\"y\",\"html_url\":\"z\"}]}",
+        ] {
+            let payload = payload.to_owned();
+            let (client, _) = mock(
+                move |args, _| {
+                    if args[0] == "auth" {
+                        Ok("t".into())
+                    } else {
+                        Ok(payload.clone())
+                    }
+                },
+                16,
+            );
+            assert!(matches!(
+                client.runs("one", "owner/repo", 1),
+                Err(GhError::Protocol(_))
+            ));
+        }
+    }
+
+    fn run_detail_mock() -> (Arc<GithubClient>, Arc<Mutex<Vec<Call>>>) {
+        let run_line = format!(
+            "{T}FastCi [build] PASS | wall=2.0ms saved=36.1ms | ok=1 cached=5 failed=0 skipped=2"
+        );
+        let good_log = format!(
+            "{}\n{}\n{}",
+            stats_line(0, 10, 20.0, 0.0),
+            run_line,
+            stats_line(10, 10, 20.0, 1.0),
+        );
+        mock(
+            move |args, token| {
+                let cmd = join(args);
+                if cmd.starts_with("auth token") {
+                    return Ok(format!("token-of-{}\n", token_login(args).unwrap()));
+                }
+                assert_eq!(args[0], "api");
+                assert_eq!(token, Some("token-of-one"));
+                if args[1] == "repos/owner/repo/actions/runs/777" {
+                    return Ok(run_json(777).to_string());
+                }
+                if args[1] == "--paginate" {
+                    assert_eq!(
+                        args[3],
+                        "repos/owner/repo/actions/runs/777/jobs?per_page=100"
+                    );
+                    return Ok(serde_json::json!([
+                        {"jobs": [
+                            job_json(101, "build", "completed", Some("success")),
+                            job_json(102, "skipped job", "completed", Some("skipped"))
+                        ]},
+                        {"jobs": [
+                            job_json(103, "running", "in_progress", None),
+                            job_json(104, "gone", "completed", Some("failure")),
+                            job_json(105, "colored", "completed", Some("success"))
+                        ]}
+                    ])
+                    .to_string());
+                }
+                if args[1].ends_with("/101/logs") {
+                    return Ok(good_log.clone());
+                }
+                if args[1].ends_with("/104/logs") {
+                    return Err(GhError::Failed(
+                        "gh: Not Found (HTTP 404)\n{\"message\":\"Not Found\"}".into(),
+                    ));
+                }
+                if args[1] == "--allow-escape-sequences" && args[2].ends_with("/105/logs") {
+                    return Ok(format!(
+                        "{T}Download action repository 'seregonwar/FastCi@v0.5.0' (SHA:abc)"
+                    ));
+                }
+                if args[1].ends_with("/105/logs") {
+                    return Err(GhError::Failed(
+                        "the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway".into(),
+                    ));
+                }
+                panic!("unexpected gh call: {args:?}");
+            },
+            16,
+        )
+    }
+
+    #[test]
+    fn run_detail_parses_jobs_logs_errors_and_retries_escape_sequences() {
+        let (client, calls) = run_detail_mock();
+        let detail = client.run_detail("one", "owner/repo", 777).unwrap();
+        assert_eq!(detail.run.id, 777);
+        assert_eq!(detail.run.title, "Fix the build");
+        let ids: Vec<u64> = detail.jobs.iter().map(|j| j.id).collect();
+        assert_eq!(ids, vec![101, 102, 103, 104, 105]);
+
+        let build = &detail.jobs[0];
+        assert_eq!(build.pipelines.len(), 1);
+        assert_eq!(build.pipelines[0].name, "build");
+        assert_eq!(build.pipelines[0].reused, 5);
+        assert!((build.saved_s.unwrap() - 19.0361).abs() < 1e-9);
+
+        let skipped = &detail.jobs[1];
+        assert!(!skipped.uses_fastci);
+        assert!(skipped.error.is_none());
+        assert!(skipped.pipelines.is_empty());
+        let running = &detail.jobs[2];
+        assert!(running.error.is_none());
+        assert!(!running.uses_fastci);
+        let gone = &detail.jobs[3];
+        assert_eq!(
+            gone.error.as_deref(),
+            Some("Log no longer available on GitHub.")
+        );
+        let colored = &detail.jobs[4];
+        assert!(colored.error.is_none());
+        assert!(colored.uses_fastci);
+        assert_eq!(colored.saved_s, None);
+
+        let calls = calls.lock().unwrap();
+        assert!(!calls.iter().any(|(args, _)| args
+            .iter()
+            .any(|a| a.contains("/102/logs") || a.contains("/103/logs"))));
+        assert!(calls.iter().any(|(args, token)| {
+            args == &vec![
+                "api".to_owned(),
+                "--allow-escape-sequences".to_owned(),
+                "repos/owner/repo/actions/jobs/105/logs".to_owned()
+            ] && token.as_deref() == Some("token-of-one")
+        }));
+        assert!(calls.iter().all(|(args, token)| {
+            if args.first().map(String::as_str) == Some("api") {
+                token.is_some()
+            } else {
+                token.is_none()
+            }
+        }));
+    }
+
+    #[test]
+    fn parsed_logs_are_cached_but_failures_are_retried() {
+        let detail_key = "repos/owner/repo/actions/runs/777";
+        let (client, calls) = mock(
+            move |args, _| {
+                let cmd = join(args);
+                if cmd.starts_with("auth token") {
+                    return Ok("token-of-one".into());
+                }
+                if args[1] == detail_key {
+                    return Ok(run_json(777).to_string());
+                }
+                if args[1] == "--paginate" {
+                    return Ok(serde_json::json!([{"jobs": [
+                        job_json(201, "build", "completed", Some("success")),
+                        job_json(202, "gone", "completed", Some("failure"))
+                    ]}])
+                    .to_string());
+                }
+                if args[1].ends_with("/201/logs") {
+                    return Ok(format!(
+                        "{T}FastCi [x] PASS | wall=1.0ms saved=2.0ms | ok=1 cached=0 failed=0 skipped=0"
+                    ));
+                }
+                if args[1].ends_with("/202/logs") {
+                    return Err(GhError::Failed("gh: Gone (HTTP 410)".into()));
+                }
+                panic!("unexpected {args:?}");
+            },
+            16,
+        );
+        let first = client.run_detail("one", "owner/repo", 777).unwrap();
+        let second = client.run_detail("one", "owner/repo", 777).unwrap();
+        assert_eq!(first, second);
+        let calls = calls.lock().unwrap();
+        let log_201 = calls
+            .iter()
+            .filter(|(args, _)| args.iter().any(|a| a.ends_with("/201/logs")))
+            .count();
+        let log_202 = calls
+            .iter()
+            .filter(|(args, _)| args.iter().any(|a| a.ends_with("/202/logs")))
+            .count();
+        assert_eq!(log_201, 1, "successful log must be cached");
+        assert_eq!(log_202, 2, "failed log is retried");
+    }
+
+    #[test]
+    fn cache_is_separate_per_account_and_bounded() {
+        let log_for = |token: Option<&str>| match token {
+            Some("token-of-one") => format!(
+                "{T}FastCi [one] PASS | wall=1.0ms saved=2.0ms | ok=1 cached=0 failed=0 skipped=0"
+            ),
+            Some("token-of-two") => format!(
+                "{T}FastCi [two] PASS | wall=1.0ms saved=4.0ms | ok=1 cached=0 failed=0 skipped=0"
+            ),
+            _ => String::new(),
+        };
+        let (client, _) = mock(
+            move |args, token| {
+                if args[0] == "auth" {
+                    let login = token_login(args).unwrap();
+                    return Ok(format!("token-of-{login}"));
+                }
+                if args[1].starts_with("repos/owner/repo/actions/runs/1") && args.len() == 2 {
+                    return Ok(run_json(1).to_string());
+                }
+                if args[1] == "--paginate" {
+                    return Ok(
+                        serde_json::json!([{"jobs": [job_json(9, "build", "completed", Some("success"))]}])
+                            .to_string(),
+                    );
+                }
+                if args[1].ends_with("/9/logs") {
+                    return Ok(log_for(token));
+                }
+                panic!("unexpected {args:?}");
+            },
+            1,
+        );
+        let one = client.run_detail("one", "owner/repo", 1).unwrap();
+        let two = client.run_detail("two", "owner/repo", 1).unwrap();
+        assert_eq!(one.jobs[0].pipelines[0].name, "one");
+        assert_eq!(two.jobs[0].pipelines[0].name, "two");
+    }
+
+    #[test]
+    fn api_failures_propagate() {
+        let (client, _) = mock(
+            |args, _| {
+                if args[0] == "auth" {
+                    Ok("t".into())
+                } else {
+                    Err(GhError::Failed("gh: Bad credentials (HTTP 401)".into()))
+                }
+            },
+            16,
+        );
+        assert_eq!(
+            client.runs("a", "a/b", 1).unwrap_err(),
+            GhError::Failed("gh: Bad credentials (HTTP 401)".into())
+        );
+        let (client, _) = mock(
+            |args, _| {
+                if args[0] == "auth" {
+                    Ok("t".into())
+                } else if args[1] == "repos/a/b/actions/runs/5" {
+                    Ok(run_json(5).to_string())
+                } else {
+                    Err(GhError::Failed("jobs failed".into()))
+                }
+            },
+            16,
+        );
+        assert_eq!(
+            client.run_detail("a", "a/b", 5).unwrap_err(),
+            GhError::Failed("jobs failed".into())
+        );
+    }
+
+    #[test]
+    fn command_runner_reports_missing_program_and_timeout() {
+        let missing = CommandGhRunner::with_program(
+            "fastci-dashboard-definitely-not-installed-xyz",
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            missing.run(&["--version"], None).unwrap_err(),
+            GhError::NotInstalled
+        );
+
+        #[cfg(windows)]
+        let slow = CommandGhRunner::with_program("ping", Duration::from_millis(150));
+        #[cfg(windows)]
+        let slow_args = ["-n", "6", "127.0.0.1"];
+        #[cfg(not(windows))]
+        let slow = CommandGhRunner::with_program("sleep", Duration::from_millis(150));
+        #[cfg(not(windows))]
+        let slow_args = ["5"];
+        let started = Instant::now();
+        assert_eq!(slow.run(&slow_args, None).unwrap_err(), GhError::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+}
