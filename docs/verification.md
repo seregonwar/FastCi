@@ -16,6 +16,7 @@ class of high-impact bug; gating tools must be green before an official release.
 | Contract mismatch tests | unsupported/mismatched manifest, FCDM, FCS2, CAS metadata, FCIA and FFI versions are rejected, never reinterpreted (`docs/CONTRACTS.md`) | C/FFI contract regression tests in `tests/test_fastci.c` and `tests/test_ffi.c` |
 | Upstream parity corpus | direct-vs-cached compiler contract (ccache/sccache scenarios) | `tests/upstream/parity.py` |
 | cppcheck | project-source warnings: null checks, leaks, portability | CI `static-analysis` |
+| Platform matrix | tiered support and explicit non-goals vs CI/release coverage | `SUPPORT.md` (Linux x64/aarch64 native + Fil-C, macOS ARM64, Windows x64 MSVC/MinGW) |
 | CodeQL `security-extended` | taint, injection, memory and API misuse | `.github/workflows/codeql.yml` |
 | ThreadSanitizer (distributed scheduler + HTTP service) | data races in scheduler, worker/connection pools and transport state | target-level gate for distributed feature |
 
