@@ -108,15 +108,83 @@ static const char *lookup_matrix_var(const char *key, const kv_pair_t *mat, size
     return NULL;
 }
 
+/* Hard bounds on manifest variable expansion. A tiny manifest can reference the
+ * same large matrix/env value from many jobs/arguments, so cap both each
+ * expanded string (4 MiB) and the cumulative expansion per parse (64 MiB). */
+#define FCI_EXPAND_MAX_STRING_BYTES (4U * 1024U * 1024U)
+#define FCI_EXPAND_MAX_TOTAL_BYTES  (64U * 1024U * 1024U)
+#define FCI_EXPAND_GROW_SLACK       64U
+
+typedef struct {
+    uint64_t total_bytes;
+} expansion_budget_t;
+
+static bool expand_reserve_len(expansion_budget_t *budget, size_t current_len,
+                               size_t add_len, size_t *next_len_out, fci_err_t *err) {
+    size_t next = 0U;
+    if (fci_add_overflow_sz(current_len, add_len, &next) ||
+        next > (size_t)FCI_EXPAND_MAX_STRING_BYTES) {
+        (void)fci_err_set(err, FCI_ERR_LIMIT,
+                          "expanded manifest string exceeds limit (%u bytes)",
+                          (unsigned)FCI_EXPAND_MAX_STRING_BYTES);
+        return false;
+    }
+    uint64_t used = (budget != NULL) ? budget->total_bytes : 0ULL;
+    if (used > (uint64_t)FCI_EXPAND_MAX_TOTAL_BYTES ||
+        (uint64_t)next > (uint64_t)FCI_EXPAND_MAX_TOTAL_BYTES - used) {
+        (void)fci_err_set(err, FCI_ERR_LIMIT,
+                          "total expanded manifest data exceeds limit (%u bytes)",
+                          (unsigned)FCI_EXPAND_MAX_TOTAL_BYTES);
+        return false;
+    }
+    *next_len_out = next;
+    return true;
+}
+
+static bool expand_ensure_cap(char **buf, size_t *cap, size_t required, fci_err_t *err) {
+    if (required <= *cap) {
+        return true;
+    }
+    const size_t max_cap = (size_t)FCI_EXPAND_MAX_STRING_BYTES + 1U;
+    size_t       ncap    = *cap;
+    while (ncap < required) {
+        size_t doubled = 0U;
+        if (fci_mul_overflow_sz(ncap, 2U, &doubled) || doubled > max_cap) {
+            ncap = max_cap;
+        } else {
+            ncap = doubled;
+        }
+    }
+    char *nb = (char *)realloc(*buf, ncap);
+    if (nb == NULL) {
+        (void)fci_err_set(err, FCI_ERR_NOMEM, "OOM growing expansion buffer");
+        return false;
+    }
+    *buf = nb;
+    *cap = ncap;
+    return true;
+}
+
 /* Expand ${matrix.k}, ${env.K}, ${workspace}, ${os}, ${arch}, ${cpus} into arena. */
 static char *expand_vars(fci_arena_t *a, const char *src, size_t src_len,
                          const char *workspace,
                          const kv_pair_t *mat, size_t mat_n,
                          const fci_env_kv_t *job_env, size_t job_env_n,
                          const fci_env_kv_t *glob_env, size_t glob_env_n,
-                         fci_err_t *err) {
-    size_t cap = src_len + 64U;
-    char  *buf = (char *)malloc(cap);
+                         expansion_budget_t *budget, fci_err_t *err) {
+    size_t initial = src_len;
+    if (initial > (size_t)FCI_EXPAND_MAX_STRING_BYTES) {
+        initial = (size_t)FCI_EXPAND_MAX_STRING_BYTES;
+    }
+    size_t cap = 0U;
+    if (fci_add_overflow_sz(initial, FCI_EXPAND_GROW_SLACK, &cap) ||
+        cap > (size_t)FCI_EXPAND_MAX_STRING_BYTES + 1U) {
+        cap = (size_t)FCI_EXPAND_MAX_STRING_BYTES + 1U;
+    }
+    if (cap == 0U) {
+        cap = 1U;
+    }
+    char *buf = (char *)malloc(cap);
     if (buf == NULL) {
         (void)fci_err_set(err, FCI_ERR_NOMEM, "OOM during variable expansion");
         return NULL;
@@ -170,37 +238,34 @@ static char *expand_vars(fci_arena_t *a, const char *src, size_t src_len,
                 }
 
                 size_t rlen = strlen(rep);
-                if (out_len + rlen + 1U > cap) {
-                    size_t ncap = cap * 2U + rlen + 64U;
-                    char  *nb   = (char *)realloc(buf, ncap);
-                    if (nb == NULL) {
-                        free(buf);
-                        (void)fci_err_set(err, FCI_ERR_NOMEM, "OOM growing expansion buffer");
-                        return NULL;
-                    }
-                    buf = nb;
-                    cap = ncap;
+                size_t next_len = 0U;
+                if (!expand_reserve_len(budget, out_len, rlen, &next_len, err)) {
+                    free(buf);
+                    return NULL;
+                }
+                if (!expand_ensure_cap(&buf, &cap, next_len + 1U, err)) {
+                    free(buf);
+                    return NULL;
                 }
                 if (rlen > 0) {
                     memcpy(buf + out_len, rep, rlen);
-                    out_len += rlen;
                 }
+                out_len = next_len;
                 i = close + 1U;
                 continue;
             }
         }
-        if (out_len + 2U > cap) {
-            size_t ncap = cap * 2U;
-            char  *nb   = (char *)realloc(buf, ncap);
-            if (nb == NULL) {
-                free(buf);
-                (void)fci_err_set(err, FCI_ERR_NOMEM, "OOM growing expansion buffer");
-                return NULL;
-            }
-            buf = nb;
-            cap = ncap;
+        size_t next_len = 0U;
+        if (!expand_reserve_len(budget, out_len, 1U, &next_len, err)) {
+            free(buf);
+            return NULL;
         }
-        buf[out_len++] = src[i++];
+        if (!expand_ensure_cap(&buf, &cap, next_len + 1U, err)) {
+            free(buf);
+            return NULL;
+        }
+        buf[out_len] = src[i++];
+        out_len = next_len;
     }
     buf[out_len] = '\0';
 
@@ -208,6 +273,18 @@ static char *expand_vars(fci_arena_t *a, const char *src, size_t src_len,
     free(buf);
     if (res == NULL) {
         (void)fci_err_set(err, FCI_ERR_NOMEM, "arena OOM storing expanded string");
+        return NULL;
+    }
+    if (budget != NULL) {
+        uint64_t new_total = 0ULL;
+        if (fci_add_overflow_u64(budget->total_bytes, (uint64_t)out_len, &new_total) ||
+            new_total > (uint64_t)FCI_EXPAND_MAX_TOTAL_BYTES) {
+            (void)fci_err_set(err, FCI_ERR_LIMIT,
+                              "total expanded manifest data exceeds limit (%u bytes)",
+                              (unsigned)FCI_EXPAND_MAX_TOTAL_BYTES);
+            return NULL;
+        }
+        budget->total_bytes = new_total;
     }
     return res;
 }
@@ -216,6 +293,7 @@ static fci_status_t parse_env_obj(fci_arena_t *a, const JsonValue *obj,
                                   const char *workspace,
                                   const kv_pair_t *mat, size_t mat_n,
                                   const fci_env_kv_t *glob_env, size_t glob_env_n,
+                                  expansion_budget_t *budget,
                                   fci_env_kv_t **out_env, size_t *out_count,
                                   fci_err_t *err) {
     *out_env   = NULL;
@@ -260,7 +338,8 @@ static fci_status_t parse_env_obj(fci_arena_t *a, const JsonValue *obj,
         if (json_is_string(v)) {
             (void)json_get_string(v, &vs, &vlen);
             arr[i].val = expand_vars(a, vs, (size_t)vlen, workspace,
-                                     mat, mat_n, NULL, 0, glob_env, glob_env_n, err);
+                                     mat, mat_n, NULL, 0, glob_env, glob_env_n,
+                                     budget, err);
             if (arr[i].val == NULL) {
                 return err ? err->code : FCI_ERR_PARSE;
             }
@@ -295,6 +374,7 @@ static fci_status_t parse_str_array(fci_arena_t *a, const JsonValue *arr_v,
                                     const kv_pair_t *mat, size_t mat_n,
                                     const fci_env_kv_t *job_env, size_t job_env_n,
                                     const fci_env_kv_t *glob_env, size_t glob_env_n,
+                                    expansion_budget_t *budget,
                                     const char ***out_items, size_t *out_count,
                                     fci_err_t *err) {
     *out_items = NULL;
@@ -330,7 +410,8 @@ static fci_status_t parse_str_array(fci_arena_t *a, const JsonValue *arr_v,
         }
         (void)json_get_string(elem, &s, &slen);
         char *exp = expand_vars(a, s, (size_t)slen, workspace,
-                                mat, mat_n, job_env, job_env_n, glob_env, glob_env_n, err);
+                                mat, mat_n, job_env, job_env_n, glob_env, glob_env_n,
+                                budget, err);
         if (exp == NULL) {
             return err ? err->code : FCI_ERR_PARSE;
         }
@@ -354,9 +435,63 @@ static fci_status_t parse_str_array(fci_arena_t *a, const JsonValue *arr_v,
     return FCI_OK;
 }
 
+/* Canonicalize a validated safe relative output path: use '/' separators, drop
+ * duplicate separators and '.' segments, trim trailing separators. A path that
+ * resolves to the workspace root is kept as ".". Case is preserved; overlap
+ * checks apply platform case folding separately. */
+static char *canonicalize_output_path(fci_arena_t *a, const char *path, fci_err_t *err) {
+    if (path == NULL || !fci_path_is_safe_rel(path)) {
+        (void)fci_err_set(err, FCI_ERR_UNSAFE, "unsafe path in 'outputs': '%s'",
+                          path != NULL ? path : "");
+        return NULL;
+    }
+    size_t len      = strlen(path);
+    size_t alloc_sz = 0U;
+    if (fci_add_overflow_sz(len, 1U, &alloc_sz)) {
+        (void)fci_err_set(err, FCI_ERR_LIMIT, "output path too long");
+        return NULL;
+    }
+    char *out = (char *)fci_arena_alloc(a, alloc_sz);
+    if (out == NULL) {
+        (void)fci_err_set(err, FCI_ERR_NOMEM, "arena OOM canonicalizing output path");
+        return NULL;
+    }
+    size_t      pos = 0U;
+    bool        any = false;
+    const char *p   = path;
+    while (*p != '\0') {
+        while (*p == '/' || *p == '\\') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *seg = p;
+        while (*p != '\0' && *p != '/' && *p != '\\') {
+            p++;
+        }
+        size_t seg_len = (size_t)(p - seg);
+        if (seg_len == 1U && seg[0] == '.') {
+            continue;
+        }
+        if (any) {
+            out[pos++] = '/';
+        }
+        memcpy(out + pos, seg, seg_len);
+        pos += seg_len;
+        any = true;
+    }
+    if (!any) {
+        out[pos++] = '.';
+    }
+    out[pos] = '\0';
+    return out;
+}
+
 static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
                                      const char *fallback_id,
                                      const kv_pair_t *mat, size_t mat_n,
+                                     expansion_budget_t *budget,
                                      fci_job_t *out, fci_err_t *err) {
     memset(out, 0, sizeof(*out));
     fci_arena_t *a = &p->arena;
@@ -366,7 +501,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
     if (json_obj_get(jobj, "env", &env_v) == JSON_OK) {
         fci_status_t st = parse_env_obj(a, env_v, p->workspace_root, mat, mat_n,
                                         p->global_env, p->global_env_count,
-                                        &out->env, &out->env_count, err);
+                                        budget, &out->env, &out->env_count, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -390,7 +525,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
 
     out->id = expand_vars(a, raw_id, (size_t)raw_id_len, p->workspace_root,
                           mat, mat_n, out->env, out->env_count,
-                          p->global_env, p->global_env_count, err);
+                          p->global_env, p->global_env_count, budget, err);
     if (out->id == NULL) {
         return err ? err->code : FCI_ERR_PARSE;
     }
@@ -429,7 +564,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
         (void)json_get_string(name_v, &ns, &nlen);
         out->name = expand_vars(a, ns, (size_t)nlen, p->workspace_root,
                                 mat, mat_n, out->env, out->env_count,
-                                p->global_env, p->global_env_count, err);
+                                p->global_env, p->global_env_count, budget, err);
         if (out->name == NULL) {
             return err ? err->code : FCI_ERR_PARSE;
         }
@@ -449,7 +584,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
         if (clen > 0) {
             char *ce = expand_vars(a, cs, (size_t)clen, p->workspace_root,
                                    mat, mat_n, out->env, out->env_count,
-                                   p->global_env, p->global_env_count, err);
+                                   p->global_env, p->global_env_count, budget, err);
             if (ce == NULL) {
                 return err ? err->code : FCI_ERR_PARSE;
             }
@@ -473,7 +608,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
                                           p->workspace_root, mat, mat_n,
                                           out->env, out->env_count,
                                           p->global_env, p->global_env_count,
-                                          &out->cmd, &out->cmd_count, err);
+                                          budget, &out->cmd, &out->cmd_count, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -487,7 +622,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
         (void)json_get_string(shell_v, &sh, &shln);
         out->shell_cmd = expand_vars(a, sh, (size_t)shln, p->workspace_root,
                                      mat, mat_n, out->env, out->env_count,
-                                     p->global_env, p->global_env_count, err);
+                                     p->global_env, p->global_env_count, budget, err);
         if (out->shell_cmd == NULL) {
             return err ? err->code : FCI_ERR_PARSE;
         }
@@ -505,7 +640,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
                                           p->workspace_root, mat, mat_n,
                                           out->env, out->env_count,
                                           p->global_env, p->global_env_count,
-                                          &out->toolchain_cmd, &out->toolchain_cmd_count, err);
+                                          budget, &out->toolchain_cmd, &out->toolchain_cmd_count, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -518,7 +653,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
                                           p->workspace_root, mat, mat_n,
                                           out->env, out->env_count,
                                           p->global_env, p->global_env_count,
-                                          &out->needs, &out->needs_count, err);
+                                          budget, &out->needs, &out->needs_count, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -528,7 +663,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
                                           p->workspace_root, mat, mat_n,
                                           out->env, out->env_count,
                                           p->global_env, p->global_env_count,
-                                          &out->inputs, &out->inputs_count, err);
+                                          budget, &out->inputs, &out->inputs_count, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -538,7 +673,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
                                           p->workspace_root, mat, mat_n,
                                           out->env, out->env_count,
                                           p->global_env, p->global_env_count,
-                                          &out->critical_inputs, &out->critical_inputs_count, err);
+                                          budget, &out->critical_inputs, &out->critical_inputs_count, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -552,7 +687,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
         (void)json_get_string(v, &vs, &vlen);
         char *vexp = expand_vars(a, vs, (size_t)vlen, p->workspace_root,
                                  mat, mat_n, out->env, out->env_count,
-                                 p->global_env, p->global_env_count, err);
+                                 p->global_env, p->global_env_count, budget, err);
         if (vexp == NULL) {
             return err ? err->code : FCI_ERR_PARSE;
         }
@@ -568,9 +703,16 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
                                           p->workspace_root, mat, mat_n,
                                           out->env, out->env_count,
                                           p->global_env, p->global_env_count,
-                                          &out->outputs, &out->outputs_count, err);
+                                          budget, &out->outputs, &out->outputs_count, err);
         if (st != FCI_OK) {
             return st;
+        }
+        for (size_t oi = 0; oi < out->outputs_count; ++oi) {
+            char *canon = canonicalize_output_path(a, out->outputs[oi], err);
+            if (canon == NULL) {
+                return err ? err->code : FCI_ERR_NOMEM;
+            }
+            out->outputs[oi] = canon;
         }
     }
     out->scan_deps_lang = FCI_LANG_AUTO;
@@ -579,7 +721,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
                                           p->workspace_root, mat, mat_n,
                                           out->env, out->env_count,
                                           p->global_env, p->global_env_count,
-                                          &out->scan_c_deps, &out->scan_c_deps_count, err);
+                                          budget, &out->scan_c_deps, &out->scan_c_deps_count, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -589,7 +731,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
                                           p->workspace_root, mat, mat_n,
                                           out->env, out->env_count,
                                           p->global_env, p->global_env_count,
-                                          &out->scan_c_deps, &out->scan_c_deps_count, err);
+                                          budget, &out->scan_c_deps, &out->scan_c_deps_count, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -603,7 +745,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
         (void)json_get_string(v, &ls, &llen);
         char *lexp = expand_vars(a, ls, (size_t)llen, p->workspace_root,
                                  mat, mat_n, out->env, out->env_count,
-                                 p->global_env, p->global_env_count, err);
+                                 p->global_env, p->global_env_count, budget, err);
         if (lexp == NULL) {
             return err ? err->code : FCI_ERR_PARSE;
         }
@@ -615,7 +757,7 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
                                           p->workspace_root, mat, mat_n,
                                           out->env, out->env_count,
                                           p->global_env, p->global_env_count,
-                                          &out->include_dirs, &out->include_dirs_count, err);
+                                          budget, &out->include_dirs, &out->include_dirs_count, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -709,7 +851,7 @@ static fci_status_t job_vec_push(job_vec_t *jv, const fci_job_t *j, fci_err_t *e
 
 static fci_status_t expand_job_entry(fci_pipeline_t *p, const JsonValue *jobj,
                                      const char *fallback_id, job_vec_t *out_jobs,
-                                     fci_err_t *err) {
+                                     expansion_budget_t *budget, fci_err_t *err) {
     if (!json_is_object(jobj)) {
         return fci_err_set(err, FCI_ERR_PARSE, "job entry must be a JSON object");
     }
@@ -717,7 +859,7 @@ static fci_status_t expand_job_entry(fci_pipeline_t *p, const JsonValue *jobj,
     JsonValue *mat_v = NULL;
     if (json_obj_get(jobj, "matrix", &mat_v) != JSON_OK || json_is_null(mat_v)) {
         fci_job_t job;
-        fci_status_t st = parse_single_job(p, jobj, fallback_id, NULL, 0, &job, err);
+        fci_status_t st = parse_single_job(p, jobj, fallback_id, NULL, 0, budget, &job, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -732,7 +874,7 @@ static fci_status_t expand_job_entry(fci_pipeline_t *p, const JsonValue *jobj,
     (void)json_get_obj_len(mat_v, &axis_count);
     if (axis_count == 0) {
         fci_job_t job;
-        fci_status_t st = parse_single_job(p, jobj, fallback_id, NULL, 0, &job, err);
+        fci_status_t st = parse_single_job(p, jobj, fallback_id, NULL, 0, budget, &job, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -806,7 +948,8 @@ static fci_status_t expand_job_entry(fci_pipeline_t *p, const JsonValue *jobj,
             combo[idx].val   = axes[idx].vals[pick];
         }
         fci_job_t job;
-        fci_status_t st = parse_single_job(p, jobj, fallback_id, combo, axis_count, &job, err);
+        fci_status_t st = parse_single_job(p, jobj, fallback_id, combo, axis_count,
+                                           budget, &job, err);
         if (st != FCI_OK) {
             return st;
         }
@@ -837,6 +980,339 @@ static uint64_t manifest_hash_id(const char *s) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+/* ---- Output overlap detection (canonical paths, sorted flat entries) ---- */
+
+#define FCI_OUTPUT_BITSET_WORDS ((FCI_MAX_JOBS + 63U) / 64U)
+
+typedef struct {
+    const char *path;
+    size_t      job_idx;
+    size_t      out_idx;
+} output_entry_t;
+
+typedef struct {
+    const char *path;
+    size_t      start;
+    size_t      end;
+} output_group_t;
+
+static unsigned char output_fold_char(unsigned char c) {
+#if defined(FCI_OS_WINDOWS) || defined(FCI_OS_MACOS)
+    return (unsigned char)tolower(c);
+#else
+    return c;
+#endif
+}
+
+/* Order '/' before every other byte so that paths form a preorder where each
+ * path's descendant subtree is contiguous immediately after the path itself. */
+static int output_char_rank(unsigned char c) {
+    if (c == '/') {
+        return 0;
+    }
+    return (int)output_fold_char(c) + 1;
+}
+
+static int output_path_cmp(const char *a, const char *b) {
+    while (*a != '\0' && *b != '\0') {
+        int ra = output_char_rank((unsigned char)*a);
+        int rb = output_char_rank((unsigned char)*b);
+        if (ra != rb) {
+            return (ra < rb) ? -1 : 1;
+        }
+        a++;
+        b++;
+    }
+    if (*a != '\0') return 1;
+    if (*b != '\0') return -1;
+    return 0;
+}
+
+static bool output_path_is_strict_ancestor(const char *anc, const char *path) {
+    size_t alen = strlen(anc);
+    for (size_t i = 0U; i < alen; ++i) {
+        if (path[i] == '\0') {
+            return false;
+        }
+        if (output_fold_char((unsigned char)anc[i]) !=
+            output_fold_char((unsigned char)path[i])) {
+            return false;
+        }
+    }
+    return path[alen] == '/';
+}
+
+static int output_entry_cmp(const void *va, const void *vb) {
+    const output_entry_t *a = (const output_entry_t *)va;
+    const output_entry_t *b = (const output_entry_t *)vb;
+    int c = output_path_cmp(a->path, b->path);
+    if (c != 0) {
+        return c;
+    }
+    if (a->job_idx != b->job_idx) {
+        return (a->job_idx < b->job_idx) ? -1 : 1;
+    }
+    if (a->out_idx != b->out_idx) {
+        return (a->out_idx < b->out_idx) ? -1 : 1;
+    }
+    return 0;
+}
+
+static bool overlap_bitset_has_unordered(const uint64_t *candidates,
+                                         const uint64_t *ordered_row,
+                                         size_t words) {
+    for (size_t w = 0U; w < words; ++w) {
+        if ((candidates[w] & ~ordered_row[w]) != 0ULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static size_t overlap_bitset_first_unordered(const uint64_t *candidates,
+                                             const uint64_t *ordered_row,
+                                             size_t words) {
+    for (size_t w = 0U; w < words; ++w) {
+        uint64_t v = candidates[w] & ~ordered_row[w];
+        if (v != 0ULL) {
+            size_t bit = 0U;
+            while ((v & 1ULL) == 0ULL) {
+                v >>= 1U;
+                bit++;
+            }
+            return w * 64U + bit;
+        }
+    }
+    return SIZE_MAX;
+}
+
+static const output_entry_t *overlap_group_find_job(const output_entry_t *entries,
+                                                    size_t start, size_t end,
+                                                    size_t job_idx) {
+    size_t lo = start;
+    size_t hi = end;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2U;
+        if (entries[mid].job_idx < job_idx) {
+            lo = mid + 1U;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < end && entries[lo].job_idx == job_idx) {
+        return &entries[lo];
+    }
+    return NULL;
+}
+
+static void overlap_group_adjust_counts(const output_entry_t *entries,
+                                        size_t start, size_t end,
+                                        uint32_t *job_counts,
+                                        uint64_t *ancestor_bits,
+                                        bool add) {
+    size_t idx = start;
+    while (idx < end) {
+        size_t job_idx = entries[idx].job_idx;
+        while (idx < end && entries[idx].job_idx == job_idx) {
+            idx++;
+        }
+        if (add) {
+            if (job_counts[job_idx] == 0U) {
+                ancestor_bits[job_idx / 64U] |= (1ULL << (job_idx % 64U));
+            }
+            job_counts[job_idx]++;
+        } else if (job_counts[job_idx] > 0U) {
+            job_counts[job_idx]--;
+            if (job_counts[job_idx] == 0U) {
+                ancestor_bits[job_idx / 64U] &= ~(1ULL << (job_idx % 64U));
+            }
+        }
+    }
+}
+
+static const output_entry_t *overlap_find_root_entry(const output_entry_t *entries,
+                                                     size_t total, size_t job_idx) {
+    for (size_t i = 0U; i < total; ++i) {
+        if (entries[i].job_idx == job_idx && strcmp(entries[i].path, ".") == 0) {
+            return &entries[i];
+        }
+    }
+    return NULL;
+}
+
+static const output_entry_t *overlap_find_ancestor_entry(const output_entry_t *entries,
+                                                         const output_group_t *stack,
+                                                         size_t sp, size_t job_idx) {
+    while (sp > 0U) {
+        sp--;
+        const output_entry_t *e =
+            overlap_group_find_job(entries, stack[sp].start, stack[sp].end, job_idx);
+        if (e != NULL) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static void overlap_free_buffers(output_entry_t *entries, uint64_t *ordered,
+                                 output_group_t *stack, uint32_t *job_counts) {
+    free(entries);
+    free(ordered);
+    free(stack);
+    free(job_counts);
+}
+
+static fci_status_t overlap_report_error(fci_err_t *err, const fci_pipeline_t *p,
+                                         const output_entry_t *a,
+                                         const output_entry_t *b) {
+    if (a->job_idx > b->job_idx) {
+        const output_entry_t *tmp = a;
+        a = b;
+        b = tmp;
+    }
+    return fci_err_set(err, FCI_ERR_INVAL,
+                       "concurrent jobs '%s' and '%s' have overlapping outputs ('%s' vs '%s'); add a 'needs' dependency",
+                       p->jobs[a->job_idx].id, p->jobs[b->job_idx].id,
+                       a->path, b->path);
+}
+
+static fci_status_t check_output_overlaps(const fci_pipeline_t *p,
+                                          const uint64_t *reach, size_t words,
+                                          fci_err_t *err) {
+    size_t n = p->job_count;
+    size_t total = 0U;
+    for (size_t i = 0U; i < n; ++i) {
+        if (fci_add_overflow_sz(total, p->jobs[i].outputs_count, &total)) {
+            return fci_err_set(err, FCI_ERR_NOMEM, "OOM checking DAG output overlap");
+        }
+    }
+    if (total == 0U) {
+        return FCI_OK;
+    }
+    if (words > (size_t)FCI_OUTPUT_BITSET_WORDS) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "too many jobs for output overlap check");
+    }
+
+    output_entry_t *entries = (output_entry_t *)malloc(total * sizeof(*entries));
+    uint64_t       *ordered = (uint64_t *)calloc(n * words, sizeof(uint64_t));
+    output_group_t *stack = (output_group_t *)malloc(total * sizeof(*stack));
+    uint32_t       *job_counts = (uint32_t *)calloc(n, sizeof(uint32_t));
+    if (entries == NULL || ordered == NULL || stack == NULL || job_counts == NULL) {
+        overlap_free_buffers(entries, ordered, stack, job_counts);
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM checking DAG output overlap");
+    }
+
+    size_t entry_count = 0U;
+    for (size_t i = 0U; i < n; ++i) {
+        for (size_t oi = 0U; oi < p->jobs[i].outputs_count; ++oi) {
+            entries[entry_count].path    = p->jobs[i].outputs[oi];
+            entries[entry_count].job_idx = i;
+            entries[entry_count].out_idx = oi;
+            entry_count++;
+        }
+    }
+
+    /* ordered[j] = {j} union all jobs reachable from j or reaching j. */
+    for (size_t i = 0U; i < n; ++i) {
+        uint64_t *row = ordered + i * words;
+        memcpy(row, reach + i * words, words * sizeof(uint64_t));
+        row[i / 64U] |= (1ULL << (i % 64U));
+    }
+    for (size_t u = 0U; u < n; ++u) {
+        const uint64_t *ru = reach + u * words;
+        for (size_t v = 0U; v < n; ++v) {
+            if ((ru[v / 64U] & (1ULL << (v % 64U))) != 0ULL) {
+                ordered[v * words + u / 64U] |= (1ULL << (u % 64U));
+            }
+        }
+    }
+
+    qsort(entries, entry_count, sizeof(*entries), output_entry_cmp);
+
+    uint64_t root_bits[FCI_OUTPUT_BITSET_WORDS];
+    uint64_t group_bits[FCI_OUTPUT_BITSET_WORDS];
+    uint64_t ancestor_bits[FCI_OUTPUT_BITSET_WORDS];
+    memset(root_bits, 0, sizeof(root_bits));
+    memset(ancestor_bits, 0, sizeof(ancestor_bits));
+    for (size_t idx = 0U; idx < entry_count; ++idx) {
+        if (strcmp(entries[idx].path, ".") == 0) {
+            size_t j = entries[idx].job_idx;
+            root_bits[j / 64U] |= (1ULL << (j % 64U));
+        }
+    }
+
+    size_t sp     = 0U;
+    size_t gstart = 0U;
+    while (gstart < entry_count) {
+        const char *gpath = entries[gstart].path;
+        size_t      gend  = gstart + 1U;
+        while (gend < entry_count && output_path_cmp(entries[gend].path, gpath) == 0) {
+            gend++;
+        }
+        bool is_root_group = (strcmp(gpath, ".") == 0);
+
+        /* Pop groups that are no longer proper ancestor directories of gpath. */
+        while (sp > 0U) {
+            const output_group_t *top = &stack[sp - 1U];
+            if (output_path_is_strict_ancestor(top->path, gpath)) {
+                break;
+            }
+            overlap_group_adjust_counts(entries, top->start, top->end,
+                                        job_counts, ancestor_bits, false);
+            sp--;
+        }
+
+        memset(group_bits, 0, sizeof(group_bits));
+        for (size_t idx = gstart; idx < gend; ++idx) {
+            size_t j = entries[idx].job_idx;
+            group_bits[j / 64U] |= (1ULL << (j % 64U));
+        }
+
+        for (size_t idx = gstart; idx < gend; ) {
+            size_t                  j   = entries[idx].job_idx;
+            const output_entry_t   *cur = &entries[idx];
+            const uint64_t         *oj  = ordered + j * words;
+            const output_entry_t   *other = NULL;
+
+            if (overlap_bitset_has_unordered(group_bits, oj, words)) {
+                size_t bad = overlap_bitset_first_unordered(group_bits, oj, words);
+                other = overlap_group_find_job(entries, gstart, gend, bad);
+            }
+            if (other == NULL && !is_root_group &&
+                overlap_bitset_has_unordered(root_bits, oj, words)) {
+                size_t bad = overlap_bitset_first_unordered(root_bits, oj, words);
+                other = overlap_find_root_entry(entries, entry_count, bad);
+            }
+            if (other == NULL && overlap_bitset_has_unordered(ancestor_bits, oj, words)) {
+                size_t bad = overlap_bitset_first_unordered(ancestor_bits, oj, words);
+                other = overlap_find_ancestor_entry(entries, stack, sp, bad);
+            }
+            if (other != NULL) {
+                fci_status_t st = overlap_report_error(err, p, cur, other);
+                overlap_free_buffers(entries, ordered, stack, job_counts);
+                return st;
+            }
+
+            while (idx < gend && entries[idx].job_idx == j) {
+                idx++;
+            }
+        }
+
+        if (!is_root_group) {
+            stack[sp].path  = gpath;
+            stack[sp].start = gstart;
+            stack[sp].end   = gend;
+            sp++;
+            overlap_group_adjust_counts(entries, gstart, gend,
+                                        job_counts, ancestor_bits, true);
+        }
+        gstart = gend;
+    }
+
+    overlap_free_buffers(entries, ordered, stack, job_counts);
+    return FCI_OK;
 }
 
 static fci_status_t resolve_and_analyze_dag(fci_pipeline_t *p, fci_err_t *err) {
@@ -1071,79 +1547,17 @@ static fci_status_t resolve_and_analyze_dag(fci_pipeline_t *p, fci_err_t *err) {
             }
         }
 
-        for (size_t i = 0; i < n; ++i) {
-            if (p->jobs[i].outputs_count == 0U) continue;
-            const uint64_t *ri = reach + (i * words);
-            for (size_t j = i + 1U; j < n; ++j) {
-                if (p->jobs[j].outputs_count == 0U) continue;
-                const uint64_t *rj = reach + (j * words);
-                bool ordered = ((ri[j / 64U] & (1ULL << (j % 64U))) != 0ULL) ||
-                               ((rj[i / 64U] & (1ULL << (i % 64U))) != 0ULL);
-                if (ordered) continue;
-                for (size_t oi = 0; oi < p->jobs[i].outputs_count; ++oi) {
-                    for (size_t oj = 0; oj < p->jobs[j].outputs_count; ++oj) {
-                        const char *pa = p->jobs[i].outputs[oi];
-                        const char *pb = p->jobs[j].outputs[oj];
-                        if (pa == NULL || pb == NULL) continue;
-                        while (pa[0] == '.' && (pa[1] == '/' || pa[1] == '\\')) pa += 2U;
-                        while (pb[0] == '.' && (pb[1] == '/' || pb[1] == '\\')) pb += 2U;
-                        size_t la = strlen(pa);
-                        size_t lb = strlen(pb);
-                        while (la > 0U && (pa[la - 1U] == '/' || pa[la - 1U] == '\\')) la--;
-                        while (lb > 0U && (pb[lb - 1U] == '/' || pb[lb - 1U] == '\\')) lb--;
-                        bool overlap = false;
-                        if ((la == 0U || (la == 1U && pa[0] == '.')) ||
-                            (lb == 0U || (lb == 1U && pb[0] == '.'))) {
-                            overlap = true;
-                        } else {
-                            size_t mlen = la < lb ? la : lb;
-                            bool   pfx  = true;
-                            for (size_t k = 0; k < mlen; ++k) {
-                                unsigned char ca = (unsigned char)pa[k];
-                                unsigned char cb = (unsigned char)pb[k];
-                                if (ca == '\\') ca = '/';
-                                if (cb == '\\') cb = '/';
-#if defined(FCI_OS_WINDOWS) || defined(FCI_OS_MACOS)
-                                ca = (unsigned char)tolower(ca);
-                                cb = (unsigned char)tolower(cb);
-#endif
-                                if (ca != cb) {
-                                    pfx = false;
-                                    break;
-                                }
-                            }
-                            if (pfx) {
-                                if (la == lb) {
-                                    overlap = true;
-                                } else if (la < lb && (pb[la] == '/' || pb[la] == '\\')) {
-                                    overlap = true;
-                                } else if (lb < la && (pa[lb] == '/' || pa[lb] == '\\')) {
-                                    overlap = true;
-                                }
-                            }
-                        }
-                        if (overlap) {
-                            const char *id_a = p->jobs[i].id;
-                            const char *id_b = p->jobs[j].id;
-                            const char *oa   = p->jobs[i].outputs[oi];
-                            const char *ob   = p->jobs[j].outputs[oj];
-                            free(reach);
-                            for (size_t u = 0; u < n; ++u) free(children[u]);
-                            free(children);
-                            free(child_pos);
-                            free(indeg);
-                            free(out_counts);
-                            free(queue);
-                            return fci_err_set(
-                                err, FCI_ERR_INVAL,
-                                "concurrent jobs '%s' and '%s' have overlapping outputs ('%s' vs '%s'); add a 'needs' dependency",
-                                id_a, id_b, oa, ob);
-                        }
-                    }
-                }
-            }
-        }
+        fci_status_t overlap_st = check_output_overlaps(p, reach, words, err);
         free(reach);
+        if (overlap_st != FCI_OK) {
+            for (size_t u = 0; u < n; ++u) free(children[u]);
+            free(children);
+            free(child_pos);
+            free(indeg);
+            free(out_counts);
+            free(queue);
+            return overlap_st;
+        }
     }
 
     for (size_t u = 0; u < n; ++u) {
@@ -1164,6 +1578,8 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
         return fci_err_set(err, FCI_ERR_INVAL, "invalid manifest_parse arguments");
     }
     memset(out, 0, sizeof(*out));
+    expansion_budget_t exp_budget;
+    memset(&exp_budget, 0, sizeof(exp_budget));
     if (!fci_arena_init(&out->arena, 32U * 1024U)) {
         return fci_err_set(err, FCI_ERR_NOMEM, "failed to initialize manifest arena");
     }
@@ -1238,7 +1654,7 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
         (void)json_get_string(v, &rs, &rlen);
         if (rlen > 0) {
             out->remote_cache = expand_vars(&out->arena, rs, (size_t)rlen, out->workspace_root,
-                                            NULL, 0, NULL, 0, NULL, 0, err);
+                                            NULL, 0, NULL, 0, NULL, 0, &exp_budget, err);
             if (out->remote_cache == NULL) {
                 json_arena_destroy(ja);
                 fci_arena_destroy(&out->arena);
@@ -1265,7 +1681,7 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
     /* Global env */
     if (json_obj_get(root, "env", &v) == JSON_OK) {
         fci_status_t st = parse_env_obj(&out->arena, v, out->workspace_root,
-                                        NULL, 0, NULL, 0,
+                                        NULL, 0, NULL, 0, &exp_budget,
                                         &out->global_env, &out->global_env_count, err);
         if (st != FCI_OK) {
             json_arena_destroy(ja);
@@ -1292,7 +1708,7 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
         for (uint32_t i = 0; i < jlen; ++i) {
             JsonValue *je = NULL;
             (void)json_arr_get(jobs_v, i, &je);
-            st = expand_job_entry(out, je, NULL, &jv, err);
+            st = expand_job_entry(out, je, NULL, &jv, &exp_budget, err);
             if (st != FCI_OK) {
                 break;
             }
@@ -1310,7 +1726,7 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
                 st = fci_err_set(err, FCI_ERR_NOMEM, "arena OOM for job key");
                 break;
             }
-            st = expand_job_entry(out, je, fid, &jv, err);
+            st = expand_job_entry(out, je, fid, &jv, &exp_budget, err);
             if (st != FCI_OK) {
                 break;
             }
