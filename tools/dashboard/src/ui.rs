@@ -3,7 +3,8 @@
 use chrono::Utc;
 use gpui::{
     div, hsla, prelude::*, px, relative, rgb, AnyElement, BoxShadow, ClickEvent, Context,
-    FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Render, Role, Window,
+    FontWeight, Image, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Render,
+    Role, Window,
 };
 use worker_net::WorkerRole;
 
@@ -226,7 +227,7 @@ fn render_sidebar(
             .flex_row()
             .items_center()
             .gap(px(10.))
-            .child(avatar(login, palette, 30.))
+            .child(avatar(login, app.avatar_for(login), palette, 30.))
             .child(
                 div()
                     .flex_1()
@@ -629,7 +630,12 @@ fn render_account_menu(
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.select_account(login.clone(), cx)
             }))
-            .child(avatar(&account.login, palette, 24.))
+            .child(avatar(
+                &account.login,
+                app.avatar_for(&account.login),
+                palette,
+                24.,
+            ))
             .child(
                 div()
                     .flex_1()
@@ -2516,7 +2522,24 @@ fn meta_separator(palette: Palette) -> AnyElement {
         .into_any_element()
 }
 
-fn avatar(login: &str, palette: Palette, size: f32) -> AnyElement {
+fn avatar(
+    login: &str,
+    image: Option<std::sync::Arc<Image>>,
+    palette: Palette,
+    size: f32,
+) -> AnyElement {
+    let radius = if size >= 28. { 6. } else { 5. };
+    if let Some(image) = image {
+        return div()
+            .size(px(size))
+            .flex_shrink_0()
+            .rounded(px(radius))
+            .overflow_hidden()
+            .border_1()
+            .border_color(color(palette.border))
+            .child(gpui::img(image).size(px(size)).object_fit(ObjectFit::Cover))
+            .into_any_element();
+    }
     let initial = login
         .chars()
         .next()
@@ -2528,7 +2551,7 @@ fn avatar(login: &str, palette: Palette, size: f32) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(if size >= 28. { 6. } else { 5. }))
+        .rounded(px(radius))
         .bg(color(palette.field))
         .font_weight(FontWeight::BOLD)
         .text_size(px(if size >= 28. { 15. } else { 12. }))

@@ -124,8 +124,9 @@ the same private LAN or VPN.
 - A blank or missing token for an account is an error, never a silent fallback
   to the active account.
 - Links are opened only for validated `https://github.com/...` URLs.
-- The UI is fully local and makes no third-party requests (no web fonts or
-  analytics). The only network traffic is through `gh` and, if you start it,
-  the encrypted worker server.
+- The UI is local and makes no third-party requests (no web fonts or
+  analytics). The only network traffic is through `gh`, public avatar images
+  loaded from GitHub when an account is shown (no GitHub token is sent with
+  them), and, if you start it, the encrypted worker server.
 - Worker identity private keys are generated with OS randomness and stored as
   files with owner-only permissions where the OS supports them.

@@ -1,12 +1,12 @@
 //! GPUI application state and asynchronous loading orchestration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext, ClipboardItem, Context, Entity, KeyDownEvent, Subscription, Window,
+    AppContext, ClipboardItem, Context, Entity, Image, KeyDownEvent, Subscription, Window,
     WindowAppearance,
 };
 use worker_net::ServerIdentity;
@@ -22,6 +22,14 @@ pub enum AppView {
     Fleet,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetTab {
+    Workers,
+    Jobs,
+}
+
+type AvatarLoader = Arc<dyn Fn(&str) -> Result<Image, String> + Send + Sync>;
+
 pub struct DashboardApp {
     pub(crate) state: DashboardState,
     pub(crate) client: Arc<GithubClient>,
@@ -29,6 +37,9 @@ pub struct DashboardApp {
     pub(crate) filter_text: String,
     pub(crate) theme_override: Option<bool>,
     pub(crate) account_menu_open: bool,
+    pub(crate) avatars: HashMap<String, Arc<Image>>,
+    avatars_pending: HashSet<String>,
+    avatar_loader: AvatarLoader,
     pub(crate) expanded_jobs: HashSet<u64>,
     pub(crate) method_open: bool,
     pub(crate) last_loaded_at: Option<Instant>,
@@ -37,6 +48,9 @@ pub struct DashboardApp {
     pub(crate) last_window_title: String,
     pub(crate) view: AppView,
     pub(crate) fleet: FleetState,
+    pub(crate) fleet_tab: FleetTab,
+    pub(crate) fleet_pairing_open: bool,
+    pub(crate) fleet_activity_open: bool,
     pub(crate) fleet_program_input: Entity<FilterInput>,
     pub(crate) fleet_args_input: Entity<FilterInput>,
     pub(crate) fleet_timeout_input: Entity<FilterInput>,
@@ -85,6 +99,11 @@ impl DashboardApp {
                 cx.notify();
             },
         );
+        #[cfg(test)]
+        let avatar_loader: AvatarLoader =
+            Arc::new(|_| Err("avatar loading disabled in tests".into()));
+        #[cfg(not(test))]
+        let avatar_loader: AvatarLoader = Arc::new(crate::avatar::load_avatar);
         Self {
             state: DashboardState::new(),
             client,
@@ -92,6 +111,9 @@ impl DashboardApp {
             filter_text: String::new(),
             theme_override,
             account_menu_open: false,
+            avatars: HashMap::new(),
+            avatars_pending: HashSet::new(),
+            avatar_loader,
             expanded_jobs: HashSet::new(),
             method_open: false,
             last_loaded_at: None,
@@ -100,6 +122,9 @@ impl DashboardApp {
             last_window_title: String::new(),
             view: AppView::Ci,
             fleet: FleetState::new(),
+            fleet_tab: FleetTab::Workers,
+            fleet_pairing_open: false,
+            fleet_activity_open: false,
             fleet_program_input,
             fleet_args_input,
             fleet_timeout_input,
@@ -110,6 +135,60 @@ impl DashboardApp {
                 timeout_subscription,
             ],
         }
+    }
+
+    pub(crate) fn avatar_for(&self, login: &str) -> Option<Arc<Image>> {
+        self.avatars.get(login).cloned()
+    }
+
+    fn load_avatars(&mut self, cx: &mut Context<Self>) {
+        let logins: Vec<String> = self
+            .state
+            .accounts
+            .iter()
+            .map(|account| account.login.clone())
+            .collect();
+        for login in logins {
+            if self.avatars.contains_key(&login) || self.avatars_pending.contains(&login) {
+                continue;
+            }
+            self.avatars_pending.insert(login.clone());
+            let loader = self.avatar_loader.clone();
+            cx.spawn(async move |this, cx| {
+                let login_for_task = login.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { loader(&login_for_task) })
+                    .await;
+                this.update(cx, |app, cx| {
+                    app.avatars_pending.remove(&login);
+                    if let Ok(image) = result {
+                        app.avatars.insert(login, Arc::new(image));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    pub fn set_fleet_tab(&mut self, tab: FleetTab, cx: &mut Context<Self>) {
+        if self.fleet_tab != tab {
+            self.fleet_tab = tab;
+            self.copied = None;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_fleet_pairing(&mut self, cx: &mut Context<Self>) {
+        self.fleet_pairing_open = !self.fleet_pairing_open;
+        cx.notify();
+    }
+
+    pub fn toggle_fleet_activity(&mut self, cx: &mut Context<Self>) {
+        self.fleet_activity_open = !self.fleet_activity_open;
+        cx.notify();
     }
 
     pub fn view(&self) -> AppView {
@@ -293,6 +372,9 @@ impl DashboardApp {
     ) {
         match self.fleet.start_server(bind, identity) {
             Ok(_) => {
+                self.fleet_tab = FleetTab::Workers;
+                self.fleet_pairing_open = false;
+                self.fleet_activity_open = false;
                 self.spawn_fleet_pump(cx);
                 self.ensure_ticker(cx);
             }
@@ -340,6 +422,7 @@ impl DashboardApp {
 
     pub fn select_fleet_job(&mut self, job_id: String, cx: &mut Context<Self>) {
         self.fleet.selected_job = Some(job_id);
+        self.fleet_tab = FleetTab::Jobs;
         cx.notify();
     }
 
@@ -361,6 +444,7 @@ impl DashboardApp {
         let target = self.fleet.dispatch_target.clone();
         let result = self.fleet.dispatch(spec.clone(), target.as_deref());
         if result.is_ok() {
+            self.fleet_tab = FleetTab::Jobs;
             let _ = self.fleet.drain_events();
             self.ensure_ticker(cx);
         } else {
@@ -388,6 +472,7 @@ impl DashboardApp {
                     return;
                 }
                 if app.state.accounts_error.is_none() {
+                    app.load_avatars(cx);
                     if let Some(login) = app.state.current_login() {
                         if !app.state.accounts.is_empty() {
                             app.start_repos_load(cx, epoch, login);
@@ -939,6 +1024,16 @@ mod tests {
             .unwrap();
         let mut visual_cx = VisualTestContext::from_window(window.into(), cx);
         let app = window.root(&mut visual_cx).unwrap();
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.avatars.insert(
+                "octo".to_owned(),
+                Arc::new(Image::from_bytes(
+                    gpui::ImageFormat::Ico,
+                    include_bytes!("../../../assets/logo.ico").to_vec(),
+                )),
+            );
+            cx.notify();
+        });
 
         app.update_in(&mut visual_cx, |app, _window, cx| app.refresh(cx));
         visual_cx.run_until_parked();
@@ -997,14 +1092,30 @@ mod tests {
             app.start_fleet_server_with_identity("127.0.0.1:0".parse().unwrap(), identity, cx);
         });
         assert!(app.read_with(&visual_cx, |app, _| app.fleet.is_running()));
-        // Dispatch validation error is rendered inline.
+        visual_cx.run_until_parked();
+        // Collapsible activity/pairing panels and the Jobs tab all render.
         app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.toggle_fleet_pairing(cx);
+            app.toggle_fleet_activity(cx);
+        });
+        visual_cx.run_until_parked();
+        assert!(app.read_with(&visual_cx, |app, _| app.fleet_pairing_open));
+        assert!(app.read_with(&visual_cx, |app, _| app.fleet_activity_open));
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_fleet_tab(FleetTab::Jobs, cx);
+        });
+        visual_cx.run_until_parked();
+        // Dispatch validation error is rendered inline on the Workers tab.
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_fleet_tab(FleetTab::Workers, cx);
             app.dispatch_fleet_job(cx);
         });
         assert!(app.read_with(&visual_cx, |app, _| app.fleet.dispatch_error.is_some()));
+        visual_cx.run_until_parked();
         app.update_in(&mut visual_cx, |app, _window, cx| {
             app.stop_fleet_server(cx);
         });
+        visual_cx.run_until_parked();
         assert!(!app.read_with(&visual_cx, |app, _| app.fleet.is_running()));
     }
 
