@@ -24,6 +24,7 @@
 #include "fastci/os.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +45,7 @@
 #  include <psapi.h>
 #  include <share.h>
 #  include <sys/stat.h>
+#  include <wchar.h>
 #else
 #  include <dirent.h>
 #  include <fcntl.h>
@@ -89,6 +91,52 @@ extern char **environ;
  * ============================================================================ */
 
 #if defined(FCI_OS_WINDOWS)
+/* Internal strings are UTF-8 on every platform. Convert at the Windows API
+ * boundary to UTF-16 so hosts whose active code page is not UTF-8 (FFI
+ * consumers such as Python/Rust) still preserve non-ASCII executables, args,
+ * cwd and environment values. Invalid UTF-8 falls back to the process ACP to
+ * keep legacy ANSI byte strings working. */
+static bool win_utf8_to_wide_buf(const char *s, wchar_t *out, size_t out_cap) {
+    if (s == NULL || out == NULL || out_cap == 0U || out_cap > (size_t)INT_MAX) {
+        return false;
+    }
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, out, (int)out_cap);
+    if (n > 0) return true;
+    n = MultiByteToWideChar(CP_ACP, 0, s, -1, out, (int)out_cap);
+    return n > 0;
+}
+
+static wchar_t *win_utf8_to_wide_alloc(const char *s) {
+    if (s == NULL) return NULL;
+    size_t slen = strlen(s);
+    if (slen > (SIZE_MAX / sizeof(wchar_t)) - 2U) return NULL;
+    size_t cap = slen + 2U;
+    wchar_t *out = (wchar_t *)malloc(cap * sizeof(wchar_t));
+    if (out == NULL) return NULL;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, out, (int)cap);
+    if (n <= 0) {
+        n = MultiByteToWideChar(CP_ACP, 0, s, -1, out, (int)cap);
+    }
+    if (n <= 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static char *win_wide_to_utf8_alloc(const wchar_t *w) {
+    if (w == NULL) return NULL;
+    int need = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    if (need <= 0) return NULL;
+    char *out = (char *)malloc((size_t)need);
+    if (out == NULL) return NULL;
+    if (WideCharToMultiByte(CP_UTF8, 0, w, -1, out, need, NULL, NULL) <= 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
 static INIT_ONCE g_qpc_once = INIT_ONCE_STATIC_INIT;
 static uint64_t  g_qpc_freq = 0U;
 
@@ -773,8 +821,14 @@ fci_status_t fci_getcwd(char *out, size_t out_cap, fci_err_t *err) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid cwd buffer");
     }
 #if defined(FCI_OS_WINDOWS)
-    if (_getcwd(out, (int)out_cap) == NULL) {
+    wchar_t wcwd[FCI_MAX_PATH + 16U];
+    DWORD n = GetCurrentDirectoryW((DWORD)(sizeof(wcwd) / sizeof(wcwd[0])), wcwd);
+    if (n == 0 || n >= (DWORD)(sizeof(wcwd) / sizeof(wcwd[0]))) {
         return fci_err_set(err, FCI_ERR_IO, "getcwd failed");
+    }
+    if (out_cap > (size_t)INT_MAX ||
+        WideCharToMultiByte(CP_UTF8, 0, wcwd, -1, out, (int)out_cap, NULL, NULL) <= 0) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "cwd buffer too small");
     }
     for (char *p = out; *p != '\0'; ++p) {
         if (*p == '\\') *p = '/';
@@ -787,11 +841,110 @@ fci_status_t fci_getcwd(char *out, size_t out_cap, fci_err_t *err) {
     return FCI_OK;
 }
 
+#if defined(FCI_OS_WINDOWS)
+static DWORD    g_win_env_tls = TLS_OUT_OF_INDEXES;
+static INIT_ONCE g_win_env_tls_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK win_env_tls_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    g_win_env_tls = TlsAlloc();
+    return g_win_env_tls != TLS_OUT_OF_INDEXES;
+}
+
+enum { WIN_ENV_CACHE_SLOTS = 64U };
+typedef struct {
+    char  *bufs[WIN_ENV_CACHE_SLOTS];
+    size_t next;
+} win_env_cache_t;
+
+static win_env_cache_t *win_env_tls_slot(void) {
+    InitOnceExecuteOnce(&g_win_env_tls_once, win_env_tls_init, NULL, NULL);
+    if (g_win_env_tls == TLS_OUT_OF_INDEXES) return NULL;
+    win_env_cache_t *slot = (win_env_cache_t *)TlsGetValue(g_win_env_tls);
+    if (slot == NULL) {
+        slot = (win_env_cache_t *)calloc(1U, sizeof(win_env_cache_t));
+        if (slot == NULL) return NULL;
+        if (!TlsSetValue(g_win_env_tls, slot)) {
+            free(slot);
+            return NULL;
+        }
+    }
+    return slot;
+}
+#endif
+
 const char *fci_getenv(const char *name) {
     if (name == NULL || name[0] == '\0') {
         return NULL;
     }
+#if defined(FCI_OS_WINDOWS)
+    wchar_t wname[256];
+    if (!win_utf8_to_wide_buf(name, wname, sizeof(wname) / sizeof(wname[0]))) {
+        return NULL;
+    }
+    wchar_t stack_val[4096];
+    SetLastError(0);
+    DWORD need = GetEnvironmentVariableW(wname, NULL, 0);
+    if (need == 0) {
+        DWORD le = GetLastError();
+        if (le == ERROR_ENVVAR_NOT_FOUND) return NULL;
+        return "";
+    }
+    wchar_t *wval = stack_val;
+    if (need > (DWORD)(sizeof(stack_val) / sizeof(stack_val[0]))) {
+        wval = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+        if (wval == NULL) return NULL;
+    }
+    SetLastError(0);
+    DWORD got = GetEnvironmentVariableW(wname, wval, need);
+    if (got >= need) {
+        DWORD bigger = got + 1U;
+        if (wval != stack_val) free(wval);
+        wval = (wchar_t *)malloc((size_t)bigger * sizeof(wchar_t));
+        if (wval == NULL) return NULL;
+        need = bigger;
+        SetLastError(0);
+        got = GetEnvironmentVariableW(wname, wval, need);
+    }
+    if (got == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+        if (wval != stack_val) free(wval);
+        return NULL;
+    }
+    if (got == 0) {
+        if (wval != stack_val) free(wval);
+        return "";
+    }
+    int u8_need = WideCharToMultiByte(CP_UTF8, 0, wval, -1, NULL, 0, NULL, NULL);
+    if (u8_need <= 0) {
+        if (wval != stack_val) free(wval);
+        return NULL;
+    }
+    win_env_cache_t *slot = win_env_tls_slot();
+    if (slot == NULL) {
+        if (wval != stack_val) free(wval);
+        return NULL;
+    }
+    char *buf = (char *)malloc((size_t)u8_need);
+    if (buf == NULL) {
+        if (wval != stack_val) free(wval);
+        return NULL;
+    }
+    if (WideCharToMultiByte(CP_UTF8, 0, wval, -1, buf, u8_need, NULL, NULL) <= 0) {
+        free(buf);
+        if (wval != stack_val) free(wval);
+        return NULL;
+    }
+    if (wval != stack_val) free(wval);
+    size_t idx = slot->next % WIN_ENV_CACHE_SLOTS;
+    slot->next++;
+    free(slot->bufs[idx]);
+    slot->bufs[idx] = buf;
+    return buf;
+#else
     return getenv(name);
+#endif
 }
 
 /* ============================================================================
@@ -2897,7 +3050,11 @@ static bool append_win_quoted(char **dst, size_t *len, size_t *cap, const char *
  * segments (which SearchPathA does not strip), duplicate PATH overrides (last wins),
  * dotted command names (e.g. my.tool -> my.tool.exe), and .com executables. */
 static bool win_is_regular_file(const char *path) {
-    DWORD attr = GetFileAttributesA(path);
+    wchar_t wpath[FCI_MAX_PATH + 16U];
+    if (!win_utf8_to_wide_buf(path, wpath, sizeof(wpath) / sizeof(wpath[0]))) {
+        return false;
+    }
+    DWORD attr = GetFileAttributesW(wpath);
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0U;
 }
 
@@ -3006,50 +3163,89 @@ static win_cmd_resolve_t win_resolve_child_command(const fci_env_kv_t *env, size
     return WIN_CMD_NOT_FOUND;
 }
 
-static char *build_win_env_block(const fci_env_kv_t *overrides, size_t count, bool clear_env) {
+static bool win_env_overridden(const wchar_t *entry,
+                               const fci_env_kv_t *overrides, size_t count) {
+    const wchar_t *eq = wcschr(entry, L'=');
+    if (eq == NULL || eq == entry) return false;
+    size_t klen = (size_t)(eq - entry);
+    for (size_t i = 0U; i < count; ++i) {
+        wchar_t wkey[512];
+        if (!win_utf8_to_wide_buf(overrides[i].key, wkey,
+                                  sizeof(wkey) / sizeof(wkey[0]))) {
+            continue;
+        }
+        if (wcslen(wkey) == klen && _wcsnicmp(entry, wkey, klen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    wchar_t **items;
+    size_t    count;
+    size_t    cap;
+} win_wenv_vec_t;
+
+static void win_wenv_vec_free(win_wenv_vec_t *v) {
+    for (size_t i = 0U; i < v->count; ++i) free(v->items[i]);
+    free(v->items);
+    memset(v, 0, sizeof(*v));
+}
+
+static bool win_wenv_vec_push(win_wenv_vec_t *v, const wchar_t *s) {
+    if (v->count == v->cap) {
+        size_t ncap = (v->cap == 0U) ? 128U : v->cap * 2U;
+        wchar_t **ni = (wchar_t **)realloc(v->items, ncap * sizeof(wchar_t *));
+        if (ni == NULL) return false;
+        v->items = ni;
+        v->cap = ncap;
+    }
+    size_t slen = wcslen(s);
+    wchar_t *copy = (wchar_t *)malloc((slen + 1U) * sizeof(wchar_t));
+    if (copy == NULL) return false;
+    memcpy(copy, s, (slen + 1U) * sizeof(wchar_t));
+    v->items[v->count++] = copy;
+    return true;
+}
+
+static int win_wenv_cmp(const void *a, const void *b) {
+    const wchar_t *sa = *(const wchar_t *const *)a;
+    const wchar_t *sb = *(const wchar_t *const *)b;
+    size_t la = 0U, lb = 0U;
+    while (sa[la] != L'\0' && sa[la] != L'=') la++;
+    while (sb[lb] != L'\0' && sb[lb] != L'=') lb++;
+    int c = CompareStringOrdinal(sa, (int)la, sb, (int)lb, TRUE);
+    if (c == CSTR_LESS_THAN) return -1;
+    if (c == CSTR_GREATER_THAN) return 1;
+    return 0;
+}
+
+/* Build a sorted UTF-16 environment block for CreateProcessW. */
+static wchar_t *build_win_env_block(const fci_env_kv_t *overrides, size_t count,
+                                    bool clear_env) {
     if (!clear_env && (overrides == NULL || count == 0)) {
         return NULL;
     }
-    size_t cap = 4096U;
-    size_t len = 0;
-    char  *out = (char *)malloc(cap);
-    if (out == NULL) {
-        return NULL;
-    }
+    win_wenv_vec_t vec;
+    memset(&vec, 0, sizeof(vec));
     if (!clear_env) {
-        char *cur = GetEnvironmentStringsA();
+        wchar_t *cur = GetEnvironmentStringsW();
         if (cur == NULL) {
-            free(out);
             return NULL;
         }
-        for (const char *p = cur; *p != '\0'; p += strlen(p) + 1U) {
-            const char *eq   = strchr(p, '=');
-            bool        skip = false;
-            if (eq != NULL && eq > p) {
-                size_t klen = (size_t)(eq - p);
-                for (size_t i = 0; i < count; ++i) {
-                    if (strlen(overrides[i].key) == klen && _strnicmp(p, overrides[i].key, klen) == 0) {
-                        skip = true;
-                        break;
-                    }
-                }
-            }
-            if (!skip) {
-                size_t elen = strlen(p) + 1U;
-                while (len + elen + 2U > cap) {
-                    cap *= 2U;
-                    char *nb = (char *)realloc(out, cap);
-                    if (nb == NULL) { free(out); FreeEnvironmentStringsA(cur); return NULL; }
-                    out = nb;
-                }
-                memcpy(out + len, p, elen);
-                len += elen;
+        for (const wchar_t *p = cur; *p != L'\0'; p += wcslen(p) + 1U) {
+            if (p[0] == L'=') continue; /* drive-cwd pseudo variables */
+            if (!win_env_overridden(p, overrides, count) &&
+                !win_wenv_vec_push(&vec, p)) {
+                FreeEnvironmentStringsW(cur);
+                win_wenv_vec_free(&vec);
+                return NULL;
             }
         }
-        FreeEnvironmentStringsA(cur);
+        FreeEnvironmentStringsW(cur);
     }
-
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0U; i < count; ++i) {
         bool shadowed = false;
         for (size_t j = i + 1U; j < count; ++j) {
             if (_stricmp(overrides[i].key, overrides[j].key) == 0) {
@@ -3057,27 +3253,56 @@ static char *build_win_env_block(const fci_env_kv_t *overrides, size_t count, bo
                 break;
             }
         }
-        if (shadowed) {
-            continue;
+        if (shadowed) continue;
+        wchar_t *wk = win_utf8_to_wide_alloc(overrides[i].key);
+        wchar_t *wv = win_utf8_to_wide_alloc(overrides[i].val);
+        if (wk == NULL || wv == NULL) {
+            free(wk);
+            free(wv);
+            win_wenv_vec_free(&vec);
+            return NULL;
         }
-        size_t elen = strlen(overrides[i].key) + 1U + strlen(overrides[i].val) + 1U;
-        while (len + elen + 2U > cap) {
-            cap *= 2U;
-            char *nb = (char *)realloc(out, cap);
-            if (nb == NULL) { free(out); return NULL; }
-            out = nb;
+        size_t klen = wcslen(wk), vlen = wcslen(wv);
+        wchar_t *entry = (wchar_t *)malloc((klen + 1U + vlen + 1U) * sizeof(wchar_t));
+        if (entry == NULL) {
+            free(wk);
+            free(wv);
+            win_wenv_vec_free(&vec);
+            return NULL;
         }
-        int w = snprintf(out + len, elen, "%s=%s", overrides[i].key, overrides[i].val);
-        if (w > 0) {
-            len += (size_t)w + 1U;
+        memcpy(entry, wk, klen * sizeof(wchar_t));
+        entry[klen] = L'=';
+        memcpy(entry + klen + 1U, wv, (vlen + 1U) * sizeof(wchar_t));
+        free(wk);
+        free(wv);
+        if (!win_wenv_vec_push(&vec, entry)) {
+            free(entry);
+            win_wenv_vec_free(&vec);
+            return NULL;
         }
+        free(entry);
     }
-    if (len == 0U) {
-        out[0] = '\0';
-        out[1] = '\0';
-    } else {
-        out[len] = '\0';
+    if (vec.count > 1U) {
+        qsort(vec.items, vec.count, sizeof(wchar_t *), win_wenv_cmp);
     }
+    size_t total = 1U;
+    for (size_t i = 0U; i < vec.count; ++i) {
+        total += wcslen(vec.items[i]) + 1U;
+    }
+    if (total < 2U) total = 2U;
+    wchar_t *out = (wchar_t *)calloc(total, sizeof(wchar_t));
+    if (out == NULL) {
+        win_wenv_vec_free(&vec);
+        return NULL;
+    }
+    size_t pos = 0U;
+    for (size_t i = 0U; i < vec.count; ++i) {
+        size_t slen = wcslen(vec.items[i]) + 1U;
+        memcpy(out + pos, vec.items[i], slen * sizeof(wchar_t));
+        pos += slen;
+    }
+    out[pos] = L'\0';
+    win_wenv_vec_free(&vec);
     return out;
 }
 
@@ -3099,17 +3324,22 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     memset(res, 0, sizeof(*res));
     uint64_t t0 = fci_now_ns();
 
-    char  *cmdline = NULL;
-    size_t clen    = 0;
-    size_t ccap    = 0;
+    char  *cmdline8 = NULL;
+    size_t clen     = 0;
+    size_t ccap     = 0;
     for (size_t i = 0; i < spec->argc; ++i) {
-        if (!append_win_quoted(&cmdline, &clen, &ccap, spec->argv[i])) {
-            free(cmdline);
+        if (!append_win_quoted(&cmdline8, &clen, &ccap, spec->argv[i])) {
+            free(cmdline8);
             return fci_err_set(err, FCI_ERR_NOMEM, "out of memory building command line");
         }
     }
+    wchar_t *cmdline = win_utf8_to_wide_alloc(cmdline8 != NULL ? cmdline8 : "");
+    free(cmdline8);
+    if (cmdline == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "out of memory converting command line");
+    }
 
-    char *env_block = build_win_env_block(spec->env, spec->env_count, spec->clear_env);
+    wchar_t *env_block = build_win_env_block(spec->env, spec->env_count, spec->clear_env);
     if ((spec->clear_env || (spec->env != NULL && spec->env_count > 0U)) && env_block == NULL) {
         free(cmdline);
         return fci_err_set(err, FCI_ERR_NOMEM, "out of memory building child environment");
@@ -3128,6 +3358,28 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
     }
     if (rcmd == WIN_CMD_RESOLVED) {
         app_name = app_path;
+    }
+    wchar_t wapp_buf[FCI_MAX_PATH + 16U];
+    const wchar_t *wapp_name = NULL;
+    if (app_name != NULL) {
+        if (!win_utf8_to_wide_buf(app_name, wapp_buf,
+                                  sizeof(wapp_buf) / sizeof(wapp_buf[0]))) {
+            free(cmdline);
+            free(env_block);
+            return fci_err_set(err, FCI_ERR_LIMIT, "resolved executable path too long");
+        }
+        wapp_name = wapp_buf;
+    }
+    wchar_t wcwd_buf[FCI_MAX_PATH + 16U];
+    const wchar_t *wcwd_name = NULL;
+    if (spec->cwd != NULL && spec->cwd[0] != '\0') {
+        if (!win_utf8_to_wide_buf(spec->cwd, wcwd_buf,
+                                  sizeof(wcwd_buf) / sizeof(wcwd_buf[0]))) {
+            free(cmdline);
+            free(env_block);
+            return fci_err_set(err, FCI_ERR_LIMIT, "working directory path too long");
+        }
+        wcwd_name = wcwd_buf;
     }
 
     HANDLE hjob = NULL;
@@ -3210,7 +3462,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         }
     }
 
-    STARTUPINFOEXA siex;
+    STARTUPINFOEXW siex;
     PROCESS_INFORMATION pi;
     memset(&siex, 0, sizeof(siex));
     memset(&pi, 0, sizeof(pi));
@@ -3227,6 +3479,9 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
 
     BOOL  inherit      = FALSE;
     DWORD create_flags = spec->inherit_stdio ? 0U : CREATE_NO_WINDOW;
+    if (env_block != NULL) {
+        create_flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
     if (hjob != NULL) {
         create_flags |= CREATE_SUSPENDED;
     }
@@ -3266,7 +3521,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         sa_in.nLength              = (DWORD)sizeof(sa_in);
         sa_in.bInheritHandle       = TRUE;
         sa_in.lpSecurityDescriptor = NULL;
-        in_r = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        in_r = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
                            &sa_in, OPEN_EXISTING, 0, NULL);
         if (in_r != INVALID_HANDLE_VALUE) {
             inherit_handles[inherit_count++] = in_r;
@@ -3298,9 +3553,8 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         }
     }
 
-    BOOL  ok     = CreateProcessA(app_name, cmdline, NULL, NULL, inherit, create_flags, env_block,
-                                  (spec->cwd != NULL && spec->cwd[0] != '\0') ? spec->cwd : NULL,
-                                  &siex.StartupInfo, &pi);
+    BOOL  ok     = CreateProcessW(wapp_name, cmdline, NULL, NULL, inherit, create_flags,
+                                  env_block, wcwd_name, &siex.StartupInfo, &pi);
     DWORD cp_err = ok ? 0UL : GetLastError();
     if (out_w != NULL) CloseHandle(out_w);
     if (err_w != NULL && err_w != out_w) CloseHandle(err_w);
@@ -4265,33 +4519,42 @@ fci_status_t fci_env_snapshot_build(const fci_env_kv_t *overrides, size_t overri
     size_t cap = 0;
 
 #if defined(FCI_OS_WINDOWS)
-    char *cur = GetEnvironmentStringsA();
+    wchar_t *cur = GetEnvironmentStringsW();
     if (cur != NULL) {
-        for (const char *p = cur; *p != '\0'; p += strlen(p) + 1U) {
-            const char *eq = strchr(p, '=');
-            if (eq == NULL || eq == p) {
+        for (const wchar_t *wp = cur; *wp != L'\0'; wp += wcslen(wp) + 1U) {
+            char *entry = win_wide_to_utf8_alloc(wp);
+            if (entry == NULL) {
+                FreeEnvironmentStringsW(cur);
+                fci_env_snapshot_free(out);
+                return fci_err_set(err, FCI_ERR_NOMEM, "OOM snapshotting environment");
+            }
+            const char *eq = strchr(entry, '=');
+            if (eq == NULL || eq == entry) {
+                free(entry);
                 continue; /* skip malformed or drive-cwd pseudo-entries (=C:) */
             }
-            size_t klen = (size_t)(eq - p);
+            size_t klen = (size_t)(eq - entry);
             bool   overridden = false;
             for (size_t i = 0; i < override_count; ++i) {
                 if (overrides[i].key != NULL &&
                     strlen(overrides[i].key) == klen &&
-                    _strnicmp(p, overrides[i].key, klen) == 0) {
+                    _strnicmp(entry, overrides[i].key, klen) == 0) {
                     overridden = true;
                     break;
                 }
             }
             if (!overridden) {
                 const char *val = eq + 1;
-                if (!env_snap_push(out, &cap, p, klen, val, strlen(val))) {
-                    FreeEnvironmentStringsA(cur);
+                if (!env_snap_push(out, &cap, entry, klen, val, strlen(val))) {
+                    free(entry);
+                    FreeEnvironmentStringsW(cur);
                     fci_env_snapshot_free(out);
                     return fci_err_set(err, FCI_ERR_NOMEM, "OOM snapshotting environment");
                 }
             }
+            free(entry);
         }
-        FreeEnvironmentStringsA(cur);
+        FreeEnvironmentStringsW(cur);
     }
 #else
     if (environ != NULL) {
