@@ -648,6 +648,12 @@ static void sc_load_file(fci_statcache_t *sc) {
         scan_off += (size_t)plen;
         valid_count++;
     }
+    /* Reject truncated/partial tail records and trailing garbage instead of
+     * performing a best-effort partial load. */
+    if (valid_count != count || scan_off != len) {
+        free(data);
+        return;
+    }
     if (valid_count == 0U) {
         free(data);
         return;
