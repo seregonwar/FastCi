@@ -3353,12 +3353,17 @@ static void go_process_embed(const uint8_t *line, size_t line_len, size_t k,
             memcpy(pat, line + s0, plen);
             pat[plen] = '\0';
         }
-        bool meta = (pat[0] == '\0' || pat[0] == '/');
-        for (size_t i = 0U; pat[i] != '\0' && !meta; ++i) {
-            if (pat[i] == '*' || pat[i] == '?' || pat[i] == '[' || pat[i] == '\\') {
+        const char *pat_resolve = pat;
+        if (strncmp(pat_resolve, "all:", 4U) == 0) {
+            pat_resolve += 4U; /* Go 1.18+ embeds hidden/_ files too; walk includes all. */
+        }
+        bool meta = (pat_resolve[0] == '\0' || pat_resolve[0] == '/');
+        for (size_t i = 0U; pat_resolve[i] != '\0' && !meta; ++i) {
+            if (pat_resolve[i] == '*' || pat_resolve[i] == '?' ||
+                pat_resolve[i] == '[' || pat_resolve[i] == '\\') {
                 meta = true;
-            } else if (pat[i] == '.' && pat[i + 1U] == '.' &&
-                       (pat[i + 2U] == '/' || pat[i + 2U] == '\0')) {
+            } else if (pat_resolve[i] == '.' && pat_resolve[i + 1U] == '.' &&
+                       (pat_resolve[i + 2U] == '/' || pat_resolve[i + 2U] == '\0')) {
                 meta = true;
             }
         }
@@ -3366,11 +3371,11 @@ static void go_process_embed(const uint8_t *line, size_t line_len, size_t k,
             if (opaque != NULL) *opaque = true;
             continue;
         }
-        if (try_enqueue_file(cur_dir, pat, queue)) {
+        if (try_enqueue_file(cur_dir, pat_resolve, queue)) {
             continue;
         }
         char dir_path[FCI_MAX_PATH];
-        if (fci_path_join(dir_path, sizeof(dir_path), cur_dir, pat) == FCI_OK &&
+        if (fci_path_join(dir_path, sizeof(dir_path), cur_dir, pat_resolve) == FCI_OK &&
             fci_is_dir(dir_path)) {
             fci_str_list_t files;
             memset(&files, 0, sizeof(files));
@@ -4038,43 +4043,75 @@ static void scan_python_buffer(const uint8_t *buf, size_t len,
     }
 }
 
-/* Resolve a JS/TS module specifier with standard extension & index probing */
-static void resolve_js_spec(const char *spec, const char *cur_dir,
-                            const char *workspace_root,
-                            const char *const *search_dirs, size_t search_dir_count,
-                            path_queue_t *queue, size_t *unresolved_sys) {
+static bool js_enqueue_spec_in_base(const char *base, const char *spec,
+                                    path_queue_t *queue) {
     static const char *const k_exts[] = {
         "", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json",
         "/index.ts", "/index.tsx", "/index.js", "/index.jsx"
     };
-
-    bool is_rel = (spec[0] == '.');
-    if (is_rel) {
-        for (size_t e = 0; e < sizeof(k_exts) / sizeof(k_exts[0]); ++e) {
-            char rel[512];
-            int  n = snprintf(rel, sizeof(rel), "%s%s", spec, k_exts[e]);
-            if (n > 0 && (size_t)n < sizeof(rel) && try_enqueue_file(cur_dir, rel, queue)) {
-                return;
+    static const struct {
+        const char *from;
+        const char *to[2];
+    } k_ts_map[] = {
+        {".js",  {".ts",  ".tsx"}},
+        {".jsx", {".tsx", NULL}},
+        {".mjs", {".mts", NULL}},
+        {".cjs", {".cts", NULL}}
+    };
+    bool found = false;
+    for (size_t e = 0U; e < sizeof(k_exts) / sizeof(k_exts[0]); ++e) {
+        char rel[512];
+        int n = snprintf(rel, sizeof(rel), "%s%s", spec, k_exts[e]);
+        if (n > 0 && (size_t)n < sizeof(rel) && try_enqueue_file(base, rel, queue)) {
+            found = true;
+        }
+    }
+    size_t slen = strlen(spec);
+    for (size_t m = 0U; m < sizeof(k_ts_map) / sizeof(k_ts_map[0]); ++m) {
+        size_t flen = strlen(k_ts_map[m].from);
+        if (slen <= flen || strcmp(spec + slen - flen, k_ts_map[m].from) != 0) {
+            continue;
+        }
+        for (size_t t = 0U; t < 2U && k_ts_map[m].to[t] != NULL; ++t) {
+            char alt[512];
+            int n = snprintf(alt, sizeof(alt), "%.*s%s", (int)(slen - flen), spec,
+                             k_ts_map[m].to[t]);
+            if (n > 0 && (size_t)n < sizeof(alt) && try_enqueue_file(base, alt, queue)) {
+                found = true;
             }
         }
-        (*unresolved_sys)++;
+    }
+    return found;
+}
+
+/* Resolve a JS/TS module specifier with standard extension & index probing,
+ * including TypeScript's NodeNext mapping of .js/.jsx/.mjs/.cjs specifiers to
+ * their .ts/.tsx/.mts/.cts source files. */
+static void resolve_js_spec(const char *spec, const char *cur_dir,
+                            const char *workspace_root,
+                            const char *const *search_dirs, size_t search_dir_count,
+                            path_queue_t *queue, size_t *unresolved_sys) {
+    bool is_rel = (spec[0] == '.');
+    if (is_rel) {
+        if (!js_enqueue_spec_in_base(cur_dir, spec, queue)) {
+            (*unresolved_sys)++;
+        }
         return;
     }
 
-    for (size_t i = 0; i < search_dir_count; ++i) {
+    bool found = false;
+    for (size_t i = 0U; i < search_dir_count; ++i) {
         char base[FCI_MAX_PATH];
         if (!resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base))) {
             continue;
         }
-        for (size_t e = 0; e < sizeof(k_exts) / sizeof(k_exts[0]); ++e) {
-            char rel[512];
-            int  n = snprintf(rel, sizeof(rel), "%s%s", spec, k_exts[e]);
-            if (n > 0 && (size_t)n < sizeof(rel) && try_enqueue_file(base, rel, queue)) {
-                return;
-            }
+        if (js_enqueue_spec_in_base(base, spec, queue)) {
+            found = true;
         }
     }
-    (*unresolved_sys)++;
+    if (!found) {
+        (*unresolved_sys)++;
+    }
 }
 
 static bool extract_quoted_after(const uint8_t *line, size_t start, size_t len,

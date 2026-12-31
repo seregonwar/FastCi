@@ -13633,6 +13633,13 @@ static void test_dep_scanner_language_forms(void) {
         "//go:embed assets/*.txt\n"
         "var content embed.FS\n", &err);
     test_dep_write_rel(root, "go3/assets/a.txt", "wild", &err);
+    test_dep_write_rel(root, "go4/main.go",
+        "package main\n"
+        "import _ \"embed\"\n"
+        "//go:embed all:assets\n"
+        "var content embed.FS\n", &err);
+    test_dep_write_rel(root, "go4/assets/.hidden", "h1", &err);
+    test_dep_write_rel(root, "go4/assets/a.txt", "a1", &err);
     {
         const char *go_ent[1] = {"go/main.go"};
         const char *go_sdirs[1] = {"go"};
@@ -13660,6 +13667,18 @@ static void test_dep_scanner_language_forms(void) {
                                    NULL, false, &g1, &err), FCI_OK);
         EXPECT_TRUE(g1.has_opaque_dep);
         fci_dep_scan_result_free(&g1);
+
+        const char *go4_ent[1] = {"go4/main.go"};
+        const char *go4_sdirs[1] = {"go4"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_GO, root, go4_ent, 1U, go4_sdirs, 1U,
+                                   NULL, false, &g1, &err), FCI_OK);
+        EXPECT_EQ_U64(g1.files_scanned, 3U);
+        test_dep_write_rel(root, "go4/assets/.hidden", "h2", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_GO, root, go4_ent, 1U, go4_sdirs, 1U,
+                                   NULL, false, &g2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&g1.combined_digest, &g2.combined_digest));
+        fci_dep_scan_result_free(&g1);
+        fci_dep_scan_result_free(&g2);
     }
 
     /* Zig: multiline @import/@embedFile with trailing comma; computed embed opaque. */
@@ -13805,6 +13824,29 @@ static void test_dep_scanner_language_forms(void) {
         EXPECT_TRUE(!fci_digest_eq(&j1.combined_digest, &j2.combined_digest));
         fci_dep_scan_result_free(&j1);
         fci_dep_scan_result_free(&j2);
+    }
+
+    /* TS NodeNext: .js/.jsx/.mjs/.cjs specifiers map to TS source files. */
+    test_dep_write_rel(root, "ts/app.ts",
+        "import { x } from './dep.js';\n"
+        "import { y } from './view.jsx';\n"
+        "import { z } from './esm.mjs';\n"
+        "console.log(x, y, z);\n", &err);
+    test_dep_write_rel(root, "ts/dep.ts", "export const x = 1;\n", &err);
+    test_dep_write_rel(root, "ts/view.tsx", "export const y = 1;\n", &err);
+    test_dep_write_rel(root, "ts/esm.mts", "export const z = 1;\n", &err);
+    {
+        const char *ts_ent[1] = {"ts/app.ts"};
+        fci_dep_scan_result_t t1, t2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, ts_ent, 1U, NULL, 0U,
+                                   NULL, false, &t1, &err), FCI_OK);
+        EXPECT_EQ_U64(t1.files_scanned, 4U);
+        test_dep_write_rel(root, "ts/dep.ts", "export const x = 2;\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, ts_ent, 1U, NULL, 0U,
+                                   NULL, false, &t2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&t1.combined_digest, &t2.combined_digest));
+        fci_dep_scan_result_free(&t1);
+        fci_dep_scan_result_free(&t2);
     }
 
     /* C#: using alias and multiple directives on one line. */
