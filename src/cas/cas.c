@@ -18,6 +18,143 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Local CAS action metadata contract (schema 1). All 11 fields written by
+ * fci_cas_put() are required with exact JSON types; unknown fields and any
+ * other schema version are rejected so malformed metadata becomes a clean miss
+ * instead of a partially accepted restore. */
+enum { CAS_META_V1_FIELDS = 11 };
+
+typedef struct {
+    int32_t     exit_code;
+    uint64_t    duration_ns;
+    uint64_t    archive_bytes;
+    bool        has_archive;
+    const char *archive_hex;
+    const char *stdout_b64;
+    uint32_t    stdout_b64_len;
+    const char *stderr_b64;
+    uint32_t    stderr_b64_len;
+} cas_meta_v1_t;
+
+static bool cas_meta_get_int(const JsonValue *root, const char *key, int64_t *out) {
+    JsonValue *v = NULL;
+    return json_obj_get(root, key, &v) == JSON_OK && json_is_integer(v) &&
+           json_get_int(v, out) == JSON_OK;
+}
+
+static bool cas_meta_get_bool(const JsonValue *root, const char *key, bool *out) {
+    JsonValue *v = NULL;
+    return json_obj_get(root, key, &v) == JSON_OK && json_is_bool(v) &&
+           json_get_bool(v, out) == JSON_OK;
+}
+
+static bool cas_meta_get_string(const JsonValue *root, const char *key,
+                                const char **out, uint32_t *len_out) {
+    JsonValue *v = NULL;
+    return json_obj_get(root, key, &v) == JSON_OK && json_is_string(v) &&
+           json_get_string(v, out, len_out) == JSON_OK;
+}
+
+static bool cas_b64_data_char(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '+' || c == '/';
+}
+
+/* Standard padded base64 as emitted by b64_encode(): length multiple of 4,
+ * '=' only in the final one or two positions. */
+static bool cas_b64_valid(const char *s, uint32_t len) {
+    if (len == 0U) {
+        return true;
+    }
+    if (s == NULL || (len & 3U) != 0U) {
+        return false;
+    }
+    for (uint32_t i = 0U; i < len; i += 4U) {
+        unsigned char a = (unsigned char)s[i + 0U];
+        unsigned char b = (unsigned char)s[i + 1U];
+        unsigned char c = (unsigned char)s[i + 2U];
+        unsigned char d = (unsigned char)s[i + 3U];
+        if (!cas_b64_data_char(a) || !cas_b64_data_char(b)) {
+            return false;
+        }
+        bool c_pad = (c == '=');
+        bool d_pad = (d == '=');
+        if (c_pad) {
+            if (!d_pad || i + 4U != len) {
+                return false;
+            }
+        } else if (!cas_b64_data_char(c)) {
+            return false;
+        }
+        if (d_pad) {
+            if (i + 4U != len) {
+                return false;
+            }
+        } else if (!cas_b64_data_char(d)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool cas_meta_validate_v1(const JsonValue *root, cas_meta_v1_t *out) {
+    if (root == NULL || out == NULL || !json_is_object(root)) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    uint32_t field_count = 0U;
+    if (json_get_obj_len(root, &field_count) != JSON_OK ||
+        field_count != (uint32_t)CAS_META_V1_FIELDS) {
+        return false;
+    }
+    int64_t schema = 0;
+    if (!cas_meta_get_int(root, "schema", &schema) || schema != 1) {
+        return false;
+    }
+    const char *str = NULL;
+    uint32_t    slen = 0U;
+    if (!cas_meta_get_string(root, "job_id", &str, &slen)) {
+        return false;
+    }
+    int64_t exit_code = 0, duration_ns = 0, timestamp_ms = 0;
+    int64_t archive_bytes = 0, logical_bytes = 0;
+    if (!cas_meta_get_int(root, "exit_code", &exit_code) ||
+        exit_code < (int64_t)INT32_MIN || exit_code > (int64_t)INT32_MAX ||
+        !cas_meta_get_int(root, "duration_ns", &duration_ns) || duration_ns < 0 ||
+        !cas_meta_get_int(root, "timestamp_ms", &timestamp_ms) || timestamp_ms < 0 ||
+        !cas_meta_get_bool(root, "has_archive", &out->has_archive) ||
+        !cas_meta_get_int(root, "archive_bytes", &archive_bytes) || archive_bytes < 0 ||
+        !cas_meta_get_int(root, "logical_bytes", &logical_bytes) || logical_bytes < 0) {
+        return false;
+    }
+    if (!cas_meta_get_string(root, "archive_blake3", &out->archive_hex, &slen)) {
+        return false;
+    }
+    if (out->has_archive) {
+        if (slen != 64U || archive_bytes <= 0) {
+            return false;
+        }
+        char hex[65];
+        memcpy(hex, out->archive_hex, 64U);
+        hex[64] = '\0';
+        if (!fci_is_hex64(hex)) {
+            return false;
+        }
+    } else if (slen != 0U || archive_bytes != 0 || logical_bytes != 0) {
+        return false;
+    }
+    if (!cas_meta_get_string(root, "stdout_b64", &out->stdout_b64, &out->stdout_b64_len) ||
+        !cas_b64_valid(out->stdout_b64, out->stdout_b64_len) ||
+        !cas_meta_get_string(root, "stderr_b64", &out->stderr_b64, &out->stderr_b64_len) ||
+        !cas_b64_valid(out->stderr_b64, out->stderr_b64_len)) {
+        return false;
+    }
+    out->exit_code     = (int32_t)exit_code;
+    out->duration_ns   = (uint64_t)duration_ns;
+    out->archive_bytes = (uint64_t)archive_bytes;
+    return true;
+}
+
 #if defined(FCI_OS_WINDOWS)
 #  include <windows.h>
 #  include "../core/win_wide.h"
@@ -825,118 +962,6 @@ fci_status_t fci_cas_put(const fci_cas_t *cas,
     return st;
 }
 
-typedef struct {
-    int      exit_code;
-    uint64_t duration_ns;
-    uint64_t archive_bytes;
-    bool     has_archive;
-    char     archive_hex[65];
-    char    *stdout_buf;
-    size_t   stdout_len;
-    char    *stderr_buf;
-    size_t   stderr_len;
-} cas_parsed_meta_t;
-
-static void cas_parsed_meta_free(cas_parsed_meta_t *m) {
-    if (m == NULL) {
-        return;
-    }
-    free(m->stdout_buf);
-    free(m->stderr_buf);
-    m->stdout_buf = NULL;
-    m->stderr_buf = NULL;
-    m->stdout_len = 0U;
-    m->stderr_len = 0U;
-}
-
-/* Validate the CAS metadata schema v1 and decode logs before any archive is
- * extracted. Returns NULL on success or a stable quarantine reason token. */
-static const char *cas_parse_meta_v1(JsonValue *root, cas_parsed_meta_t *out) {
-    memset(out, 0, sizeof(*out));
-    JsonValue *v      = NULL;
-    int64_t    schema = 0;
-    if (json_obj_get(root, "schema", &v) != JSON_OK || !json_is_integer(v) ||
-        json_get_int(v, &schema) != JSON_OK || schema != 1) {
-        return "metadata_schema_invalid";
-    }
-
-    int64_t exit_code = 0;
-    if (json_obj_get(root, "exit_code", &v) != JSON_OK || !json_is_integer(v) ||
-        json_get_int(v, &exit_code) != JSON_OK) {
-        return "metadata_exit_code_invalid";
-    }
-    int64_t duration_ns = 0;
-    if (json_obj_get(root, "duration_ns", &v) != JSON_OK || !json_is_integer(v) ||
-        json_get_int(v, &duration_ns) != JSON_OK || duration_ns < 0) {
-        return "metadata_duration_invalid";
-    }
-    bool has_archive = false;
-    if (json_obj_get(root, "has_archive", &v) != JSON_OK || !json_is_bool(v) ||
-        json_get_bool(v, &has_archive) != JSON_OK) {
-        return "metadata_has_archive_invalid";
-    }
-    int64_t archive_bytes = 0;
-    if (json_obj_get(root, "archive_bytes", &v) != JSON_OK || !json_is_integer(v) ||
-        json_get_int(v, &archive_bytes) != JSON_OK || archive_bytes < 0) {
-        return "metadata_archive_bytes_invalid";
-    }
-    int64_t logical_bytes = 0;
-    if (json_obj_get(root, "logical_bytes", &v) != JSON_OK || !json_is_integer(v) ||
-        json_get_int(v, &logical_bytes) != JSON_OK || logical_bytes < 0) {
-        return "metadata_logical_bytes_invalid";
-    }
-
-    const char *hex     = NULL;
-    uint32_t    hex_len = 0U;
-    if (json_obj_get(root, "archive_blake3", &v) != JSON_OK || !json_is_string(v) ||
-        json_get_string(v, &hex, &hex_len) != JSON_OK) {
-        return "metadata_archive_digest_invalid";
-    }
-    if (has_archive) {
-        if (hex_len != 64U) {
-            return "metadata_archive_digest_invalid";
-        }
-        memcpy(out->archive_hex, hex, 64U);
-        out->archive_hex[64] = '\0';
-        if (!fci_is_hex64(out->archive_hex)) {
-            return "metadata_archive_digest_invalid";
-        }
-    }
-
-    const char *b64  = NULL;
-    uint32_t    blen = 0U;
-    if (json_obj_get(root, "stdout_b64", &v) != JSON_OK || !json_is_string(v) ||
-        json_get_string(v, &b64, &blen) != JSON_OK) {
-        return "metadata_stdout_invalid";
-    }
-    if (blen > 0U) {
-        out->stdout_buf = b64_decode(b64, (size_t)blen, &out->stdout_len);
-        if (out->stdout_buf == NULL) {
-            return "metadata_stdout_invalid";
-        }
-    }
-    b64  = NULL;
-    blen = 0U;
-    if (json_obj_get(root, "stderr_b64", &v) != JSON_OK || !json_is_string(v) ||
-        json_get_string(v, &b64, &blen) != JSON_OK) {
-        cas_parsed_meta_free(out);
-        return "metadata_stderr_invalid";
-    }
-    if (blen > 0U) {
-        out->stderr_buf = b64_decode(b64, (size_t)blen, &out->stderr_len);
-        if (out->stderr_buf == NULL) {
-            cas_parsed_meta_free(out);
-            return "metadata_stderr_invalid";
-        }
-    }
-
-    out->exit_code     = (int)exit_code;
-    out->duration_ns   = (duration_ns > 0) ? (uint64_t)duration_ns : 0ULL;
-    out->archive_bytes = (archive_bytes > 0) ? (uint64_t)archive_bytes : 0ULL;
-    out->has_archive   = has_archive;
-    return NULL;
-}
-
 fci_status_t fci_cas_get(const fci_cas_t *cas,
                          const fci_digest_t *action_key,
                          const char *workspace_root,
@@ -983,19 +1008,16 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
         return FCI_OK;
     }
 
-    cas_parsed_meta_t md;
-    const char       *bad_reason = cas_parse_meta_v1(root, &md);
-    if (bad_reason != NULL) {
-        cas_parsed_meta_free(&md);
+    cas_meta_v1_t meta;
+    if (!cas_meta_validate_v1(root, &meta)) {
         json_arena_destroy(ja);
-        (void)cas_quarantine_entry(cas, action_key, bad_reason, NULL);
+        (void)cas_quarantine_entry(cas, action_key, "metadata_schema_invalid", NULL);
         out->hit = false;
         return FCI_OK;
     }
 
-    if (md.has_archive) {
+    if (meta.has_archive) {
         if (!fci_is_regular_file(obj_path)) {
-            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
             (void)cas_quarantine_entry(cas, action_key, "archive_missing", NULL);
             out->hit = false;
@@ -1004,7 +1026,6 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
         /* Verify cryptographic integrity of the .slz archive before extracting */
         fci_digest_t actual_dig;
         if (fci_blake3_file(obj_path, &actual_dig, NULL, NULL) != FCI_OK) {
-            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
             (void)cas_quarantine_entry(cas, action_key, "archive_unreadable", NULL);
             out->hit = false;
@@ -1012,8 +1033,7 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
         }
         char actual_hex[65];
         fci_digest_to_hex(&actual_dig, actual_hex);
-        if (memcmp(actual_hex, md.archive_hex, 64U) != 0) {
-            cas_parsed_meta_free(&md);
+        if (memcmp(actual_hex, meta.archive_hex, 64U) != 0) {
             json_arena_destroy(ja);
             (void)cas_quarantine_entry(cas, action_key, "archive_blake3_mismatch", NULL);
             out->hit = false;
@@ -1028,7 +1048,6 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
         int n = snprintf(ext_root, sizeof(ext_root), "%s/tmp/ex_%lu_%llu_%llu",
                          cas->root_dir, cas_pid(), (unsigned long long)ts, (unsigned long long)seq);
         if (n < 0 || (size_t)n >= sizeof(ext_root)) {
-            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
             return fci_err_set(err, FCI_ERR_LIMIT, "extract temp path too long");
         }
@@ -1038,7 +1057,6 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
                                 &extracted_files, err);
         if (st != FCI_OK) {
             (void)fci_remove_tree(ext_root, NULL);
-            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
             (void)cas_quarantine_entry(cas, action_key, "archive_extract_failed", NULL);
             out->hit = false;
@@ -1049,7 +1067,6 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
         if (st != FCI_OK || !fci_is_dir(payload_dir)) {
             /* Archive lacked expected payload/ root -> corrupted entry */
             (void)fci_remove_tree(ext_root, NULL);
-            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
             (void)cas_quarantine_entry(cas, action_key, "archive_payload_missing", NULL);
             out->hit = false;
@@ -1088,19 +1105,16 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
         }
         (void)fci_remove_tree(ext_root, NULL);
         if (unsafe) {
-            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
             (void)cas_quarantine_entry(cas, action_key, "archive_unsafe_path", NULL);
             return fci_err_set(err, FCI_ERR_UNSAFE, "unsafe path in CAS archive");
         }
         if (st != FCI_OK) {
-            cas_parsed_meta_free(&md);
             json_arena_destroy(ja);
             return st;
         }
     } else if (fci_file_exists(obj_path)) {
         /* Metadata says this entry has no archive but an object is present. */
-        cas_parsed_meta_free(&md);
         json_arena_destroy(ja);
         (void)cas_quarantine_entry(cas, action_key, "archive_unexpected", NULL);
         out->hit = false;
@@ -1109,18 +1123,24 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
 
     /* Refresh mtime on cache hit so GC evicts by LRU rather than creation time */
     cas_touch_mtime_known(meta_path, mstat.mtime_ns);
-    if (md.has_archive) {
+    if (meta.has_archive) {
         cas_touch_mtime(obj_path);
     }
 
+    /* Decode cached stdout/stderr */
+    if (meta.stdout_b64_len > 0U) {
+        out->stdout_buf = b64_decode(meta.stdout_b64, (size_t)meta.stdout_b64_len,
+                                     &out->stdout_len);
+    }
+    if (meta.stderr_b64_len > 0U) {
+        out->stderr_buf = b64_decode(meta.stderr_b64, (size_t)meta.stderr_b64_len,
+                                     &out->stderr_len);
+    }
+
     out->hit                  = true;
-    out->exit_code            = md.exit_code;
-    out->original_duration_ns = md.duration_ns;
-    out->archive_bytes        = md.archive_bytes;
-    out->stdout_buf           = md.stdout_buf;
-    out->stdout_len           = md.stdout_len;
-    out->stderr_buf           = md.stderr_buf;
-    out->stderr_len           = md.stderr_len;
+    out->exit_code            = (int)meta.exit_code;
+    out->original_duration_ns = meta.duration_ns;
+    out->archive_bytes        = meta.archive_bytes;
 
     json_arena_destroy(ja);
     return FCI_OK;

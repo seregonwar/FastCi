@@ -636,12 +636,16 @@ static void sc_load_file(fci_statcache_t *sc) {
     uint32_t valid_count = 0U;
     size_t   scan_off    = SC_HEADER_SIZE;
     for (uint32_t i = 0; i < count; ++i) {
-        if (scan_off + SC_RECORD_FIXED > len) {
+        if (len - scan_off < SC_RECORD_FIXED) {
             break;
         }
-        uint32_t plen = fci_load_le32(data + scan_off);
+        uint32_t plen  = fci_load_le32(data + scan_off);
+        uint32_t flags = fci_load_le32(data + scan_off + 44U);
         scan_off += SC_RECORD_FIXED;
-        if (plen == 0 || plen >= FCI_MAX_PATH || scan_off + (size_t)plen > len) {
+        if (plen == 0 || plen >= FCI_MAX_PATH ||
+            (size_t)plen > len - scan_off ||
+            (flags & 0x0000FFFCU) != 0U ||
+            memchr(data + scan_off, '\0', (size_t)plen) != NULL) {
             break;
         }
         arena_bytes += (size_t)plen + 1U;
