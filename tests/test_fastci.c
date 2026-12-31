@@ -366,6 +366,215 @@ static void test_manifest_and_dag(void) {
                   FCI_ERR_UNSAFE);
 }
 
+static bool test_buf_append(char *buf, size_t cap, size_t *pos, const char *s) {
+    size_t len = strlen(s);
+    if (len >= cap - *pos) {
+        return false;
+    }
+    memcpy(buf + *pos, s, len);
+    *pos += len;
+    buf[*pos] = '\0';
+    return true;
+}
+
+/* Builds a manifest whose matrix has a large string value plus tag_count small
+ * values, and a cmd referencing ${matrix.big} ref_count times either inside one
+ * argument or across separate arguments. */
+static char *build_expansion_manifest(size_t big_len, size_t tag_count,
+                                      size_t ref_count, bool same_arg,
+                                      size_t *out_len) {
+    size_t cap = big_len + 65536U;
+    char *buf = (char *)malloc(cap);
+    if (buf == NULL) {
+        return NULL;
+    }
+    size_t pos = 0U;
+    buf[0] = '\0';
+    bool ok = test_buf_append(
+        buf, cap, &pos,
+        "{\"jobs\":[{\"id\":\"m-${matrix.tag}\",\"matrix\":{\"big\":[\"");
+    if (ok) {
+        if (pos + big_len >= cap) {
+            ok = false;
+        } else {
+            memset(buf + pos, 'A', big_len);
+            pos += big_len;
+            buf[pos] = '\0';
+        }
+    }
+    ok = ok && test_buf_append(buf, cap, &pos, "\"],\"tag\":[");
+    for (size_t i = 0U; ok && i < tag_count; ++i) {
+        char tag[32];
+        (void)snprintf(tag, sizeof(tag), "%s\"t%zu\"", i ? "," : "", i);
+        ok = test_buf_append(buf, cap, &pos, tag);
+    }
+    ok = ok && test_buf_append(buf, cap, &pos, "]},\"cmd\":[");
+    if (same_arg) {
+        ok = ok && test_buf_append(buf, cap, &pos, "\"");
+        for (size_t i = 0U; ok && i < ref_count; ++i) {
+            ok = test_buf_append(buf, cap, &pos, "${matrix.big}");
+        }
+        ok = ok && test_buf_append(buf, cap, &pos, "\"");
+    } else {
+        for (size_t i = 0U; ok && i < ref_count; ++i) {
+            ok = ok && test_buf_append(buf, cap, &pos,
+                                       i ? ",\"${matrix.big}\"" : "\"${matrix.big}\"");
+        }
+    }
+    ok = ok && test_buf_append(buf, cap, &pos, "]}]}");
+    if (!ok) {
+        free(buf);
+        return NULL;
+    }
+    if (out_len != NULL) {
+        *out_len = pos;
+    }
+    return buf;
+}
+
+/* ---- 4b. Manifest expansion budgets reject amplification with FCI_ERR_LIMIT ---- */
+static void test_manifest_expansion_limits(void) {
+    const size_t big_len = 1024U * 1024U;
+    size_t       len     = 0U;
+    fci_pipeline_t p;
+    fci_err_t      err;
+
+    /* One argument expanding to > 4 MiB must fail with the per-string limit. */
+    char *json = build_expansion_manifest(big_len, 1U, 5U, true, &len);
+    EXPECT_TRUE(json != NULL);
+    if (json != NULL) {
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_manifest_parse_mem(json, len, ".", &p, &err), FCI_ERR_LIMIT);
+        EXPECT_TRUE(strstr(err.msg, "limit") != NULL);
+        fci_pipeline_destroy(&p);
+        free(json);
+    }
+
+    /* 8 matrix combinations x 512 args x 1 MiB would have expanded to 4 GiB. */
+    json = build_expansion_manifest(big_len, 8U, 512U, false, &len);
+    EXPECT_TRUE(json != NULL);
+    if (json != NULL) {
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_manifest_parse_mem(json, len, ".", &p, &err), FCI_ERR_LIMIT);
+        EXPECT_TRUE(strstr(err.msg, "limit") != NULL);
+        fci_pipeline_destroy(&p);
+        free(json);
+    }
+}
+
+/* ---- 4c. Canonical output paths and overlap validation ---- */
+static void test_manifest_canonical_output_overlap(void) {
+    fci_pipeline_t p;
+    fci_err_t      err;
+
+    static const char k_dot_overlap[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"out/./x\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"out/x\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_dot_overlap, sizeof(k_dot_overlap) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+    fci_pipeline_destroy(&p);
+
+    static const char k_slash_overlap[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"out//x\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"out/x\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_slash_overlap, sizeof(k_slash_overlap) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+    fci_pipeline_destroy(&p);
+
+    static const char k_prefix_overlap[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"build\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"build/./sub//out.o\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_prefix_overlap, sizeof(k_prefix_overlap) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+    fci_pipeline_destroy(&p);
+
+    /* Ordered jobs may share outputs, and stored outputs use the canonical form. */
+    static const char k_ordered[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"out/./x\"]},"
+        "{\"id\":\"b\",\"needs\":[\"a\"],\"cmd\":[\"y\"],\"outputs\":[\"out//x\"]}"
+        "]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_ordered, sizeof(k_ordered) - 1U, ".", &p, &err), FCI_OK);
+    EXPECT_EQ_U64(p.job_count, 2U);
+    EXPECT_STREQ(p.jobs[0].outputs[0], "out/x");
+    EXPECT_STREQ(p.jobs[1].outputs[0], "out/x");
+    fci_pipeline_destroy(&p);
+
+    /* Case-insensitive overlap on Windows/macOS, case-sensitive on POSIX. */
+    static const char k_case_paths[] =
+        "{\"jobs\":["
+        "{\"id\":\"a\",\"cmd\":[\"x\"],\"outputs\":[\"Out/X\"]},"
+        "{\"id\":\"b\",\"cmd\":[\"y\"],\"outputs\":[\"out/x\"]}"
+        "]}";
+    fci_err_clear(&err);
+#if defined(FCI_OS_WINDOWS) || defined(FCI_OS_MACOS)
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_case_paths, sizeof(k_case_paths) - 1U, ".", &p, &err),
+                  FCI_ERR_INVAL);
+#else
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_case_paths, sizeof(k_case_paths) - 1U, ".", &p, &err),
+                  FCI_OK);
+#endif
+    fci_pipeline_destroy(&p);
+}
+
+/* ---- 4d. Many-output overlap check stays fast and catches prefix overlaps ---- */
+static void test_manifest_many_outputs_overlap(void) {
+    enum { NJOBS = 128, NOUT = 32 };
+    size_t cap = 512U * 1024U;
+    char  *json = (char *)malloc(cap);
+    EXPECT_TRUE(json != NULL);
+    if (json == NULL) {
+        return;
+    }
+
+    for (int pass = 0; pass < 2; ++pass) {
+        size_t pos = 0U;
+        bool   ok  = test_buf_append(json, cap, &pos, "{\"jobs\":[");
+        for (unsigned i = 0U; ok && i < (unsigned)NJOBS; ++i) {
+            char item[96];
+            (void)snprintf(item, sizeof(item),
+                           "%s{\"id\":\"j%03u\",\"cmd\":[\"true\"],\"outputs\":[",
+                           i ? "," : "", i);
+            ok = test_buf_append(json, cap, &pos, item);
+            for (unsigned o = 0U; ok && o < (unsigned)NOUT; ++o) {
+                if (pass == 1 && i == (unsigned)(NJOBS - 1) && o == (unsigned)(NOUT - 1)) {
+                    ok = test_buf_append(json, cap, &pos, ",\"out/j000\"");
+                } else {
+                    (void)snprintf(item, sizeof(item), "%s\"out/j%03u/f%02u.bin\"",
+                                   o ? "," : "", i, o);
+                    ok = test_buf_append(json, cap, &pos, item);
+                }
+            }
+            ok = ok && test_buf_append(json, cap, &pos, "]}");
+        }
+        ok = ok && test_buf_append(json, cap, &pos, "]}");
+        EXPECT_TRUE(ok);
+
+        fci_pipeline_t p;
+        fci_err_t      err;
+        fci_err_clear(&err);
+        fci_status_t st = fci_manifest_parse_mem(json, pos, ".", &p, &err);
+        if (pass == 0) {
+            EXPECT_EQ_U64(st, FCI_OK);
+            EXPECT_EQ_U64(p.job_count, (uint64_t)NJOBS);
+        } else {
+            EXPECT_EQ_U64(st, FCI_ERR_INVAL);
+        }
+        fci_pipeline_destroy(&p);
+    }
+    free(json);
+}
+
 /* ---- 5. ASM-accelerated C/C++ #include dep scanner ---- */
 static void test_dep_scanner(void) {
     char root[FCI_MAX_PATH];
@@ -16714,6 +16923,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_asm_differential_kernels);
     RUN_TEST(test_arena_and_safety);
     RUN_TEST(test_manifest_and_dag);
+    RUN_TEST(test_manifest_expansion_limits);
+    RUN_TEST(test_manifest_canonical_output_overlap);
+    RUN_TEST(test_manifest_many_outputs_overlap);
     RUN_TEST(test_dep_scanner);
     RUN_TEST(test_dep_scan_relative_base);
     RUN_TEST(test_dep_scan_msvc_includer_dirs);
