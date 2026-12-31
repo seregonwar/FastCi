@@ -1,0 +1,121 @@
+# FastCi - Copyright (c) 2026 Seregon.
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-FastCi-Commercial
+#
+# Periodic advisory static/dynamic analysis. These jobs never gate `main`:
+# findings are uploaded as reports for triage and follow-up issues.
+name: FastCi Advisory Analysis
+
+on:
+  schedule:
+    - cron: '43 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fastci-advisory-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  clang-tidy:
+    name: Advisory clang-tidy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install clang-tidy
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-tidy
+
+      - name: Configure compile database
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-advisory \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DFASTCI_ASM=ON \
+            -DFASTCI_TESTS=OFF
+
+      - name: Run clang-tidy on project sources
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > files.txt
+          import json
+          db = json.load(open('build-advisory/compile_commands.json'))
+          files = set()
+          for entry in db:
+              path = entry['file'].replace('\\', '/')
+              if '/src/' in path and '/src/vendor/' not in path:
+                  files.add(path)
+          for path in sorted(files):
+              print(path)
+          PY
+          mkdir -p clang-tidy-reports
+          cat files.txt | xargs -P "$(nproc)" -I{} sh -c \
+            'out="clang-tidy-reports/$(printf "%s" "$1" | tr "/" "_").txt"; clang-tidy -p build-advisory "$1" --checks="-*,clang-analyzer-*,bugprone-*,performance-*,portability-*" --quiet > "$out" 2>&1 || true' _ {}
+          echo "clang-tidy analyzed $(wc -l < files.txt) files"
+
+      - name: Upload clang-tidy reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: clang-tidy-reports
+          path: clang-tidy-reports/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  valgrind:
+    name: Advisory Valgrind memcheck subset
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install valgrind
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq valgrind
+
+      - name: Configure & build unit tests
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-valgrind \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DFASTCI_ASM=OFF \
+            -DFASTCI_TESTS=ON \
+            -DFASTCI_BUILD_FFI=OFF
+          cmake --build build-valgrind -j "$(nproc)" --target fastci_tests fastci_fake_cc fastci_fake_hook
+
+      - name: Run Valgrind memcheck on manifest/CAS subset
+        run: |
+          set -euo pipefail
+          FASTCI_TEST_FILTER=test_manifest_and_dag \
+            valgrind --tool=memcheck \
+              --leak-check=full \
+              --show-leak-kinds=definite,indirect \
+              --errors-for-leak-kinds=definite,indirect \
+              --error-exitcode=0 \
+              --log-file=valgrind-report.txt \
+              ./build-valgrind/fastci_tests > valgrind-test.log 2>&1 || true
+          cat valgrind-test.log
+          tail -n 30 valgrind-report.txt || true
+
+      - name: Upload Valgrind report
+        uses: actions/upload-artifact@v4
+        with:
+          name: valgrind-report
+          path: |
+            valgrind-report.txt
+            valgrind-test.log
+          if-no-files-found: ignore
+          retention-days: 30

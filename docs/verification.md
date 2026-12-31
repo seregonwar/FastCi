@@ -28,9 +28,9 @@ issue and either fixed or explicitly accepted.
 
 | Check | Role | Notes |
 |---|---|---|
-| Clang Static Analyzer | path-sensitive null/undefined findings | `clang-tidy`/scan-build; known false positives in third-party and analyzer-unfriendly loops; triage before enabling as a gate |
+| Clang Static Analyzer | path-sensitive null/undefined findings | weekly/manual advisory workflow `.github/workflows/analysis-advisory.yml` runs `clang-tidy` (`clang-analyzer-*`, `bugprone-*`, `performance-*`, `portability-*`) on project sources and uploads reports; known false positives in third-party and analyzer-unfriendly loops are triaged before promoting to a gate |
 | GCC `-fanalyzer` | interprocedural use-after-free/leaks | noisy on Windows-API abstractions; advisory |
-| Valgrind memcheck | uninitialized reads/leaks on Linux unit subsets | too slow for the full suite; run on changed subsystems |
+| Valgrind memcheck | uninitialized reads/leaks on Linux unit subsets | weekly/manual advisory workflow `.github/workflows/analysis-advisory.yml` runs a manifest/CAS unit subset under memcheck and uploads the report; too slow for the full suite, run on changed subsystems |
 | Semgrep / Infer / PVS-Studio | additional rule sets | evaluate per release; no blanket suppressions |
 | Safe C (`safecc`) | ownership/borrow/null/race checker | see below; not yet a gate for the existing codebase |
 
