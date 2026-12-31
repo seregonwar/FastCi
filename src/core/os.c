@@ -53,6 +53,7 @@
 #  include <poll.h>
 #  include <pthread.h>
 #  include <signal.h>
+#  include <sys/file.h>
 #  include <sys/resource.h>
 #  include <sys/stat.h>
 #  include <sys/time.h>
@@ -1249,14 +1250,17 @@ FILE *fci_fopen_exclusive(const char *path, const char *mode, uint32_t create_mo
     }
     return fp;
 #else
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL,
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
                   (mode_t)(create_mode & 0777U));
     if (fd < 0) {
         return NULL;
     }
     FILE *fp = fdopen(fd, mode);
     if (fp == NULL) {
+        int saved_errno = errno;
         (void)close(fd);
+        (void)unlink(path);
+        errno = saved_errno;
         return NULL;
     }
     if (exact_mode) {
@@ -2339,7 +2343,7 @@ static fci_status_t os_copy_file_impl(const char *src, const char *dst,
 #  else
     (void)allow_clone;
 #  endif
-    int in_fd = open(src, O_RDONLY);
+    int in_fd = open(src, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (in_fd < 0) {
         return fci_err_set(err, FCI_ERR_NOTFOUND, "cannot open source file: %s", src);
     }
@@ -2348,15 +2352,19 @@ static fci_status_t os_copy_file_impl(const char *src, const char *dst,
         (void)close(in_fd);
         return fci_err_set(err, FCI_ERR_NOTFOUND, "source file missing or directory: %s", src);
     }
+    if (!S_ISREG(sb.st_mode)) {
+        (void)close(in_fd);
+        return fci_err_set(err, FCI_ERR_INVAL, "source is not a regular file: %s", src);
+    }
     mode_t fmode  = ((sb.st_mode & 0777U) != 0U) ? (mode_t)(sb.st_mode & 0777U) : (mode_t)0644U;
-    int    out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, fmode);
+    int    out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, fmode);
     if (out_fd < 0 && errno == ENOENT) {
         fci_status_t rc = ensure_parent_dir(dst, err);
         if (rc != FCI_OK) {
             (void)close(in_fd);
             return rc;
         }
-        out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, fmode);
+        out_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, fmode);
     }
     if (out_fd < 0) {
         int oe = errno;
@@ -3258,17 +3266,14 @@ bool fci_file_lock_acquire(const char *lock_path, fci_file_lock_t *out) {
     out->locked = true;
     return true;
 #else
-    int fd = open(lock_path, O_CREAT | O_RDWR, 0644);
+    int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
     if (fd < 0) {
         return false;
     }
-    struct flock fl;
-    memset(&fl, 0, sizeof(fl));
-    fl.l_type   = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    fl.l_start  = 0;
-    fl.l_len    = 0;
-    while (fcntl(fd, F_SETLKW, &fl) != 0) {
+    /* flock() locks belong to the open file description: they serialize
+     * threads within one process as well as separate processes, and closing
+     * an unrelated descriptor to the same path does not drop the lock. */
+    while (flock(fd, LOCK_EX) != 0) {
         if (errno == EINTR) {
             continue;
         }
@@ -3295,13 +3300,7 @@ void fci_file_lock_release(fci_file_lock_t *lock) {
     }
 #else
     if (lock->fd >= 0) {
-        struct flock fl;
-        memset(&fl, 0, sizeof(fl));
-        fl.l_type   = F_UNLCK;
-        fl.l_whence = SEEK_SET;
-        fl.l_start  = 0;
-        fl.l_len    = 0;
-        (void)fcntl(lock->fd, F_SETLK, &fl);
+        (void)flock(lock->fd, LOCK_UN);
         (void)close(lock->fd);
         lock->fd = -1;
     }

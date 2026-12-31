@@ -2350,7 +2350,7 @@ static bool link_read_file_prefix(const char *path, uint8_t *out, size_t n) {
     CloseHandle(h);
     return ok;
 #else
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return false;
     }

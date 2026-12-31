@@ -781,7 +781,7 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
             return fci_err_set(err, FCI_ERR_NOTFOUND, "file not found: %s", file_path);
         }
 #else
-        sample_fd = open(file_path, O_RDONLY | O_NONBLOCK);
+        sample_fd = open(file_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (sample_fd < 0 || !sc_stat_posix_fd(sample_fd, &fst) || !fst.exists || fst.is_dir) {
             if (sample_fd >= 0) {
                 (void)close(sample_fd);
@@ -1417,7 +1417,7 @@ static void sc_file_lock_release(sc_file_lock_t h) {
 typedef int sc_file_lock_t;
 #define SC_FILE_LOCK_INVALID (-1)
 static sc_file_lock_t sc_file_lock_acquire(const char *path) {
-    int fd = open(path, O_CREAT | O_RDWR, 0600);
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) {
         return SC_FILE_LOCK_INVALID;
     }

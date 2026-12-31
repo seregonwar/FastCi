@@ -16696,6 +16696,159 @@ static void test_compiler_exact_deps_kbuild_and_cow(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+#if !defined(FCI_OS_WINDOWS)
+/* Issue #216: FIFOs/sockets/devices must be rejected promptly by hashing and
+ * copy instead of blocking on open or streaming forever. */
+static void test_posix_nonregular_file_guard(void) {
+    char root[FCI_MAX_PATH], fifo[FCI_MAX_PATH], dst[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_nonreg_%llu",
+                   (unsigned long long)fci_now_ns());
+    if (fci_mkdir_p(root, NULL) != FCI_OK) {
+        return;
+    }
+    if (fci_path_join(fifo, sizeof(fifo), root, "pipe") != FCI_OK ||
+        fci_path_join(dst, sizeof(dst), root, "copy.out") != FCI_OK) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+    if (mkfifo(fifo, 0600) != 0) {
+        (void)fci_remove_tree(root, NULL);
+        return; /* mkfifo unavailable on this filesystem/platform */
+    }
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_digest_t dig;
+    memset(&dig, 0, sizeof(dig));
+    uint64_t t0 = fci_now_ns();
+    fci_status_t hst = fci_blake3_file(fifo, &dig, NULL, &err);
+    uint64_t hel = fci_now_ns() - t0;
+
+    fci_err_clear(&err);
+    t0 = fci_now_ns();
+    fci_status_t cst = fci_copy_file(fifo, dst, &err);
+    uint64_t cel = fci_now_ns() - t0;
+    bool dst_exists = fci_file_exists(dst);
+
+    /* read_file_meta already rejected non-regular files; keep that behavior. */
+    uint8_t *buf = NULL;
+    size_t   blen = 0U;
+    fci_err_clear(&err);
+    fci_status_t rst = fci_read_file_meta(fifo, 4096U, &buf, &blen, NULL, &err);
+    free(buf);
+
+    (void)unlink(fifo);
+    (void)fci_remove_tree(root, NULL);
+
+    EXPECT_TRUE(hst == FCI_ERR_INVAL || hst == FCI_ERR_NOTFOUND);
+    EXPECT_TRUE(hel < 2000000000ULL);
+    EXPECT_TRUE(cst == FCI_ERR_INVAL || cst == FCI_ERR_NOTFOUND);
+    EXPECT_TRUE(cel < 2000000000ULL);
+    EXPECT_TRUE(!dst_exists);
+    EXPECT_TRUE(rst == FCI_ERR_INVAL || rst == FCI_ERR_NOTFOUND || rst == FCI_ERR_IO);
+}
+
+typedef struct {
+    const char   *path;
+    fci_mutex_t  *mu;
+    int           acquired;
+} test_file_lock_arg_t;
+
+static void test_file_lock_worker(void *arg) {
+    test_file_lock_arg_t *a = (test_file_lock_arg_t *)arg;
+    fci_file_lock_t lk;
+    memset(&lk, 0, sizeof(lk));
+    if (!fci_file_lock_acquire(a->path, &lk)) {
+        return;
+    }
+    fci_mutex_lock(a->mu);
+    a->acquired = 1;
+    fci_mutex_unlock(a->mu);
+    fci_file_lock_release(&lk);
+}
+
+/* Issue #216: flock-based locks serialize threads in the same process and
+ * survive closing an unrelated descriptor to the same lock path. */
+static void test_posix_file_lock_serializes_threads(void) {
+    char root[FCI_MAX_PATH], lock_path[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_flock_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lock_path, sizeof(lock_path), root, "probe.lock"), FCI_OK);
+
+    fci_file_lock_t first;
+    memset(&first, 0, sizeof(first));
+    bool got_first = fci_file_lock_acquire(lock_path, &first);
+    bool unrelated_ok = false;
+    if (got_first) {
+        int other = open(lock_path, O_RDONLY | O_CLOEXEC);
+        if (other >= 0) {
+            (void)close(other);
+            unrelated_ok = true;
+        }
+    }
+
+    fci_mutex_t *mu = fci_mutex_create();
+    test_file_lock_arg_t arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.path = lock_path;
+    arg.mu   = mu;
+    fci_thread_t *th = NULL;
+    if (got_first && mu != NULL) {
+        th = fci_thread_create(test_file_lock_worker, &arg);
+    }
+
+    bool early_acquired = false;
+    if (th != NULL) {
+        test_sleep_ms(150U);
+        fci_mutex_lock(mu);
+        early_acquired = arg.acquired != 0;
+        fci_mutex_unlock(mu);
+    }
+    if (got_first) {
+        fci_file_lock_release(&first);
+    }
+    bool worker_acquired = false;
+    if (th != NULL) {
+        fci_thread_join(th);
+        fci_mutex_lock(mu);
+        worker_acquired = arg.acquired != 0;
+        fci_mutex_unlock(mu);
+    }
+    if (mu != NULL) {
+        fci_mutex_destroy(mu);
+    }
+    (void)fci_remove_file(lock_path);
+    (void)fci_remove_tree(root, NULL);
+
+    EXPECT_TRUE(got_first);
+    EXPECT_TRUE(unrelated_ok);
+    EXPECT_TRUE(th != NULL);
+    EXPECT_TRUE(!early_acquired);
+    EXPECT_TRUE(worker_acquired);
+}
+
+/* Issue #216: if fdopen fails after O_CREAT|O_EXCL, do not leak the file. */
+static void test_posix_fopen_exclusive_fdopen_failure_cleanup(void) {
+    char root[FCI_MAX_PATH], path[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_excl_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(path, sizeof(path), root, "exclusive.tmp"), FCI_OK);
+
+    FILE *fp = fci_fopen_exclusive(path, "invalid-mode", 0644U, false);
+    bool exists = fci_file_exists(path);
+    if (fp != NULL) {
+        (void)fclose(fp);
+    }
+    (void)fci_remove_file(path);
+    (void)fci_remove_tree(root, NULL);
+
+    EXPECT_TRUE(fp == NULL);
+    EXPECT_TRUE(!exists);
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -16958,6 +17111,11 @@ int main(int argc, char **argv) {
     RUN_TEST(test_windows_relative_path_with_long_cwd);
 #endif
     RUN_TEST(test_job_timeout_background_children);
+#if !defined(FCI_OS_WINDOWS)
+    RUN_TEST(test_posix_nonregular_file_guard);
+    RUN_TEST(test_posix_file_lock_serializes_threads);
+    RUN_TEST(test_posix_fopen_exclusive_fdopen_failure_cleanup);
+#endif
     RUN_TEST(test_multilang_wrap_cache);
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);
     RUN_TEST(test_statcache_recent_fast_guards);

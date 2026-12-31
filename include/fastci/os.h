@@ -200,7 +200,7 @@ void          fci_cond_broadcast(fci_cond_t *c);
 fci_thread_t *fci_thread_create(fci_thread_fn fn, void *arg);
 void          fci_thread_join(fci_thread_t *t);
 
-/* Advisory cross-process exclusive file lock (fcntl F_SETLKW on POSIX,
+/* Advisory cross-process exclusive file lock (flock LOCK_EX on POSIX,
  * LockFileEx on Windows). Used for single-flight toolchain/incdir probes so
  * N parallel workers never spawn redundant compiler probes on a cold cache. */
 typedef struct {
