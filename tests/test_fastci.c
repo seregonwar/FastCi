@@ -18353,6 +18353,230 @@ static void test_compiler_exact_deps_kbuild_and_cow(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+#if !defined(FCI_OS_WINDOWS)
+/* Issue #216: FIFOs/sockets/devices must be rejected promptly by hashing and
+ * copy instead of blocking on open or streaming forever. */
+static void test_posix_nonregular_file_guard(void) {
+    char root[FCI_MAX_PATH], fifo[FCI_MAX_PATH], dst[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_nonreg_%llu",
+                   (unsigned long long)fci_now_ns());
+    if (fci_mkdir_p(root, NULL) != FCI_OK) {
+        return;
+    }
+    if (fci_path_join(fifo, sizeof(fifo), root, "pipe") != FCI_OK ||
+        fci_path_join(dst, sizeof(dst), root, "copy.out") != FCI_OK) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+    if (mkfifo(fifo, 0600) != 0) {
+        (void)fci_remove_tree(root, NULL);
+        return; /* mkfifo unavailable on this filesystem/platform */
+    }
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_digest_t dig;
+    memset(&dig, 0, sizeof(dig));
+    uint64_t t0 = fci_now_ns();
+    fci_status_t hst = fci_blake3_file(fifo, &dig, NULL, &err);
+    uint64_t hel = fci_now_ns() - t0;
+
+    fci_err_clear(&err);
+    t0 = fci_now_ns();
+    fci_status_t cst = fci_copy_file(fifo, dst, &err);
+    uint64_t cel = fci_now_ns() - t0;
+    bool dst_exists = fci_file_exists(dst);
+
+    /* read_file_meta already rejected non-regular files; keep that behavior. */
+    uint8_t *buf = NULL;
+    size_t   blen = 0U;
+    fci_err_clear(&err);
+    fci_status_t rst = fci_read_file_meta(fifo, 4096U, &buf, &blen, NULL, &err);
+    free(buf);
+
+    (void)unlink(fifo);
+    (void)fci_remove_tree(root, NULL);
+
+    EXPECT_TRUE(hst == FCI_ERR_INVAL || hst == FCI_ERR_NOTFOUND);
+    EXPECT_TRUE(hel < 2000000000ULL);
+    EXPECT_TRUE(cst == FCI_ERR_INVAL || cst == FCI_ERR_NOTFOUND);
+    EXPECT_TRUE(cel < 2000000000ULL);
+    EXPECT_TRUE(!dst_exists);
+    EXPECT_TRUE(rst == FCI_ERR_INVAL || rst == FCI_ERR_NOTFOUND || rst == FCI_ERR_IO);
+}
+
+typedef struct {
+    const char   *path;
+    fci_mutex_t  *mu;
+    int           acquired;
+} test_file_lock_arg_t;
+
+static void test_file_lock_worker(void *arg) {
+    test_file_lock_arg_t *a = (test_file_lock_arg_t *)arg;
+    fci_file_lock_t lk;
+    memset(&lk, 0, sizeof(lk));
+    if (!fci_file_lock_acquire(a->path, &lk)) {
+        return;
+    }
+    fci_mutex_lock(a->mu);
+    a->acquired = 1;
+    fci_mutex_unlock(a->mu);
+    fci_file_lock_release(&lk);
+}
+
+/* Issue #216: flock-based locks serialize threads in the same process and
+ * survive closing an unrelated descriptor to the same lock path. */
+static void test_posix_file_lock_serializes_threads(void) {
+    char root[FCI_MAX_PATH], lock_path[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_flock_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lock_path, sizeof(lock_path), root, "probe.lock"), FCI_OK);
+
+    fci_file_lock_t first;
+    memset(&first, 0, sizeof(first));
+    bool got_first = fci_file_lock_acquire(lock_path, &first);
+    bool unrelated_ok = false;
+    if (got_first) {
+        int other = open(lock_path, O_RDONLY | O_CLOEXEC);
+        if (other >= 0) {
+            (void)close(other);
+            unrelated_ok = true;
+        }
+    }
+
+    fci_mutex_t *mu = fci_mutex_create();
+    test_file_lock_arg_t arg;
+    memset(&arg, 0, sizeof(arg));
+    arg.path = lock_path;
+    arg.mu   = mu;
+    fci_thread_t *th = NULL;
+    if (got_first && mu != NULL) {
+        th = fci_thread_create(test_file_lock_worker, &arg);
+    }
+
+    bool early_acquired = false;
+    if (th != NULL) {
+        test_sleep_ms(150U);
+        fci_mutex_lock(mu);
+        early_acquired = arg.acquired != 0;
+        fci_mutex_unlock(mu);
+    }
+    if (got_first) {
+        fci_file_lock_release(&first);
+    }
+    bool worker_acquired = false;
+    if (th != NULL) {
+        fci_thread_join(th);
+        fci_mutex_lock(mu);
+        worker_acquired = arg.acquired != 0;
+        fci_mutex_unlock(mu);
+    }
+    if (mu != NULL) {
+        fci_mutex_destroy(mu);
+    }
+    (void)fci_remove_file(lock_path);
+    (void)fci_remove_tree(root, NULL);
+
+    EXPECT_TRUE(got_first);
+    EXPECT_TRUE(unrelated_ok);
+    EXPECT_TRUE(th != NULL);
+    EXPECT_TRUE(!early_acquired);
+    EXPECT_TRUE(worker_acquired);
+}
+
+/* Issue #216: if fdopen fails after O_CREAT|O_EXCL, do not leak the file. */
+static void test_posix_fopen_exclusive_fdopen_failure_cleanup(void) {
+    char root[FCI_MAX_PATH], path[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_excl_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(path, sizeof(path), root, "exclusive.tmp"), FCI_OK);
+
+    FILE *fp = fci_fopen_exclusive(path, "invalid-mode", 0644U, false);
+    bool exists = fci_file_exists(path);
+    if (fp != NULL) {
+        (void)fclose(fp);
+    }
+    (void)fci_remove_file(path);
+    (void)fci_remove_tree(root, NULL);
+
+    EXPECT_TRUE(fp == NULL);
+    EXPECT_TRUE(!exists);
+}
+
+/* Issue #228 (CodeQL alert 879): remove_tree must operate relative to opened
+ * directory descriptors and never follow symlinks or escape the tree. */
+static void test_posix_remove_tree_symlink_safety(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], ext[FCI_MAX_PATH];
+    char ext_sub[FCI_MAX_PATH], ext_file[FCI_MAX_PATH], ext_link_target[FCI_MAX_PATH];
+    char child_dir[FCI_MAX_PATH], child_sub[FCI_MAX_PATH], child_file[FCI_MAX_PATH];
+    char link_dir[FCI_MAX_PATH], link_file[FCI_MAX_PATH], root_link[FCI_MAX_PATH];
+    char missing[FCI_MAX_PATH];
+    char abs_ext[FCI_MAX_PATH];
+    bool have_cwd = getcwd(cwd, sizeof(cwd)) != NULL;
+    EXPECT_TRUE(have_cwd);
+
+    uint64_t stamp = (uint64_t)fci_now_ns();
+    (void)snprintf(root, sizeof(root), ".fastci_t_rmtree_%llu", (unsigned long long)stamp);
+    (void)snprintf(ext, sizeof(ext), ".fastci_t_rmtree_ext_%llu", (unsigned long long)stamp);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(ext, NULL), FCI_OK);
+
+    EXPECT_EQ_U64(fci_path_join(ext_file, sizeof(ext_file), ext, "sentinel"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(ext_file, "keep-me", 7U, 0644U, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ext_sub, sizeof(ext_sub), ext, "sub"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(ext_sub, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ext_link_target, sizeof(ext_link_target), ext_sub, "keep"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(ext_link_target, "still-here", 10U, 0644U, NULL), FCI_OK);
+
+    /* Nested real directory to remove, plus symlinks to external directory/file
+     * stored inside it (targets are absolute so a following bug would escape). */
+    EXPECT_EQ_U64(fci_path_join(child_dir, sizeof(child_dir), root, "dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(child_sub, sizeof(child_sub), child_dir, "nested"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(child_sub, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(child_file, sizeof(child_file), child_sub, "data.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(child_file, "payload", 7U, 0644U, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(abs_ext, sizeof(abs_ext), cwd, ext), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(link_dir, sizeof(link_dir), child_dir, "outlink"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(link_file, sizeof(link_file), child_dir, "filelink"), FCI_OK);
+    EXPECT_TRUE(symlink(abs_ext, link_dir) == 0);
+    EXPECT_TRUE(symlink(ext_file, link_file) == 0);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_remove_tree(root, &err), FCI_OK);
+    EXPECT_TRUE(!fci_file_exists(root));
+    EXPECT_TRUE(fci_is_dir(ext));
+    EXPECT_TRUE(fci_file_exists(ext_file));
+    EXPECT_TRUE(fci_is_dir(ext_sub));
+    EXPECT_TRUE(fci_file_exists(ext_link_target));
+    uint8_t *buf = NULL;
+    size_t blen = 0U;
+    EXPECT_EQ_U64(fci_read_file(ext_file, 64U, &buf, &blen, NULL), FCI_OK);
+    EXPECT_EQ_U64(blen, 7U);
+    EXPECT_TRUE(buf != NULL && memcmp(buf, "keep-me", 7U) == 0);
+    free(buf);
+
+    /* A root argument that is itself a symlink to a directory must remove only
+     * the link, never the target directory or its contents. */
+    (void)snprintf(root_link, sizeof(root_link), ".fastci_t_rmtree_link_%llu",
+                   (unsigned long long)stamp);
+    EXPECT_TRUE(symlink(abs_ext, root_link) == 0);
+    EXPECT_EQ_U64(fci_remove_tree(root_link, &err), FCI_OK);
+    struct stat lst;
+    EXPECT_TRUE(lstat(root_link, &lst) != 0 && errno == ENOENT);
+    EXPECT_TRUE(fci_file_exists(ext_file));
+    EXPECT_TRUE(fci_file_exists(ext_link_target));
+
+    /* Missing paths are a successful no-op. */
+    EXPECT_EQ_U64(fci_path_join(missing, sizeof(missing), root, "never-existed"), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_tree(missing, &err), FCI_OK);
+
+    (void)fci_remove_tree(ext, NULL);
+}
+#endif
+
 /* ---- Issue #224: native Prometheus & OpenTelemetry-friendly metrics export ---- */
 static JsonValue *metrics_test_obj(JsonValue *obj, const char *key) {
     JsonValue *v = NULL;
@@ -19127,6 +19351,10 @@ int main(int argc, char **argv) {
     RUN_TEST(test_posix_proc_spawn_errors);
     RUN_TEST(test_posix_proc_sigchld_ignored);
     RUN_TEST(test_posix_proc_inherit_stdio_pgrp);
+    RUN_TEST(test_posix_nonregular_file_guard);
+    RUN_TEST(test_posix_file_lock_serializes_threads);
+    RUN_TEST(test_posix_fopen_exclusive_fdopen_failure_cleanup);
+    RUN_TEST(test_posix_remove_tree_symlink_safety);
 #endif
     RUN_TEST(test_multilang_wrap_cache);
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);

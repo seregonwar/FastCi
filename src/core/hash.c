@@ -2,6 +2,17 @@
  * Copyright (c) 2026 Seregon.
  * SPDX-License-Identifier: GPL-3.0-only
  */
+#if !defined(_WIN32) && !defined(_WIN64)
+#  ifndef _GNU_SOURCE
+#    define _GNU_SOURCE
+#  endif
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#  if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#    define _DARWIN_C_SOURCE
+#  endif
+#endif
 #include "fastci/asm_kernels.h"
 #include "fastci/cpu.h"
 #include "fastci/hash.h"
@@ -21,6 +32,7 @@
 #  include <errno.h>
 #  include <fcntl.h>
 #  include <pthread.h>
+#  include <sys/stat.h>
 #  include <unistd.h>
 #endif
 
@@ -679,9 +691,16 @@ fci_status_t fci_blake3_file(const char *path, fci_digest_t *out, uint64_t *byte
     }
     CloseHandle(h);
 #else
-    int fd = open(path, O_RDONLY);
+    /* Open non-blocking first so FIFOs cannot stall the hasher, then require a
+     * regular file (following symlinks) before streaming any bytes. */
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         return fci_err_set(err, FCI_ERR_IO, "cannot open file for hashing: %s", path);
+    }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        (void)close(fd);
+        return fci_err_set(err, FCI_ERR_INVAL, "not a regular file: %s", path);
     }
     for (;;) {
         ssize_t n = read(fd, buf, sizeof(buf));
