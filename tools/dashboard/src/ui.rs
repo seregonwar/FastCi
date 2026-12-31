@@ -2528,7 +2528,7 @@ fn avatar(
     palette: Palette,
     size: f32,
 ) -> AnyElement {
-    let radius = if size >= 28. { 6. } else { 5. };
+    let radius = size / 2.;
     if let Some(image) = image {
         return div()
             .size(px(size))
@@ -2537,7 +2537,12 @@ fn avatar(
             .overflow_hidden()
             .border_1()
             .border_color(color(palette.border))
-            .child(gpui::img(image).size(px(size)).object_fit(ObjectFit::Cover))
+            .child(
+                gpui::img(image)
+                    .size(px(size))
+                    .rounded(px(radius))
+                    .object_fit(ObjectFit::Cover),
+            )
             .into_any_element();
     }
     let initial = login
