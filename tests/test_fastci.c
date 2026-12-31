@@ -15709,7 +15709,8 @@ static void test_dep_scanner_language_forms(void) {
         fci_dep_scan_result_t j1, j2;
         EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, jw_ent, 1U, j_dirs, 1U,
                                    NULL, false, &j1, &err), FCI_OK);
-        EXPECT_EQ_U64(j1.files_scanned, 4U);
+        /* Direct same-package siblings (StaticWild.java, Nested.java) are included. */
+        EXPECT_EQ_U64(j1.files_scanned, 6U);
         test_dep_write_rel(root, "java/app/Util.java",
             "package app;\npublic class Util { int v = 2; }\n", &err);
         EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, jw_ent, 1U, j_dirs, 1U,
@@ -15720,11 +15721,11 @@ static void test_dep_scanner_language_forms(void) {
 
         EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, js_ent, 1U, j_dirs, 1U,
                                    NULL, false, &j1, &err), FCI_OK);
-        EXPECT_EQ_U64(j1.files_scanned, 2U);
+        EXPECT_EQ_U64(j1.files_scanned, 6U);
         fci_dep_scan_result_free(&j1);
         EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, jn_ent, 1U, j_dirs, 1U,
                                    NULL, false, &j1, &err), FCI_OK);
-        EXPECT_EQ_U64(j1.files_scanned, 2U);
+        EXPECT_EQ_U64(j1.files_scanned, 6U);
         fci_dep_scan_result_free(&j1);
 
         EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, kt_ent, 1U, kt_dirs, 1U,
@@ -15825,6 +15826,461 @@ static void test_dep_scanner_language_forms(void) {
         EXPECT_TRUE(!fci_digest_eq(&c1.combined_digest, &c2.combined_digest));
         fci_dep_scan_result_free(&c1);
         fci_dep_scan_result_free(&c2);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* Regression coverage for issue #211 stale-cache gaps across language scanners. */
+static void test_dep_scan_issue211_stale_cache_fixes(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_dep211_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+
+    /* 1. JS/TS: regex literals with quotes/comments hide requires/imports;
+     * computed/non-static calls and unresolved bare specifiers are opaque;
+     * node_modules packages resolve statically. */
+    test_dep_write_rel(root, "js211/regex/regex.js",
+        "const r1 = /'/;\n"
+        "const r2 = /\\/\\//; import { y } from './dep2';\n"
+        "require('./dep1.js');\n", &err);
+    test_dep_write_rel(root, "js211/regex/dep1.js", "export const a = 1;\n", &err);
+    test_dep_write_rel(root, "js211/regex/dep2.ts", "export const y = 1;\n", &err);
+    test_dep_write_rel(root, "js211/computed/req.js",
+        "const name = './x.js';\nrequire(name);\n", &err);
+    test_dep_write_rel(root, "js211/computed/imp.js",
+        "const name = 'x';\nimport(`./${name}.js`);\n", &err);
+    test_dep_write_rel(root, "js211/computed/concat.js",
+        "require('./a' + suffix);\n", &err);
+    test_dep_write_rel(root, "js211/bare/unresolved.js",
+        "import x from 'ghost-pkg';\n", &err);
+    test_dep_write_rel(root, "js211/bare_ok/entry.js",
+        "import { x } from 'pkg';\n", &err);
+    test_dep_write_rel(root, "js211/bare_ok/node_modules/pkg/index.js",
+        "export const x = 1;\n", &err);
+    {
+        const char *ent[1] = {"js211/regex/regex.js"};
+        fci_dep_scan_result_t r1, r2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 3U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "js211/regex/dep1.js", "export const a = 2;\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, ent, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        const char *req_ent[1] = {"js211/computed/req.js"};
+        const char *imp_ent[1] = {"js211/computed/imp.js"};
+        const char *cat_ent[1] = {"js211/computed/concat.js"};
+        const char *bad_ent[1] = {"js211/bare/unresolved.js"};
+        fci_dep_scan_result_t o;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, req_ent, 1U, NULL, 0U,
+                                   NULL, false, &o, &err), FCI_OK);
+        EXPECT_TRUE(o.has_opaque_dep);
+        fci_dep_scan_result_free(&o);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, imp_ent, 1U, NULL, 0U,
+                                   NULL, false, &o, &err), FCI_OK);
+        EXPECT_TRUE(o.has_opaque_dep);
+        fci_dep_scan_result_free(&o);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, cat_ent, 1U, NULL, 0U,
+                                   NULL, false, &o, &err), FCI_OK);
+        EXPECT_TRUE(o.has_opaque_dep);
+        fci_dep_scan_result_free(&o);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, bad_ent, 1U, NULL, 0U,
+                                   NULL, false, &o, &err), FCI_OK);
+        EXPECT_TRUE(o.has_opaque_dep);
+        fci_dep_scan_result_free(&o);
+
+        const char *nm_ent[1] = {"js211/bare_ok/entry.js"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, nm_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 2U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "js211/bare_ok/node_modules/pkg/index.js",
+            "export const x = 2;\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, nm_ent, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+    }
+
+    /* 2. Python: strings (incl. triple strings) and brackets; unclosed opaque. */
+    test_dep_write_rel(root, "py211/paren/paren.py",
+        "s = \"(\"; import a\nimport b\n", &err);
+    test_dep_write_rel(root, "py211/paren/a.py", "A = 1\n", &err);
+    test_dep_write_rel(root, "py211/paren/b.py", "B = 1\n", &err);
+    test_dep_write_rel(root, "py211/triple/triple.py",
+        "s = \"\"\"(\nimport fake\n\"\"\"\nimport c\n", &err);
+    test_dep_write_rel(root, "py211/triple/c.py", "C = 1\n", &err);
+    test_dep_write_rel(root, "py211/open/open.py", "x = (\nimport c\n", &err);
+    {
+        const char *ent[1] = {"py211/paren/paren.py"};
+        fci_dep_scan_result_t r1, r2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 3U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "py211/paren/b.py", "B = 2\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, ent, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        const char *tri_ent[1] = {"py211/triple/triple.py"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, tri_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 2U);
+        EXPECT_EQ_U64(r1.unresolved_system_includes, 0U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "py211/triple/c.py", "C = 2\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, tri_ent, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        const char *open_ent[1] = {"py211/open/open.py"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, open_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_TRUE(r1.has_opaque_dep);
+        fci_dep_scan_result_free(&r1);
+
+        /* libFuzzer regression: non-ASCII byte must advance the scanner (K 0xfe
+         * previously looped forever) and imports after it must still resolve. */
+        {
+            const uint8_t raw[2] = {0x4bU, 0xfeU};
+            char np[FCI_MAX_PATH];
+            EXPECT_EQ_U64(fci_path_join(np, sizeof(np), root, "py211/nonascii/bin.py"),
+                          FCI_OK);
+            EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+            char ndir[FCI_MAX_PATH];
+            EXPECT_EQ_U64(fci_path_join(ndir, sizeof(ndir), root, "py211/nonascii"),
+                          FCI_OK);
+            EXPECT_EQ_U64(fci_mkdir_p(ndir, &err), FCI_OK);
+            EXPECT_EQ_U64(fci_write_file_atomic(np, raw, sizeof(raw), 0644U, &err),
+                          FCI_OK);
+        }
+        {
+            const uint8_t raw[] = {'K', 0xfe, '\n', 'i', 'm', 'p', 'o', 'r', 't',
+                                   ' ', 'd', 'e', 'p', '\n'};
+            char mp[FCI_MAX_PATH];
+            EXPECT_EQ_U64(fci_path_join(mp, sizeof(mp), root, "py211/nonascii/mixed.py"),
+                          FCI_OK);
+            EXPECT_EQ_U64(fci_write_file_atomic(mp, raw, sizeof(raw), 0644U, &err),
+                          FCI_OK);
+        }
+        test_dep_write_rel(root, "py211/nonascii/dep.py", "DEP = 1\n", &err);
+        const char *na_ent[1] = {"py211/nonascii/bin.py"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, na_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 1U);
+        fci_dep_scan_result_free(&r1);
+        const char *mx_ent[1] = {"py211/nonascii/mixed.py"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, mx_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 2U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        fci_dep_scan_result_free(&r1);
+    }
+
+    /* 3. Swift: multiline strings and nested block comments must not hide imports. */
+    test_dep_write_rel(root, "sw211/App.swift",
+        "let s = \"\"\"\n"
+        "/*\n"
+        "\" */\n"
+        "\"\"\"\n"
+        "/* outer /* inner */\n"
+        "import Ghost\n"
+        "*/\n"
+        "let t = \"/*\"\n"
+        "import Dep\n"
+        "let v = 1\n", &err);
+    test_dep_write_rel(root, "sw211/Dep/Dep.swift", "public struct Dep {}\n", &err);
+    {
+        const char *ent[1] = {"sw211/App.swift"};
+        const char *sdirs[1] = {"sw211"};
+        fci_dep_scan_result_t r1, r2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_SWIFT, root, ent, 1U, sdirs, 1U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 2U);
+        EXPECT_EQ_U64(r1.unresolved_system_includes, 0U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "sw211/Dep/Dep.swift",
+            "public struct Dep { var v = 1 }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_SWIFT, root, ent, 1U, sdirs, 1U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+    }
+
+    /* 4. Assembly: directives after labels and multiple statements per line. */
+    test_dep_write_rel(root, "asm211/main.s",
+        "foo: .include \"a.inc\"\n"
+        "bar: incbin \"b.inc\"; .incbin \"c.inc\"\n"
+        "baz: include \"d.inc\"\n"
+        "qux: %include \"e.inc\"\n", &err);
+    test_dep_write_rel(root, "asm211/a.inc", ".set A, 1\n", &err);
+    test_dep_write_rel(root, "asm211/b.inc", ".set B, 1\n", &err);
+    test_dep_write_rel(root, "asm211/c.inc", ".set C, 1\n", &err);
+    test_dep_write_rel(root, "asm211/d.inc", ".set D, 1\n", &err);
+    test_dep_write_rel(root, "asm211/e.inc", ".set E, 1\n", &err);
+    test_dep_write_rel(root, "asm211/bad.s", "foo: .include\n", &err);
+    {
+        const char *ent[1] = {"asm211/main.s"};
+        fci_dep_scan_result_t r1, r2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ASM, root, ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 6U);
+        EXPECT_TRUE(!r1.unresolved_asm_include);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "asm211/e.inc", ".set E, 2\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ASM, root, ent, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        const char *bad_ent[1] = {"asm211/bad.s"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ASM, root, bad_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_TRUE(r1.has_opaque_dep);
+        fci_dep_scan_result_free(&r1);
+    }
+
+    /* 5. Zig: @cImport/@cInclude headers resolve (incl. include search dirs);
+     * unresolved/computed forms are opaque. */
+    test_dep_write_rel(root, "zig211/main.zig",
+        "const c = @cImport({\n"
+        "    @cInclude(\"dep.h\");\n"
+        "    @cInclude(\"extra.h\");\n"
+        "});\n", &err);
+    test_dep_write_rel(root, "zig211/dep.h", "#include \"inner.h\"\n", &err);
+    test_dep_write_rel(root, "zig211/inner.h", "#define INNER 1\n", &err);
+    test_dep_write_rel(root, "zig211/inc/extra.h", "#define EXTRA 1\n", &err);
+    test_dep_write_rel(root, "zig211/missing.zig",
+        "const c = @cImport({ @cInclude(\"nope.h\"); });\n", &err);
+    test_dep_write_rel(root, "zig211/computed.zig",
+        "const h = \"dep.h\";\n"
+        "const c = @cImport({ @cInclude(h); });\n", &err);
+    test_dep_write_rel(root, "zig211/single.zig",
+        "const c = @cImport(@cInclude(\"dep.h\"));\n", &err);
+    {
+        const char *ent[1] = {"zig211/main.zig"};
+        const char *sdirs[1] = {"zig211/inc"};
+        fci_dep_scan_result_t r1, r2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ZIG, root, ent, 1U, sdirs, 1U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 4U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "zig211/inner.h", "#define INNER 2\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ZIG, root, ent, 1U, sdirs, 1U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        const char *mis_ent[1] = {"zig211/missing.zig"};
+        const char *cmp_ent[1] = {"zig211/computed.zig"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ZIG, root, mis_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_TRUE(r1.has_opaque_dep);
+        fci_dep_scan_result_free(&r1);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ZIG, root, cmp_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_TRUE(r1.has_opaque_dep);
+        fci_dep_scan_result_free(&r1);
+
+        const char *sng_ent[1] = {"zig211/single.zig"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ZIG, root, sng_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 3U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        fci_dep_scan_result_free(&r1);
+    }
+
+    /* 6. Java/Kotlin: same-package siblings and comments around imports. */
+    test_dep_write_rel(root, "java211/sib/App.java",
+        "package app;\npublic class App { Helper h; }\n", &err);
+    test_dep_write_rel(root, "java211/sib/Helper.java",
+        "package app;\npublic class Helper { int x = 1; }\n", &err);
+    test_dep_write_rel(root, "kt211/Main.kt", "package app\nfun main() {}\n", &err);
+    test_dep_write_rel(root, "kt211/Util.kt", "package app\nfun u() {}\n", &err);
+    test_dep_write_rel(root, "kt211/build.kts", "val script = 1\n", &err);
+    test_dep_write_rel(root, "java211/comment/Comments.java",
+        "/* leading */ import app.Helper; /* trailing */\n"
+        "/* block\n"
+        "   comment */\n"
+        "import app.Other;\n"
+        "public class Comments {}\n", &err);
+    test_dep_write_rel(root, "java211/comment/app/Helper.java",
+        "package app;\npublic class Helper {}\n", &err);
+    test_dep_write_rel(root, "java211/comment/app/Other.java",
+        "package app;\npublic class Other {}\n", &err);
+    test_dep_write_rel(root, "java211/kcomment/Main.kt",
+        "/* leading */ import app.Helper; /* trailing */\n", &err);
+    test_dep_write_rel(root, "java211/kcomment/app/Helper.kt",
+        "package app\nfun helper() {}\n", &err);
+    {
+        const char *japp[1] = {"java211/sib/App.java"};
+        fci_dep_scan_result_t r1, r2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, japp, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 2U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "java211/sib/Helper.java",
+            "package app;\npublic class Helper { int x = 2; }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, japp, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        const char *kt[1] = {"kt211/Main.kt"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, kt, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 3U);
+        test_dep_write_rel(root, "kt211/build.kts", "val script = 2\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, kt, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        const char *jc[1] = {"java211/comment/Comments.java"};
+        const char *jd[1] = {"java211/comment"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, jc, 1U, jd, 1U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 3U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "java211/comment/app/Other.java",
+            "package app;\npublic class Other { int y = 2; }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, jc, 1U, jd, 1U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        const char *kc[1] = {"java211/kcomment/Main.kt"};
+        const char *kd[1] = {"java211/kcomment"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, kc, 1U, kd, 1U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 2U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "java211/kcomment/app/Helper.kt",
+            "package app\nfun helper() { 1 }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, kc, 1U, kd, 1U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+    }
+
+    /* 7. AUTO language scanning: unknown-extension headers inherit C/ASM. */
+    test_dep_write_rel(root, "auto211/c/main.c",
+        "#include \"one.inl\"\nint main(void) { return 0; }\n", &err);
+    test_dep_write_rel(root, "auto211/c/one.inl", "#include \"two.tpp\"\n", &err);
+    test_dep_write_rel(root, "auto211/c/two.tpp", "#include \"three.ipp\"\n", &err);
+    test_dep_write_rel(root, "auto211/c/three.ipp", "#define THREE 1\n", &err);
+    test_dep_write_rel(root, "auto211/asm/main.s", ".include \"a.mac\"\n", &err);
+    test_dep_write_rel(root, "auto211/asm/a.mac", ".include \"b.mac\"\n", &err);
+    test_dep_write_rel(root, "auto211/asm/b.mac", ".include \"c.mac\"\n", &err);
+    test_dep_write_rel(root, "auto211/asm/c.mac", ".set V, 1\n", &err);
+    {
+        const char *cent[1] = {"auto211/c/main.c"};
+        const char *aent[1] = {"auto211/asm/main.s"};
+        fci_dep_scan_result_t r1, r2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_AUTO, root, cent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 4U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "auto211/c/three.ipp", "#define THREE 2\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_AUTO, root, cent, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_AUTO, root, aent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 4U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "auto211/asm/c.mac", ".set V, 2\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_AUTO, root, aent, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+    }
+
+    /* 8. Rust: inline module nesting and unresolved mod opaque. */
+    test_dep_write_rel(root, "rs211/src/lib.rs",
+        "pub mod alpha {\n"
+        "    pub mod beta;\n"
+        "}\n"
+        "pub mod gamma {\n"
+        "    pub mod delta {\n"
+        "        pub mod epsilon;\n"
+        "    }\n"
+        "}\n", &err);
+    test_dep_write_rel(root, "rs211/src/alpha/beta.rs",
+        "pub fn beta() -> i32 { 1 }\n", &err);
+    test_dep_write_rel(root, "rs211/src/gamma/delta/epsilon/mod.rs",
+        "pub fn eps() -> i32 { 1 }\n", &err);
+    test_dep_write_rel(root, "rs211/src/foo.rs",
+        "mod bar {\n    mod child;\n}\n", &err);
+    test_dep_write_rel(root, "rs211/src/foo/bar/child.rs",
+        "pub fn child() -> i32 { 1 }\n", &err);
+    test_dep_write_rel(root, "rs211/src/bad.rs", "mod absent;\n", &err);
+    {
+        const char *rs[1] = {"rs211/src/lib.rs"};
+        fci_dep_scan_result_t r1, r2, r3;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, rs, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 3U);
+        EXPECT_EQ_U64(r1.unresolved_system_includes, 0U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "rs211/src/alpha/beta.rs",
+            "pub fn beta() -> i32 { 2 }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, rs, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        test_dep_write_rel(root, "rs211/src/gamma/delta/epsilon/mod.rs",
+            "pub fn eps() -> i32 { 2 }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, rs, 1U, NULL, 0U,
+                                   NULL, false, &r3, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r2.combined_digest, &r3.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+        fci_dep_scan_result_free(&r3);
+
+        const char *fo[1] = {"rs211/src/foo.rs"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, fo, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 2U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "rs211/src/foo/bar/child.rs",
+            "pub fn child() -> i32 { 2 }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, fo, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        const char *bad[1] = {"rs211/src/bad.rs"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_RUST, root, bad, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_TRUE(r1.has_opaque_dep);
+        EXPECT_TRUE(r1.unresolved_system_includes >= 1U);
+        fci_dep_scan_result_free(&r1);
     }
 
     (void)fci_remove_tree(root, NULL);
@@ -19428,6 +19884,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_cli_json_escape_and_gc_max_mb_overflow);
     RUN_TEST(test_os_pal_edge_cases_audit);
     RUN_TEST(test_dep_scanner_language_forms);
+    RUN_TEST(test_dep_scan_issue211_stale_cache_fixes);
     RUN_TEST(test_dep_scan_audit_regressions);
     RUN_TEST(test_ccache_audit_regressions);
     RUN_TEST(test_sched_remote_report_bench_audit);
