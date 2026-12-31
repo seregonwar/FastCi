@@ -46,9 +46,11 @@
 #  include <arpa/inet.h>
 #  include <poll.h>
 #  include <pthread.h>
+#  include <signal.h>
 #  include <sys/socket.h>
 #  include <sys/stat.h>
 #  include <sys/time.h>
+#  include <sys/wait.h>
 #  include <time.h>
 #  include <unistd.h>
 #endif
@@ -12325,6 +12327,223 @@ static void test_job_timeout_background_children(void) {
     fci_proc_result_free(&res);
 }
 
+#if !defined(FCI_OS_WINDOWS)
+/* POSIX spawn setup failures (chdir/execve) must surface as FCI_ERR_SPAWN
+ * rather than FCI_OK with exit code 126/127; sandbox timeout stays bounded. */
+static void test_posix_proc_spawn_errors(void) {
+    char root[FCI_MAX_PATH], missing_cwd[FCI_MAX_PATH], script[FCI_MAX_PATH];
+    char missing_exe[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_posixspawn_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing_cwd, sizeof(missing_cwd), root, "no_such_dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(script, sizeof(script), root, "bad_interp.sh"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing_exe, sizeof(missing_exe), root, "missing_exe"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* Executable resolves (/bin/sh), but child chdir fails. */
+    const char *argv_sh[3] = {"/bin/sh", "-c", "exit 0"};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv_sh;
+    spec.argc = 3U;
+    spec.cwd  = missing_cwd;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* Same failure with sandbox enabled exercises the sandbox handshake path. */
+    memset(&spec, 0, sizeof(spec));
+    spec.argv                = argv_sh;
+    spec.argc                = 3U;
+    spec.cwd                 = missing_cwd;
+    spec.sandbox.enable      = true;
+    spec.sandbox.disable_core = true;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* Nonexistent executable. */
+    const char *argv_missing[1] = {missing_exe};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv_missing;
+    spec.argc = 1U;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* File exists and is executable at resolve time, but execve fails with
+     * ENOENT due to a missing shebang interpreter. Must not become exit 127. */
+    const char *bad_script = "#!/nonexistent/fastci-test-interpreter\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(script, bad_script, strlen(bad_script), 0755U, &err), FCI_OK);
+    const char *argv_script[1] = {"./bad_interp.sh"};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv = argv_script;
+    spec.argc = 1U;
+    spec.cwd  = root;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_ERR_SPAWN);
+    fci_proc_result_free(&res);
+
+    /* Sandbox status handshake must honor the spawn deadline. */
+    const char *argv_sleep[3] = {"/bin/sh", "-c", "exec sleep 5"};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv                 = argv_sleep;
+    spec.argc                 = 3U;
+    spec.timeout_ms           = 250U;
+    spec.sandbox.enable       = true;
+    spec.sandbox.disable_core = true;
+    memset(&res, 0, sizeof(res));
+    uint64_t t0 = fci_now_ns();
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+    EXPECT_TRUE(res.timed_out);
+    EXPECT_TRUE(fci_now_ns() - t0 < 3000000000ULL);
+    fci_proc_result_free(&res);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* With SIGCHLD ignored (or SA_NOCLDWAIT) the child is auto-reaped and its
+ * status cannot be collected; fci_proc_run must never silently report 0. */
+static void test_posix_proc_sigchld_ignored(void) {
+    for (int mode = 0; mode < 2; ++mode) {
+#if !defined(SA_NOCLDWAIT)
+        if (mode == 1) break;
+#endif
+        pid_t child = fork();
+        EXPECT_TRUE(child >= 0);
+        if (child == 0) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            if (sigemptyset(&sa.sa_mask) != 0) _exit(2);
+            if (mode == 0) {
+                sa.sa_handler = SIG_IGN;
+            } else {
+                sa.sa_handler = SIG_DFL;
+#if defined(SA_NOCLDWAIT)
+                sa.sa_flags = SA_NOCLDWAIT;
+#endif
+            }
+            if (sigaction(SIGCHLD, &sa, NULL) != 0) _exit(3);
+
+            const char *argv[3] = {"/bin/sh", "-c", "exit 7"};
+            fci_proc_spec_t spec;
+            memset(&spec, 0, sizeof(spec));
+            spec.argv       = argv;
+            spec.argc       = 3U;
+            spec.timeout_ms = 5000U;
+            fci_proc_result_t res;
+            memset(&res, 0, sizeof(res));
+            fci_err_t err;
+            fci_err_clear(&err);
+            fci_status_t st = fci_proc_run(&spec, &res, &err);
+            bool ok = (st == FCI_ERR_SPAWN);
+            if (!ok && st == FCI_OK && res.exit_code == 7) {
+                ok = true; /* acceptable if waitability was safely preserved */
+            }
+            if (st == FCI_OK && res.exit_code == 0) {
+                ok = false;
+            }
+            fci_proc_result_free(&res);
+            _exit(ok ? 0 : 1);
+        }
+        int wst = 0;
+        pid_t w = -1;
+        do {
+            w = waitpid(child, &wst, 0);
+        } while (w < 0 && errno == EINTR);
+        EXPECT_TRUE(w == child);
+        EXPECT_TRUE(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+    }
+}
+
+static bool posix_read_pid_pgrp(const char *path, long *pid_out, long *pgrp_out) {
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    if (fci_read_file(path, 256U, &data, &len, NULL) != FCI_OK || data == NULL || len == 0U) {
+        free(data);
+        return false;
+    }
+    char buf[257];
+    if (len > 256U) len = 256U;
+    memcpy(buf, data, len);
+    buf[len] = '\0';
+    free(data);
+    long p = -1, g = -1;
+    if (sscanf(buf, "%ld %ld", &p, &g) != 2) {
+        return false;
+    }
+    *pid_out  = p;
+    *pgrp_out = g;
+    return true;
+}
+
+/* inherit_stdio children must stay in the caller's process group; capture
+ * children stay in their own group so timeouts can kill descendants. */
+static void test_posix_proc_inherit_stdio_pgrp(void) {
+    if (g_test_self[0] == '\0') return;
+    char root[FCI_MAX_PATH], out_inh[FCI_MAX_PATH], out_cap[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_posixpgrp_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_inh, sizeof(out_inh), root, "pgrp_inherit.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_cap, sizeof(out_cap), root, "pgrp_capture.txt"), FCI_OK);
+
+    const char *argv_inh[3] = {g_test_self, "--proc-pgrp-file", out_inh};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv          = argv_inh;
+    spec.argc          = 3U;
+    spec.inherit_stdio = true;
+    spec.timeout_ms    = 10000U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, NULL), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    fci_proc_result_free(&res);
+
+    long pid_inh = 0, pgrp_inh = 0;
+    EXPECT_TRUE(posix_read_pid_pgrp(out_inh, &pid_inh, &pgrp_inh));
+    EXPECT_EQ_U64((uint64_t)pgrp_inh, (uint64_t)getpgrp());
+    EXPECT_TRUE(pid_inh != (long)getpid());
+
+    const char *argv_cap[3] = {g_test_self, "--proc-pgrp-file", out_cap};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv          = argv_cap;
+    spec.argc          = 3U;
+    spec.inherit_stdio = false;
+    spec.timeout_ms    = 10000U;
+    memset(&res, 0, sizeof(res));
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, NULL), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    fci_proc_result_free(&res);
+
+    long pid_cap = 0, pgrp_cap = 0;
+    EXPECT_TRUE(posix_read_pid_pgrp(out_cap, &pid_cap, &pgrp_cap));
+    EXPECT_EQ_U64((uint64_t)pid_cap, (uint64_t)pgrp_cap);
+    EXPECT_TRUE(pid_cap != (long)getpid());
+
+    /* inherit_stdio timeout kills the child directly without group signals. */
+    const char *argv_to[3] = {"/bin/sh", "-c", "exec sleep 5"};
+    memset(&spec, 0, sizeof(spec));
+    spec.argv          = argv_to;
+    spec.argc          = 3U;
+    spec.inherit_stdio = true;
+    spec.timeout_ms    = 250U;
+    memset(&res, 0, sizeof(res));
+    uint64_t t0 = fci_now_ns();
+    EXPECT_EQ_U64(fci_proc_run(&spec, &res, NULL), FCI_OK);
+    EXPECT_TRUE(res.timed_out);
+    EXPECT_TRUE(fci_now_ns() - t0 < 3000000000ULL);
+    fci_proc_result_free(&res);
+
+    (void)fci_remove_tree(root, NULL);
+}
+#endif
+
 /* Clang -MJ produces a side file that must be restored on a cache hit. */
 static void test_ccache_mj_side_output(void) {
     const char *probe_argv[2] = {"clang", "--version"};
@@ -17918,6 +18137,16 @@ int main(int argc, char **argv) {
         (void)fflush(stdout);
         return 0;
     }
+#if !defined(FCI_OS_WINDOWS)
+    if (argc == 3 && strcmp(argv[1], "--proc-pgrp-file") == 0) {
+        char buf[128];
+        int  n = snprintf(buf, sizeof(buf), "%ld %ld\n",
+                          (long)getpid(), (long)getpgrp());
+        if (n <= 0 || (size_t)n >= sizeof(buf)) return 1;
+        if (fci_write_file_atomic(argv[2], buf, (size_t)n, 0644U, NULL) != FCI_OK) return 1;
+        return 0;
+    }
+#endif
     if (argc == 4 && strcmp(argv[1], "--atomic-writer") == 0) {
         size_t len = strlen(argv[3]);
         for (unsigned i = 0U; i < 200U; ++i) {
@@ -18168,6 +18397,11 @@ int main(int argc, char **argv) {
     RUN_TEST(test_windows_relative_path_with_long_cwd);
 #endif
     RUN_TEST(test_job_timeout_background_children);
+#if !defined(FCI_OS_WINDOWS)
+    RUN_TEST(test_posix_proc_spawn_errors);
+    RUN_TEST(test_posix_proc_sigchld_ignored);
+    RUN_TEST(test_posix_proc_inherit_stdio_pgrp);
+#endif
     RUN_TEST(test_multilang_wrap_cache);
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);
     RUN_TEST(test_statcache_recent_fast_guards);
