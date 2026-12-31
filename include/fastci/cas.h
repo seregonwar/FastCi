@@ -22,6 +22,10 @@ typedef struct {
     uint64_t total_logical_bytes;
     uint64_t evicted_entries;
     uint64_t reclaimed_bytes;
+    /* Quarantine records currently preserved under <root>/quarantine (excluded
+     * from live entry_count and from the GC byte budget). */
+    uint64_t quarantined_entries;
+    uint64_t quarantined_bytes;
 } fci_cas_stats_t;
 
 typedef struct {
@@ -36,7 +40,8 @@ typedef struct {
     size_t   stderr_len;
 } fci_cas_restore_t;
 
-/* Initialize CAS directory layout (<root>/objects, <root>/meta, <root>/tmp). */
+/* Initialize CAS directory layout (<root>/objects, <root>/meta, <root>/blobs,
+ * <root>/tmp, <root>/quarantine). */
 fci_status_t fci_cas_open(fci_cas_t *cas, const char *root_dir, uint32_t threads, fci_err_t *err);
 
 /* Store a job's output paths (relative to workspace_root) plus metadata into CAS under action_key.
@@ -53,13 +58,26 @@ fci_status_t fci_cas_put(const fci_cas_t *cas,
                          uint64_t *archive_bytes_out,
                          fci_err_t *err);
 
-/* Check if action_key exists in CAS, verify integrity (BLAKE3 of archive), and extract
- * outputs into workspace_root using slibz. */
+/* Check if action_key exists in CAS, verify integrity (metadata schema v1 + BLAKE3 of
+ * archive), and extract outputs into workspace_root using slibz. Corrupted entries
+ * (unreadable/invalid/schema-invalid metadata, missing/unexpected archive, BLAKE3
+ * mismatch, extraction/payload failure) are moved to <root>/quarantine/<event>/
+ * instead of being returned as a hit. A missing metadata file is an ordinary clean
+ * miss and does not touch a possibly in-flight orphan archive. */
 fci_status_t fci_cas_get(const fci_cas_t *cas,
                          const fci_digest_t *action_key,
                          const char *workspace_root,
                          fci_cas_restore_t *out,
                          fci_err_t *err);
+
+/* Quarantine an action entry by key after a higher-layer restore/checksum/integrity
+ * failure. Moves both metadata and archive (when present) into a unique diagnostic
+ * event directory under <root>/quarantine and removes them from active CAS. The key
+ * is digest-derived (no caller-controlled path components); reason is sanitized and
+ * written to reason.txt. Idempotent and safe under concurrent calls: returns FCI_OK
+ * when the key is already absent. */
+fci_status_t fci_cas_quarantine_key(fci_cas_t *cas, const fci_digest_t *key,
+                                    const char *reason, fci_err_t *err);
 
 void fci_cas_restore_free(fci_cas_restore_t *r);
 
