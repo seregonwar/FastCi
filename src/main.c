@@ -661,11 +661,14 @@ static int print_compiler_stats(const char *cdir, bool json, const fci_cas_stats
         printf("}");
         if (cas_st != NULL) {
             printf(",\"cas_entries\":%llu,\"cas_archive_bytes\":%llu,"
-                   "\"cas_meta_bytes\":%llu,\"cas_total_bytes\":%llu",
+                   "\"cas_meta_bytes\":%llu,\"cas_total_bytes\":%llu,"
+                   "\"cas_quarantined_entries\":%llu,\"cas_quarantined_bytes\":%llu",
                    (unsigned long long)cas_st->entry_count,
                    (unsigned long long)cas_st->total_archive_bytes,
                    (unsigned long long)cas_st->total_meta_bytes,
-                   (unsigned long long)(cas_st->total_archive_bytes + cas_st->total_meta_bytes));
+                   (unsigned long long)(cas_st->total_archive_bytes + cas_st->total_meta_bytes),
+                   (unsigned long long)cas_st->quarantined_entries,
+                   (unsigned long long)cas_st->quarantined_bytes);
         }
         printf("}\n");
         return 0;
@@ -753,11 +756,14 @@ static int cmd_cache(int argc, char **argv) {
             return print_compiler_stats(cdir, true, &st);
         }
         int rc = print_compiler_stats(cdir, false, NULL);
-        printf("CAS '%s': %llu entries | archives=%llu B | meta=%llu B | total=%.2f MiB\n",
+        printf("CAS '%s': %llu entries | archives=%llu B | meta=%llu B | total=%.2f MiB"
+               " | quarantined=%llu (%llu B)\n",
                cdir, (unsigned long long)st.entry_count,
                (unsigned long long)st.total_archive_bytes,
                (unsigned long long)st.total_meta_bytes,
-               (double)(st.total_archive_bytes + st.total_meta_bytes) / (1024.0 * 1024.0));
+               (double)(st.total_archive_bytes + st.total_meta_bytes) / (1024.0 * 1024.0),
+               (unsigned long long)st.quarantined_entries,
+               (unsigned long long)st.quarantined_bytes);
         return rc;
     }
     if (strcmp(sub, "gc") == 0) {
@@ -768,10 +774,13 @@ static int cmd_cache(int argc, char **argv) {
             fprintf(stderr, "fastci cache gc: %s\n", err.msg);
             return 1;
         }
-        printf("CAS GC '%s': evicted %llu entries, reclaimed %llu B, remaining %llu entries\n",
+        printf("CAS GC '%s': evicted %llu entries, reclaimed %llu B, remaining %llu entries,"
+               " quarantined %llu entries (%llu B)\n",
                cdir, (unsigned long long)st.evicted_entries,
                (unsigned long long)st.reclaimed_bytes,
-               (unsigned long long)st.entry_count);
+               (unsigned long long)st.entry_count,
+               (unsigned long long)st.quarantined_entries,
+               (unsigned long long)st.quarantined_bytes);
         return 0;
     }
 

@@ -512,15 +512,24 @@ static void test_cas_roundtrip_and_gc(void) {
     free(rd1);
     free(rd2);
 
-    /* Tampering with .slz archive must cause BLAKE3 verification to treat entry as miss */
+    /* Tampering with .slz archive must cause BLAKE3 verification to treat entry as miss
+     * and quarantine both metadata and archive. */
     char hex[65];
     char obj_path[FCI_MAX_PATH + 128U];
+    char meta_path[FCI_MAX_PATH + 128U];
     fci_digest_to_hex(&key, hex);
     (void)snprintf(obj_path, sizeof(obj_path), "%s/objects/%.2s/%s.slz", cdir, hex, hex);
+    (void)snprintf(meta_path, sizeof(meta_path), "%s/meta/%.2s/%s.json", cdir, hex, hex);
     EXPECT_EQ_U64(fci_write_file_atomic(obj_path, "CORRUPT", 7U, 0644U, &err), FCI_OK);
     EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
     EXPECT_TRUE(!rest.hit);
     fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    fci_cas_stats_t qst;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &qst, &err), FCI_OK);
+    EXPECT_EQ_U64(qst.quarantined_entries, 1U);
+    EXPECT_TRUE(qst.quarantined_bytes > 0U);
 
     /* LRU GC with 0 byte budget evicts everything. Stale tmp staging files are
      * also reclaimed; fresh in-flight temp files are preserved. */
@@ -534,8 +543,9 @@ static void test_cas_roundtrip_and_gc(void) {
                                               old_mtime_ms * 1000000LL));
     fci_cas_stats_t gs;
     EXPECT_EQ_U64(fci_cas_gc(&cas, 0ULL, &gs, &err), FCI_OK);
-    EXPECT_EQ_U64(gs.evicted_entries, 1U);
+    EXPECT_EQ_U64(gs.evicted_entries, 0U);
     EXPECT_EQ_U64(gs.entry_count, 0U);
+    EXPECT_EQ_U64(gs.quarantined_entries, 1U);
     EXPECT_TRUE(!fci_file_exists(tmp_stale));
     EXPECT_TRUE(fci_file_exists(tmp_fresh));
 
@@ -13200,6 +13210,494 @@ static void test_cas_gc_staging_and_reclaimed_bytes(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- Issue #223: CAS quarantine + self-healing ---- */
+static void test_cas_active_paths(const char *cdir, const fci_digest_t *key,
+                                  char *obj_path, size_t obj_cap,
+                                  char *meta_path, size_t meta_cap) {
+    char hex[65];
+    fci_digest_to_hex(key, hex);
+    (void)snprintf(obj_path, obj_cap, "%s/objects/%.2s/%s.slz", cdir, hex, hex);
+    (void)snprintf(meta_path, meta_cap, "%s/meta/%.2s/%s.json", cdir, hex, hex);
+}
+
+static size_t test_quarantine_file_count(const char *cdir) {
+    char qroot[FCI_MAX_PATH];
+    if (fci_path_join(qroot, sizeof(qroot), cdir, "quarantine") != FCI_OK ||
+        !fci_is_dir(qroot)) {
+        return 0U;
+    }
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files(qroot, false, &files, NULL) != FCI_OK) {
+        fci_str_list_free(&files);
+        return 0U;
+    }
+    size_t count = files.count;
+    fci_str_list_free(&files);
+    return count;
+}
+
+static bool test_quarantine_file_contains(const char *cdir, const char *suffix,
+                                          const char *needle) {
+    char qroot[FCI_MAX_PATH];
+    if (fci_path_join(qroot, sizeof(qroot), cdir, "quarantine") != FCI_OK ||
+        !fci_is_dir(qroot)) {
+        return false;
+    }
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files(qroot, false, &files, NULL) != FCI_OK) {
+        fci_str_list_free(&files);
+        return false;
+    }
+    bool   found = false;
+    size_t slen  = strlen(suffix);
+    for (size_t i = 0U; i < files.count && !found; ++i) {
+        const char *rel = files.paths[i];
+        size_t      rlen = strlen(rel);
+        if (rlen < slen || strcmp(rel + rlen - slen, suffix) != 0) {
+            continue;
+        }
+        char full[FCI_MAX_PATH];
+        if (fci_path_join(full, sizeof(full), qroot, rel) != FCI_OK) {
+            continue;
+        }
+        uint8_t *data = NULL;
+        size_t   len  = 0U;
+        if (fci_read_file(full, 65536U, &data, &len, NULL) == FCI_OK && data != NULL) {
+            if (strstr((const char *)data, needle) != NULL) {
+                found = true;
+            }
+            free(data);
+        }
+    }
+    fci_str_list_free(&files);
+    return found;
+}
+
+static size_t test_cas_make_meta_json(char *buf, size_t cap, int schema,
+                                      bool has_archive, const char *blake_hex) {
+    int n = snprintf(buf, cap,
+                     "{\"schema\":%d,\"exit_code\":0,\"duration_ns\":1,"
+                     "\"has_archive\":%s,\"archive_bytes\":1,\"logical_bytes\":1,"
+                     "\"archive_blake3\":\"%s\",\"stdout_b64\":\"\",\"stderr_b64\":\"\"}",
+                     schema, has_archive ? "true" : "false", blake_hex);
+    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0U;
+}
+
+static void test_cas_quarantine_corrupt_archive_and_self_heal(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], ws[FCI_MAX_PATH], out[FCI_MAX_PATH];
+    char out_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_qarch_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out, sizeof(out), ws, "out/a.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dir, sizeof(out_dir), ws, "out"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 2U, &err), FCI_OK);
+
+    const char *body_v1 = "quarantine-archive-v1-payload";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body_v1, strlen(body_v1), 0644U, &err), FCI_OK);
+    const char *key_text = "quarantine-archive-key";
+    fci_digest_t key;
+    fci_blake3(key_text, strlen(key_text), &key);
+    const char *outs[1] = {"out/a.txt"};
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job", ws, outs, 1U, 0, 100ULL,
+                              "stdout-v1", 9U, "", 0U, NULL, &err), FCI_OK);
+
+    char obj_path[FCI_MAX_PATH + 128U];
+    char meta_path[FCI_MAX_PATH + 128U];
+    test_cas_active_paths(cdir, &key, obj_path, sizeof(obj_path),
+                          meta_path, sizeof(meta_path));
+    EXPECT_TRUE(fci_is_regular_file(obj_path));
+    EXPECT_TRUE(fci_is_regular_file(meta_path));
+
+    fci_cas_stats_t before;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &before, &err), FCI_OK);
+    EXPECT_EQ_U64(before.entry_count, 1U);
+    EXPECT_EQ_U64(before.quarantined_entries, 0U);
+    EXPECT_EQ_U64(before.quarantined_bytes, 0U);
+
+    /* Corrupt the .slz archive (BLAKE3 mismatch) and remove workspace outputs. */
+    EXPECT_EQ_U64(fci_write_file_atomic(obj_path, "CORRUPT", 7U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_tree(out_dir, &err), FCI_OK);
+    fci_cas_restore_t rest;
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(out));
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+
+    fci_cas_stats_t after;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &after, &err), FCI_OK);
+    EXPECT_EQ_U64(after.entry_count, 0U);
+    EXPECT_EQ_U64(after.quarantined_entries, before.quarantined_entries + 1U);
+    EXPECT_TRUE(after.quarantined_bytes > before.quarantined_bytes);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "archive.slz", "CORRUPT"));
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "meta.json", "\"schema\""));
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "archive_blake3_mismatch"));
+    size_t qfiles = test_quarantine_file_count(cdir);
+    EXPECT_TRUE(qfiles >= 3U);
+
+    /* Self-heal: a subsequent valid put with the same key must hit cleanly. */
+    const char *body_v2 = "quarantine-archive-healed-v2";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body_v2, strlen(body_v2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job2", ws, outs, 1U, 0, 200ULL,
+                              "stdout-v2", 9U, "err-v2", 6U, NULL, &err), FCI_OK);
+    EXPECT_TRUE(fci_is_regular_file(obj_path));
+    EXPECT_TRUE(fci_is_regular_file(meta_path));
+    EXPECT_EQ_U64(fci_remove_tree(out_dir, &err), FCI_OK);
+
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit);
+    EXPECT_EQ_U64(rest.unpacked_files, 1U);
+    EXPECT_STREQ(rest.stdout_buf, "stdout-v2");
+    EXPECT_STREQ(rest.stderr_buf, "err-v2");
+    fci_cas_restore_free(&rest);
+
+    uint8_t *got = NULL;
+    size_t   glen = 0U;
+    EXPECT_EQ_U64(fci_read_file(out, 1024U, &got, &glen, &err), FCI_OK);
+    EXPECT_EQ_U64(glen, strlen(body_v2));
+    EXPECT_TRUE(got != NULL && memcmp(got, body_v2, strlen(body_v2)) == 0);
+    free(got);
+
+    fci_cas_stats_t healed;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &healed, &err), FCI_OK);
+    EXPECT_EQ_U64(healed.entry_count, 1U);
+    EXPECT_EQ_U64(healed.quarantined_entries, after.quarantined_entries);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_cas_quarantine_corrupt_metadata_and_mismatch(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], ws[FCI_MAX_PATH], out[FCI_MAX_PATH];
+    char out_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_qmeta_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out, sizeof(out), ws, "out/a.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dir, sizeof(out_dir), ws, "out"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 2U, &err), FCI_OK);
+
+    const char *key_text = "quarantine-metadata-key";
+    fci_digest_t key;
+    fci_blake3(key_text, strlen(key_text), &key);
+    const char *outs[1] = {"out/a.txt"};
+    char obj_path[FCI_MAX_PATH + 128U];
+    char meta_path[FCI_MAX_PATH + 128U];
+    test_cas_active_paths(cdir, &key, obj_path, sizeof(obj_path),
+                          meta_path, sizeof(meta_path));
+
+    const char *body = "metadata-body-v1";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body, strlen(body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job", ws, outs, 1U, 0, 10ULL,
+                              "out-v1", 6U, "", 0U, NULL, &err), FCI_OK);
+    fci_cas_stats_t st;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.quarantined_entries, 0U);
+
+    /* 1. Invalid JSON metadata -> quarantine both files, clean miss. */
+    const char *bad_json = "{ broken metadata";
+    EXPECT_EQ_U64(fci_write_file_atomic(meta_path, bad_json, strlen(bad_json), 0644U, &err),
+                  FCI_OK);
+    fci_cas_restore_t rest;
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.quarantined_entries, 1U);
+    EXPECT_EQ_U64(st.entry_count, 0U);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "metadata_json_invalid"));
+
+    /* Heal after corrupt JSON. */
+    const char *body2 = "metadata-body-v2";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body2, strlen(body2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job2", ws, outs, 1U, 0, 20ULL,
+                              "out-v2", 6U, "", 0U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_tree(out_dir, &err), FCI_OK);
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit && rest.unpacked_files == 1U);
+    fci_cas_restore_free(&rest);
+
+    /* 2. Valid JSON but unsupported schema -> quarantine. */
+    char meta_buf[1024];
+    char zero64[65];
+    memset(zero64, '0', 64U);
+    zero64[64] = '\0';
+    size_t mlen = test_cas_make_meta_json(meta_buf, sizeof(meta_buf), 2, true, zero64);
+    EXPECT_TRUE(mlen > 0U);
+    EXPECT_EQ_U64(fci_write_file_atomic(meta_path, meta_buf, mlen, 0644U, &err), FCI_OK);
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.quarantined_entries, 2U);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "metadata_schema_invalid"));
+
+    /* 3. Metadata/object mismatch: metadata expects archive but .slz is missing. */
+    const char *body3 = "metadata-body-v3";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body3, strlen(body3), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job3", ws, outs, 1U, 0, 30ULL,
+                              "out-v3", 6U, "", 0U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(obj_path), FCI_OK);
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.quarantined_entries, 3U);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "archive_missing"));
+
+    /* 4. Metadata/object mismatch: metadata says no archive but .slz exists. */
+    const char *body4 = "metadata-body-v4";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body4, strlen(body4), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job4", ws, outs, 1U, 0, 40ULL,
+                              "out-v4", 6U, "", 0U, NULL, &err), FCI_OK);
+    mlen = test_cas_make_meta_json(meta_buf, sizeof(meta_buf), 1, false, "");
+    EXPECT_TRUE(mlen > 0U);
+    EXPECT_EQ_U64(fci_write_file_atomic(meta_path, meta_buf, mlen, 0644U, &err), FCI_OK);
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &st, &err), FCI_OK);
+    EXPECT_EQ_U64(st.quarantined_entries, 4U);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "archive_unexpected"));
+
+    /* Final heal after all corruption modes. */
+    const char *body5 = "metadata-body-healed";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body5, strlen(body5), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job5", ws, outs, 1U, 0, 50ULL,
+                              "out-v5", 6U, "", 0U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_tree(out_dir, &err), FCI_OK);
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit && rest.unpacked_files == 1U);
+    fci_cas_restore_free(&rest);
+    uint8_t *got = NULL;
+    size_t   glen = 0U;
+    EXPECT_EQ_U64(fci_read_file(out, 1024U, &got, &glen, &err), FCI_OK);
+    EXPECT_EQ_U64(glen, strlen(body5));
+    EXPECT_TRUE(got != NULL && memcmp(got, body5, strlen(body5)) == 0);
+    free(got);
+    (void)fci_remove_tree(root, NULL);
+}
+
+typedef struct {
+    fci_cas_t          *cas;
+    const fci_digest_t *key;
+    const char         *reason;
+    bool                ok;
+} test_cas_q_worker_t;
+
+static void test_cas_q_worker(void *arg) {
+    test_cas_q_worker_t *w = (test_cas_q_worker_t *)arg;
+    fci_err_t err;
+    fci_err_clear(&err);
+    w->ok = (fci_cas_quarantine_key(w->cas, w->key, w->reason, &err) == FCI_OK);
+}
+
+static void test_cas_quarantine_explicit_and_idempotent(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], ws[FCI_MAX_PATH], out[FCI_MAX_PATH];
+    char out_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_qkey_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out, sizeof(out), ws, "out/a.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dir, sizeof(out_dir), ws, "out"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 2U, &err), FCI_OK);
+    const char *body = "explicit-quarantine-body";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body, strlen(body), 0644U, &err), FCI_OK);
+    const char *key_text = "explicit-quarantine-key";
+    fci_digest_t key;
+    fci_blake3(key_text, strlen(key_text), &key);
+    const char *outs[1] = {"out/a.txt"};
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job", ws, outs, 1U, 0, 1ULL,
+                              "", 0U, "", 0U, NULL, &err), FCI_OK);
+
+    char obj_path[FCI_MAX_PATH + 128U];
+    char meta_path[FCI_MAX_PATH + 128U];
+    test_cas_active_paths(cdir, &key, obj_path, sizeof(obj_path),
+                          meta_path, sizeof(meta_path));
+    EXPECT_TRUE(fci_is_regular_file(obj_path));
+    EXPECT_TRUE(fci_is_regular_file(meta_path));
+    fci_cas_stats_t before;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &before, &err), FCI_OK);
+    EXPECT_EQ_U64(before.quarantined_entries, 0U);
+
+    /* Concurrent explicit quarantines must produce one event, not split the pair. */
+    const char *reason = "restore-integrity-failed\n../escape";
+    enum { QTHREADS = 4 };
+    test_cas_q_worker_t args[QTHREADS];
+    fci_thread_t       *threads[QTHREADS];
+    memset(args, 0, sizeof(args));
+    memset(threads, 0, sizeof(threads));
+    for (unsigned i = 0U; i < QTHREADS; ++i) {
+        args[i].cas    = &cas;
+        args[i].key    = &key;
+        args[i].reason = reason;
+        threads[i]     = fci_thread_create(test_cas_q_worker, &args[i]);
+        EXPECT_TRUE(threads[i] != NULL);
+    }
+    for (unsigned i = 0U; i < QTHREADS; ++i) {
+        fci_thread_join(threads[i]);
+        EXPECT_TRUE(args[i].ok);
+    }
+    EXPECT_TRUE(!fci_file_exists(obj_path));
+    EXPECT_TRUE(!fci_file_exists(meta_path));
+    fci_cas_stats_t once;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &once, &err), FCI_OK);
+    EXPECT_EQ_U64(once.entry_count, 0U);
+    EXPECT_EQ_U64(once.quarantined_entries, before.quarantined_entries + 1U);
+    EXPECT_TRUE(once.quarantined_bytes > before.quarantined_bytes);
+    size_t qfiles = test_quarantine_file_count(cdir);
+    EXPECT_TRUE(qfiles >= 3U);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "restore-integrity-failed"));
+    char key_hex[65];
+    fci_digest_to_hex(&key, key_hex);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", key_hex));
+
+    /* Repeated call is idempotent: no new event/bytes/files. */
+    EXPECT_EQ_U64(fci_cas_quarantine_key(&cas, &key, "second-call", &err), FCI_OK);
+    fci_cas_stats_t twice;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &twice, &err), FCI_OK);
+    EXPECT_EQ_U64(twice.quarantined_entries, once.quarantined_entries);
+    EXPECT_EQ_U64(twice.quarantined_bytes, once.quarantined_bytes);
+    EXPECT_EQ_U64(test_quarantine_file_count(cdir), qfiles);
+
+    /* Unknown key is a safe no-op; NULL arguments are rejected. */
+    const char *missing_text = "never-stored-key";
+    fci_digest_t missing_key;
+    fci_blake3(missing_text, strlen(missing_text), &missing_key);
+    EXPECT_EQ_U64(fci_cas_quarantine_key(&cas, &missing_key, "absent", &err), FCI_OK);
+    fci_cas_stats_t after_missing;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &after_missing, &err), FCI_OK);
+    EXPECT_EQ_U64(after_missing.quarantined_entries, once.quarantined_entries);
+    EXPECT_EQ_U64(after_missing.quarantined_bytes, once.quarantined_bytes);
+    EXPECT_EQ_U64((uint64_t)fci_cas_quarantine_key(NULL, &key, "x", &err),
+                  (uint64_t)FCI_ERR_INVAL);
+    EXPECT_EQ_U64((uint64_t)fci_cas_quarantine_key(&cas, NULL, "x", &err),
+                  (uint64_t)FCI_ERR_INVAL);
+
+    /* Quarantined key misses; a fresh valid put heals it. */
+    fci_cas_restore_t rest;
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+
+    const char *body2 = "explicit-quarantine-healed";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body2, strlen(body2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job2", ws, outs, 1U, 0, 2ULL,
+                              "", 0U, "", 0U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_tree(out_dir, &err), FCI_OK);
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit && rest.unpacked_files == 1U);
+    fci_cas_restore_free(&rest);
+    uint8_t *got = NULL;
+    size_t   glen = 0U;
+    EXPECT_EQ_U64(fci_read_file(out, 1024U, &got, &glen, &err), FCI_OK);
+    EXPECT_EQ_U64(glen, strlen(body2));
+    EXPECT_TRUE(got != NULL && memcmp(got, body2, strlen(body2)) == 0);
+    free(got);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_cas_gc_preserves_quarantine(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], ws[FCI_MAX_PATH], out[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_qgc_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out, sizeof(out), ws, "a.bin"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 1U, &err), FCI_OK);
+    const char *body = "gc-quarantine-live-body";
+    EXPECT_EQ_U64(fci_write_file_atomic(out, body, strlen(body), 0644U, &err), FCI_OK);
+    const char *outs[1] = {"a.bin"};
+    const char *k1t = "qgc-key-one";
+    const char *k2t = "qgc-key-two";
+    fci_digest_t k1, k2;
+    fci_blake3(k1t, strlen(k1t), &k1);
+    fci_blake3(k2t, strlen(k2t), &k2);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &k1, "j1", ws, outs, 1U, 0, 1ULL,
+                              "", 0U, "", 0U, NULL, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &k2, "j2", ws, outs, 1U, 0, 1ULL,
+                              "", 0U, "", 0U, NULL, &err), FCI_OK);
+
+    /* Explicitly quarantine k1 while k2 remains live. */
+    EXPECT_EQ_U64(fci_cas_quarantine_key(&cas, &k1, "gc-quarantine-test", &err), FCI_OK);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "gc-quarantine-test"));
+    fci_cas_stats_t before;
+    EXPECT_EQ_U64(fci_cas_stats(&cas, &before, &err), FCI_OK);
+    EXPECT_EQ_U64(before.entry_count, 1U);
+    EXPECT_EQ_U64(before.quarantined_entries, 1U);
+    EXPECT_TRUE(before.quarantined_bytes > 0U);
+    size_t qfiles = test_quarantine_file_count(cdir);
+    EXPECT_TRUE(qfiles >= 3U);
+
+    /* Delete k2's archive before GC to also cover a missing active object file. */
+    char k2_obj[FCI_MAX_PATH + 128U];
+    char k2_meta[FCI_MAX_PATH + 128U];
+    test_cas_active_paths(cdir, &k2, k2_obj, sizeof(k2_obj), k2_meta, sizeof(k2_meta));
+    EXPECT_TRUE(fci_is_regular_file(k2_obj));
+    EXPECT_EQ_U64(fci_remove_file(k2_obj), FCI_OK);
+
+    fci_cas_stats_t gs;
+    EXPECT_EQ_U64(fci_cas_gc(&cas, 0ULL, &gs, &err), FCI_OK);
+    EXPECT_EQ_U64(gs.evicted_entries, 1U);
+    EXPECT_EQ_U64(gs.entry_count, 0U);
+    EXPECT_EQ_U64(gs.quarantined_entries, before.quarantined_entries);
+    EXPECT_EQ_U64(gs.quarantined_bytes, before.quarantined_bytes);
+    EXPECT_TRUE(!fci_file_exists(k2_meta));
+    EXPECT_EQ_U64(test_quarantine_file_count(cdir), qfiles);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "meta.json", "\"schema\""));
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "gc-quarantine-test"));
+
+    /* Second GC over empty active CAS keeps quarantine intact and does not crash. */
+    fci_cas_stats_t gs2;
+    EXPECT_EQ_U64(fci_cas_gc(&cas, 0ULL, &gs2, &err), FCI_OK);
+    EXPECT_EQ_U64(gs2.evicted_entries, 0U);
+    EXPECT_EQ_U64(gs2.entry_count, 0U);
+    EXPECT_EQ_U64(gs2.quarantined_entries, before.quarantined_entries);
+    EXPECT_EQ_U64(gs2.quarantined_bytes, before.quarantined_bytes);
+    EXPECT_EQ_U64(test_quarantine_file_count(cdir), qfiles);
+    EXPECT_TRUE(test_quarantine_file_contains(cdir, "reason.txt", "gc-quarantine-test"));
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* #120 bug #12: fci_restore_file must atomically replace dst without mutating hardlinks */
 static void test_restore_file_atomic_preserves_hardlink(void) {
     char root[FCI_MAX_PATH], src1[FCI_MAX_PATH], src2[FCI_MAX_PATH];
@@ -17015,6 +17513,10 @@ int main(int argc, char **argv) {
     RUN_TEST(test_windows_path_long_normalize_and_cas_open);
 #endif
     RUN_TEST(test_cas_gc_staging_and_reclaimed_bytes);
+    RUN_TEST(test_cas_quarantine_corrupt_archive_and_self_heal);
+    RUN_TEST(test_cas_quarantine_corrupt_metadata_and_mismatch);
+    RUN_TEST(test_cas_quarantine_explicit_and_idempotent);
+    RUN_TEST(test_cas_gc_preserves_quarantine);
     RUN_TEST(test_restore_file_atomic_preserves_hardlink);
     RUN_TEST(test_proc_run_env_path_and_cwd_resolution);
     RUN_TEST(test_dep_scan_asm_transitive_headers);
