@@ -4,6 +4,7 @@
  */
 #include "fastci/sched.h"
 #include "fastci/dep_scan.h"
+#include "fastci/hooks.h"
 #include "fastci/os.h"
 #include "fastci/remote_cas.h"
 #include "fastci/statcache.h"
@@ -375,6 +376,16 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
     return FCI_OK;
 }
 
+static void mark_uncacheable(bool *out_uncacheable, char *reason, size_t reason_cap,
+                             const char *msg) {
+    if (out_uncacheable != NULL) {
+        *out_uncacheable = true;
+    }
+    if (reason != NULL && reason_cap > 0U) {
+        (void)snprintf(reason, reason_cap, "%s", msg != NULL ? msg : "uncacheable");
+    }
+}
+
 static fci_status_t compute_action_key(const fci_pipeline_t *p,
                                        const fci_job_t *job,
                                        const fci_job_run_t *runs,
@@ -384,9 +395,13 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
                                        fci_statcache_verify_t verify_mode,
                                        fci_digest_t *out_key,
                                        bool *out_uncacheable,
+                                       char *opaque_reason, size_t opaque_reason_cap,
                                        fci_err_t *err) {
     if (out_uncacheable != NULL) {
         *out_uncacheable = false;
+    }
+    if (opaque_reason != NULL && opaque_reason_cap > 0U) {
+        opaque_reason[0] = '\0';
     }
 
     fci_blake3_t h;
@@ -579,6 +594,34 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
         }
         fci_blake3_update(&h, dres.combined_digest.bytes, 32U);
         fci_dep_scan_result_free(&dres);
+    }
+
+    /* External dependency scanner hook (fail closed on any error/verdict) */
+    if (job->dep_hook != NULL) {
+        hash_str_field(&h, "dep_hook");
+        const char *hname = (job->dep_hook_name != NULL)
+                            ? job->dep_hook_name
+                            : (job->dep_hook->name != NULL ? job->dep_hook->name : "hook");
+        hash_str_field(&h, hname);
+        fci_hook_request_t hreq;
+        memset(&hreq, 0, sizeof(hreq));
+        hreq.workspace_root = p->workspace_root;
+        hreq.job_cwd        = job->cwd;
+        hreq.kind           = "dep";
+        hreq.job_id         = job->id;
+        hreq.lang           = job->lang_name;
+        fci_err_t herr;
+        fci_err_clear(&herr);
+        size_t hdeps = 0U;
+        fci_status_t hst = fci_hook_run_and_hash(job->dep_hook, &hreq, sc,
+                                                 verify_mode, &h, &hdeps, &herr);
+        if (hst != FCI_OK) {
+            char reason[256];
+            (void)snprintf(reason, sizeof(reason), "dep_hook '%s': %s", hname,
+                           herr.msg[0] != '\0' ? herr.msg : fci_status_str(hst));
+            mark_uncacheable(out_uncacheable, opaque_reason, opaque_reason_cap, reason);
+            return FCI_OK;
+        }
     }
 
     fci_blake3_final(&h, out_key);
@@ -783,6 +826,7 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
     uint64_t t0          = fci_now_ns();
     run->worker_id       = worker_id;
     run->start_offset_ns = (t0 >= ctx->pipeline_start_ns) ? (t0 - ctx->pipeline_start_ns) : 0ULL;
+    run->opaque_reason[0] = '\0';
 
     fci_err_t     err;
     fci_err_clear(&err);
@@ -814,14 +858,20 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
                                             : (job->has_verify_inputs ? job->verify_inputs
                                                                       : ctx->default_verify);
         bool uncacheable = false;
+        char opaque_reason[sizeof(run->opaque_reason)];
+        opaque_reason[0] = '\0';
         st = compute_action_key(p, job, ctx->runs, merged_env, merged_env_n,
                                 ctx->has_base_env_snap ? &ctx->base_env_snap : NULL,
                                 ctx->statcache, job_verify, &run->action_key,
-                                &uncacheable, &err);
+                                &uncacheable, opaque_reason, sizeof(opaque_reason), &err);
         if (st == FCI_OK) {
             run->has_action_key = !uncacheable;
+            if (uncacheable && opaque_reason[0] != '\0') {
+                (void)snprintf(run->opaque_reason, sizeof(run->opaque_reason),
+                               "%s", opaque_reason);
+            }
         } else if (job->inputs_count > 0 || job->critical_inputs_count > 0 ||
-                   job->scan_c_deps_count > 0) {
+                   job->scan_c_deps_count > 0 || job->dep_hook != NULL) {
             run->state       = FCI_JOB_FAILED;
             run->exit_code   = -1;
             run->duration_ns = fci_now_ns() - t0;
@@ -1073,6 +1123,10 @@ static void worker_thread_fn(void *arg) {
                     wa->worker_id,
                     (run->state == FCI_JOB_FAILED && run->error_msg[0] != '\0') ? " : " : "",
                     (run->state == FCI_JOB_FAILED) ? run->error_msg : "");
+            if (run->state != FCI_JOB_FAILED && run->opaque_reason[0] != '\0') {
+                fprintf(stderr, "[fastci] opaque %-28s : %s\n",
+                        j->id, run->opaque_reason);
+            }
         }
 
         fci_mutex_lock(ctx->mu);

@@ -15,6 +15,7 @@
 #include "fastci/dep_scan.h"
 #include "fastci/err.h"
 #include "fastci/hash.h"
+#include "fastci/hooks.h"
 #include "fastci/manifest.h"
 #include "fastci/net.h"
 #include "fastci/os.h"
@@ -19070,6 +19071,1060 @@ static void test_metrics_cli_export(void) {
 #endif
 }
 
+
+/* ---- External dependency hook (issue #225) tests ---- */
+
+static bool test_json_escape(const char *s, char *out, size_t cap) {
+    if (out == NULL || cap == 0U) {
+        return false;
+    }
+    size_t pos = 0U;
+    if (s == NULL) {
+        s = "";
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        char tmp[8];
+        size_t add_len = 0U;
+        if (*p == '"' || *p == '\\') {
+            tmp[0] = '\\';
+            tmp[1] = (char)*p;
+            add_len = 2U;
+        } else if (*p < 0x20U) {
+            int n = snprintf(tmp, sizeof(tmp), "\\u%04x", (unsigned)*p);
+            if (n <= 0 || (size_t)n >= sizeof(tmp)) {
+                return false;
+            }
+            add_len = (size_t)n;
+        } else {
+            tmp[0] = (char)*p;
+            add_len = 1U;
+        }
+        if (pos + add_len + 1U >= cap) {
+            return false;
+        }
+        memcpy(out + pos, tmp, add_len);
+        pos += add_len;
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+static int test_hook_manifest_build_ex(char *buf, size_t cap, const char *hook_exe,
+                                       const char *hook_cmd_extra, const char *hook_fields,
+                                       bool with_dep_hook, const char *job_fields) {
+    char hp[1024];
+    char cpp[1024];
+    if (!test_json_escape(hook_exe, hp, sizeof(hp)) ||
+        !test_json_escape(FASTCI_FAKE_CC, cpp, sizeof(cpp))) {
+        return -1;
+    }
+    return snprintf(buf, cap,
+        "{\"name\":\"hook-test\",\"cache_dir\":\".cache\",\"hooks\":{\"scanner\":{"
+        "\"command\":[\"%s\"%s]%s}},\"jobs\":[{\"id\":\"j\"%s,"
+        "\"cmd\":[\"%s\",\"-c\",\"src.foo\",\"-o\",\"obj.bin\"],"
+        "\"outputs\":[\"obj.bin\"]%s}]}",
+        hp, hook_cmd_extra != NULL ? hook_cmd_extra : "",
+        hook_fields != NULL ? hook_fields : "",
+        with_dep_hook ? ",\"dep_hook\":\"scanner\"" : "",
+        cpp, job_fields != NULL ? job_fields : "");
+}
+
+static int test_hook_manifest_build(char *buf, size_t cap, const char *hook_cmd_extra,
+                                    const char *hook_fields, bool with_dep_hook,
+                                    const char *job_fields) {
+    return test_hook_manifest_build_ex(buf, cap, FASTCI_FAKE_HOOK, hook_cmd_extra,
+                                       hook_fields, with_dep_hook, job_fields);
+}
+
+static int test_hook_config_build(char *buf, size_t cap, const char *extra_args,
+                                  const char *hook_fields) {
+    char hp[1024];
+    if (!test_json_escape(FASTCI_FAKE_HOOK, hp, sizeof(hp))) {
+        return -1;
+    }
+    return snprintf(buf, cap,
+        "{\"hooks\":{\"foo-hook\":{\"command\":[\"%s\"%s]%s}}}",
+        hp, extra_args != NULL ? extra_args : "",
+        hook_fields != NULL ? hook_fields : "");
+}
+
+/* ---- Hook manifest/config(schema) + output strict validation ---- */
+static void test_hooks_manifest_and_output_validation(void) {
+    fci_pipeline_t p;
+    fci_err_t      err;
+    fci_err_clear(&err);
+
+    static const char k_valid[] =
+        "{\"hooks\":{\"scan\":{\"command\":[\"tool\",\"--deps\"],\"timeout_ms\":2500,"
+        "\"max_output_bytes\":4096,\"languages\":[\"foo\",\"bar\"]}},"
+        "\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"],\"dep_hook\":\"scan\"}]}";
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_valid, sizeof(k_valid) - 1U, ".", &p, &err), FCI_OK);
+    EXPECT_EQ_U64(p.hook_count, 1U);
+    EXPECT_STREQ(p.hooks[0].name, "scan");
+    EXPECT_STREQ(p.hooks[0].command[0], "tool");
+    EXPECT_EQ_U64(p.hooks[0].command_count, 2U);
+    EXPECT_EQ_U64(p.hooks[0].timeout_ms, 2500U);
+    EXPECT_EQ_U64(p.hooks[0].max_output_bytes, 4096U);
+    EXPECT_EQ_U64(p.hooks[0].language_count, 2U);
+    EXPECT_TRUE(p.jobs[0].dep_hook == &p.hooks[0]);
+    EXPECT_STREQ(p.jobs[0].dep_hook_name, "scan");
+    EXPECT_TRUE(p.jobs[0].cacheable);
+    fci_pipeline_destroy(&p);
+
+    /* A job with explicit lang auto-binds to a unique hook declaring it. */
+    static const char k_auto_lang[] =
+        "{\"hooks\":{\"scan\":{\"command\":[\"tool\"],\"languages\":[\"foo\"]}},"
+        "\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"],\"lang\":\"foo\"}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_auto_lang, sizeof(k_auto_lang) - 1U, ".", &p, &err), FCI_OK);
+    EXPECT_TRUE(p.jobs[0].dep_hook == &p.hooks[0]);
+    EXPECT_STREQ(p.jobs[0].lang_name, "foo");
+    fci_pipeline_destroy(&p);
+
+    static const char k_ambig_lang[] =
+        "{\"hooks\":{\"a\":{\"command\":[\"t1\"],\"languages\":[\"foo\"]},"
+        "\"b\":{\"command\":[\"t2\"],\"languages\":[\"foo\"]}},"
+        "\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"],\"lang\":\"foo\"}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_ambig_lang, sizeof(k_ambig_lang) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+
+    /* Unknown hook reference, wrong types, unknown hook fields, unsafe command path. */
+    static const char k_unknown_ref[] =
+        "{\"hooks\":{\"scan\":{\"command\":[\"tool\"]}},"
+        "\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"],\"dep_hook\":\"missing\"}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_unknown_ref, sizeof(k_unknown_ref) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+    EXPECT_TRUE(strstr(err.msg, "missing") != NULL);
+
+    static const char k_unknown_field[] =
+        "{\"hooks\":{\"scan\":{\"command\":[\"tool\"],\"bogus\":1}},"
+        "\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"],\"dep_hook\":\"scan\"}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_unknown_field, sizeof(k_unknown_field) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+    EXPECT_TRUE(strstr(err.msg, "unknown field") != NULL);
+
+    static const char k_bad_hooks_type[] =
+        "{\"hooks\":[],\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"]}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_bad_hooks_type, sizeof(k_bad_hooks_type) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+
+    static const char k_missing_cmd[] =
+        "{\"hooks\":{\"scan\":{}},\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"]}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_missing_cmd, sizeof(k_missing_cmd) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+
+    static const char k_empty_cmd[] =
+        "{\"hooks\":{\"scan\":{\"command\":[]}},\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"]}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_empty_cmd, sizeof(k_empty_cmd) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+
+    static const char k_bad_timeout[] =
+        "{\"hooks\":{\"scan\":{\"command\":[\"tool\"],\"timeout_ms\":0}},"
+        "\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"],\"dep_hook\":\"scan\"}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_bad_timeout, sizeof(k_bad_timeout) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+
+    static const char k_bad_timeout_type[] =
+        "{\"hooks\":{\"scan\":{\"command\":[\"tool\"],\"timeout_ms\":\"5\"}},"
+        "\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"],\"dep_hook\":\"scan\"}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_bad_timeout_type, sizeof(k_bad_timeout_type) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+
+    static const char k_bad_maxout[] =
+        "{\"hooks\":{\"scan\":{\"command\":[\"tool\"],\"max_output_bytes\":32}},"
+        "\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"],\"dep_hook\":\"scan\"}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_bad_maxout, sizeof(k_bad_maxout) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+
+    static const char k_bad_lang[] =
+        "{\"hooks\":{\"scan\":{\"command\":[\"tool\"],\"languages\":[\"bad/lang\"]}},"
+        "\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"],\"dep_hook\":\"scan\"}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_bad_lang, sizeof(k_bad_lang) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+
+    static const char k_unsafe_cmd[] =
+        "{\"hooks\":{\"scan\":{\"command\":[\"../evil\",\"x\"]}},"
+        "\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"],\"dep_hook\":\"scan\"}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_unsafe_cmd, sizeof(k_unsafe_cmd) - 1U, ".", &p, &err),
+                  FCI_ERR_UNSAFE);
+
+    static const char k_bad_ref_type[] =
+        "{\"hooks\":{\"scan\":{\"command\":[\"tool\"]}},"
+        "\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"],\"dep_hook\":123}]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_bad_ref_type, sizeof(k_bad_ref_type) - 1U, ".", &p, &err),
+                  FCI_ERR_PARSE);
+
+    /* Oversized command argument and argument count limits. */
+    char big[8192];
+    size_t pos = 0U;
+    bool ok = test_buf_append(big, sizeof(big), &pos,
+                              "{\"hooks\":{\"scan\":{\"command\":[\"tool\",\"");
+    if (ok) {
+        memset(big + pos, 'a', 5000U);
+        pos += 5000U;
+        big[pos] = '\0';
+        ok = test_buf_append(big, sizeof(big), &pos,
+                             "\"]}},\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"]}]}");
+    }
+    EXPECT_TRUE(ok);
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(big, pos, ".", &p, &err), FCI_ERR_LIMIT);
+
+    char many[16384];
+    pos = 0U;
+    ok = test_buf_append(many, sizeof(many), &pos,
+                         "{\"hooks\":{\"scan\":{\"command\":[\"tool\"");
+    for (unsigned i = 0U; ok && i < 512U; ++i) {
+        ok = test_buf_append(many, sizeof(many), &pos, ",\"a\"");
+    }
+    if (ok) {
+        ok = test_buf_append(many, sizeof(many), &pos,
+                             "]}},\"jobs\":[{\"id\":\"j\",\"cmd\":[\"x\"]}]}");
+    }
+    EXPECT_TRUE(ok);
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(many, pos, ".", &p, &err), FCI_ERR_LIMIT);
+
+    /* Standalone hooks file parsing shares strict schema. */
+    fci_hook_registry_t reg;
+    memset(&reg, 0, sizeof(reg));
+    static const char k_reg_valid[] =
+        "{\"hooks\":{\"h\":{\"command\":[\"tool\",\"--x\"],\"timeout_ms\":1500}}}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_hook_registry_parse_mem(k_reg_valid, sizeof(k_reg_valid) - 1U,
+                                              ".", &reg, &err), FCI_OK);
+    EXPECT_EQ_U64(reg.count, 1U);
+    EXPECT_TRUE(fci_hook_registry_find(&reg, "h") != NULL);
+    EXPECT_TRUE(fci_hook_registry_find(&reg, "nope") == NULL);
+    fci_hook_registry_free(&reg);
+
+    static const char k_reg_unknown_top[] =
+        "{\"hooks\":{\"h\":{\"command\":[\"tool\"]}},\"jobs\":[]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_hook_registry_parse_mem(k_reg_unknown_top,
+                                              sizeof(k_reg_unknown_top) - 1U,
+                                              ".", &reg, &err), FCI_ERR_PARSE);
+    static const char k_reg_unknown_field[] =
+        "{\"hooks\":{\"h\":{\"command\":[\"tool\"],\"extra\":\"x\"}}}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_hook_registry_parse_mem(k_reg_unknown_field,
+                                              sizeof(k_reg_unknown_field) - 1U,
+                                              ".", &reg, &err), FCI_ERR_PARSE);
+
+    /* Output JSON strict schema, sorting/dedup, bounds and path safety. */
+    fci_hook_result_t res;
+    static const char k_out_valid[] =
+        "{\"dependencies\":[\"b.txt\",\"a.txt\",\"a.txt\"],\"cacheable\":false,"
+        "\"digest_inputs\":[\"z=1\",\"a=2\",\"a=2\"],\"reason\":\"opaque x\"}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_hook_parse_output(k_out_valid, sizeof(k_out_valid) - 1U, &res, &err), FCI_OK);
+    EXPECT_EQ_U64(res.dependency_count, 2U);
+    EXPECT_STREQ(res.dependencies[0], "a.txt");
+    EXPECT_STREQ(res.dependencies[1], "b.txt");
+    EXPECT_EQ_U64(res.digest_input_count, 2U);
+    EXPECT_STREQ(res.digest_inputs[0], "a=2");
+    EXPECT_STREQ(res.digest_inputs[1], "z=1");
+    EXPECT_TRUE(!res.cacheable);
+    EXPECT_STREQ(res.reason, "opaque x");
+    fci_hook_result_free(&res);
+
+    static const char *const k_bad_outputs[] = {
+        "not json",
+        "[]",
+        "{\"dependencies\":[],\"extra\":1}",
+        "{\"cacheable\":true}",
+        "{\"dependencies\":\"x\"}",
+        "{\"dependencies\":[1]}",
+        "{\"dependencies\":[],\"cacheable\":1}",
+        "{\"dependencies\":[],\"cacheable\":\"yes\"}",
+        "{\"dependencies\":[],\"digest_inputs\":\"x\"}",
+        "{\"dependencies\":[],\"digest_inputs\":[1]}",
+        "{\"dependencies\":[],\"reason\":123}",
+        "{\"dependencies\":[\"a\\u0000b\"]}",
+        "{\"dependencies\":[\"\"]}"
+    };
+    for (size_t i = 0U; i < sizeof(k_bad_outputs) / sizeof(k_bad_outputs[0]); ++i) {
+        fci_err_clear(&err);
+        fci_hook_result_t br;
+        memset(&br, 0, sizeof(br));
+        fci_status_t st = fci_hook_parse_output(k_bad_outputs[i], strlen(k_bad_outputs[i]),
+                                               &br, &err);
+        EXPECT_TRUE(st != FCI_OK);
+        fci_hook_result_free(&br);
+    }
+    static const char *const k_unsafe_outputs[] = {
+        "{\"dependencies\":[\"../escape\"]}",
+        "{\"dependencies\":[\"/etc/passwd\"]}",
+        "{\"dependencies\":[\"C:/Windows/x\"]}",
+        "{\"dependencies\":[\".\"]}",
+        "{\"dependencies\":[\"a/../b\"]}",
+        "{\"dependencies\":[\"src/*.c\"]}",
+        "{\"dependencies\":[\"!src/a.c\"]}",
+        "{\"dependencies\":[\"src\\\\..\\\\b\"]}"
+    };
+    for (size_t i = 0U; i < sizeof(k_unsafe_outputs) / sizeof(k_unsafe_outputs[0]); ++i) {
+        fci_err_clear(&err);
+        fci_hook_result_t br;
+        memset(&br, 0, sizeof(br));
+        fci_status_t st = fci_hook_parse_output(k_unsafe_outputs[i],
+                                               strlen(k_unsafe_outputs[i]), &br, &err);
+        EXPECT_EQ_U64((uint64_t)st, (uint64_t)FCI_ERR_UNSAFE);
+        fci_hook_result_free(&br);
+    }
+    /* Normalization of safe duplicate separators/dot segments. */
+    static const char k_out_norm[] =
+        "{\"dependencies\":[\"src//sub/./a.foo\",\"src\\\\sub\\\\b.foo\"]}";
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_hook_parse_output(k_out_norm, sizeof(k_out_norm) - 1U, &res, &err), FCI_OK);
+    EXPECT_EQ_U64(res.dependency_count, 2U);
+    EXPECT_STREQ(res.dependencies[0], "src/sub/a.foo");
+    EXPECT_STREQ(res.dependencies[1], "src/sub/b.foo");
+    fci_hook_result_free(&res);
+
+    /* Output reason length limit. */
+    char long_reason[1024];
+    pos = 0U;
+    ok = test_buf_append(long_reason, sizeof(long_reason), &pos,
+                         "{\"dependencies\":[],\"reason\":\"");
+    if (ok) {
+        memset(long_reason + pos, 'r', 300U);
+        pos += 300U;
+        long_reason[pos] = '\0';
+        ok = test_buf_append(long_reason, sizeof(long_reason), &pos, "\"}");
+    }
+    EXPECT_TRUE(ok);
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_hook_parse_output(long_reason, pos, &res, &err), FCI_ERR_LIMIT);
+}
+
+/* ---- Hook execution safety envelope ---- */
+typedef struct {
+    const fci_hook_def_t *hook;
+    const fci_hook_request_t *req;
+    bool ok;
+} hook_test_thread_arg_t;
+
+static void hook_test_thread_fn(void *arg) {
+    hook_test_thread_arg_t *a = (hook_test_thread_arg_t *)arg;
+    fci_hook_result_t res;
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_status_t st = fci_hook_run(a->hook, a->req, &res, &err);
+    a->ok = (st == FCI_OK && res.cacheable && res.dependency_count == 1U);
+    fci_hook_result_free(&res);
+}
+
+static void test_hooks_execution_safety(void) {
+#if defined(FASTCI_FAKE_HOOK)
+    char cwd[FCI_MAX_PATH];
+    char root[FCI_MAX_PATH];
+    char dep[FCI_MAX_PATH];
+    char marker[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), &err), FCI_OK);
+    (void)snprintf(root, sizeof(root), ".fastci_t_hookexec_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep, sizeof(dep), root, "dep.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(marker, sizeof(marker), root, "marker.txt"), FCI_OK);
+    const char *dep_v1 = "dep-v1\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep, dep_v1, strlen(dep_v1), 0644U, &err), FCI_OK);
+
+    char hp[1024];
+    EXPECT_TRUE(test_json_escape(FASTCI_FAKE_HOOK, hp, sizeof(hp)));
+    char reg_json[4096];
+    int rn = snprintf(reg_json, sizeof(reg_json),
+        "{\"hooks\":{\"h\":{\"command\":[\"%s\",\"--mode\",\"valid\",\"--dep\",\"dep.txt\","
+        "\"--digest\",\"k=v1\"],\"timeout_ms\":2000,\"max_output_bytes\":4096}}}", hp);
+    EXPECT_TRUE(rn > 0 && (size_t)rn < sizeof(reg_json));
+
+    fci_hook_registry_t reg;
+    memset(&reg, 0, sizeof(reg));
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_hook_registry_parse_mem(reg_json, (size_t)rn, root, &reg, &err), FCI_OK);
+    const fci_hook_def_t *hook = fci_hook_registry_find(&reg, "h");
+    EXPECT_TRUE(hook != NULL);
+    if (hook == NULL) {
+        fci_hook_registry_free(&reg);
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_hook_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.workspace_root = root;
+    req.kind           = "dep";
+    req.job_id         = "job1";
+
+    fci_hook_result_t res;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_hook_run(hook, &req, &res, &err), FCI_OK);
+    EXPECT_TRUE(res.cacheable);
+    EXPECT_EQ_U64(res.dependency_count, 1U);
+    EXPECT_STREQ(res.dependencies[0], "dep.txt");
+    EXPECT_EQ_U64(res.digest_input_count, 1U);
+    EXPECT_STREQ(res.digest_inputs[0], "k=v1");
+    fci_hook_result_free(&res);
+
+    /* Dependency content and hook identity/config changes alter the key digest. */
+    fci_blake3_t h1, h2, h3;
+    fci_blake3_init(&h1);
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_hook_run_and_hash(hook, &req, NULL, FCI_STATCACHE_STRICT, &h1, NULL, &err), FCI_OK);
+    fci_digest_t d1, d2;
+    fci_blake3_final(&h1, &d1);
+    const char *dep_v2 = "dep-v2-changed\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep, dep_v2, strlen(dep_v2), 0644U, &err), FCI_OK);
+    fci_blake3_init(&h2);
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_hook_run_and_hash(hook, &req, NULL, FCI_STATCACHE_STRICT, &h2, NULL, &err), FCI_OK);
+    fci_blake3_final(&h2, &d2);
+    EXPECT_TRUE(!fci_digest_eq(&d1, &d2));
+
+    fci_hook_registry_t reg2;
+    memset(&reg2, 0, sizeof(reg2));
+    char reg2_json[4096];
+    rn = snprintf(reg2_json, sizeof(reg2_json),
+        "{\"hooks\":{\"h\":{\"command\":[\"%s\",\"--mode\",\"valid\",\"--dep\",\"dep.txt\","
+        "\"--digest\",\"k=v2\"],\"timeout_ms\":2000,\"max_output_bytes\":4096}}}", hp);
+    EXPECT_TRUE(rn > 0 && (size_t)rn < sizeof(reg2_json));
+    EXPECT_EQ_U64(fci_hook_registry_parse_mem(reg2_json, (size_t)rn, root, &reg2, &err), FCI_OK);
+    const fci_hook_def_t *hook2 = fci_hook_registry_find(&reg2, "h");
+    EXPECT_TRUE(hook2 != NULL);
+    fci_blake3_init(&h3);
+    fci_err_clear(&err);
+    if (hook2 != NULL) {
+        EXPECT_EQ_U64(fci_hook_run_and_hash(hook2, &req, NULL, FCI_STATCACHE_STRICT, &h3, NULL, &err), FCI_OK);
+    }
+    fci_digest_t d3;
+    fci_blake3_final(&h3, &d3);
+    EXPECT_TRUE(!fci_digest_eq(&d1, &d3));
+    fci_hook_registry_free(&reg2);
+
+    /* Helper to build an ad-hoc hook def with the mock helper. */
+    const char *arg_invalid[] = {FASTCI_FAKE_HOOK, "--mode", "invalid-json", NULL};
+    const char *arg_unknown[] = {FASTCI_FAKE_HOOK, "--mode", "unknown-field", NULL};
+    const char *arg_missing[] = {FASTCI_FAKE_HOOK, "--mode", "missing-deps", NULL};
+    const char *arg_huge[]    = {FASTCI_FAKE_HOOK, "--mode", "huge", NULL};
+    const char *arg_hugeerr[] = {FASTCI_FAKE_HOOK, "--mode", "huge-stderr", NULL};
+    const char *arg_fail[]    = {FASTCI_FAKE_HOOK, "--mode", "fail", NULL};
+    const char *arg_hangmark[] = {FASTCI_FAKE_HOOK, "--mode", "hang", "--marker",
+                                  "marker.txt", NULL};
+    const char *arg_opaque[]  = {FASTCI_FAKE_HOOK, "--mode", "valid", "--dep", "dep.txt",
+                                 "--cacheable", "0", "--reason", "custom opaque", NULL};
+    const char *arg_unsafe[]  = {FASTCI_FAKE_HOOK, "--mode", "valid", "--dep", "../escape", NULL};
+    const char *arg_ghost[]   = {FASTCI_FAKE_HOOK, "--mode", "valid", "--dep", "ghost.txt", NULL};
+    const char *arg_env[]     = {FASTCI_FAKE_HOOK, "--mode", "env-check", "--dep", "dep.txt", NULL};
+    const char *arg_missing_exe[] = {"fastci_definitely_missing_hook_exe_xyz", NULL};
+    const char *arg_sleep[]   = {FASTCI_FAKE_HOOK, "--mode", "sleep-valid", "--sleep-ms", "60",
+                                 "--dep", "dep.txt", NULL};
+    struct {
+        const char *name;
+        const char **argv;
+        size_t argc;
+        uint64_t timeout_ms;
+        size_t maxout;
+    } cases[] = {
+        {"invalid", arg_invalid, 3U, 2000U, 4096U},
+        {"unknown", arg_unknown, 3U, 2000U, 4096U},
+        {"missingdeps", arg_missing, 3U, 2000U, 4096U},
+        {"huge", arg_huge, 3U, 2000U, 128U},
+        {"hugeerr", arg_hugeerr, 3U, 2000U, 128U},
+        {"fail", arg_fail, 3U, 2000U, 4096U},
+        {"unsafe", arg_unsafe, 5U, 2000U, 4096U},
+        {"missingexe", arg_missing_exe, 1U, 2000U, 4096U},
+        {"opaque", arg_opaque, 9U, 2000U, 4096U},
+        {"ghost", arg_ghost, 5U, 2000U, 4096U}
+    };
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        fci_hook_def_t hd;
+        memset(&hd, 0, sizeof(hd));
+        hd.name             = cases[i].name;
+        hd.command          = cases[i].argv;
+        hd.command_count    = cases[i].argc;
+        hd.timeout_ms       = cases[i].timeout_ms;
+        hd.max_output_bytes = cases[i].maxout;
+        fci_err_clear(&err);
+        fci_hook_result_t rr;
+        memset(&rr, 0, sizeof(rr));
+        fci_status_t st = fci_hook_run(&hd, &req, &rr, &err);
+        if (strcmp(cases[i].name, "opaque") == 0) {
+            EXPECT_EQ_U64((uint64_t)st, (uint64_t)FCI_OK);
+            EXPECT_TRUE(!rr.cacheable);
+            EXPECT_STREQ(rr.reason, "custom opaque");
+            fci_hook_result_free(&rr);
+            fci_err_clear(&err);
+            fci_blake3_t hh;
+            fci_blake3_init(&hh);
+            EXPECT_EQ_U64(fci_hook_run_and_hash(&hd, &req, NULL, FCI_STATCACHE_STRICT,
+                                                &hh, NULL, &err), FCI_ERR_UNSUP);
+            EXPECT_TRUE(strstr(err.msg, "custom opaque") != NULL);
+        } else if (strcmp(cases[i].name, "ghost") == 0) {
+            EXPECT_EQ_U64((uint64_t)st, (uint64_t)FCI_OK);
+            fci_hook_result_free(&rr);
+            fci_err_clear(&err);
+            fci_blake3_t hh;
+            fci_blake3_init(&hh);
+            EXPECT_EQ_U64(fci_hook_run_and_hash(&hd, &req, NULL, FCI_STATCACHE_STRICT,
+                                                &hh, NULL, &err), FCI_ERR_NOTFOUND);
+        } else if (strcmp(cases[i].name, "huge") == 0 ||
+                   strcmp(cases[i].name, "hugeerr") == 0) {
+            EXPECT_EQ_U64((uint64_t)st, (uint64_t)FCI_ERR_LIMIT);
+            EXPECT_TRUE(strstr(err.msg, "exceeded") != NULL);
+            fci_hook_result_free(&rr);
+        } else if (strcmp(cases[i].name, "fail") == 0) {
+            EXPECT_EQ_U64((uint64_t)st, (uint64_t)FCI_ERR_IO);
+            EXPECT_TRUE(strstr(err.msg, "status 7") != NULL);
+            fci_hook_result_free(&rr);
+        } else if (strcmp(cases[i].name, "unsafe") == 0) {
+            EXPECT_EQ_U64((uint64_t)st, (uint64_t)FCI_ERR_UNSAFE);
+            fci_hook_result_free(&rr);
+        } else if (strcmp(cases[i].name, "missingexe") == 0) {
+            EXPECT_TRUE(st != FCI_OK);
+            EXPECT_TRUE(strstr(err.msg, "not found") != NULL ||
+                        strstr(err.msg, "spawn") != NULL);
+            fci_hook_result_free(&rr);
+        } else {
+            EXPECT_EQ_U64((uint64_t)st, (uint64_t)FCI_ERR_PARSE);
+            fci_hook_result_free(&rr);
+        }
+    }
+
+    /* Timeout kills the process tree/group: delayed grandchild marker absent. */
+    {
+        fci_hook_def_t hd;
+        memset(&hd, 0, sizeof(hd));
+        hd.name             = "hang";
+        hd.command          = arg_hangmark;
+        hd.command_count    = 5U;
+        hd.timeout_ms       = 150U;
+        hd.max_output_bytes = 4096U;
+        fci_hook_result_t rr;
+        fci_err_clear(&err);
+        uint64_t t0 = fci_now_ns();
+        fci_status_t st = fci_hook_run(&hd, &req, &rr, &err);
+        uint64_t elapsed = fci_now_ns() - t0;
+        EXPECT_EQ_U64((uint64_t)st, (uint64_t)FCI_ERR_TIMEOUT);
+        EXPECT_TRUE(strstr(err.msg, "timed out") != NULL);
+        EXPECT_TRUE(elapsed < 5000000000ULL);
+        fci_hook_result_free(&rr);
+        test_sleep_ms(1200U);
+        EXPECT_TRUE(!fci_file_exists(marker));
+    }
+
+    /* Sanitized environment: secrets stripped; recursion guards present. */
+    {
+        test_env_slot_t saved[6];
+        saved[0].name = "FASTCI_TEST_SECRET";
+        saved[1].name = "FASTCI_REMOTE_TOKEN";
+        saved[2].name = "FASTCI_DIST_TOKEN";
+        saved[3].name = "FASTCI_HOOK_ACTIVE";
+        saved[4].name = "FASTCI_HOOKS_FILE";
+        saved[5].name = "FASTCI_DEP_HOOK";
+        test_env_save_all(saved, 6U);
+        test_env_set_var("FASTCI_TEST_SECRET", "must-not-leak");
+        test_env_set_var("FASTCI_REMOTE_TOKEN", "must-not-leak");
+        test_env_set_var("FASTCI_DIST_TOKEN", "must-not-leak");
+        test_env_set_var("FASTCI_HOOK_ACTIVE", NULL);
+
+        fci_hook_def_t hd;
+        memset(&hd, 0, sizeof(hd));
+        hd.name             = "env";
+        hd.command          = arg_env;
+        hd.command_count    = 5U;
+        hd.timeout_ms       = 3000U;
+        hd.max_output_bytes = 4096U;
+        fci_hook_result_t rr;
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_hook_run(&hd, &req, &rr, &err), FCI_OK);
+        EXPECT_EQ_U64(rr.dependency_count, 1U);
+        fci_hook_result_free(&rr);
+
+        test_env_set_var("FASTCI_HOOK_ACTIVE", "1");
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_hook_run(&hd, &req, &rr, &err), FCI_ERR_UNSUP);
+        EXPECT_TRUE(strstr(err.msg, "recursion") != NULL);
+        fci_hook_result_free(&rr);
+        test_env_restore_all(saved, 6U);
+    }
+
+    /* Concurrent hook invocations are isolated and complete cleanly. */
+    {
+        fci_hook_def_t hd;
+        memset(&hd, 0, sizeof(hd));
+        hd.name             = "conc";
+        hd.command          = arg_sleep;
+        hd.command_count    = 7U;
+        hd.timeout_ms       = 5000U;
+        hd.max_output_bytes = 4096U;
+        hook_test_thread_arg_t args[4];
+        fci_thread_t *threads[4];
+        memset(args, 0, sizeof(args));
+        for (size_t i = 0U; i < 4U; ++i) {
+            args[i].hook = &hd;
+            args[i].req  = &req;
+        }
+        for (size_t i = 0U; i < 4U; ++i) {
+            threads[i] = fci_thread_create(hook_test_thread_fn, &args[i]);
+        }
+        for (size_t i = 0U; i < 4U; ++i) {
+            if (threads[i] != NULL) {
+                fci_thread_join(threads[i]);
+            }
+        }
+        for (size_t i = 0U; i < 4U; ++i) {
+            EXPECT_TRUE(args[i].ok);
+        }
+    }
+
+    fci_hook_registry_free(&reg);
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- Pipeline E2E: hook cache key/invalidation/fail-closed ---- */
+static void test_hooks_pipeline_e2e(void) {
+#if defined(FASTCI_FAKE_HOOK) && defined(FASTCI_FAKE_CC)
+    char cwd[FCI_MAX_PATH];
+    char root[FCI_MAX_PATH];
+    char abs_root[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH];
+    char dep_a[FCI_MAX_PATH];
+    char dep_b[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), &err), FCI_OK);
+    (void)snprintf(root, sizeof(root), ".fastci_t_hookpipe_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(abs_root, sizeof(abs_root), cwd, root), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(abs_root, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), abs_root, "src.foo"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_a, sizeof(dep_a), abs_root, "dep_a.foo"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_b, sizeof(dep_b), abs_root, "dep_b.foo"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), abs_root, "obj.bin"), FCI_OK);
+    const char *src_body = "source-v1\n";
+    const char *dep_a_v1 = "dep-a-v1\n";
+    const char *dep_b_v1 = "dep-b-v1\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_body, strlen(src_body), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_a, dep_a_v1, strlen(dep_a_v1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_b, dep_b_v1, strlen(dep_b_v1), 0644U, &err), FCI_OK);
+
+    fci_sched_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.max_workers = 2U;
+    sopts.use_cache   = true;
+    sopts.fail_fast   = true;
+
+    char manifest[8192];
+    int  mn = test_hook_manifest_build(
+        manifest, sizeof(manifest),
+        ",\"--mode\",\"valid\",\"--dep\",\"src.foo\",\"--dep\",\"dep_a.foo\","
+        "\"--dep\",\"dep_b.foo\",\"--digest\",\"mode=v1\"",
+        ",\"timeout_ms\":3000", true, NULL);
+    EXPECT_TRUE(mn > 0 && (size_t)mn < sizeof(manifest));
+
+    fci_pipeline_t p;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(manifest, (size_t)mn, abs_root, &p, &err), FCI_OK);
+    fci_run_summary_t s;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s, &err), FCI_OK);
+    EXPECT_TRUE(s.success && s.jobs_passed == 1U && s.jobs_cached == 0U);
+    EXPECT_TRUE(s.runs[0].has_action_key);
+    EXPECT_TRUE(s.runs[0].opaque_reason[0] == '\0');
+    EXPECT_TRUE(fci_file_exists(obj));
+    fci_run_summary_free(&s);
+
+    /* Warm hit after removing output. */
+    (void)fci_remove_file(obj);
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s, &err), FCI_OK);
+    EXPECT_TRUE(s.success && s.jobs_cached == 1U);
+    EXPECT_TRUE(fci_file_exists(obj));
+    fci_run_summary_free(&s);
+
+    /* Mutating a hook-reported dependency invalidates cache. */
+    const char *dep_a_v2 = "dep-a-v2-changed\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_a, dep_a_v2, strlen(dep_a_v2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s, &err), FCI_OK);
+    EXPECT_TRUE(s.success && s.jobs_passed == 1U && s.jobs_cached == 0U);
+    EXPECT_TRUE(fci_file_exists(obj));
+    fci_run_summary_free(&s);
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s, &err), FCI_OK);
+    EXPECT_TRUE(s.success && s.jobs_cached == 1U);
+    fci_run_summary_free(&s);
+
+    /* Mutating the source file (also reported) invalidates cache. */
+    const char *src_v2 = "source-v2-changed\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_v2, strlen(src_v2), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s, &err), FCI_OK);
+    EXPECT_TRUE(s.success && s.jobs_passed == 1U && s.jobs_cached == 0U);
+    fci_run_summary_free(&s);
+
+    /* Changing hook command args/digest inputs invalidates cache. */
+    char manifest2[8192];
+    mn = test_hook_manifest_build(
+        manifest2, sizeof(manifest2),
+        ",\"--mode\",\"valid\",\"--dep\",\"src.foo\",\"--dep\",\"dep_a.foo\","
+        "\"--dep\",\"dep_b.foo\",\"--digest\",\"mode=v2\"",
+        ",\"timeout_ms\":3000", true, NULL);
+    EXPECT_TRUE(mn > 0 && (size_t)mn < sizeof(manifest2));
+    fci_pipeline_t p2;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(manifest2, (size_t)mn, abs_root, &p2, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&p2, &sopts, &s, &err), FCI_OK);
+    EXPECT_TRUE(s.success && s.jobs_passed == 1U && s.jobs_cached == 0U);
+    fci_run_summary_free(&s);
+    EXPECT_EQ_U64(fci_sched_run(&p2, &sopts, &s, &err), FCI_OK);
+    EXPECT_TRUE(s.success && s.jobs_cached == 1U);
+    fci_run_summary_free(&s);
+    fci_pipeline_destroy(&p2);
+
+    /* Changing hook timeout/config invalidates cache even if command is same. */
+    char manifest3[8192];
+    mn = test_hook_manifest_build(
+        manifest3, sizeof(manifest3),
+        ",\"--mode\",\"valid\",\"--dep\",\"src.foo\",\"--dep\",\"dep_a.foo\","
+        "\"--dep\",\"dep_b.foo\",\"--digest\",\"mode=v1\"",
+        ",\"timeout_ms\":2500", true, NULL);
+    EXPECT_TRUE(mn > 0 && (size_t)mn < sizeof(manifest3));
+    fci_pipeline_t p3;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(manifest3, (size_t)mn, abs_root, &p3, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&p3, &sopts, &s, &err), FCI_OK);
+    EXPECT_TRUE(s.success && s.jobs_passed == 1U && s.jobs_cached == 0U);
+    fci_run_summary_free(&s);
+    fci_pipeline_destroy(&p3);
+
+    /* Editing the hook executable content invalidates cache (copy helper, append byte). */
+    char tools_dir[FCI_MAX_PATH];
+    char copy_path[FCI_MAX_PATH];
+#if defined(FCI_OS_WINDOWS)
+    const char *copy_name = "hooktool.exe";
+#else
+    const char *copy_name = "hooktool";
+#endif
+    EXPECT_EQ_U64(fci_path_join(tools_dir, sizeof(tools_dir), abs_root, "tools"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(tools_dir, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(copy_path, sizeof(copy_path), tools_dir, copy_name), FCI_OK);
+    EXPECT_EQ_U64(fci_copy_file(FASTCI_FAKE_HOOK, copy_path, &err), FCI_OK);
+#if !defined(FCI_OS_WINDOWS)
+    EXPECT_EQ_U64((uint64_t)chmod(copy_path, 0755), 0U);
+#endif
+    char rel_cmd[128];
+    (void)snprintf(rel_cmd, sizeof(rel_cmd), "./tools/%s", copy_name);
+    char manifest4[8192];
+    mn = test_hook_manifest_build_ex(
+        manifest4, sizeof(manifest4), rel_cmd,
+        ",\"--mode\",\"valid\",\"--dep\",\"src.foo\",\"--dep\",\"dep_a.foo\","
+        "\"--dep\",\"dep_b.foo\",\"--digest\",\"mode=v1\"",
+        ",\"timeout_ms\":3000", true, NULL);
+    EXPECT_TRUE(mn > 0 && (size_t)mn < sizeof(manifest4));
+    fci_pipeline_t p4;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(manifest4, (size_t)mn, abs_root, &p4, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&p4, &sopts, &s, &err), FCI_OK);
+    EXPECT_TRUE(s.success && s.jobs_passed == 1U && s.jobs_cached == 0U);
+    fci_run_summary_free(&s);
+    EXPECT_EQ_U64(fci_sched_run(&p4, &sopts, &s, &err), FCI_OK);
+    EXPECT_TRUE(s.success && s.jobs_cached == 1U);
+    fci_run_summary_free(&s);
+    EXPECT_EQ_U64(fci_append_file(copy_path, "X", 1U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&p4, &sopts, &s, &err), FCI_OK);
+    EXPECT_TRUE(s.success && s.jobs_passed == 1U && s.jobs_cached == 0U);
+    fci_run_summary_free(&s);
+    fci_pipeline_destroy(&p4);
+
+    /* Unsupported language auto-binding via "languages" + job "lang". */
+    char manifest_lang[8192];
+    mn = test_hook_manifest_build(
+        manifest_lang, sizeof(manifest_lang),
+        ",\"--mode\",\"valid\",\"--dep\",\"src.foo\",\"--dep\",\"dep_a.foo\","
+        "\"--dep\",\"dep_b.foo\"",
+        ",\"languages\":[\"foo\"]", false, ",\"lang\":\"foo\"");
+    EXPECT_TRUE(mn > 0 && (size_t)mn < sizeof(manifest_lang));
+    fci_pipeline_t plang;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(manifest_lang, (size_t)mn, abs_root, &plang, &err), FCI_OK);
+    EXPECT_TRUE(plang.jobs[0].dep_hook != NULL);
+    fci_pipeline_destroy(&plang);
+
+    /* Fail-closed cases: job still runs but never gets a cache hit. */
+    struct {
+        const char *args;
+        const char *fields;
+        const char *expect_substr;
+        bool expect_timeout_bound;
+    } fail_cases[] = {
+        {",\"--mode\",\"fail\"", "", "exited with status", false},
+        {",\"--mode\",\"invalid-json\"", "", "invalid output", false},
+        {",\"--mode\",\"unknown-field\"", "", "unknown field", false},
+        {",\"--mode\",\"missing-deps\"", "", "missing required 'dependencies'", false},
+        {",\"--mode\",\"huge\"", ",\"max_output_bytes\":128", "output exceeded", false},
+        {",\"--mode\",\"valid\",\"--dep\",\"../escape\"", "", "unsafe", false},
+        {",\"--mode\",\"valid\",\"--dep\",\"ghost.foo\"", "", "not found", false},
+        {",\"--mode\",\"hang\"", ",\"timeout_ms\":150", "timed out", true},
+        {",\"--mode\",\"valid\",\"--dep\",\"dep_a.foo\",\"--cacheable\",\"0\",\"--reason\",\"verdict reason\"",
+         "", "cacheable=false", false}
+    };
+    for (size_t ci = 0U; ci < sizeof(fail_cases) / sizeof(fail_cases[0]); ++ci) {
+        char fm[8192];
+        int fn = test_hook_manifest_build(fm, sizeof(fm), fail_cases[ci].args,
+                                          fail_cases[ci].fields, true, NULL);
+        EXPECT_TRUE(fn > 0 && (size_t)fn < sizeof(fm));
+        fci_pipeline_t pf;
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_manifest_parse_mem(fm, (size_t)fn, abs_root, &pf, &err), FCI_OK);
+        for (int pass = 0; pass < 2; ++pass) {
+            fci_run_summary_t sf;
+            fci_err_clear(&err);
+            uint64_t t0 = fci_now_ns();
+            EXPECT_EQ_U64(fci_sched_run(&pf, &sopts, &sf, &err), FCI_OK);
+            uint64_t elapsed = fci_now_ns() - t0;
+            EXPECT_TRUE(sf.success);
+            EXPECT_EQ_U64(sf.jobs_passed, 1U);
+            EXPECT_EQ_U64(sf.jobs_cached, 0U);
+            EXPECT_TRUE(sf.runs[0].state == FCI_JOB_OK);
+            EXPECT_TRUE(!sf.runs[0].has_action_key);
+            EXPECT_TRUE(strstr(sf.runs[0].opaque_reason, "dep_hook") != NULL);
+            EXPECT_TRUE(strstr(sf.runs[0].opaque_reason,
+                               fail_cases[ci].expect_substr) != NULL);
+            if (fail_cases[ci].expect_timeout_bound) {
+                EXPECT_TRUE(elapsed < 5000000000ULL);
+            }
+            fci_run_summary_free(&sf);
+        }
+        fci_pipeline_destroy(&pf);
+    }
+
+    /* Missing hook executable fails closed at runtime (parse still valid). */
+    {
+        char cpp[1024];
+        EXPECT_TRUE(test_json_escape(FASTCI_FAKE_CC, cpp, sizeof(cpp)));
+        char miss[2048];
+        int n = snprintf(miss, sizeof(miss),
+            "{\"cache_dir\":\".cache\",\"hooks\":{\"scanner\":{"
+            "\"command\":[\"fastci_missing_hook_exe_xyz\"]}},"
+            "\"jobs\":[{\"id\":\"j\",\"dep_hook\":\"scanner\","
+            "\"cmd\":[\"%s\",\"-c\",\"src.foo\",\"-o\",\"obj.bin\"],"
+            "\"outputs\":[\"obj.bin\"]}]}", cpp);
+        EXPECT_TRUE(n > 0 && (size_t)n < sizeof(miss));
+        fci_pipeline_t pm;
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_manifest_parse_mem(miss, (size_t)n, abs_root, &pm, &err), FCI_OK);
+        fci_run_summary_t sm;
+        EXPECT_EQ_U64(fci_sched_run(&pm, &sopts, &sm, &err), FCI_OK);
+        EXPECT_TRUE(sm.success && sm.jobs_passed == 1U && sm.jobs_cached == 0U);
+        EXPECT_TRUE(strstr(sm.runs[0].opaque_reason, "dep_hook") != NULL);
+        EXPECT_TRUE(strstr(sm.runs[0].opaque_reason, "not found") != NULL ||
+                    strstr(sm.runs[0].opaque_reason, "spawn") != NULL);
+        fci_run_summary_free(&sm);
+        fci_pipeline_destroy(&pm);
+    }
+
+    fci_pipeline_destroy(&p);
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- ccache E2E: hook-only unsupported source language + fail closed ---- */
+static void test_hooks_ccache_e2e(void) {
+#if defined(FASTCI_FAKE_HOOK) && defined(FASTCI_FAKE_CC)
+    char cwd[FCI_MAX_PATH];
+    char root[FCI_MAX_PATH];
+    char cfg[FCI_MAX_PATH];
+    char src[FCI_MAX_PATH];
+    char dep[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), &err), FCI_OK);
+    (void)snprintf(root, sizeof(root), ".fastci_t_hookcc_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+    char rel_src[FCI_MAX_PATH], rel_dep[FCI_MAX_PATH], rel_obj[FCI_MAX_PATH];
+    char rel_cfg[FCI_MAX_PATH], rel_cache[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(rel_src, sizeof(rel_src), root, "unit.foo"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rel_dep, sizeof(rel_dep), root, "dep.foo"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rel_obj, sizeof(rel_obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rel_cfg, sizeof(rel_cfg), root, "hooks.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(rel_cache, sizeof(rel_cache), root, "ccache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), cwd, rel_src), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep, sizeof(dep), cwd, rel_dep), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), cwd, rel_obj), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cfg, sizeof(cfg), cwd, rel_cfg), FCI_OK);
+    const char *unit_v1 = "unit-v1\n";
+    const char *dep_v1  = "dep-v1\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, unit_v1, strlen(unit_v1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(dep, dep_v1, strlen(dep_v1), 0644U, &err), FCI_OK);
+
+    char args_valid[2048];
+    int an = snprintf(args_valid, sizeof(args_valid),
+        ",\"--mode\",\"valid\",\"--dep\",\"%s\",\"--dep\",\"%s\",\"--digest\",\"k=v1\"",
+        rel_src, rel_dep);
+    EXPECT_TRUE(an > 0 && (size_t)an < sizeof(args_valid));
+    char cfg_json[4096];
+    int cn = test_hook_config_build(cfg_json, sizeof(cfg_json), args_valid,
+                                    ",\"timeout_ms\":3000,\"languages\":[\"foo\"]");
+    EXPECT_TRUE(cn > 0 && (size_t)cn < sizeof(cfg_json));
+    EXPECT_EQ_U64(fci_write_file_atomic(cfg, cfg_json, (size_t)cn, 0644U, &err), FCI_OK);
+
+    test_env_slot_t saved[3];
+    saved[0].name = "FASTCI_HOOKS_FILE";
+    saved[1].name = "FASTCI_DEP_HOOK";
+    saved[2].name = "FASTCI_CC_DISABLE";
+    test_env_save_all(saved, 3U);
+    test_env_set_var("FASTCI_HOOKS_FILE", rel_cfg);
+    test_env_set_var("FASTCI_DEP_HOOK", NULL);
+    test_env_set_var("FASTCI_CC_DISABLE", NULL);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = rel_cache;
+    const char *argv[5] = {FASTCI_FAKE_CC, "-c", rel_src, "-o", rel_obj};
+    fci_ccache_stats_t st;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cacheable && !st.cache_hit && st.exit_code == 0);
+    EXPECT_TRUE(strcmp(st.tool_kind, "hook") == 0);
+    EXPECT_TRUE(fci_file_exists(obj));
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    EXPECT_EQ_U64(fci_read_file(obj, 1024U, &data, &len, &err), FCI_OK);
+    EXPECT_TRUE(data != NULL && strstr((const char *)data, "FAKEOBJ") != NULL);
+    EXPECT_TRUE(data != NULL && strstr((const char *)data, unit_v1) != NULL);
+    free(data);
+    data = NULL;
+
+    /* Warm cache hit restores output. */
+    (void)fci_remove_file(obj);
+    memset(&st, 0, sizeof(st));
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cacheable && st.cache_hit && fci_file_exists(obj));
+
+    /* Hook-reported dependency change invalidates. */
+    const char *dep_v2 = "dep-v2-changed\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep, dep_v2, strlen(dep_v2), 0644U, &err), FCI_OK);
+    memset(&st, 0, sizeof(st));
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cacheable && !st.cache_hit);
+    memset(&st, 0, sizeof(st));
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cacheable && st.cache_hit);
+
+    /* Source change invalidates even if hook omitted it (we hash source always). */
+    const char *unit_v2 = "unit-v2-changed\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, unit_v2, strlen(unit_v2), 0644U, &err), FCI_OK);
+    memset(&st, 0, sizeof(st));
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cacheable && !st.cache_hit);
+
+    /* Hook command/digest config edit invalidates. */
+    char args_v2[2048];
+    int an2 = snprintf(args_v2, sizeof(args_v2),
+        ",\"--mode\",\"valid\",\"--dep\",\"%s\",\"--dep\",\"%s\",\"--digest\",\"k=v2\"",
+        rel_src, rel_dep);
+    EXPECT_TRUE(an2 > 0 && (size_t)an2 < sizeof(args_v2));
+    cn = test_hook_config_build(cfg_json, sizeof(cfg_json), args_v2,
+                                ",\"timeout_ms\":3000,\"languages\":[\"foo\"]");
+    EXPECT_TRUE(cn > 0 && (size_t)cn < sizeof(cfg_json));
+    EXPECT_EQ_U64(fci_write_file_atomic(cfg, cfg_json, (size_t)cn, 0644U, &err), FCI_OK);
+    memset(&st, 0, sizeof(st));
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.cacheable && !st.cache_hit);
+
+    /* Fail-closed verdicts/errors: compiler still runs, never cache-hit. */
+    struct {
+        const char *args;
+        const char *fields;
+        const char *expect;
+    } fail_cases[] = {
+        {",\"--mode\",\"fail\"", ",\"languages\":[\"foo\"]", "dep hook"},
+        {",\"--mode\",\"valid\",\"--dep\",\"%s\",\"--cacheable\",\"0\",\"--reason\",\"verdict reason\"",
+         ",\"languages\":[\"foo\"]", "dep hook"},
+        {",\"--mode\",\"hang\"", ",\"timeout_ms\":150,\"languages\":[\"foo\"]", "timed out"}
+    };
+    for (size_t ci = 0U; ci < sizeof(fail_cases) / sizeof(fail_cases[0]); ++ci) {
+        char fargs[2048];
+        if (strstr(fail_cases[ci].args, "%s") != NULL) {
+            int n = snprintf(fargs, sizeof(fargs), fail_cases[ci].args, rel_dep);
+            EXPECT_TRUE(n > 0 && (size_t)n < sizeof(fargs));
+        } else {
+            (void)snprintf(fargs, sizeof(fargs), "%s", fail_cases[ci].args);
+        }
+        cn = test_hook_config_build(cfg_json, sizeof(cfg_json), fargs,
+                                    fail_cases[ci].fields);
+        EXPECT_TRUE(cn > 0 && (size_t)cn < sizeof(cfg_json));
+        EXPECT_EQ_U64(fci_write_file_atomic(cfg, cfg_json, (size_t)cn, 0644U, &err), FCI_OK);
+        for (int pass = 0; pass < 2; ++pass) {
+            memset(&st, 0, sizeof(st));
+            fci_err_clear(&err);
+            EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+            EXPECT_TRUE(st.exit_code == 0);
+            EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+            EXPECT_TRUE(strstr(st.reason, fail_cases[ci].expect) != NULL);
+            EXPECT_TRUE(fci_file_exists(obj));
+        }
+    }
+
+    /* Missing dependency path + missing hook name/config fail closed. */
+    {
+        char ghost_args[2048];
+        int gn = snprintf(ghost_args, sizeof(ghost_args),
+            ",\"--mode\",\"valid\",\"--dep\",\"%s\",\"--dep\",\"%s/ghost.foo\"",
+            rel_src, root);
+        EXPECT_TRUE(gn > 0 && (size_t)gn < sizeof(ghost_args));
+        cn = test_hook_config_build(cfg_json, sizeof(cfg_json), ghost_args,
+                                    ",\"languages\":[\"foo\"]");
+        EXPECT_TRUE(cn > 0 && (size_t)cn < sizeof(cfg_json));
+        EXPECT_EQ_U64(fci_write_file_atomic(cfg, cfg_json, (size_t)cn, 0644U, &err), FCI_OK);
+        memset(&st, 0, sizeof(st));
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+        EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+        EXPECT_TRUE(strstr(st.reason, "dep hook") != NULL);
+    }
+    test_env_set_var("FASTCI_DEP_HOOK", "missing-hook-name");
+    memset(&st, 0, sizeof(st));
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(strstr(st.reason, "dep hook") != NULL);
+    test_env_set_var("FASTCI_DEP_HOOK", NULL);
+
+    /* Missing config file fails closed while leaving compiler execution intact. */
+    test_env_set_var("FASTCI_HOOKS_FILE", "no_such_hooks_config_file.json");
+    memset(&st, 0, sizeof(st));
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.exit_code == 0);
+    EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(strstr(st.reason, "dep hook") != NULL);
+
+    /* Unconfigured -> preserve existing behavior (unknown source is not cached). */
+    test_env_set_var("FASTCI_HOOKS_FILE", NULL);
+    test_env_set_var("FASTCI_DEP_HOOK", NULL);
+    memset(&st, 0, sizeof(st));
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 5U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.exit_code == 0);
+    EXPECT_TRUE(!st.cacheable && !st.cache_hit);
+    EXPECT_TRUE(strstr(st.reason, "no recognised source file") != NULL);
+
+    test_env_restore_all(saved, 3U);
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -19442,6 +20497,10 @@ int main(int argc, char **argv) {
     RUN_TEST(test_perf_bottlenecks_dag_cond_and_remote_pool);
     RUN_TEST(test_arch_security_hardening_all_five);
     RUN_TEST(test_compiler_exact_deps_kbuild_and_cow);
+    RUN_TEST(test_hooks_manifest_and_output_validation);
+    RUN_TEST(test_hooks_execution_safety);
+    RUN_TEST(test_hooks_pipeline_e2e);
+    RUN_TEST(test_hooks_ccache_e2e);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());
