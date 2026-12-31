@@ -19,6 +19,7 @@
 #include "fastci/dep_scan.h"
 #include "fastci/dist_client.h"
 #include "fastci/hash.h"
+#include "fastci/hooks.h"
 #include "fastci/os.h"
 #include "fastci/remote_cas.h"
 #include "fastci/statcache.h"
@@ -9948,6 +9949,15 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     bool        no_std_inc_pp = false;
     const char *src_file      = NULL;
     const char *obj_file      = NULL;
+    const char *positional_candidate = NULL;
+    bool        src_from_hook_candidate = false;
+    bool        hook_env_present = false;
+    {
+        const char *hfile = fci_getenv("FASTCI_HOOKS_FILE");
+        const char *hname = fci_getenv("FASTCI_DEP_HOOK");
+        hook_env_present = (hfile != NULL && hfile[0] != '\0') ||
+                           (hname != NULL && hname[0] != '\0');
+    }
     char        implicit_obj[FCI_MAX_PATH];
     char        implicit_dep[FCI_MAX_PATH];
     const char *dep_file      = NULL;
@@ -10240,8 +10250,22 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                 src_file = a;
             }
         } else {
+            if (hook_env_present && positional_candidate == NULL) {
+                positional_candidate = a;
+            }
             norm_flags[flag_count++] = a;
         }
+    }
+
+    /* With an external dep hook configured, allow an otherwise unrecognised
+     * source extension to flow into the hook-only cache path. If no hook
+     * matches, the normal "no recognised source file" bail still applies. */
+    if (!bail && hook_env_present && compile_only && src_file == NULL &&
+        obj_file != NULL && positional_candidate != NULL &&
+        !has_c_source_ext(positional_candidate) &&
+        !link_input_ext(positional_candidate)) {
+        src_file = positional_candidate;
+        src_from_hook_candidate = true;
     }
 
     /* cl accepts /Fo<directory>\ and writes <directory>\<source>.obj. MSBuild's
@@ -10495,8 +10519,37 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     fci_lang_t src_lang = (x_lang_override != FCI_LANG_AUTO)
                               ? x_lang_override
                               : fci_lang_detect_ext(src_file);
+    bool src_lang_unknown = (src_lang == FCI_LANG_AUTO);
     if (src_lang == FCI_LANG_AUTO) {
         src_lang = FCI_LANG_C;
+    }
+
+    /* Optional external dependency scanner hook (ccache config via
+     * FASTCI_HOOKS_FILE / FASTCI_DEP_HOOK or language auto-selection).
+     * Any hook failure/cacheable=false verdict fails closed to direct exec. */
+    bool          hook_selected = false;
+    fci_digest_t  hook_digest;
+    size_t        hook_dep_count = 0U;
+    memset(&hook_digest, 0, sizeof(hook_digest));
+    if (hook_env_present) {
+        fci_err_t    herr;
+        fci_err_clear(&herr);
+        fci_status_t hst = fci_hook_eval_ccache(cwd,
+                                                (const char *const *)argv, argc,
+                                                tname, src_file, obj_file, NULL,
+                                                &hook_digest, &hook_selected,
+                                                &hook_dep_count, &herr);
+        if (hst != FCI_OK) {
+            (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                           "dep hook: %s",
+                           herr.msg[0] != '\0' ? herr.msg : fci_status_str(hst));
+            goto bail_direct;
+        }
+        if (!hook_selected && src_from_hook_candidate) {
+            (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                           "no recognised source file");
+            goto bail_direct;
+        }
     }
 
     /* Compute the compiler + flags + env prefix hash ONCE up front. Its digest
@@ -10555,6 +10608,10 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         }
     }
     cc_hash_diag_and_codegen_env(&prefix_h);
+    if (hook_selected) {
+        hash_str(&prefix_h, "dep_hook");
+        fci_blake3_update(&prefix_h, hook_digest.bytes, 32U);
+    }
 
     fci_digest_t prefix_digest;
     fci_blake3_final(&prefix_h, &prefix_digest);
@@ -10571,6 +10628,43 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         hash_str(&prefix_h, obj_file != NULL ? obj_file : "");
         hash_str(&prefix_h, mj_file);
         hash_str(&prefix_h, cwd);
+    }
+
+    /* Hook-only cache path for unsupported source languages/tools: the hook
+     * supplies the full dependency set (validated/hashed above) and the tool
+     * writes a single declared output (-o / /Fo). */
+    if (hook_selected && src_lang_unknown && src_file != NULL && obj_file != NULL) {
+        fci_blake3_t hh = prefix_h;
+        hash_str(&hh, "hook_lang");
+        hash_str(&hh, src_file);
+        fci_digest_t src_dig;
+        fci_err_t    serr;
+        fci_err_clear(&serr);
+        fci_status_t sst = fci_blake3_file(src_file, &src_dig, NULL, &serr);
+        if (sst != FCI_OK) {
+            (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                           "dep hook source hash: %s",
+                           serr.msg[0] != '\0' ? serr.msg : fci_status_str(sst));
+            goto bail_direct;
+        }
+        fci_blake3_update(&hh, src_dig.bytes, 32U);
+        fci_digest_t obj_key;
+        fci_blake3_final(&hh, &obj_key);
+        st_local.scan_ns        = fci_now_ns() - t_scan;
+        st_local.headers_hashed = hook_dep_count;
+        st_local.cacheable      = true;
+        const char *hook_outs[1] = { obj_file };
+        cc_dir_vec_free(&scan_dirs);
+        free(heap_argbuf);
+        rsp_vec_free(&rsp_expanded);
+        fci_status_t hrc = exec_with_blob_cache(opts, argv, argc, "hook", src_file,
+                                                hook_outs, 1U, NULL, false, true,
+                                                &obj_key, &cas, t_total, &st_local,
+                                                err);
+        if (stats_out != NULL) {
+            *stats_out = st_local;
+        }
+        return hrc;
     }
 
     const char *cc_outs[3];

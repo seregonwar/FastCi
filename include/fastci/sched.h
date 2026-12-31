@@ -44,6 +44,7 @@ typedef struct {
     char           *stderr_buf;
     size_t          stderr_len;
     char            error_msg[256];
+    char            opaque_reason[256]; /* why the step was marked uncacheable/opaque */
 } fci_job_run_t;
 
 typedef struct {

@@ -4,6 +4,7 @@
  */
 #include "fastci/manifest.h"
 
+#include "hooks_internal.h"
 #include "json_pal.h"
 
 #include <ctype.h>
@@ -435,6 +436,87 @@ static fci_status_t parse_str_array(fci_arena_t *a, const JsonValue *arr_v,
     return FCI_OK;
 }
 
+typedef struct {
+    fci_pipeline_t      *p;
+    expansion_budget_t  *budget;
+} manifest_hook_expand_ctx_t;
+
+static char *manifest_hook_expand(fci_arena_t *a, const char *s, size_t len,
+                                  void *ctx, fci_err_t *err) {
+    manifest_hook_expand_ctx_t *hc = (manifest_hook_expand_ctx_t *)ctx;
+    if (hc == NULL || hc->p == NULL) {
+        (void)fci_err_set(err, FCI_ERR_INVAL, "invalid hook expansion context");
+        return NULL;
+    }
+    return expand_vars(a, s, len, hc->p->workspace_root, NULL, 0, NULL, 0,
+                       hc->p->global_env, hc->p->global_env_count,
+                       hc->budget, err);
+}
+
+static fci_status_t parse_hook_registry_field(fci_pipeline_t *p, const JsonValue *hooks_v,
+                                              expansion_budget_t *budget,
+                                              fci_err_t *err) {
+    p->hooks      = NULL;
+    p->hook_count = 0U;
+    if (hooks_v == NULL) {
+        return FCI_OK;
+    }
+    if (!json_is_object(hooks_v)) {
+        return fci_err_set(err, FCI_ERR_PARSE, "'hooks' must be a JSON object");
+    }
+    uint32_t count = 0U;
+    (void)json_get_obj_len(hooks_v, &count);
+    if ((size_t)count > (size_t)FCI_HOOK_MAX_HOOKS) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "too many hooks (%u > %u)",
+                           count, (unsigned)FCI_HOOK_MAX_HOOKS);
+    }
+    if (count == 0U) {
+        return FCI_OK;
+    }
+    fci_hook_def_t *hooks = (fci_hook_def_t *)fci_arena_calloc(&p->arena, (size_t)count,
+                                                               sizeof(fci_hook_def_t));
+    if (hooks == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "arena OOM for hooks registry");
+    }
+    manifest_hook_expand_ctx_t hctx;
+    hctx.p      = p;
+    hctx.budget = budget;
+    for (uint32_t i = 0U; i < count; ++i) {
+        const char *key  = NULL;
+        uint32_t    klen = 0U;
+        JsonValue  *hobj = NULL;
+        if (json_obj_iter(hooks_v, i, &key, &klen, &hobj) != JSON_OK) {
+            return fci_err_set(err, FCI_ERR_PARSE, "failed iterating 'hooks' object");
+        }
+        if (klen == 0U || klen > (uint32_t)FCI_HOOK_NAME_MAX ||
+            memchr(key, '\0', (size_t)klen) != NULL) {
+            return fci_err_set(err, FCI_ERR_PARSE, "invalid hook name");
+        }
+        char namebuf[FCI_HOOK_NAME_MAX + 1U];
+        memcpy(namebuf, key, (size_t)klen);
+        namebuf[klen] = '\0';
+        if (!fci_hook_name_is_valid(namebuf)) {
+            return fci_err_set(err, FCI_ERR_PARSE, "invalid hook name '%s'", namebuf);
+        }
+        for (size_t k = 0U; k < (size_t)i; ++k) {
+            if (hooks[k].name != NULL && strcmp(hooks[k].name, namebuf) == 0) {
+                return fci_err_set(err, FCI_ERR_PARSE, "duplicate hook name '%s'",
+                                   namebuf);
+            }
+        }
+        fci_status_t st = fci_hook_def_parse_json(&p->arena, hobj, namebuf,
+                                                  p->workspace_root,
+                                                  manifest_hook_expand, &hctx,
+                                                  &hooks[i], err);
+        if (st != FCI_OK) {
+            return st;
+        }
+        p->hook_count = (size_t)i + 1U;
+    }
+    p->hooks = hooks;
+    return FCI_OK;
+}
+
 /* Canonicalize a validated safe relative output path: use '/' separators, drop
  * duplicate separators and '.' segments, trim trailing separators. A path that
  * resolves to the workspace root is kept as ".". Case is preserved; overlap
@@ -716,6 +798,8 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
         }
     }
     out->scan_deps_lang = FCI_LANG_AUTO;
+    out->lang_name      = "auto";
+    bool lang_explicit  = false;
     if (json_obj_get(jobj, "scan_deps", &v) == JSON_OK) {
         fci_status_t st = parse_str_array(a, v, "scan_deps", FCI_MAX_INPUTS, true,
                                           p->workspace_root, mat, mat_n,
@@ -750,6 +834,8 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
             return err ? err->code : FCI_ERR_PARSE;
         }
         out->scan_deps_lang = fci_lang_from_name(lexp);
+        out->lang_name      = lexp;
+        lang_explicit       = true;
     }
     if (json_obj_get(jobj, "include_dirs", &v) == JSON_OK ||
         json_obj_get(jobj, "search_dirs", &v) == JSON_OK) {
@@ -763,6 +849,67 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
         }
     }
 
+    /* Optional external dependency scanner hook reference */
+    out->dep_hook      = NULL;
+    out->dep_hook_name = NULL;
+    JsonValue *dh_v    = NULL;
+    if (json_obj_get(jobj, "dep_hook", &dh_v) == JSON_OK) {
+        if (!json_is_string(dh_v)) {
+            return fci_err_set(err, FCI_ERR_PARSE,
+                               "job '%s' dep_hook must be a string", out->id);
+        }
+        const char *dhs  = NULL;
+        uint32_t    dhln = 0U;
+        (void)json_get_string(dh_v, &dhs, &dhln);
+        if (dhln == 0U || memchr(dhs, '\0', (size_t)dhln) != NULL) {
+            return fci_err_set(err, FCI_ERR_PARSE,
+                               "job '%s' dep_hook must be a non-empty hook name", out->id);
+        }
+        char *dhexp = expand_vars(a, dhs, (size_t)dhln, p->workspace_root,
+                                  mat, mat_n, out->env, out->env_count,
+                                  p->global_env, p->global_env_count, budget, err);
+        if (dhexp == NULL) {
+            return err ? err->code : FCI_ERR_PARSE;
+        }
+        if (strlen(dhexp) > (size_t)FCI_HOOK_NAME_MAX ||
+            !fci_hook_name_is_valid(dhexp)) {
+            return fci_err_set(err, FCI_ERR_PARSE,
+                               "job '%s' invalid dep_hook name '%s'", out->id, dhexp);
+        }
+        const fci_hook_def_t *found = NULL;
+        for (size_t hi = 0U; hi < p->hook_count; ++hi) {
+            if (p->hooks[hi].name != NULL && strcmp(p->hooks[hi].name, dhexp) == 0) {
+                found = &p->hooks[hi];
+                break;
+            }
+        }
+        if (found == NULL) {
+            return fci_err_set(err, FCI_ERR_PARSE,
+                               "job '%s' dep_hook references unknown hook '%s'",
+                               out->id, dhexp);
+        }
+        out->dep_hook      = found;
+        out->dep_hook_name = found->name;
+    } else if (lang_explicit) {
+        const fci_hook_def_t *found = NULL;
+        size_t                matches = 0U;
+        for (size_t hi = 0U; hi < p->hook_count; ++hi) {
+            if (fci_hook_language_matches(&p->hooks[hi], out->lang_name)) {
+                found = &p->hooks[hi];
+                matches++;
+            }
+        }
+        if (matches > 1U) {
+            return fci_err_set(err, FCI_ERR_PARSE,
+                               "job '%s' lang '%s' matches multiple hooks; set dep_hook explicitly",
+                               out->id, out->lang_name);
+        }
+        if (matches == 1U && found != NULL) {
+            out->dep_hook      = found;
+            out->dep_hook_name = found->name;
+        }
+    }
+
     /* Numeric & boolean resource hints */
     out->cpu_slots     = 1U;
     out->mem_mb        = 256U;
@@ -770,7 +917,8 @@ static fci_status_t parse_single_job(fci_pipeline_t *p, const JsonValue *jobj,
     out->timeout_ms    = 0ULL;
     out->weight        = 10U;
     out->cacheable     = (out->inputs_count > 0 || out->critical_inputs_count > 0 ||
-                          out->outputs_count > 0 || out->scan_c_deps_count > 0);
+                          out->outputs_count > 0 || out->scan_c_deps_count > 0 ||
+                          out->dep_hook != NULL);
     out->allow_failure = false;
 
     int64_t iv = 0;
@@ -1683,6 +1831,16 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
         fci_status_t st = parse_env_obj(&out->arena, v, out->workspace_root,
                                         NULL, 0, NULL, 0, &exp_budget,
                                         &out->global_env, &out->global_env_count, err);
+        if (st != FCI_OK) {
+            json_arena_destroy(ja);
+            fci_arena_destroy(&out->arena);
+            return st;
+        }
+    }
+
+    /* Optional external dependency scanner hooks registry */
+    if (json_obj_get(root, "hooks", &v) == JSON_OK) {
+        fci_status_t st = parse_hook_registry_field(out, v, &exp_budget, err);
         if (st != FCI_OK) {
             json_arena_destroy(ja);
             fci_arena_destroy(&out->arena);
