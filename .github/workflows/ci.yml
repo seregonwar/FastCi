@@ -169,10 +169,6 @@ jobs:
           ctest --test-dir build-native --timeout 300 --output-on-failure
           ./build-native/fastci bench --size-mb 8
 
-      - name: Dashboard tests
-        if: matrix.cc == 'gcc' && matrix.arch == 'x86_64' && matrix.sanitize == 'OFF'
-        run: python3 -m unittest discover -s tools/dashboard -v
-
       - name: Python FFI binding tests
         if: matrix.cc == 'gcc' && matrix.arch == 'x86_64' && matrix.sanitize == 'OFF'
         env:
@@ -230,6 +226,41 @@ jobs:
           rm -rf .fastci-dogfood
           ./build-native/fastci run fastci.json --report report-warm.json
           grep -Eq '"jobs_cached"[[:space:]]*:[[:space:]]*5' report-warm.json
+
+  dashboard:
+    name: Dashboard and worker-net (Rust / GPUI)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GPUI Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libx11-dev libx11-xcb-dev libvulkan1
+
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Test secure worker network
+        run: cargo test --manifest-path tools/dashboard/worker-net/Cargo.toml --locked
+
+      - name: Test dashboard
+        run: cargo test --manifest-path tools/dashboard/Cargo.toml --locked
+
+      - name: Check formatting
+        run: |
+          rustup component add rustfmt
+          cargo fmt --manifest-path tools/dashboard/Cargo.toml -- --check
+          cargo fmt --manifest-path tools/dashboard/worker-net/Cargo.toml -- --check
 
   static-analysis:
     name: Static analysis (cppcheck)

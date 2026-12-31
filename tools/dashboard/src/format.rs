@@ -52,7 +52,11 @@ pub fn commas(value: u64) -> String {
 /// `1 job` / `2 jobs`, with comma-grouped numbers.
 pub fn count(n: u64, one: &str) -> String {
     let many = format!("{one}s");
-    format!("{} {}", commas(n), if n == 1 { one.to_owned() } else { many })
+    format!(
+        "{} {}",
+        commas(n),
+        if n == 1 { one.to_owned() } else { many }
+    )
 }
 
 pub fn parse_timestamp(text: &str) -> Option<DateTime<FixedOffset>> {
@@ -253,26 +257,48 @@ mod tests {
     #[test]
     fn status_kinds_and_labels() {
         let ok = status_info("completed", Some("success"));
-        assert_eq!((ok.kind, ok.icon, ok.label.as_str()), (StatusKind::Ok, "✓", "success"));
+        assert_eq!(
+            (ok.kind, ok.icon, ok.label.as_str()),
+            (StatusKind::Ok, "✓", "success")
+        );
         let bad = status_info("completed", Some("timed_out"));
-        assert_eq!((bad.kind, bad.icon, bad.label.as_str()), (StatusKind::Bad, "✕", "timed out"));
+        assert_eq!(
+            (bad.kind, bad.icon, bad.label.as_str()),
+            (StatusKind::Bad, "✕", "timed out")
+        );
         let cancelled = status_info("completed", Some("cancelled"));
-        assert_eq!((cancelled.kind, cancelled.label.as_str()), (StatusKind::Off, "cancelled"));
+        assert_eq!(
+            (cancelled.kind, cancelled.label.as_str()),
+            (StatusKind::Off, "cancelled")
+        );
         let running = status_info("in_progress", None);
-        assert_eq!((running.kind, running.icon, running.label.as_str()), (StatusKind::Run, "●", "in progress"));
+        assert_eq!(
+            (running.kind, running.icon, running.label.as_str()),
+            (StatusKind::Run, "●", "in progress")
+        );
         let unknown = status_info("completed", None);
-        assert_eq!((unknown.kind, unknown.label.as_str()), (StatusKind::Off, "unknown"));
+        assert_eq!(
+            (unknown.kind, unknown.label.as_str()),
+            (StatusKind::Off, "unknown")
+        );
         for conclusion in ["failure", "startup_failure"] {
-            assert_eq!(status_info("completed", Some(conclusion)).kind, StatusKind::Bad);
+            assert_eq!(
+                status_info("completed", Some(conclusion)).kind,
+                StatusKind::Bad
+            );
         }
         assert_eq!(event_label("workflow_dispatch"), "workflow dispatch");
     }
 
     #[test]
     fn url_validation_rejects_non_github_and_control_characters() {
-        assert!(is_safe_github_url("https://github.com/owner/repo/actions/runs/1"));
+        assert!(is_safe_github_url(
+            "https://github.com/owner/repo/actions/runs/1"
+        ));
         assert!(!is_safe_github_url("http://github.com/owner/repo"));
-        assert!(!is_safe_github_url("https://github.com.evil.example/owner/repo"));
+        assert!(!is_safe_github_url(
+            "https://github.com.evil.example/owner/repo"
+        ));
         assert!(!is_safe_github_url("https://github.com@evil.example/"));
         assert!(!is_safe_github_url("javascript:alert(1)"));
         assert!(!is_safe_github_url("file:///etc/passwd"));

@@ -74,8 +74,7 @@ pub struct FilterInput {
 impl EventEmitter<InputChanged> for FilterInput {}
 
 fn sanitize_single_line(text: &str) -> String {
-    text.replace("\r\n", " ")
-        .replace(['\r', '\n'], " ")
+    text.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
 
 impl FilterInput {
@@ -384,7 +383,11 @@ impl EntityInputHandler for FilterInput {
         cx.notify();
     }
 
-    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
         Some(self.content.encode_utf16().count())
     }
 

@@ -11,6 +11,11 @@ macro_rules! icon {
     };
 }
 
+/// Upper orange slash of the FastCi mark (alpha mask, tinted by the UI).
+pub const LOGO_TOP: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><path d="M36 18H86L70 36H29Z" fill="black"/></svg>"##;
+/// Lower cream slash of the FastCi mark (alpha mask, tinted by the UI).
+pub const LOGO_BOTTOM: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><path d="M27 42H68L52 60H38L31 78H13Z" fill="black"/></svg>"##;
+
 icon!(
     REFRESH,
     r#"<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>"#
@@ -62,11 +67,11 @@ icon!(
     ALERT,
     r#"<path d="M12 3 2.5 20h19z"/><path d="M12 9v5"/><path d="M12 17h.01"/>"#
 );
-icon!(INFO, r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/>"#);
 icon!(
-    TERMINAL,
-    r#"<path d="m5 7 5 5-5 5"/><path d="M12 17h7"/>"#
+    INFO,
+    r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/>"#
 );
+icon!(TERMINAL, r#"<path d="m5 7 5 5-5 5"/><path d="M12 17h7"/>"#);
 icon!(PLUS, r#"<path d="M12 5v14M5 12h14"/>"#);
 icon!(
     CLOCK,
@@ -80,10 +85,7 @@ icon!(
     DATABASE,
     r#"<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12v7c0 1.7 3.6 3 8 3s8-1.3 8-3v-7"/>"#
 );
-icon!(
-    ACTIVITY,
-    r#"<path d="M3 12h4l3-8 4 16 3-8h4"/>"#
-);
+icon!(ACTIVITY, r#"<path d="M3 12h4l3-8 4 16 3-8h4"/>"#);
 icon!(
     POWER,
     r#"<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/>"#

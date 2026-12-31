@@ -90,20 +90,13 @@ pub fn parse_stats(text: &str) -> Option<StatsSnapshot> {
 
 fn delta(first: &StatsSnapshot, last: &StatsSnapshot) -> CacheDelta {
     let subtract = |a: u64, b: u64| a.checked_sub(b);
-    let (
-        Some(hits),
-        Some(remote_hits),
-        Some(misses),
-        Some(uncacheable),
-        Some(failed),
-    ) = (
+    let (Some(hits), Some(remote_hits), Some(misses), Some(uncacheable), Some(failed)) = (
         subtract(last.hits, first.hits),
         subtract(last.remote_hits, first.remote_hits),
         subtract(last.misses, first.misses),
         subtract(last.uncacheable, first.uncacheable),
         subtract(last.failed, first.failed),
-    )
-    else {
+    ) else {
         return CacheDelta::Reset;
     };
 
@@ -121,9 +114,7 @@ fn delta(first: &StatsSnapshot, last: &StatsSnapshot) -> CacheDelta {
     let new_hits = hits.saturating_add(remote_hits);
     let saved_s = if new_hits == 0 {
         Some(0.0)
-    } else if last.estimated_saved_s <= 0.0
-        || (first_hits > 0 && first.estimated_saved_s <= 0.0)
-    {
+    } else if last.estimated_saved_s <= 0.0 || (first_hits > 0 && first.estimated_saved_s <= 0.0) {
         None
     } else {
         let average_miss = |snapshot: &StatsSnapshot| {
@@ -421,7 +412,10 @@ mod tests {
         assert!((job.saved_s.unwrap() - 19.0361).abs() < 1e-9);
         let pipeline = &job.pipelines[0];
         assert_eq!((pipeline.name.as_str(), pipeline.reused), ("a [b]", 5));
-        assert_eq!((pipeline.executed, pipeline.failed, pipeline.skipped), (1, 0, 2));
+        assert_eq!(
+            (pipeline.executed, pipeline.failed, pipeline.skipped),
+            (1, 0, 2)
+        );
         assert!(pipeline.ok);
     }
 
@@ -491,11 +485,20 @@ mod tests {
             ("\"estimated_saved_s\":11.0", "\"estimated_saved_s\":-0.1"),
             ("\"remote_hits\":1", "\"remote_hits\":-1"),
             ("\"uncacheable_reasons\":{}", "\"uncacheable_reasons\":[]"),
-            ("\"uncacheable_reasons\":{}", "\"uncacheable_reasons\":{\"x\":-2}"),
-            ("\"uncacheable_reasons\":{}", "\"uncacheable_reasons\":{\"x\":1.5}"),
+            (
+                "\"uncacheable_reasons\":{}",
+                "\"uncacheable_reasons\":{\"x\":-2}",
+            ),
+            (
+                "\"uncacheable_reasons\":{}",
+                "\"uncacheable_reasons\":{\"x\":1.5}",
+            ),
             ("\"cache_dir\":\"/c\"", "\"cache_dir\":7"),
         ] {
-            assert!(json_text.contains(from), "fixture lacks {from}: {json_text}");
+            assert!(
+                json_text.contains(from),
+                "fixture lacks {from}: {json_text}"
+            );
             let mutated = json_text.replace(from, to);
             assert!(
                 parse_stats(&mutated).is_none(),

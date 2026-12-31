@@ -38,10 +38,7 @@ impl fmt::Display for GhError {
                 "GitHub CLI (gh) is not installed. Get it from https://cli.github.com."
             ),
             GhError::Timeout => write!(f, "GitHub did not answer within 90 seconds."),
-            GhError::TooOld => write!(
-                f,
-                "This GitHub CLI is too old. Update gh to 2.81 or later."
-            ),
+            GhError::TooOld => write!(f, "This GitHub CLI is too old. Update gh to 2.81 or later."),
             GhError::Failed(message) | GhError::Protocol(message) | GhError::Auth(message) => {
                 write!(f, "{message}")
             }
@@ -271,6 +268,94 @@ fn parse_json(text: &str, context: &str) -> Result<Value, GhError> {
     serde_json::from_str(text).map_err(|error| protocol(format!("{context}: {error}")))
 }
 
+const REPO_PAGE_PARALLELISM: usize = 4;
+
+fn split_http_response(output: &str) -> Result<(&str, &str), GhError> {
+    let crlf = output.find("\r\n\r\n").map(|index| (index, index + 4));
+    let lf = output.find("\n\n").map(|index| (index, index + 2));
+    let (headers, body_start) = match (crlf, lf) {
+        (Some((crlf_index, crlf_end)), Some((lf_index, lf_end))) => {
+            if crlf_index <= lf_index {
+                (&output[..crlf_index], crlf_end)
+            } else {
+                (&output[..lf_index], lf_end)
+            }
+        }
+        (Some((index, end)), None) => (&output[..index], end),
+        (None, Some((index, end))) => (&output[..index], end),
+        (None, None) => return Err(protocol("repos: missing HTTP headers")),
+    };
+    let body = output[body_start..].trim_start_matches(['\r', '\n']);
+    if body.is_empty() {
+        return Err(protocol("repos: empty response body"));
+    }
+    Ok((headers, body))
+}
+
+fn parse_last_page(headers: &str) -> Result<u32, GhError> {
+    let mut has_next = false;
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("link") {
+            continue;
+        }
+        for part in value.split(',') {
+            let lower = part.to_ascii_lowercase();
+            if lower.contains("rel=\"next\"") {
+                has_next = true;
+            }
+            if !lower.contains("rel=\"last\"") {
+                continue;
+            }
+            let Some(query_start) = part.find('?') else {
+                return Err(protocol("repos: invalid Link header"));
+            };
+            let query = &part[query_start + 1..];
+            let query_end = query.find('>').unwrap_or(query.len());
+            let page_value = query[..query_end]
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("page="));
+            let page: u32 = page_value
+                .and_then(|value| {
+                    let digits: String = value
+                        .chars()
+                        .take_while(|c: &char| c.is_ascii_digit())
+                        .collect();
+                    digits.parse().ok()
+                })
+                .filter(|page| *page >= 1)
+                .ok_or_else(|| protocol("repos: invalid Link header"))?;
+            return Ok(page);
+        }
+    }
+    if has_next {
+        return Err(protocol("repos: Link header is missing the last page"));
+    }
+    Ok(1)
+}
+
+fn parse_repos_page(body: &str) -> Result<Vec<Repo>, GhError> {
+    let root = parse_json(body, "repos")?;
+    let items = root
+        .as_array()
+        .ok_or_else(|| protocol("repos: expected an array of repositories"))?;
+    let mut repos = Vec::with_capacity(items.len());
+    for item in items {
+        let object = item
+            .as_object()
+            .ok_or_else(|| protocol("repos: repository is not an object"))?;
+        let name = required_str(object, "full_name", "repo")?.to_owned();
+        if validate_repo(&name).is_err() {
+            return Err(protocol("repos: invalid full_name"));
+        }
+        let private = required_bool(object, "private", "repo")?;
+        repos.push(Repo { name, private });
+    }
+    Ok(repos)
+}
+
 fn required_str<'a>(
     object: &'a Map<String, Value>,
     key: &str,
@@ -382,7 +467,11 @@ impl GithubClient {
     }
 
     fn store_log(&self, key: JobKey, parsed: ParsedLog) {
-        if !parsed.uses_fastci && parsed.saved_s.is_none() && parsed.pipelines.is_empty() && parsed.caches.is_empty() {
+        if !parsed.uses_fastci
+            && parsed.saved_s.is_none()
+            && parsed.pipelines.is_empty()
+            && parsed.caches.is_empty()
+        {
             return;
         }
         let mut cache = self.parsed.lock().expect("parsed log cache");
@@ -411,14 +500,7 @@ impl GithubClient {
     fn token_for(&self, login: &str) -> Result<String, GhError> {
         validate_account(login)?;
         let output = self.run(
-            &[
-                "auth",
-                "token",
-                "--hostname",
-                "github.com",
-                "--user",
-                login,
-            ],
+            &["auth", "token", "--hostname", "github.com", "--user", login],
             None,
         )?;
         let token = output.trim().to_owned();
@@ -473,43 +555,112 @@ impl GithubClient {
     }
 
     /// Lists every repository visible to `login`, newest push first.
+    ///
+    /// The first page is fetched with HTTP headers so the `Link` header reveals
+    /// the last page; remaining pages are then fetched in parallel.
     pub fn repos(&self, login: &str) -> Result<Vec<Repo>, GhError> {
         validate_account(login)?;
         let token = self.token_for(login)?;
-        let output = self.run(
-            &[
-                "api",
-                "--paginate",
-                "--slurp",
-                "user/repos?per_page=100&sort=pushed",
-            ],
-            Some(&token),
-        )?;
-        let root = parse_json(&output, "repos")?;
-        let pages = root
-            .as_array()
-            .ok_or_else(|| protocol("repos: expected an array of pages"))?;
-        let mut seen = HashSet::new();
-        let mut repos = Vec::new();
-        for page in pages {
-            let items = page
-                .as_array()
-                .ok_or_else(|| protocol("repos: page is not an array"))?;
-            for item in items {
-                let object = item
-                    .as_object()
-                    .ok_or_else(|| protocol("repos: repository is not an object"))?;
-                let name = required_str(object, "full_name", "repo")?.to_owned();
-                if validate_repo(&name).is_err() {
-                    return Err(protocol("repos: invalid full_name"));
-                }
-                let private = required_bool(object, "private", "repo")?;
-                if seen.insert(name.clone()) {
-                    repos.push(Repo { name, private });
+        let (mut repos, last_page) = self.fetch_first_repo_page(&token)?;
+        if last_page > 1 {
+            let rest = self.fetch_remaining_repo_pages(&token, last_page)?;
+            let mut seen: HashSet<String> = repos.iter().map(|repo| repo.name.clone()).collect();
+            for repo in rest {
+                if seen.insert(repo.name.clone()) {
+                    repos.push(repo);
                 }
             }
         }
         Ok(repos)
+    }
+
+    /// Fetches only the first page of repositories (up to 100) and reports
+    /// the last page from the `Link` header, so the UI can show projects
+    /// without waiting for every page.
+    pub fn repos_first_page(&self, login: &str) -> Result<(Vec<Repo>, u32), GhError> {
+        validate_account(login)?;
+        let token = self.token_for(login)?;
+        self.fetch_first_repo_page(&token)
+    }
+
+    /// Fetches and merges pages `2..=last_page` of the repository list.
+    pub fn repos_remaining_pages(&self, login: &str, last_page: u32) -> Result<Vec<Repo>, GhError> {
+        validate_account(login)?;
+        if last_page <= 1 {
+            return Ok(Vec::new());
+        }
+        let token = self.token_for(login)?;
+        self.fetch_remaining_repo_pages(&token, last_page)
+    }
+
+    fn fetch_first_repo_page(&self, token: &str) -> Result<(Vec<Repo>, u32), GhError> {
+        let output = self.run(
+            &[
+                "api",
+                "--include",
+                "user/repos?per_page=100&sort=pushed&page=1",
+            ],
+            Some(token),
+        )?;
+        let (headers, body) = split_http_response(&output)?;
+        let last_page = parse_last_page(headers)?;
+        let repos = parse_repos_page(body)?;
+        Ok((repos, last_page))
+    }
+
+    fn fetch_remaining_repo_pages(
+        &self,
+        token: &str,
+        last_page: u32,
+    ) -> Result<Vec<Repo>, GhError> {
+        if last_page <= 1 {
+            return Ok(Vec::new());
+        }
+        let mut page_results: Vec<Option<Result<Vec<Repo>, GhError>>> =
+            (0..(last_page - 1) as usize).map(|_| None).collect();
+        let remaining = REPO_PAGE_PARALLELISM.min((last_page - 1) as usize);
+        let next = AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let results = Mutex::new(&mut page_results);
+        let pages = (2..=last_page).collect::<Vec<_>>();
+        std::thread::scope(|scope| {
+            for _ in 0..remaining {
+                scope.spawn(|| loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&page) = pages.get(index) else {
+                        break;
+                    };
+                    let result = self.fetch_repos_page(token, page);
+                    if result.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    if let Ok(mut slot) = results.lock() {
+                        slot[index] = Some(result);
+                    }
+                });
+            }
+        });
+
+        let mut seen = HashSet::new();
+        let mut repos = Vec::new();
+        for slot in page_results {
+            let page = slot.ok_or_else(|| protocol("repos: missing page"))??;
+            for repo in page {
+                if seen.insert(repo.name.clone()) {
+                    repos.push(repo);
+                }
+            }
+        }
+        Ok(repos)
+    }
+
+    fn fetch_repos_page(&self, token: &str, page: u32) -> Result<Vec<Repo>, GhError> {
+        let path = format!("user/repos?per_page=100&sort=pushed&page={page}");
+        let output = self.run(&["api", &path], Some(token))?;
+        parse_repos_page(&output)
     }
 
     /// Fetches one page of 50 workflow runs.
@@ -631,7 +782,9 @@ impl GithubClient {
             .entry(key.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
-        let _flight_guard = flight.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _flight_guard = flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(parsed) = self.cached_log(&key) {
             self.in_flight
                 .lock()
@@ -667,7 +820,10 @@ impl GithubClient {
                 }
             }
         };
-        self.in_flight.lock().expect("in-flight log map").remove(&key);
+        self.in_flight
+            .lock()
+            .expect("in-flight log map")
+            .remove(&key);
         drop(_flight_guard);
         response
     }
@@ -712,6 +868,16 @@ mod tests {
 
     fn join(args: &[String]) -> String {
         args.join(" ")
+    }
+
+    fn http_ok(body: &str) -> String {
+        format!("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{body}")
+    }
+
+    fn http_ok_with_last_page(body: &str, last: u32) -> String {
+        format!(
+            "HTTP/2.0 200 OK\r\nLink: <https://api.github.com/user/repos?per_page=100&sort=pushed&page=2>; rel=\"next\", <https://api.github.com/user/repos?per_page=100&sort=pushed&page={last}>; rel=\"last\"\r\n\r\n{body}"
+        )
     }
 
     fn token_login(args: &[String]) -> Option<&str> {
@@ -835,12 +1001,12 @@ mod tests {
                 assert_eq!(args[0], "api");
                 assert_eq!(
                     join(args),
-                    "api --paginate --slurp user/repos?per_page=100&sort=pushed"
+                    "api --include user/repos?per_page=100&sort=pushed&page=1"
                 );
                 let token = token.expect("token passed to api");
-                Ok(format!(
-                    "[[{{\"full_name\":\"{token}/repo\",\"private\":false}}]]"
-                ))
+                Ok(http_ok(&format!(
+                    "[{{\"full_name\":\"{token}/repo\",\"private\":false}}]"
+                )))
             },
             16,
         );
@@ -849,7 +1015,9 @@ mod tests {
             assert_eq!(repos[0].name, format!("token-of-{login}/repo"));
         }
         let calls = calls.lock().unwrap();
-        assert!(calls.iter().all(|(args, _)| !args.iter().any(|a| a == "switch")));
+        assert!(calls
+            .iter()
+            .all(|(args, _)| !args.iter().any(|a| a == "switch")));
         assert!(calls.iter().any(|(args, token)| {
             join(args) == "auth token --hostname github.com --user one" && token.is_none()
         }));
@@ -929,33 +1097,72 @@ mod tests {
     }
 
     #[test]
-    fn repos_slurp_all_pages_and_deduplicate() {
+    fn repos_pages_are_fetched_concurrently_and_deduplicate() {
+        let barrier = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+        let barrier_for_mock = barrier.clone();
         let (client, calls) = mock(
-            |args, token| {
+            move |args, token| {
                 if args[0] == "auth" {
                     return Ok("t\n".into());
                 }
-                assert_eq!(
-                    join(args),
-                    "api --paginate --slurp user/repos?per_page=100&sort=pushed"
-                );
                 assert_eq!(token, Some("t"));
-                Ok(r#"[ [{"full_name":"a/one","private":false},{"full_name":"a/two","private":true}], [{"full_name":"a/two","private":true},{"full_name":"a/three","private":false}] ]"#.into())
+                if args[1] == "--include" {
+                    assert_eq!(
+                        join(args),
+                        "api --include user/repos?per_page=100&sort=pushed&page=1"
+                    );
+                    return Ok(http_ok_with_last_page(
+                        r#"[{"full_name":"a/one","private":false},{"full_name":"a/two","private":true}]"#,
+                        3,
+                    ));
+                }
+                let (lock, condvar) = &*barrier_for_mock;
+                let mut arrived = lock.lock().unwrap();
+                *arrived += 1;
+                condvar.notify_all();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while *arrived < 2 && Instant::now() < deadline {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let (guard, timeout) = condvar.wait_timeout(arrived, remaining).unwrap();
+                    arrived = guard;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                assert_eq!(
+                    *arrived, 2,
+                    "pages 2 and 3 should be requested concurrently"
+                );
+                drop(arrived);
+                match args[1].as_str() {
+                    "user/repos?per_page=100&sort=pushed&page=2" => Ok(
+                        r#"[{"full_name":"a/two","private":true},{"full_name":"a/three","private":false}]"#
+                            .to_owned(),
+                    ),
+                    "user/repos?per_page=100&sort=pushed&page=3" => Ok(
+                        r#"[{"full_name":"a/four","private":true},{"full_name":"a/one","private":false}]"#
+                            .to_owned(),
+                    ),
+                    other => panic!("unexpected page request: {other}"),
+                }
             },
             16,
         );
         let repos = client.repos("a").unwrap();
         let names: Vec<&str> = repos.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, vec!["a/one", "a/two", "a/three"]);
+        assert_eq!(names, vec!["a/one", "a/two", "a/three", "a/four"]);
+        assert!(!repos[0].private);
         assert!(repos[1].private);
-        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert!(!repos[2].private);
+        assert!(repos[3].private);
+        assert_eq!(calls.lock().unwrap().len(), 4);
 
         let (empty_client, _) = mock(
             |args, _| {
                 if args[0] == "auth" {
                     Ok("t".into())
                 } else {
-                    Ok("[[]]".into())
+                    Ok(http_ok("[]"))
                 }
             },
             16,
@@ -963,20 +1170,21 @@ mod tests {
         assert_eq!(empty_client.repos("a").unwrap(), Vec::new());
 
         for bad in [
+            "{",
             "{}",
             "[1]",
-            "[[null]]",
-            "[[{\"full_name\":\"a/b\"}]]",
-            "[[{\"full_name\":\"a/..\",\"private\":false}]]",
-            "[[{\"full_name\":\"bad owner/repo\",\"private\":false}]]",
-            "[[{\"full_name\":\"a/b\",\"private\":\"yes\"}]]",
+            "[null]",
+            r#"[{"full_name":"a/b"}]"#,
+            r#"[{"full_name":"a/..","private":false}]"#,
+            r#"[{"full_name":"bad owner/repo","private":false}]"#,
+            r#"[{"full_name":"a/b","private":"yes"}]"#,
         ] {
             let (client, _) = mock(
                 move |args, _| {
                     if args[0] == "auth" {
                         Ok("t".into())
                     } else {
-                        Ok(bad.to_owned())
+                        Ok(http_ok(bad))
                     }
                 },
                 16,
@@ -986,6 +1194,89 @@ mod tests {
                 "expected protocol error for {bad}"
             );
         }
+
+        // A response without HTTP headers is treated as a protocol error.
+        let (client, _) = mock(
+            |args, _| {
+                if args[0] == "auth" {
+                    Ok("t".into())
+                } else {
+                    Ok("[]".into())
+                }
+            },
+            16,
+        );
+        assert!(matches!(client.repos("a"), Err(GhError::Protocol(_))));
+
+        // Malformed pagination hints never silently truncate the list.
+        for link in [
+            "Link: <https://api.github.com/user/repos?page=abc>; rel=\"last\"\r\n\r\n[]",
+            "Link: <https://api.github.com/user/repos?page=2>; rel=\"next\"\r\n\r\n[]",
+        ] {
+            let response = format!("HTTP/2.0 200 OK\r\n{link}");
+            let (client, _) = mock(
+                move |args, _| {
+                    if args[0] == "auth" {
+                        Ok("t".into())
+                    } else {
+                        Ok(response.clone())
+                    }
+                },
+                16,
+            );
+            assert!(matches!(client.repos("a"), Err(GhError::Protocol(_))));
+        }
+
+        // An error on a later page is surfaced instead of returning a partial list.
+        let (client, _) = mock(
+            |args, _| {
+                if args[0] == "auth" {
+                    Ok("t".into())
+                } else if args[1] == "--include" {
+                    Ok(http_ok_with_last_page(
+                        r#"[{"full_name":"a/one","private":false}]"#,
+                        2,
+                    ))
+                } else {
+                    Err(GhError::Failed("page 2 failed".into()))
+                }
+            },
+            16,
+        );
+        assert_eq!(
+            client.repos("a").unwrap_err(),
+            GhError::Failed("page 2 failed".into())
+        );
+    }
+
+    #[test]
+    fn repos_first_and_remaining_pages_can_be_fetched_separately() {
+        let (client, calls) = mock(
+            |args, _| {
+                if args[0] == "auth" {
+                    return Ok("t".into());
+                }
+                if args[1] == "--include" {
+                    return Ok(http_ok_with_last_page(
+                        r#"[{"full_name":"a/one","private":false}]"#,
+                        2,
+                    ));
+                }
+                assert_eq!(join(args), "api user/repos?per_page=100&sort=pushed&page=2");
+                Ok(r#"[{"full_name":"a/two","private":true}]"#.into())
+            },
+            16,
+        );
+        let (first, last_page) = client.repos_first_page("a").unwrap();
+        assert_eq!(last_page, 2);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].name, "a/one");
+        let rest = client.repos_remaining_pages("a", last_page).unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].name, "a/two");
+        assert!(rest[0].private);
+        assert!(client.repos_remaining_pages("a", 1).unwrap().is_empty());
+        assert_eq!(calls.lock().unwrap().len(), 4);
     }
 
     #[test]
@@ -1168,7 +1459,7 @@ mod tests {
             args == &vec![
                 "api".to_owned(),
                 "--allow-escape-sequences".to_owned(),
-                "repos/owner/repo/actions/jobs/105/logs".to_owned()
+                "repos/owner/repo/actions/jobs/105/logs".to_owned(),
             ] && token.as_deref() == Some("token-of-one")
         }));
         assert!(calls.iter().all(|(args, token)| {

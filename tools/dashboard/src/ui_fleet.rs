@@ -112,7 +112,12 @@ pub(crate) fn render_fleet(
         children.push(render_jobs_section(app, palette, cx));
         children.push(render_fleet_activity(app, palette));
     }
-    div().flex().flex_col().gap(px(16.)).children(children).into_any_element()
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .children(children)
+        .into_any_element()
 }
 
 fn render_fleet_summary(app: &DashboardApp, palette: Palette) -> AnyElement {
@@ -514,7 +519,12 @@ fn render_workers_section(
                 .into_any_element(),
         );
     }
-    div().flex().flex_col().gap(px(10.)).children(children).into_any_element()
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .children(children)
+        .into_any_element()
 }
 
 fn render_worker_card(
@@ -818,9 +828,11 @@ fn render_dispatch_panel(
                         .text_color(color(palette.ink2))
                         .hover(move |style| style.bg(color(palette.muted)))
                 })
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.select_fleet_role(role, cx)
-                }))
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_fleet_role(role, cx)
+                    }),
+                )
                 .child(icon(
                     icon_data,
                     13.,
@@ -865,9 +877,7 @@ fn render_dispatch_panel(
                     .text_color(color(palette.ink2))
                     .hover(move |style| style.bg(color(palette.muted)))
             })
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.select_fleet_target(None, cx)
-            }))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.select_fleet_target(None, cx)))
             .child("Auto")
             .child(format!("({idle_count} idle)"))
             .into_any_element(),
@@ -912,11 +922,11 @@ fn render_dispatch_panel(
         if lacks_role {
             chip = chip.opacity(0.5);
         } else {
-            chip = chip.cursor_pointer().on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    this.select_fleet_target(Some(worker_id.clone()), cx)
-                },
-            ));
+            chip =
+                chip.cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_fleet_target(Some(worker_id.clone()), cx)
+                    }));
         }
         target_chips.push(chip.child(label).into_any_element());
     }
@@ -1276,11 +1286,7 @@ fn render_jobs_section(
                         .flex_shrink_0()
                         .text_right()
                         .text_size(px(12.))
-                        .text_color(color(if code == 0 {
-                            palette.ink3
-                        } else {
-                            palette.bad
-                        }))
+                        .text_color(color(if code == 0 { palette.ink3 } else { palette.bad }))
                         .child(format!("exit {code}")),
                 );
             }
@@ -1303,7 +1309,12 @@ fn render_jobs_section(
     {
         children.push(render_job_inspector(job, app, palette, cx));
     }
-    div().flex().flex_col().gap(px(10.)).children(children).into_any_element()
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .children(children)
+        .into_any_element()
 }
 
 fn render_job_inspector(

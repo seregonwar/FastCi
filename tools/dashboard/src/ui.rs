@@ -23,10 +23,43 @@ use crate::ui_fleet::render_fleet;
 const SETUP: &str = "- uses: seregonwar/FastCi@v0.5.0\n  with:\n    enable-cmake-launcher: 'true'\n# ... build steps ...\n- run: fastci stats --json   # after the build\n  if: always()";
 
 const NOTE_SINGLE: &str = "Only one cache snapshot in the log. Its totals cover every run that shared the cache, so this run cannot be told apart.";
-const NOTE_RESET: &str = "The cache statistics were reset during the job, so this run cannot be told apart.";
+const NOTE_RESET: &str =
+    "The cache statistics were reset during the job, so this run cannot be told apart.";
 const UNKNOWN_SAVED: &str = "Time saved is unknown: the cache has no compile times to compare the hits with, or hits took longer than compiling.";
 
-const LOGO: &[u8] = include_bytes!("../../../assets/logo.svg");
+const LOGO_TOP_HEX: u32 = 0xFF805D;
+const LOGO_BOTTOM_HEX: u32 = 0xFAF4E9;
+const LOGO_BG_HEX: u32 = 0x1C1A18;
+
+fn fastci_logo(size: f32) -> AnyElement {
+    let radius = size * (17.0 / 96.0);
+    div()
+        .relative()
+        .size(px(size))
+        .flex_shrink_0()
+        .rounded(px(radius))
+        .overflow_hidden()
+        .bg(color(LOGO_BG_HEX))
+        .child(
+            gpui::svg()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .data(icons::LOGO_TOP)
+                .size(px(size))
+                .text_color(color(LOGO_TOP_HEX)),
+        )
+        .child(
+            gpui::svg()
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .data(icons::LOGO_BOTTOM)
+                .size(px(size))
+                .text_color(color(LOGO_BOTTOM_HEX)),
+        )
+        .into_any_element()
+}
 
 pub(crate) fn mono_font() -> &'static str {
     #[cfg(target_os = "windows")]
@@ -87,9 +120,11 @@ fn render_app(app: &DashboardApp, palette: Palette, cx: &mut Context<DashboardAp
         .text_color(color(palette.ink2))
         .text_size(px(15.))
         .line_height(px(22.))
-        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-            this.on_key_down(event, window, cx)
-        }))
+        .on_key_down(
+            cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.on_key_down(event, window, cx)
+            }),
+        )
         .child(sidebar)
         .child(main)
         .into_any_element()
@@ -132,26 +167,26 @@ fn render_sidebar(
         .child(icon(icons::SEARCH, 15., palette.ink3))
         .child(filter_input)
         .when(!app.filter_text.is_empty(), |d| {
-                d.child(
-                    div()
-                        .id("clear-filter")
-                        .role(Role::Button)
-                        .aria_label("Clear project filter")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .size(px(28.))
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .hover(move |style| style.bg(color(palette.muted)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.filter_input
-                                .update(cx, |input, cx| input.clear(window, cx));
-                            this.focus_filter(window, cx);
-                        }))
-                        .child(icon(icons::X, 14., palette.ink3)),
-                )
-            });
+            d.child(
+                div()
+                    .id("clear-filter")
+                    .role(Role::Button)
+                    .aria_label("Clear project filter")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(color(palette.muted)))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.filter_input
+                            .update(cx, |input, cx| input.clear(window, cx));
+                        this.focus_filter(window, cx);
+                    }))
+                    .child(icon(icons::X, 14., palette.ink3)),
+            )
+        });
 
     let brand = div()
         .flex()
@@ -164,7 +199,7 @@ fn render_sidebar(
             MouseButton::Left,
             cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_account_menu(cx)),
         )
-        .child(gpui::svg().data(LOGO).size(px(28.)).flex_shrink_0())
+        .child(fastci_logo(28.))
         .child(
             div()
                 .text_size(px(18.))
@@ -273,8 +308,7 @@ fn render_sidebar(
         .children(menu);
 
     let view_tabs = render_view_tabs(app, palette, cx);
-    let mut children: Vec<AnyElement> =
-        vec![brand.into_any_element(), view_tabs];
+    let mut children: Vec<AnyElement> = vec![brand.into_any_element(), view_tabs];
     if app.view == AppView::Fleet {
         children.push(render_fleet_sidebar(app, palette, cx));
     } else {
@@ -459,12 +493,7 @@ fn render_fleet_sidebar(
                         .flex_row()
                         .items_center()
                         .gap(px(6.))
-                        .child(
-                            div()
-                                .size(px(8.))
-                                .rounded(px(4.))
-                                .bg(color(palette.ok)),
-                        )
+                        .child(div().size(px(8.)).rounded(px(4.)).bg(color(palette.ok)))
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -528,12 +557,7 @@ fn render_fleet_sidebar(
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.select_fleet_worker(Some(worker_id.clone()), cx)
                         }))
-                        .child(
-                            div()
-                                .size(px(7.))
-                                .rounded(px(4.))
-                                .bg(color(dot_color)),
-                        )
+                        .child(div().size(px(7.)).rounded(px(4.)).bg(color(dot_color)))
                         .child(
                             div()
                                 .flex_1()
@@ -602,11 +626,9 @@ fn render_account_menu(
             .cursor_pointer()
             .when(is_current, move |d| d.bg(color(palette.muted)))
             .hover(move |style| style.bg(color(palette.muted)))
-            .on_click(
-                cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.select_account(login.clone(), cx)
-                }),
-            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.select_account(login.clone(), cx)
+            }))
             .child(avatar(&account.login, palette, 24.))
             .child(
                 div()
@@ -631,7 +653,9 @@ fn render_account_menu(
                         )
                     }),
             )
-            .when(is_current, |d| d.child(icon(icons::CHECK, 14., palette.link)));
+            .when(is_current, |d| {
+                d.child(icon(icons::CHECK, 14., palette.link))
+            });
         rows.push(row.into_any_element());
     }
     let copied_command = app.copied.as_deref() == Some("gh-auth-login");
@@ -826,6 +850,21 @@ fn render_repos_pane(
                 rows.push(row.into_any_element());
             }
         }
+        if state.repos_loading_more {
+            rows.push(muted_line("Loading more projects…", palette));
+        } else if let Some(error) = &state.repos_more_error {
+            rows.push(
+                div()
+                    .px(px(8.))
+                    .pt(px(4.))
+                    .text_size(px(12.))
+                    .text_color(color(palette.ink3))
+                    .child(format!(
+                        "Some projects could not be loaded. Refresh to retry. ({error})"
+                    ))
+                    .into_any_element(),
+            );
+        }
     }
     div()
         .id("repos-scroll")
@@ -837,11 +876,7 @@ fn render_repos_pane(
         .into_any_element()
 }
 
-fn render_main(
-    app: &DashboardApp,
-    palette: Palette,
-    cx: &mut Context<DashboardApp>,
-) -> AnyElement {
+fn render_main(app: &DashboardApp, palette: Palette, cx: &mut Context<DashboardApp>) -> AnyElement {
     let state = &app.state;
     let title = match app.view {
         AppView::Ci => state.title(),
@@ -869,9 +904,7 @@ fn render_main(
             .text_color(color(palette.ink))
             .child(icon(icons::REFRESH, 15., palette.ink2));
         if loading {
-            button = button
-                .opacity(0.6)
-                .child("Refreshing…");
+            button = button.opacity(0.6).child("Refreshing…");
         } else {
             button = button
                 .cursor_pointer()
@@ -896,11 +929,13 @@ fn render_main(
         .rounded(px(6.))
         .cursor_pointer()
         .hover(move |style| style.bg(color(palette.muted)))
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            this.toggle_theme(window, cx)
-        }))
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_theme(window, cx)))
         .child(icon(
-            if palette.dark { icons::SUN } else { icons::MOON },
+            if palette.dark {
+                icons::SUN
+            } else {
+                icons::MOON
+            },
             16.,
             palette.ink2,
         ));
@@ -1117,7 +1152,11 @@ fn header_subtitle(app: &DashboardApp) -> Option<String> {
             format!(
                 "Encrypted private-LAN worker network · {} worker{} · port {}",
                 app.fleet.workers.len(),
-                if app.fleet.workers.len() == 1 { "" } else { "s" },
+                if app.fleet.workers.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
                 addr.port()
             )
         } else {
@@ -1125,9 +1164,18 @@ fn header_subtitle(app: &DashboardApp) -> Option<String> {
         });
     }
     if let Some((login, repo)) = state.current_scope() {
-        if let Some(run) = state.selected_run.and_then(|id| state.detail.as_ref().map(|d| &d.run).or_else(|| state.runs.iter().find(|r| r.id == id))) {
+        if let Some(run) = state.selected_run.and_then(|id| {
+            state
+                .detail
+                .as_ref()
+                .map(|d| &d.run)
+                .or_else(|| state.runs.iter().find(|r| r.id == id))
+        }) {
             let branch = run.branch.clone().unwrap_or_else(|| "–".to_owned());
-            return Some(format!("{login}/{repo} · {} #{} · {branch}", run.workflow, run.number));
+            return Some(format!(
+                "{login}/{repo} · {} #{} · {branch}",
+                run.workflow, run.number
+            ));
         }
         return Some(format!("{login}/{repo}"));
     }
@@ -1197,7 +1245,11 @@ fn render_status_bar(app: &DashboardApp, palette: Palette) -> AnyElement {
             )
         })
         .child(div().whitespace_nowrap().child(right))
-        .child(div().whitespace_nowrap().child(concat!("v", env!("CARGO_PKG_VERSION"))))
+        .child(
+            div()
+                .whitespace_nowrap()
+                .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+        )
         .into_any_element()
 }
 
@@ -1212,11 +1264,7 @@ fn format_updated_age(elapsed: std::time::Duration) -> String {
     }
 }
 
-fn render_runs(
-    app: &DashboardApp,
-    palette: Palette,
-    cx: &mut Context<DashboardApp>,
-) -> AnyElement {
+fn render_runs(app: &DashboardApp, palette: Palette, cx: &mut Context<DashboardApp>) -> AnyElement {
     let state = &app.state;
     let mut children: Vec<AnyElement> = Vec::new();
     children.push(runs_header(palette));
@@ -1250,9 +1298,7 @@ fn render_runs(
             .text_size(px(14.))
             .text_color(color(palette.ink));
         if state.runs_loading_more {
-            button = button
-                .opacity(0.65)
-                .child("Loading older runs…");
+            button = button.opacity(0.65).child("Loading older runs…");
         } else {
             button = button
                 .cursor_pointer()
@@ -1284,7 +1330,11 @@ fn render_runs(
                 .into_any_element(),
         );
     }
-    div().flex().flex_col().children(children).into_any_element()
+    div()
+        .flex()
+        .flex_col()
+        .children(children)
+        .into_any_element()
 }
 
 fn runs_header(palette: Palette) -> AnyElement {
@@ -1332,10 +1382,7 @@ fn render_run_row(
     div()
         .id(format!("run-{}", run.id))
         .role(Role::Button)
-        .aria_label(format!(
-            "{}: {}, {}",
-            run.title, run.workflow, status.label
-        ))
+        .aria_label(format!("{}: {}, {}", run.title, run.workflow, status.label))
         .flex()
         .flex_row()
         .items_center()
@@ -1617,7 +1664,11 @@ fn render_detail(
     if summary.with_data_count > 0 {
         children.push(render_method(app, palette, cx));
     }
-    div().flex().flex_col().children(children).into_any_element()
+    div()
+        .flex()
+        .flex_col()
+        .children(children)
+        .into_any_element()
 }
 
 fn jobs_header(palette: Palette) -> AnyElement {
@@ -1634,9 +1685,21 @@ fn jobs_header(palette: Palette) -> AnyElement {
         .child(div().w(px(16.)).flex_shrink_0().child(""))
         .child(div().w(px(96.)).flex_shrink_0().child("Status"))
         .child(div().flex_1().min_w(px(0.)).child("Job"))
-        .child(div().w(px(96.)).flex_shrink_0().text_right().child("Duration"))
+        .child(
+            div()
+                .w(px(96.))
+                .flex_shrink_0()
+                .text_right()
+                .child("Duration"),
+        )
         .child(div().w(px(160.)).flex_shrink_0().child(""))
-        .child(div().w(px(120.)).flex_shrink_0().text_right().child("Saved"))
+        .child(
+            div()
+                .w(px(120.))
+                .flex_shrink_0()
+                .text_right()
+                .child("Saved"),
+        )
         .into_any_element()
 }
 
@@ -1731,12 +1794,8 @@ fn render_tiles(
     } else {
         "No data".to_owned()
     };
-    let reused_note = (summary.steps > 0).then(|| {
-        format!(
-            "in {}",
-            count(summary.pipelines_count as u64, "fastci run")
-        )
-    });
+    let reused_note = (summary.steps > 0)
+        .then(|| format!("in {}", count(summary.pipelines_count as u64, "fastci run")));
     let duration = run_duration(run, Utc::now());
     div()
         .flex()
@@ -1761,9 +1820,7 @@ fn render_tiles(
             format!(
                 "Compiler cache hits: {}{}",
                 hit_value,
-                hit_note
-                    .map(|note| format!(", {note}"))
-                    .unwrap_or_default()
+                hit_note.map(|note| format!(", {note}")).unwrap_or_default()
             ),
             palette,
         ))
@@ -1895,20 +1952,15 @@ fn render_job(
         .when(expanded, move |d| d.bg(color(palette.subtle)))
         .hover(move |style| style.bg(color(palette.subtle)))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_job(id, cx)))
-        .child(
-            div()
-                .w(px(16.))
-                .flex_shrink_0()
-                .child(icon(
-                    if expanded {
-                        icons::CHEVRON_DOWN
-                    } else {
-                        icons::CHEVRON_RIGHT
-                    },
-                    14.,
-                    palette.ink3,
-                )),
-        )
+        .child(div().w(px(16.)).flex_shrink_0().child(icon(
+            if expanded {
+                icons::CHEVRON_DOWN
+            } else {
+                icons::CHEVRON_RIGHT
+            },
+            14.,
+            palette.ink3,
+        )))
         .child(
             div()
                 .w(px(96.))
@@ -1957,9 +2009,7 @@ fn render_job(
         .flex()
         .flex_col()
         .child(summary_row)
-        .when(expanded, |d| {
-            d.child(render_job_body(job, palette, cx))
-        })
+        .when(expanded, |d| d.child(render_job_body(job, palette, cx)))
         .into_any_element()
 }
 
@@ -2271,10 +2321,12 @@ fn render_pipelines(pipelines: &[Pipeline], palette: Palette) -> AnyElement {
                     .text_color(color(palette.ink2))
                     .when(index == 0, |d| d.truncate())
                     .when(index == 1, move |d| {
-                        d.text_color(color(result_color)).font_weight(FontWeight::SEMIBOLD)
+                        d.text_color(color(result_color))
+                            .font_weight(FontWeight::SEMIBOLD)
                     })
                     .when(index == 7, |d| {
-                        d.text_color(color(palette.ink)).font_weight(FontWeight::SEMIBOLD)
+                        d.text_color(color(palette.ink))
+                            .font_weight(FontWeight::SEMIBOLD)
                     })
                     .when(index >= 2, |d| d.text_right());
                 cell.child(value).into_any_element()
@@ -2449,11 +2501,7 @@ fn status_badge(status: &StatusInfo, palette: Palette) -> AnyElement {
         .text_color(color(hex))
         .whitespace_nowrap();
     if let Some(bg) = bg {
-        badge = badge
-            .px(px(7.))
-            .py(px(2.))
-            .rounded(px(4.))
-            .bg(color(bg));
+        badge = badge.px(px(7.)).py(px(2.)).rounded(px(4.)).bg(color(bg));
     }
     badge
         .child(status.icon)
@@ -2645,7 +2693,11 @@ fn loading_detail_panel(run: Option<&RunInfo>, palette: Palette) -> AnyElement {
             .child("Reading job logs… Large runs can take a few seconds.")
             .into_any_element(),
     );
-    div().flex().flex_col().children(children).into_any_element()
+    div()
+        .flex()
+        .flex_col()
+        .children(children)
+        .into_any_element()
 }
 
 fn skeleton_row(palette: Palette, index: usize) -> AnyElement {
@@ -2861,7 +2913,9 @@ pub(crate) fn primary_button(
         .text_color(color(palette.hero_text))
         .hover(move |style| style.bg(color(palette.selected_hover)))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| action(this, cx)))
-        .when_some(icon_data, |d, data| d.child(icon(data, 15., palette.hero_text)))
+        .when_some(icon_data, |d, data| {
+            d.child(icon(data, 15., palette.hero_text))
+        })
         .child(label.to_owned())
         .into_any_element()
 }
@@ -2958,15 +3012,13 @@ pub(crate) fn code_with_copy(
                 .text_color(color(palette.ink2))
                 .child(text.to_owned()),
         )
-        .child(
-            div().flex().flex_row().justify_end().child(copy_chip(
-                key,
-                text,
-                if copied { "Copied" } else { "Copy" },
-                palette,
-                cx,
-            )),
-        )
+        .child(div().flex().flex_row().justify_end().child(copy_chip(
+            key,
+            text,
+            if copied { "Copied" } else { "Copy" },
+            palette,
+            cx,
+        )))
         .into_any_element()
 }
 
@@ -2998,12 +3050,7 @@ fn muted_line(text: &str, palette: Palette) -> AnyElement {
         .into_any_element()
 }
 
-fn link(
-    id: impl Into<gpui::ElementId>,
-    text: &str,
-    url: String,
-    palette: Palette,
-) -> AnyElement {
+fn link(id: impl Into<gpui::ElementId>, text: &str, url: String, palette: Palette) -> AnyElement {
     div()
         .id(id)
         .role(Role::Link)
@@ -3024,4 +3071,3 @@ fn link(
         .child(icon(icons::EXTERNAL, 13., palette.link))
         .into_any_element()
 }
-

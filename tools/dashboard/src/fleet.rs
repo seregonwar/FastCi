@@ -132,10 +132,7 @@ pub fn parse_args(input: &str) -> Result<Vec<String>, String> {
             }
             '\\' => match chars.peek().copied() {
                 Some(next)
-                    if next.is_whitespace()
-                        || next == '"'
-                        || next == '\''
-                        || next == '\\' =>
+                    if next.is_whitespace() || next == '"' || next == '\'' || next == '\\' =>
                 {
                     chars.next();
                     current.push(next);
@@ -241,7 +238,10 @@ impl FleetState {
     }
 
     pub fn is_running(&self) -> bool {
-        self.server.as_ref().map(|s| s.is_running()).unwrap_or(false)
+        self.server
+            .as_ref()
+            .map(|s| s.is_running())
+            .unwrap_or(false)
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
@@ -337,7 +337,11 @@ impl FleetState {
     pub fn drain_events(&mut self) -> bool {
         let mut changed = false;
         loop {
-            let event = match self.events.as_ref().and_then(|events| events.try_recv().ok()) {
+            let event = match self
+                .events
+                .as_ref()
+                .and_then(|events| events.try_recv().ok())
+            {
                 Some(event) => event,
                 None => break,
             };
@@ -429,7 +433,9 @@ impl FleetState {
                 ));
             }
             ServerEvent::PairingCodeRotated { .. } => {
-                self.push_activity("Pairing code rotated; existing workers stay connected".to_owned());
+                self.push_activity(
+                    "Pairing code rotated; existing workers stay connected".to_owned(),
+                );
             }
             ServerEvent::JobStarted {
                 job_id,
@@ -753,7 +759,9 @@ mod tests {
     fn server_lifecycle_and_pairing_code_rotation() {
         let mut state = FleetState::new();
         assert!(!state.is_running());
-        assert!(state.dispatch(JobSpec::new(WorkerRole::Compile, "echo"), None).is_err());
+        assert!(state
+            .dispatch(JobSpec::new(WorkerRole::Compile, "echo"), None)
+            .is_err());
         let identity = ServerIdentity::generate().unwrap();
         let addr = state
             .start_server("127.0.0.1:0".parse().unwrap(), identity)
@@ -771,7 +779,9 @@ mod tests {
         state.stop_server();
         assert!(!state.is_running());
         assert!(state.generation > generation);
-        assert!(state.drain_events() == false || state.activity.iter().any(|l| l.contains("stopped")));
+        assert!(
+            state.drain_events() == false || state.activity.iter().any(|l| l.contains("stopped"))
+        );
         assert!(state.stop_server_again_is_safe());
     }
 
@@ -782,7 +792,11 @@ mod tests {
         }
     }
 
-    fn wait_for<F: Fn(&FleetState) -> bool>(state: &mut FleetState, timeout: Duration, check: F) -> bool {
+    fn wait_for<F: Fn(&FleetState) -> bool>(
+        state: &mut FleetState,
+        timeout: Duration,
+        check: F,
+    ) -> bool {
         let deadline = Instant::now() + timeout;
         loop {
             state.drain_events();
@@ -891,7 +905,9 @@ mod tests {
             let _ = worker_net::run_worker_session(&config, stop);
         }
         assert!(wait_for(&mut state, Duration::from_secs(5), |s| {
-            s.activity.iter().any(|line| line.contains("Pairing rejected"))
+            s.activity
+                .iter()
+                .any(|line| line.contains("Pairing rejected"))
         }));
         assert!(state.workers.is_empty());
         state.stop_server();

@@ -1,51 +1,131 @@
 # Dashboard
 
-A local web page with your GitHub projects, their CI runs, and the time FastCi saved in each run.
+A native desktop application (Rust + GPUI) that shows your GitHub projects, their
+Actions runs, the time FastCi saved in each run, and a secure Fleet view for
+pairing remote build workers on a private network.
+
+## Build and run
+
+You need [Rust](https://rustup.rs) (stable) and [GitHub CLI](https://cli.github.com)
+2.81 or later, signed in with `gh auth login`.
 
 ```bash
-python tools/dashboard/dashboard.py
+cargo run --release --manifest-path tools/dashboard/Cargo.toml
 ```
 
-Then open <http://127.0.0.1:8787>. Use `--port N` if the port is taken.
+On Debian/Ubuntu the GPUI build also needs the usual desktop development
+packages:
 
-You need Python 3.9 or later and [GitHub CLI](https://cli.github.com) 2.81 or later, signed in with `gh auth login`. There is nothing to install.
+```bash
+sudo apt-get install build-essential pkg-config libfontconfig-dev \
+  libfreetype-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libxcb1-dev libx11-dev libx11-xcb-dev libvulkan1
+```
 
-- **Projects** are the repositories the account owns, collaborates on, or reaches through an organization.
-- **Accounts** are the github.com accounts stored in `gh`. To add one, run `gh auth login` again and refresh. Switching in the dashboard does not change the account your terminal uses.
-- **CI runs** come from GitHub Actions. Click one to see what FastCi saved.
+- **Projects** are the repositories the selected account owns, collaborates on,
+  or reaches through an organization.
+- **Accounts** are the github.com accounts stored in `gh`. To add one, run
+  `gh auth login` again and refresh. Switching in the dashboard does not change
+  the account your terminal uses.
+- **CI runs** come from GitHub Actions. Select one to see what FastCi saved.
+  Press `Ctrl+1` for CI and `Ctrl+2` for Fleet.
 
 ## Where the numbers come from
 
-The dashboard reads the job logs. GitHub deletes them after the retention period of the repository (90 days by default). It looks for two lines that FastCi prints:
+The dashboard reads the job logs. GitHub deletes them after the retention
+period of the repository (90 days by default). It looks for two lines that
+FastCi prints:
 
 | Line in the log | What it gives | Time saved |
 | --- | --- | --- |
 | Last line of `fastci run` | Steps executed, reused, failed and skipped | The duration recorded when each reused step last ran. Restoring it is not subtracted. |
-| `fastci stats --json`, first and last in the job | Compiler cache hits, misses and uncacheable calls | New hits × average compile time of a miss in that cache, minus the time spent on those hits |
+| `fastci stats --json`, first and last in the job | Compiler cache hits, misses and uncacheable calls | New hits x average compile time of a miss in that cache, minus the time spent on those hits |
 
-Both are **estimates**, and the dashboard labels them so. They add up compute time over parallel jobs and compilers, so the run gets shorter by less than the total. Restoring and saving the cache with `actions/cache` is not counted.
+Both are **estimates**, and the dashboard labels them so. They add up compute
+time over parallel jobs and compilers, so the run gets shorter by less than the
+total. Restoring and saving the cache with `actions/cache` is not counted.
 
-If a log has no such line, the dashboard says there is no data. It never fills in a number.
+If a log has no such line, the dashboard says there is no data. It never fills
+in a number.
 
 ### Publish compiler cache savings
 
-The cache statistics are restored together with the cache, so one reading covers many runs. Two readings are needed, one before and one after the build:
+The cache statistics are restored together with the cache, so one reading
+covers many runs. The FastCi action prints `fastci stats --json` before the
+build; add the trailing reading after the build so the dashboard can compare
+the two:
 
 ```yaml
 - uses: seregonwar/FastCi@v0.5.0
   with:
     enable-cmake-launcher: 'true'
-- run: fastci stats --json
 - run: cmake -S . -B build -G Ninja && cmake --build build
 - run: fastci stats --json
   if: always()
 ```
 
-Action versions after v0.5.0 take the first reading themselves, so only the last step is needed.
+## Secure remote workers (Fleet)
 
-## Security
+The **Fleet** view turns the dashboard into a controller for remote machines,
+for example a Mac compile worker or a separate release-publishing machine on
+the same private LAN or VPN.
 
-- The server listens on `127.0.0.1` only and refuses requests from other sites. It only reads from GitHub.
-- Tokens stay in `gh`. The server asks for one per request and hands it to `gh` through its environment. It never writes, prints or sends one to the page.
-- While it runs, any program on the same computer can open the dashboard and see what your accounts can see. Do not run it on a machine you share.
-- The page loads its fonts from Google Fonts. Nothing else is requested from other sites.
+1. Open the **Fleet** tab and press **Start worker server**. The server listens
+   on `0.0.0.0:8788` (override with `FASTCI_DASHBOARD_PORT`) and keeps its
+   static controller key in the dashboard config directory
+   (`worker-server.key`).
+2. Copy the displayed pairing command to the other machine and run it there:
+
+   ```bash
+   fastci-dashboard worker --connect HOST:PORT --code CODE --pin FINGERPRINT \
+     --name my-compile-worker --roles compile
+   ```
+
+   Build the same `fastci-dashboard` binary on the worker machine (or copy it
+   over). Workers connect outbound, so no inbound port needs to be opened on
+   them. `--roles publish` (or `--roles compile,publish`) grants release rights;
+   prefer a separate Publish worker on a trusted machine.
+3. The worker appears in the Workers list with its roles, capabilities, labels,
+   heartbeat and current job. Use **Dispatch a job** to select a role, an auto
+   or explicit target worker, a program, verbatim arguments (never passed
+   through a shell) and a timeout. Output streams live into the job inspector
+   and can be copied with **Copy log**.
+
+### Security model
+
+- Transport is Noise `XXpsk3_25519_ChaChaPoly_BLAKE2s` (X25519, ChaCha20-Poly1305,
+  BLAKE2s) using static keys on both ends and a fresh 128-bit pairing code
+  (26 Crockford Base32 characters). Every payload frame is encrypted and
+  authenticated.
+- Workers should pass `--pin FINGERPRINT` (from the controller card) so they
+  refuse to talk to a different server on the LAN. The pin accepts the grouped
+  fingerprint or the full public key hex.
+- **Rotate code** invalidates the pairing code for new workers; already paired
+  workers stay connected. **Stop server** disconnects all workers. To revoke a
+  single worker, stop the server or rotate the identity file and restart.
+- Jobs run directly without a shell, in a fresh scratch directory per job,
+  with a sanitized environment, a timeout, and a bounded output size. A
+  worker's role list is enforced by both controller and worker, so a Compile
+  worker refuses Publish jobs.
+- Pair only on a private network or VPN with machines you trust. Jobs are not
+  OS-sandboxed and the worker process runs with the privileges of your user.
+  Grandchild processes are not killed on timeout, and a descendant holding the
+  output pipes can delay completion.
+- The controller does not send GitHub tokens to workers. GitHub access stays
+  on the controller, through `gh`, as described below.
+
+## Security of the dashboard
+
+- GitHub tokens stay in `gh`. For each account the dashboard asks
+  `gh auth token --user <login>` and passes the token only to the child `gh`
+  process through `GH_TOKEN`; ambient `GH_TOKEN`, `GITHUB_TOKEN`, `GH_HOST`,
+  `GH_DEBUG` and `GH_ENTERPRISE_TOKEN` are removed so another account can never
+  leak into the view. It never writes, prints or displays a token.
+- A blank or missing token for an account is an error, never a silent fallback
+  to the active account.
+- Links are opened only for validated `https://github.com/...` URLs.
+- The UI is fully local and makes no third-party requests (no web fonts or
+  analytics). The only network traffic is through `gh` and, if you start it,
+  the encrypted worker server.
+- Worker identity private keys are generated with OS randomness and stored as
+  files with owner-only permissions where the OS supports them.

@@ -180,9 +180,7 @@ fn run_worker_cli(args: &[String]) -> i32 {
             "--label" => {
                 let value = value!();
                 let Some((key, label)) = value.split_once('=') else {
-                    eprintln!(
-                        "fastci-dashboard worker: --label expects KEY=VALUE, got '{value}'"
-                    );
+                    eprintln!("fastci-dashboard worker: --label expects KEY=VALUE, got '{value}'");
                     return 2;
                 };
                 if key.trim().is_empty() {

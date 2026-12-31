@@ -40,6 +40,9 @@ pub struct DashboardState {
     pub repos: Vec<Repo>,
     pub repos_loading: bool,
     pub repos_error: Option<String>,
+    pub repos_loading_more: bool,
+    pub repos_more_error: Option<String>,
+    pub repos_generation: u64,
     pub selected_repo: Option<String>,
 
     pub runs: Vec<RunInfo>,
@@ -69,6 +72,9 @@ impl Default for DashboardState {
             repos: Vec::new(),
             repos_loading: false,
             repos_error: None,
+            repos_loading_more: false,
+            repos_more_error: None,
+            repos_generation: 0,
             selected_repo: None,
             runs: Vec::new(),
             runs_loading: false,
@@ -106,6 +112,15 @@ impl DashboardState {
         self.detail = None;
         self.detail_loading = false;
         self.detail_error = None;
+    }
+
+    fn reset_repos(&mut self) {
+        self.repos.clear();
+        self.repos_loading = false;
+        self.repos_error = None;
+        self.repos_loading_more = false;
+        self.repos_more_error = None;
+        self.repos_generation = self.repos_generation.wrapping_add(1);
     }
 
     fn clear_repo_selection(&mut self) {
@@ -221,9 +236,7 @@ impl DashboardState {
         self.epoch += 1;
         self.accounts_loading = true;
         self.accounts_error = None;
-        self.repos.clear();
-        self.repos_loading = false;
-        self.repos_error = None;
+        self.reset_repos();
         self.clear_runs();
         self.clear_detail();
         self.epoch
@@ -273,6 +286,9 @@ impl DashboardState {
         }
         self.repos_loading = true;
         self.repos_error = None;
+        self.repos_loading_more = false;
+        self.repos_more_error = None;
+        self.repos_generation = self.repos_generation.wrapping_add(1);
         self.repos.clear();
         true
     }
@@ -287,6 +303,8 @@ impl DashboardState {
             return false;
         }
         self.repos_loading = false;
+        self.repos_loading_more = false;
+        self.repos_more_error = None;
         match result {
             Err(error) => {
                 self.repos_error = Some(error);
@@ -304,15 +322,82 @@ impl DashboardState {
         true
     }
 
+    /// Applies the first page of repositories so the UI can show projects
+    /// immediately while the remaining pages load in the background.
+    pub fn apply_repos_first_page(
+        &mut self,
+        epoch: u64,
+        login: &str,
+        has_more: bool,
+        result: Result<Vec<Repo>, String>,
+    ) -> bool {
+        if epoch != self.epoch || self.current_login().as_deref() != Some(login) {
+            return false;
+        }
+        self.repos_loading = false;
+        match result {
+            Err(error) => {
+                self.repos_loading_more = false;
+                self.repos_error = Some(error);
+            }
+            Ok(repos) => {
+                self.repos = repos;
+                self.repos_error = None;
+                self.repos_loading_more = has_more;
+                self.repos_more_error = None;
+                // Keep a previously selected repository even if it lives on a
+                // later page; the remaining pages will confirm or drop it.
+            }
+        }
+        true
+    }
+
+    /// Merges the remaining repository pages into the list. Keyed by the
+    /// repository-load generation rather than the navigation epoch so
+    /// selecting a project from the first page does not cancel the merge.
+    pub fn apply_more_repos(
+        &mut self,
+        generation: u64,
+        login: &str,
+        result: Result<Vec<Repo>, String>,
+    ) -> bool {
+        if self.repos_generation != generation
+            || self.current_login().as_deref() != Some(login)
+            || !self.repos_loading_more
+        {
+            return false;
+        }
+        self.repos_loading_more = false;
+        match result {
+            Err(error) => {
+                self.repos_more_error = Some(error);
+            }
+            Ok(more) => {
+                self.repos_more_error = None;
+                let mut seen: std::collections::HashSet<String> =
+                    self.repos.iter().map(|repo| repo.name.clone()).collect();
+                for repo in more {
+                    if seen.insert(repo.name.clone()) {
+                        self.repos.push(repo);
+                    }
+                }
+                if let Some(selected) = &self.selected_repo {
+                    if !self.repos.iter().any(|repo| &repo.name == selected) {
+                        self.clear_repo_selection();
+                    }
+                }
+            }
+        }
+        true
+    }
+
     pub fn select_account(&mut self, login: &str) -> Option<u64> {
         if !self.accounts.iter().any(|account| account.login == login) {
             return None;
         }
         self.epoch += 1;
         self.selected_account = Some(login.to_owned());
-        self.repos.clear();
-        self.repos_loading = false;
-        self.repos_error = None;
+        self.reset_repos();
         self.clear_repo_selection();
         Some(self.epoch)
     }
@@ -379,7 +464,8 @@ impl DashboardState {
 
     /// Requests the next page of runs. Returns `(epoch, page, login, repo)`.
     pub fn begin_more_runs(&mut self) -> Option<(u64, u32, String, String)> {
-        if !self.runs_more || self.runs_loading || self.runs_loading_more || self.runs_page >= 9999 {
+        if !self.runs_more || self.runs_loading || self.runs_loading_more || self.runs_page >= 9999
+        {
             return None;
         }
         let login = self.current_login()?;
@@ -835,13 +921,7 @@ mod tests {
             (epoch, 2, "two", "two/alpha")
         );
         assert!(state.begin_more_runs().is_none());
-        assert!(state.apply_more_runs(
-            epoch,
-            "two",
-            "two/alpha",
-            2,
-            Err("rate limited".into())
-        ));
+        assert!(state.apply_more_runs(epoch, "two", "two/alpha", 2, Err("rate limited".into())));
         assert_eq!(state.runs_more_error.as_deref(), Some("rate limited"));
         assert_eq!(state.runs.len(), 2);
         assert!(state.runs_more);
@@ -913,8 +993,7 @@ mod tests {
         assert_eq!(state.back_to_runs(), None);
         assert!(!state.runs_loading_more);
         // Load more works again after coming back.
-        let (next_epoch, page, login, repo) =
-            state.begin_more_runs().expect("can load more again");
+        let (next_epoch, page, login, repo) = state.begin_more_runs().expect("can load more again");
         assert_eq!(page, 2);
         assert!(state.apply_more_runs(
             next_epoch,
@@ -927,6 +1006,96 @@ mod tests {
             })
         ));
         assert_eq!(state.runs.len(), 3);
+    }
+
+    #[test]
+    fn progressive_repos_merge_pages_keep_selection_and_reject_stale_results() {
+        let repo = |name: &str, private: bool| Repo {
+            name: name.into(),
+            private,
+        };
+        let mut state = DashboardState::new();
+        let epoch = state.begin_refresh();
+        assert!(state.apply_accounts(epoch, Ok(accounts())));
+        assert!(state.begin_repos_load(epoch, "two"));
+        let generation = state.repos_generation;
+        assert!(state.apply_repos_first_page(
+            epoch,
+            "two",
+            true,
+            Ok(vec![repo("two/alpha", false), repo("two/beta", true)])
+        ));
+        assert_eq!(state.screen(), Screen::ChooseProject);
+        assert!(state.repos_loading_more);
+        assert_eq!(state.repos.len(), 2);
+        assert!(!state.apply_repos_first_page(epoch + 1, "two", false, Ok(Vec::new())));
+
+        // Selecting a repo from the first page bumps the navigation epoch but
+        // must not cancel the background merge of later pages.
+        let run_epoch = state.select_repo("two/alpha").unwrap();
+        assert!(state.begin_runs_load(run_epoch, "two", "two/alpha"));
+        assert!(state.apply_more_repos(
+            generation,
+            "two",
+            Ok(vec![repo("two/alpha", false), repo("two/gamma", true),])
+        ));
+        let names: Vec<&str> = state.repos.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["two/alpha", "two/beta", "two/gamma"]);
+        assert!(!state.repos_loading_more);
+        assert_eq!(state.selected_repo.as_deref(), Some("two/alpha"));
+        assert_eq!(state.screen(), Screen::LoadingRuns);
+
+        // A refresh starts a new generation; results from the old load are
+        // ignored, and an error on later pages keeps the first page visible.
+        let mut state = loaded_state();
+        let epoch = state.begin_refresh();
+        assert!(state.apply_accounts(epoch, Ok(accounts())));
+        assert!(state.begin_repos_load(epoch, "two"));
+        assert!(state.apply_repos_first_page(
+            epoch,
+            "two",
+            true,
+            Ok(vec![repo("two/alpha", false)])
+        ));
+        let new_generation = state.repos_generation;
+        assert_ne!(new_generation, generation);
+        assert!(!state.apply_more_repos(generation, "two", Ok(Vec::new())));
+        assert!(!state.apply_more_repos(new_generation, "one", Ok(Vec::new())));
+        assert!(state.apply_more_repos(new_generation, "two", Err("page 2 failed".into())));
+        assert!(!state.repos_loading_more);
+        assert_eq!(state.repos_more_error.as_deref(), Some("page 2 failed"));
+        assert_eq!(state.repos.len(), 1);
+        assert_eq!(state.screen(), Screen::ChooseProject);
+
+        // A selected repo that only appeared on a later page must survive the
+        // first page and be dropped only after the remaining pages confirm it
+        // is gone.
+        let mut state = loaded_state();
+        assert!(state.select_repo("two/alpha").is_some());
+        let epoch = state.begin_refresh();
+        assert!(state.apply_accounts(epoch, Ok(accounts())));
+        assert!(state.begin_repos_load(epoch, "two"));
+        let generation = state.repos_generation;
+        assert!(state.apply_repos_first_page(
+            epoch,
+            "two",
+            true,
+            Ok(vec![repo("two/other", false)])
+        ));
+        assert_eq!(state.selected_repo.as_deref(), Some("two/alpha"));
+        assert!(state.apply_more_repos(generation, "two", Ok(vec![repo("two/alpha", false)])));
+        assert_eq!(state.selected_repo.as_deref(), Some("two/alpha"));
+        assert_eq!(state.repos.len(), 2);
+
+        // First-page failure surfaces as an error and clears the loading flag.
+        let mut state = DashboardState::new();
+        let epoch = state.begin_refresh();
+        assert!(state.apply_accounts(epoch, Ok(accounts())));
+        assert!(state.begin_repos_load(epoch, "two"));
+        assert!(state.apply_repos_first_page(epoch, "two", false, Err("network down".into())));
+        assert_eq!(state.screen(), Screen::Error("network down".into()));
+        assert!(!state.repos_loading);
+        assert!(!state.repos_loading_more);
     }
 
     #[test]
@@ -984,13 +1153,7 @@ mod tests {
         assert!(new_epoch > old_epoch);
         assert_eq!(state.begin_detail_load(old_epoch), None);
         let (login, repo, run_id) = state.begin_detail_load(new_epoch).unwrap();
-        assert!(!state.apply_detail(
-            old_epoch,
-            "two",
-            "two/alpha",
-            7,
-            Ok(detail(7, vec![]))
-        ));
+        assert!(!state.apply_detail(old_epoch, "two", "two/alpha", 7, Ok(detail(7, vec![]))));
         assert!(state.apply_detail(
             new_epoch,
             &login,
@@ -1002,13 +1165,7 @@ mod tests {
 
         let epoch = state.open_run(7).unwrap();
         let (login, repo, run_id) = state.begin_detail_load(epoch).unwrap();
-        assert!(state.apply_detail(
-            epoch,
-            &login,
-            &repo,
-            run_id,
-            Ok(detail(999, vec![]))
-        ));
+        assert!(state.apply_detail(epoch, &login, &repo, run_id, Ok(detail(999, vec![]))));
         assert!(state
             .detail_error
             .as_deref()
@@ -1046,13 +1203,7 @@ mod tests {
             }])
         ));
         let (login, repo, run_id) = state.begin_detail_load(refresh_epoch).unwrap();
-        assert!(state.apply_detail(
-            refresh_epoch,
-            &login,
-            &repo,
-            run_id,
-            Ok(detail(1, vec![]))
-        ));
+        assert!(state.apply_detail(refresh_epoch, &login, &repo, run_id, Ok(detail(1, vec![]))));
         let epoch = state.back_to_runs().unwrap();
         assert!(state.begin_runs_load(epoch, "two", "two/alpha"));
         assert!(state.apply_runs(

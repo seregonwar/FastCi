@@ -174,10 +174,7 @@ pub fn save_theme_override(dark: bool) {
     if fs::create_dir_all(parent).is_err() {
         return;
     }
-    let temporary = parent.join(format!(
-        ".theme.{}.tmp",
-        std::process::id()
-    ));
+    let temporary = parent.join(format!(".theme.{}.tmp", std::process::id()));
     let content = format!("{}\n", theme_name(dark));
     if fs::write(&temporary, &content).is_ok() {
         if fs::rename(&temporary, &path).is_ok() {

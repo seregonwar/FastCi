@@ -150,11 +150,7 @@ impl DashboardApp {
     }
 
     fn needs_ticker(&self) -> bool {
-        let live_run = self
-            .state
-            .runs
-            .iter()
-            .any(|run| run.status != "completed");
+        let live_run = self.state.runs.iter().any(|run| run.status != "completed");
         let live_job = self
             .state
             .detail
@@ -172,25 +168,21 @@ impl DashboardApp {
             return;
         }
         self.ticker_active = true;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(1))
-                    .await;
-                let keep_going = this
-                    .update(cx, |app, cx| {
-                        if app.needs_ticker() {
-                            cx.notify();
-                            true
-                        } else {
-                            app.ticker_active = false;
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let keep_going = this
+                .update(cx, |app, cx| {
+                    if app.needs_ticker() {
+                        cx.notify();
+                        true
+                    } else {
+                        app.ticker_active = false;
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
             }
         })
         .detach();
@@ -251,26 +243,24 @@ impl DashboardApp {
 
     fn spawn_fleet_pump(&mut self, cx: &mut Context<Self>) {
         let generation = self.fleet.generation;
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(150))
-                    .await;
-                let keep_going = this
-                    .update(cx, |app, cx| {
-                        if app.fleet.generation != generation || app.fleet.server.is_none() {
-                            return false;
-                        }
-                        if app.fleet.drain_events() {
-                            app.ensure_ticker(cx);
-                            cx.notify();
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let keep_going = this
+                .update(cx, |app, cx| {
+                    if app.fleet.generation != generation || app.fleet.server.is_none() {
+                        return false;
+                    }
+                    if app.fleet.drain_events() {
+                        app.ensure_ticker(cx);
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
             }
         })
         .detach();
@@ -415,23 +405,65 @@ impl DashboardApp {
         if !self.state.begin_repos_load(epoch, &login) {
             return;
         }
-        let client = self.client.clone();
+        let generation = self.state.repos_generation;
+        let client_first = self.client.clone();
+        let client_rest = self.client.clone();
         cx.spawn(async move |this, cx| {
             let login_for_task = login.clone();
-            let result = cx
+            let first = cx
                 .background_executor()
-                .spawn(async move { client.repos(&login_for_task) })
+                .spawn(async move { client_first.repos_first_page(&login_for_task) })
                 .await;
-            this.update(cx, |app, cx| {
-                if !app
-                    .state
-                    .apply_repos(epoch, &login, result.map_err(|error| error.to_string()))
-                {
+            let (first_page, last_page) = match first {
+                Ok(pages) => pages,
+                Err(error) => {
+                    this.update(cx, |app, cx| {
+                        if app.state.apply_repos_first_page(
+                            epoch,
+                            &login,
+                            false,
+                            Err(error.to_string()),
+                        ) {
+                            cx.notify();
+                        }
+                    })
+                    .ok();
                     return;
                 }
-                app.last_loaded_at = Some(Instant::now());
-                app.continue_after_repos(cx, epoch);
-                cx.notify();
+            };
+            let has_more = last_page > 1;
+            let applied = this
+                .update(cx, |app, cx| {
+                    if app
+                        .state
+                        .apply_repos_first_page(epoch, &login, has_more, Ok(first_page))
+                    {
+                        app.last_loaded_at = Some(Instant::now());
+                        app.continue_after_repos(cx, epoch);
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !applied || !has_more {
+                return;
+            }
+            let login_for_rest = login.clone();
+            let rest = cx
+                .background_executor()
+                .spawn(async move { client_rest.repos_remaining_pages(&login_for_rest, last_page) })
+                .await;
+            this.update(cx, |app, cx| {
+                if app.state.apply_more_repos(
+                    generation,
+                    &login,
+                    rest.map_err(|error| error.to_string()),
+                ) {
+                    app.last_loaded_at = Some(Instant::now());
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -449,13 +481,7 @@ impl DashboardApp {
         }
     }
 
-    fn start_runs_load(
-        &mut self,
-        cx: &mut Context<Self>,
-        epoch: u64,
-        login: String,
-        repo: String,
-    ) {
+    fn start_runs_load(&mut self, cx: &mut Context<Self>, epoch: u64, login: String, repo: String) {
         if !self.state.begin_runs_load(epoch, &login, &repo) {
             return;
         }
@@ -744,6 +770,7 @@ mod tests {
     struct MockGh {
         calls: Mutex<Vec<Call>>,
         fail_accounts: bool,
+        multi_page_repos: bool,
     }
 
     impl MockGh {
@@ -751,6 +778,15 @@ mod tests {
             Self {
                 calls: Mutex::new(Vec::new()),
                 fail_accounts,
+                multi_page_repos: false,
+            }
+        }
+
+        fn multi_page_repos() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                fail_accounts: false,
+                multi_page_repos: true,
             }
         }
     }
@@ -774,8 +810,14 @@ mod tests {
             if args.first().copied() == Some("auth") && args.get(1).copied() == Some("token") {
                 return Ok("token-octo".into());
             }
-            if joined.ends_with("user/repos?per_page=100&sort=pushed") {
-                return Ok(r#"[[{"full_name":"octo/demo","private":false}]]"#.into());
+            if joined.contains("user/repos?per_page=100&sort=pushed&page=1") {
+                if self.multi_page_repos {
+                    return Ok("HTTP/2.0 200 OK\r\nLink: <https://api.github.com/user/repos?per_page=100&sort=pushed&page=2>; rel=\"last\"\r\n\r\n[{\"full_name\":\"octo/demo\",\"private\":false}]".into());
+                }
+                return Ok("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n[{\"full_name\":\"octo/demo\",\"private\":false}]".into());
+            }
+            if joined == "api user/repos?per_page=100&sort=pushed&page=2" {
+                return Ok(r#"[{"full_name":"octo/other","private":true}]"#.into());
             }
             if joined.contains("actions/runs?per_page=50&page=1") {
                 let run = serde_json::json!({
@@ -952,23 +994,36 @@ mod tests {
         app.update_in(&mut visual_cx, |app, _window, cx| {
             app.set_view(AppView::Fleet, cx);
             let identity = worker_net::ServerIdentity::generate().unwrap();
-            app.start_fleet_server_with_identity(
-                "127.0.0.1:0".parse().unwrap(),
-                identity,
-                cx,
-            );
+            app.start_fleet_server_with_identity("127.0.0.1:0".parse().unwrap(), identity, cx);
         });
         assert!(app.read_with(&visual_cx, |app, _| app.fleet.is_running()));
         // Dispatch validation error is rendered inline.
         app.update_in(&mut visual_cx, |app, _window, cx| {
             app.dispatch_fleet_job(cx);
         });
-        assert!(app
-            .read_with(&visual_cx, |app, _| app.fleet.dispatch_error.is_some()));
+        assert!(app.read_with(&visual_cx, |app, _| app.fleet.dispatch_error.is_some()));
         app.update_in(&mut visual_cx, |app, _window, cx| {
             app.stop_fleet_server(cx);
         });
         assert!(!app.read_with(&visual_cx, |app, _| app.fleet.is_running()));
+    }
+
+    #[gpui::test]
+    async fn progressive_repos_merge_remaining_pages(cx: &mut TestAppContext) {
+        let runner = Arc::new(MockGh::multi_page_repos());
+        let client = Arc::new(GithubClient::new(runner));
+        let app = cx.new(|cx| DashboardApp::new(cx, client, Some(false)));
+        app.update(cx, |app, cx| app.refresh(cx));
+        cx.run_until_parked();
+        app.update(cx, |app, _cx| {
+            assert_eq!(app.screen(), Screen::ChooseProject);
+            let names: Vec<&str> = app.state.repos.iter().map(|r| r.name.as_str()).collect();
+            assert_eq!(names, vec!["octo/demo", "octo/other"]);
+            assert!(app.state.repos[1].private);
+            assert!(!app.state.repos_loading);
+            assert!(!app.state.repos_loading_more);
+            assert!(app.state.repos_more_error.is_none());
+        });
     }
 
     #[gpui::test]
