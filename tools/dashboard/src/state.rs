@@ -1066,8 +1066,8 @@ mod tests {
             failed: 1,
             skipped: 0,
         }];
-        let detail = detail(1, vec![no_data, negative, with_cache]);
-        let summary = detail.summary();
+        let run_detail = detail(1, vec![no_data, negative, with_cache]);
+        let summary = run_detail.summary();
         assert_eq!(summary.with_data_count, 2);
         assert_eq!(summary.unread_count, 1);
         assert_eq!(summary.saved_s, Some(7.5));
@@ -1078,7 +1078,7 @@ mod tests {
         assert_eq!(summary.pipelines_count, 2);
         assert_eq!(summary.max_saved_s, 10.0);
         assert!(summary.uses_fastci);
-        let ordered: Vec<u64> = detail.ordered_jobs().iter().map(|j| j.id).collect();
+        let ordered: Vec<u64> = run_detail.ordered_jobs().iter().map(|j| j.id).collect();
         assert_eq!(ordered, vec![1, 3, 2]);
 
         let empty = detail(5, vec![]);
