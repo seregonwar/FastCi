@@ -45,7 +45,7 @@ jobs:
 
       - name: Resolve fuzzing duration
         env:
-          FUZZ_MAX_SECONDS: ${{ github.event.inputs.seconds || '180' }}
+          FUZZ_MAX_SECONDS: ${{ github.event.inputs.seconds || (github.event_name == 'schedule' && '300' || '180') }}
         run: |
           set -euo pipefail
           RAW="${FUZZ_MAX_SECONDS:-180}"
@@ -86,7 +86,7 @@ jobs:
       - name: Run libFuzzer targets
         run: |
           set -euo pipefail
-          for tgt in fuzz_manifest fuzz_statcache fuzz_dep_scan fuzz_http_route fuzz_dist_http; do
+          for tgt in fuzz_manifest fuzz_statcache fuzz_dep_scan fuzz_http_route fuzz_dist_http fuzz_hooks; do
             mkdir -p "fuzz-corpus/${tgt}" "fuzz-artifacts/${tgt}"
             echo "=== libFuzzer: ${tgt} (${FUZZ_MAX_SECONDS}s) ==="
             "./build-fuzz/${tgt}" \

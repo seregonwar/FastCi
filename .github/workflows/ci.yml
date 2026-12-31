@@ -200,7 +200,7 @@ jobs:
             python3 tests/upstream/parity.py --fastci ./build-native/fastci --cc clang
           fi
 
-      - name: Run Clang libFuzzer smoke suite (4 targets x 2s)
+      - name: Run Clang libFuzzer smoke suite (6 targets x 2s)
         if: matrix.cc == 'clang' && matrix.arch == 'x86_64'
         run: |
           set -euo pipefail
@@ -212,7 +212,7 @@ jobs:
             -DFASTCI_FUZZ=ON \
             -DFASTCI_TESTS=OFF
           cmake --build build-fuzz -j "$(nproc)"
-          for tgt in fuzz_manifest fuzz_statcache fuzz_dep_scan fuzz_http_route fuzz_dist_http; do
+          for tgt in fuzz_manifest fuzz_statcache fuzz_dep_scan fuzz_http_route fuzz_dist_http fuzz_hooks; do
             echo "=== libFuzzer smoke: ${tgt} ==="
             "./build-fuzz/${tgt}" -max_total_time=10 -print_final_stats=1
           done
