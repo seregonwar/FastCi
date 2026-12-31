@@ -20603,10 +20603,12 @@ static void test_rb_redis_thread(void *arg) {
                     (void)test_rb_send(c, "+OK\r\n", 5U);
                 } else {
                     srv->auth_failures++;
-                    (void)test_rb_send(c, "-WRONGPASS invalid username-password pair\r\n", 47U);
+                    (void)test_rb_send(c, "-WRONGPASS invalid username-password pair\r\n",
+                                       sizeof("-WRONGPASS invalid username-password pair\r\n") - 1U);
                 }
             } else if (!authed) {
-                (void)test_rb_send(c, "-NOAUTH Authentication required.\r\n", 35U);
+                (void)test_rb_send(c, "-NOAUTH Authentication required.\r\n",
+                                   sizeof("-NOAUTH Authentication required.\r\n") - 1U);
             } else if (srv->hang_once) {
                 srv->hang_once = 0;
                 for (int i = 0; i < argc; ++i) free(args[i]);
