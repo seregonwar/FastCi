@@ -301,6 +301,7 @@ static int submit_job(const svc_fixture_t *f, const fci_dist_http_client_t *clie
 static char *wait_state(const fci_dist_http_client_t *client, uint64_t id,
                         const char *state, uint32_t timeout_ms) {
     uint32_t waited = 0U;
+    char *last = NULL;
     while (waited <= timeout_ms) {
         char path[64];
         (void)snprintf(path, sizeof(path), "/dist/jobs/%llu",
@@ -309,12 +310,23 @@ static char *wait_state(const fci_dist_http_client_t *client, uint64_t id,
         if (call_http(client, "GET", path, NULL, &resp) == 200) {
             char needle[64];
             (void)snprintf(needle, sizeof(needle), "\"state\":\"%s\"", state);
-            if (json_has(resp, needle)) return resp;
+            if (json_has(resp, needle)) {
+                free(last);
+                return resp;
+            }
+            free(last);
+            last = resp;
+        } else {
+            free(resp);
         }
-        free(resp);
         fci_sleep_ms(25U);
         waited += 25U;
     }
+    if (last != NULL) {
+        fprintf(stderr, "wait_state(id=%llu, want=%s) timed out; last=%s\n",
+                (unsigned long long)id, state, last);
+    }
+    free(last);
     return NULL;
 }
 
