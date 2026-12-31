@@ -161,14 +161,21 @@ instance (important with separate Windows C runtimes).
 
 ### Windows UTF-8 note
 
-The DLL embeds the same UTF-8 active-code-page manifest as the CLI, but Windows
-applies `activeCodePage` from the **host executable's** manifest, not from a
-loaded DLL. A Python or Rust process without a UTF-8 `activeCodePage` manifest
-keeps its ANSI code page, so FastCi's Windows core APIs can misinterpret
-non-ASCII paths, arguments or environment values passed through the FFI. Use
-ASCII paths/arguments or run the host with a UTF-8 active-code-page manifest
-until the core switches to wide Win32 APIs (tracked in issue #178). The native
-CLI and the C FFI test binary embed the manifest themselves.
+Windows applies `activeCodePage` from the **host executable's** manifest, not
+from a loaded DLL. Python or Rust processes normally keep their ANSI code page
+(for example 1252), but FastCi's core does not rely on it: every UTF-8 path,
+argument, working directory and environment value is converted to UTF-16 at
+the Win32 boundary and handled with wide APIs (`CreateFileW`,
+`GetFileAttributesExW`, `FindFirstFileW`, `CopyFileW`, `MoveFileExW`,
+`CreateDirectoryW`, `_wfopen`/`_wsopen_s`, `CreateProcessW`,
+`GetCurrentDirectoryW`, `GetEnvironmentVariableW`, `GetEnvironmentStringsW`).
+Non-ASCII cache directories, source/object paths, child executables, arguments
+and environment overrides therefore work through the FFI without a UTF-8
+manifest in the host. The native CLI and the C FFI test binary still embed the
+manifest themselves for their own CRT and console output. Covered on Windows
+by Python `test_unicode_cache_dir`, `test_unicode_compile_cache_paths`,
+`test_unicode_child_executable_and_args` and Rust
+`unicode_cache_dir_and_compile_paths`.
 
 ## Python Bindings
 

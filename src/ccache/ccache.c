@@ -34,6 +34,28 @@
 #    define WIN32_LEAN_AND_MEAN
 #  endif
 #  include <windows.h>
+#  include "../core/win_wide.h"
+static bool cc_win_find_pattern(const char *dir, const wchar_t *suffix,
+                                fci_win_wstr_t *out) {
+    fci_win_wstr_t wd;
+    if (!fci_win_wpath_from_utf8(dir, &wd)) {
+        return false;
+    }
+    size_t wl = wcslen(wd.ptr);
+    size_t sl = wcslen(suffix);
+    if (wl > 0U && wd.ptr[wl - 1U] == L'\\' && sl > 0U && suffix[0] == L'\\') {
+        suffix++;
+        sl--;
+    }
+    if (!fci_win_wstr_alloc(out, wl + sl + 1U)) {
+        fci_win_wstr_free(&wd);
+        return false;
+    }
+    memcpy(out->ptr, wd.ptr, wl * sizeof(wchar_t));
+    memcpy(out->ptr + wl, suffix, (sl + 1U) * sizeof(wchar_t));
+    fci_win_wstr_free(&wd);
+    return true;
+}
 #else
 #  include <dirent.h>
 #  include <fcntl.h>
@@ -2317,11 +2339,9 @@ enum {
 
 static bool link_read_file_prefix(const char *path, uint8_t *out, size_t n) {
 #if defined(FCI_OS_WINDOWS)
-    char wbuf[FCI_MAX_PATH + 16U];
-    const char *wp = fci_path_long(path, wbuf, sizeof(wbuf));
-    HANDLE h = CreateFileA(wp, GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = fci_win_open_file(path, GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
     if (h == INVALID_HANDLE_VALUE) {
         return false;
     }
@@ -3812,28 +3832,34 @@ static bool cc_list_dir_names(const char *dir, fci_str_list_t *out) {
         return false;
     }
 #if defined(FCI_OS_WINDOWS)
-    char pattern[FCI_MAX_PATH + 16U];
-    char wbuf[FCI_MAX_PATH + 16U];
-    const char *wdir = fci_path_long(dir, wbuf, sizeof(wbuf));
-    int pn = snprintf(pattern, sizeof(pattern), "%s\\*", wdir);
-    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) {
+    fci_win_wstr_t wpat;
+    if (!cc_win_find_pattern(dir, L"\\*", &wpat)) {
         return false;
     }
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wpat.ptr, &fd);
+    fci_win_wstr_free(&wpat);
     if (h == INVALID_HANDLE_VALUE) {
         return false;
     }
     do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
             continue;
         }
-        if (fci_str_list_push(out, fd.cFileName) != FCI_OK) {
+        char *name = fci_win_wide_to_utf8(fd.cFileName);
+        if (name == NULL) {
             FindClose(h);
             fci_str_list_free(out);
             return false;
         }
-    } while (FindNextFileA(h, &fd));
+        if (fci_str_list_push(out, name) != FCI_OK) {
+            free(name);
+            FindClose(h);
+            fci_str_list_free(out);
+            return false;
+        }
+        free(name);
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
 #else
     DIR *dp = opendir(dir);
@@ -5586,40 +5612,43 @@ static bool cc_dir_name_hash(const char *dir,
     uint64_t acc   = 0x9E3779B97F4A7C15ULL;
     uint64_t count = 0U;
 #if defined(FCI_OS_WINDOWS)
-    char pattern[FCI_MAX_PATH + 16U];
-    char wbuf[FCI_MAX_PATH + 16U];
-    const char *wdir = fci_path_long(dir, wbuf, sizeof(wbuf));
-    int pn = snprintf(pattern, sizeof(pattern), "%s\\*", wdir);
-    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) {
+    fci_win_wstr_t wpat;
+    if (!cc_win_find_pattern(dir, L"\\*", &wpat)) {
         return false;
     }
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wpat.ptr, &fd);
+    fci_win_wstr_free(&wpat);
     if (h == INVALID_HANDLE_VALUE) {
         return false;
     }
     do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0 ||
-            cc_dir_entry_is_build_artifact(fd.cFileName) ||
-            cc_dir_entry_matches_skip_out(fd.cFileName, skip_outs, skip_out_count)) {
-            continue;
+        char *name = fci_win_wide_to_utf8(fd.cFileName);
+        if (name == NULL) {
+            FindClose(h);
+            return false;
         }
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U &&
-            cc_dir_entry_is_binutils_temp(fd.cFileName)) {
-            continue; /* MinGW binutils temp file (no POSIX mode to check here) */
-        }
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U &&
-            (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0U &&
-            !cc_dir_entry_is_watched_dir(fd.cFileName)) {
+        bool skip = strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+                    cc_dir_entry_is_build_artifact(name) ||
+                    cc_dir_entry_matches_skip_out(name, skip_outs, skip_out_count) ||
+                    ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0U &&
+                     cc_dir_entry_is_binutils_temp(name)) ||
+                    ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U &&
+                     (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0U &&
+                     !cc_dir_entry_is_watched_dir(name));
+        if (skip) {
+            free(name);
             continue;
         }
         count++;
         if (count > (uint64_t)CC_MAN_MAX_DIR_ENTRIES) {
+            free(name);
             FindClose(h);
             return false;
         }
-        acc ^= fci_mix64(fd.cFileName, strlen(fd.cFileName), 0xA0761D6478BD642FULL);
-    } while (FindNextFileA(h, &fd));
+        acc ^= fci_mix64(name, strlen(name), 0xA0761D6478BD642FULL);
+        free(name);
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
 #else
     DIR *dp = opendir(dir);
@@ -5725,30 +5754,36 @@ static bool cc_collect_dir_gch_files(const char *dir,
     }
     bool ok = true;
 #if defined(FCI_OS_WINDOWS)
-    char pattern[FCI_MAX_PATH + 16U];
-    char wbuf[FCI_MAX_PATH + 16U];
-    const char *wdir = fci_path_long(dir, wbuf, sizeof(wbuf));
-    int pn = snprintf(pattern, sizeof(pattern), "%s\\*.gch", wdir);
-    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) {
+    fci_win_wstr_t wpat;
+    if (!cc_win_find_pattern(dir, L"\\*.gch", &wpat)) {
         return true;
     }
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wpat.ptr, &fd);
+    fci_win_wstr_free(&wpat);
     if (h == INVALID_HANDLE_VALUE) {
         return true;
     }
     do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
             continue;
         }
+        char *name = fci_win_wide_to_utf8(fd.cFileName);
+        if (name == NULL) {
+            ok = false;
+            break;
+        }
         char full[FCI_MAX_PATH];
-        if (fci_path_join(full, sizeof(full), dir, fd.cFileName) != FCI_OK) {
+        if (fci_path_join(full, sizeof(full), dir, name) != FCI_OK) {
+            free(name);
             continue;
         }
         char norm[FCI_MAX_PATH];
         if (!cc_norm_abs_path(NULL, full, norm, sizeof(norm))) {
+            free(name);
             continue;
         }
+        free(name);
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
             if (bail_reason_out != NULL) {
                 *bail_reason_out = "implicit .gch directory";
@@ -5758,7 +5793,7 @@ static bool cc_collect_dir_gch_files(const char *dir,
             ok = false;
             break;
         }
-    } while (FindNextFileA(h, &fd));
+    } while (FindNextFileW(h, &fd));
     FindClose(h);
 #else
     DIR *dp = opendir(dir);
@@ -6826,15 +6861,13 @@ static bool cc_dir_has_gch(const char *dir) {
         return false;
     }
 #if defined(FCI_OS_WINDOWS)
-    char        wbuf[FCI_MAX_PATH + 16U];
-    const char *wdir = fci_path_long(dir, wbuf, sizeof(wbuf));
-    char        pattern[FCI_MAX_PATH + 16U];
-    int n = snprintf(pattern, sizeof(pattern), "%s\\*.gch", wdir);
-    if (n <= 0 || (size_t)n >= sizeof(pattern)) {
+    fci_win_wstr_t wpat;
+    if (!cc_win_find_pattern(dir, L"\\*.gch", &wpat)) {
         return false;
     }
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wpat.ptr, &fd);
+    fci_win_wstr_free(&wpat);
     if (h == INVALID_HANDLE_VALUE) {
         return false;
     }

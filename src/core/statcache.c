@@ -22,6 +22,7 @@
 #  endif
 #  include <windows.h>
 #  include <winioctl.h>
+#  include "win_wide.h"
 #else
 #  include <sys/types.h>
 #  include <sys/stat.h>
@@ -372,12 +373,10 @@ static bool sc_sample_file_mac(const uint8_t sample_key[FCI_BLAKE3_OUT_LEN],
     }
 
 #if defined(FCI_OS_WINDOWS)
-    char        wbuf[FCI_MAX_PATH + 16U];
-    const char *wpath = fci_path_long(path, wbuf, sizeof(wbuf));
-    HANDLE h = CreateFileA(wpath, GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    HANDLE h = fci_win_open_file(path, GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN);
     if (h == INVALID_HANDLE_VALUE) {
         return false;
     }
@@ -764,12 +763,10 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
     if (verify == FCI_STATCACHE_SAMPLE) {
         /* Single-open stat + sample fast path: avoids opening the file twice. */
 #if defined(FCI_OS_WINDOWS)
-        char        wbuf[FCI_MAX_PATH + 16U];
-        const char *wpath = fci_path_long(file_path, wbuf, sizeof(wbuf));
-        sample_h = CreateFileA(wpath, GENERIC_READ,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               NULL, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+        sample_h = fci_win_open_file(file_path, GENERIC_READ,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN);
         if (sample_h == INVALID_HANDLE_VALUE || !sc_stat_win_handle(sample_h, &fst) ||
             !fst.exists || fst.is_dir) {
             if (sample_h != INVALID_HANDLE_VALUE) {
@@ -1328,12 +1325,10 @@ bool fci_statcache_verify_record(const char *file_path,
     memset(got_mac, 0, sizeof(got_mac));
     bool ok = false;
 #if defined(FCI_OS_WINDOWS)
-    char        wbuf[FCI_MAX_PATH + 16U];
-    const char *wpath = fci_path_long(file_path, wbuf, sizeof(wbuf));
-    HANDLE h = CreateFileA(wpath, GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    HANDLE h = fci_win_open_file(file_path, GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN);
     if (h != INVALID_HANDLE_VALUE) {
         if (sc_stat_win_handle(h, &fst) && fst.exists && !fst.is_dir &&
             fst.size == rec->size && fst.mtime_ns == rec->mtime_ns &&
@@ -1389,11 +1384,9 @@ void fci_statcache_stats(fci_statcache_t *sc, fci_statcache_stats_t *out) {
 typedef HANDLE sc_file_lock_t;
 #define SC_FILE_LOCK_INVALID INVALID_HANDLE_VALUE
 static sc_file_lock_t sc_file_lock_acquire(const char *path) {
-    char wbuf[FCI_MAX_PATH + 8U];
-    const char *p = fci_path_long(path, wbuf, sizeof(wbuf));
-    HANDLE h = CreateFileA(p, GENERIC_READ | GENERIC_WRITE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE h = fci_win_open_file(path, GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL);
     if (h == INVALID_HANDLE_VALUE) {
         return SC_FILE_LOCK_INVALID;
     }
@@ -1466,12 +1459,10 @@ static void sc_rekey_slot(sc_slot_t *s,
     uint8_t new_mac[SC_MAC_LEN];
     bool    ok = false;
 #if defined(FCI_OS_WINDOWS)
-    char        wbuf[FCI_MAX_PATH + 16U];
-    const char *wpath = fci_path_long(s->path, wbuf, sizeof(wbuf));
-    HANDLE h = CreateFileA(wpath, GENERIC_READ,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    HANDLE h = fci_win_open_file(s->path, GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN);
     if (h != INVALID_HANDLE_VALUE) {
         if (sc_stat_win_handle(h, &fst) && fst.exists && !fst.is_dir &&
             fst.size == s->size && fst.mtime_ns == s->mtime_ns &&

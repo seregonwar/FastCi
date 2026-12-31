@@ -8,6 +8,8 @@
 #include "fastci/err.h"
 #include "fastci/types.h"
 
+#include <stdio.h>
+
 /* High-resolution monotonic clock (nanoseconds) and wall clock (milliseconds since epoch) */
 uint64_t fci_now_ns(void);
 int64_t  fci_wall_time_ms(void);
@@ -57,6 +59,13 @@ bool         fci_is_dir(const char *path);
 bool         fci_is_regular_file(const char *path);
 
 /* Hardened filesystem operations */
+/* Open a path as UTF-8: Windows converts to UTF-16 before _wfopen/_wsopen_s. */
+FILE        *fci_fopen_utf8(const char *path, const char *mode);
+/* Create a new file exclusively (O_CREAT|O_EXCL) by UTF-8 path. On POSIX
+ * exact_mode forces create_mode with fchmod (ignoring umask); false keeps the
+ * normal umask-filtered open() permissions. */
+FILE        *fci_fopen_exclusive(const char *path, const char *mode, uint32_t create_mode,
+                                 bool exact_mode);
 fci_status_t fci_mkdir_p(const char *path, fci_err_t *err);
 fci_status_t fci_read_file(const char *path, size_t max_bytes, uint8_t **out_data,
                            size_t *out_len, fci_err_t *err);

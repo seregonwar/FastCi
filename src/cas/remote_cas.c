@@ -463,27 +463,7 @@ void fci_remote_cas_stats(fci_remote_cas_t *rc, fci_remote_cas_stats_t *out) {
 
 /* Create a fresh temp file with non-world-writable permissions. */
 static FILE *rc_open_temp_exclusive(const char *path) {
-#if defined(FCI_OS_WINDOWS)
-    int fd = -1;
-    if (_sopen_s(&fd, path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
-                 _SH_DENYRW, _S_IREAD | _S_IWRITE) != 0) {
-        return NULL;
-    }
-    FILE *fp = _fdopen(fd, "wb");
-    if (fp == NULL) {
-        (void)_close(fd);
-    }
-    return fp;
-#else
-    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, (mode_t)0644);
-    if (fd < 0) return NULL;
-    FILE *fp = fdopen(fd, "wb");
-    if (fp == NULL) {
-        (void)close(fd);
-        return NULL;
-    }
-    return fp;
-#endif
+    return fci_fopen_exclusive(path, "wb", 0644U, false);
 }
 
 /* ============================================================================
@@ -735,9 +715,7 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
             return false;
         }
 
-        char dest_buf[FCI_MAX_PATH + 8U];
-        const char *dest_open = fci_path_long(dest_tmp, dest_buf, sizeof(dest_buf));
-        FILE *fp = rc_open_temp_exclusive(dest_open);
+        FILE *fp = rc_open_temp_exclusive(dest_tmp);
         if (fp == NULL) {
             fci_sock_close(s);
             return false;
@@ -859,9 +837,7 @@ static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
     }
 
     for (int attempt = 0; attempt < 2; ++attempt) {
-        char src_buf[FCI_MAX_PATH + 8U];
-        const char *src_open = fci_path_long(src_path, src_buf, sizeof(src_buf));
-        FILE *fp = fopen(src_open, "rb");
+        FILE *fp = fci_fopen_utf8(src_path, "rb");
         if (fp == NULL) {
             return false;
         }
@@ -3258,9 +3234,7 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 hlen = rem;
                 continue;
             }
-            char fs_buf[FCI_MAX_PATH + 8U];
-            const char *fs_open = fci_path_long(fs_path, fs_buf, sizeof(fs_buf));
-            FILE *fp = fopen(fs_open, "rb");
+            FILE *fp = fci_fopen_utf8(fs_path, "rb");
             if (fp == NULL) {
                 fci_mutex_lock(ctx->mu);
                 ctx->misses++;
@@ -3436,9 +3410,7 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                 return;
             }
 
-            char tmp_buf[FCI_MAX_PATH + 8U];
-            const char *tmp_open = fci_path_long(tmp_path, tmp_buf, sizeof(tmp_buf));
-            FILE *fp = rc_open_temp_exclusive(tmp_open);
+            FILE *fp = rc_open_temp_exclusive(tmp_path);
             if (fp == NULL) {
                 srv_send_simple(c, 500, "Internal Server Error", "{\"error\":\"open failed\"}", false);
                 return;

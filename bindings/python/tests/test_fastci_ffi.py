@@ -34,9 +34,11 @@ def _shell_argv(exit_code: int) -> list[str]:
 def _find_compiler() -> str | None:
     configured = os.environ.get("FASTCI_TEST_CC")
     candidates = [configured] if configured else []
-    candidates.extend(["cc", "gcc", "clang"])
     if sys.platform == "win32":
-        candidates.append("cl")
+        # Prefer MSVC: unlike MinGW/ANSI-argv tools, cl accepts UTF-16 paths.
+        candidates.extend(["cl", "cc", "gcc", "clang"])
+    else:
+        candidates.extend(["cc", "gcc", "clang"])
     for candidate in candidates:
         if not candidate:
             continue
@@ -213,21 +215,20 @@ class FastCiFFITests(unittest.TestCase):
             self.assertEqual(raw["calls"], 0)
 
     def test_unicode_cache_dir(self) -> None:
-        if sys.platform == "win32":
-            acp = ctypes.windll.kernel32.GetACP()
-            if acp != 65001:
-                self.skipTest(
-                    "host process active code page is not UTF-8; the DLL manifest "
-                    "cannot override the host executable's ACP (see docs/ffi.md)"
-                )
+        # The host may use a non-UTF-8 ACP (e.g. Python on Windows 1252): the
+        # core must convert the UTF-8 FFI path to UTF-16 and create/use the
+        # directory without relying on the host active code page.
         with tempfile.TemporaryDirectory() as tmp:
-            cache = Path(tmp) / "caché_测试"
-            cache.mkdir()
+            cache = Path(tmp) / "nested_測試" / "caché_测试"
             result = self.client.ccache_exec(_shell_argv(0), cache_dir=cache)
-            self.assertEqual(result.status, 0)
+            self.assertEqual(result.status, 0, result.error)
+            self.assertTrue(cache.is_dir())
             self.assertTrue((cache / "stats.log").is_file())
+            result2 = self.client.ccache_exec(_shell_argv(0), cache_dir=cache)
+            self.assertEqual(result2.status, 0, result2.error)
             summary = self.client.ccache_summary(cache)
-            self.assertGreaterEqual(summary.calls, 1)
+            self.assertEqual(summary.status, 0)
+            self.assertGreaterEqual(summary.calls, 2)
 
     def test_unicode_child_executable_and_args(self) -> None:
         if sys.platform != "win32":
@@ -326,6 +327,60 @@ class FastCiFFITests(unittest.TestCase):
             self.assertTrue(raw["cache_hit"])
             self.assertEqual(raw["exit_code"], 0)
             self.assertTrue(obj.is_file())
+
+    def test_unicode_compile_cache_paths(self) -> None:
+        compiler = _find_compiler()
+        if compiler is None:
+            self.skipTest("no C compiler available for compile cache test")
+        compiler_name = os.path.basename(compiler).lower()
+        is_cl = compiler_name in ("cl", "cl.exe")
+        if sys.platform == "win32" and not is_cl:
+            self.skipTest("non-MSVC Windows compilers use ANSI argv and cannot open Unicode paths")
+        suffix = ".obj" if is_cl else ".o"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "src_測試"
+            obj_dir = root / "obj_測試"
+            src_dir.mkdir()
+            obj_dir.mkdir()
+            source = src_dir / "ffi_unicode_測試.c"
+            obj = obj_dir / f"ffi_unicode_測試{suffix}"
+            cache = root / "cache_測試"
+            source.write_text(
+                "int fastci_ffi_python_unicode_unit(int x) { return x * 7 + 3; }\n",
+                encoding="utf-8",
+            )
+            if is_cl:
+                argv = [compiler, "/nologo", "/c", str(source), f"/Fo{obj}"]
+            else:
+                argv = [compiler, "-c", str(source), "-o", str(obj)]
+
+            first = self.client.ccache_exec(
+                argv, cache_dir=cache, verify_mode=VerifyMode.SAMPLE
+            )
+            self.assertEqual(first.status, 0, first.error)
+            self.assertEqual(first.exit_code, 0, first.error)
+            self.assertTrue(first.cacheable)
+            self.assertFalse(first.cache_hit)
+            self.assertTrue(obj.is_file())
+            self.assertGreater(obj.stat().st_size, 0)
+
+            obj.unlink()
+            second = self.client.ccache_exec(
+                argv, cache_dir=cache, verify_mode=VerifyMode.SAMPLE
+            )
+            self.assertEqual(second.status, 0, second.error)
+            self.assertEqual(second.exit_code, 0, second.error)
+            self.assertTrue(second.cache_hit)
+            self.assertTrue(obj.is_file())
+            self.assertGreater(obj.stat().st_size, 0)
+
+            summary = self.client.ccache_summary(cache)
+            self.assertEqual(summary.status, 0)
+            self.assertGreaterEqual(summary.calls, 2)
+            self.assertGreaterEqual(summary.hits, 1)
+            self.assertGreaterEqual(summary.misses, 1)
+            self.assertEqual(summary.failed, 0)
 
     def test_concurrent_calls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -15,6 +15,7 @@
 
 #include "fastci/dist_sched.h"
 #include "fastci/err.h"
+#include "fastci/hash.h"
 #include "fastci/os.h"
 #include "fastci/types.h"
 
@@ -894,6 +895,122 @@ static mut_result_t cat_wide_proc_spawn(mut_ctx_t *c) {
     return MUT_PASS;
 }
 
+/* Wide filesystem paths: exercise Unicode path normalization, directory creation,
+ * atomic write/read/stat/hash/append, copy/move/remove, locking and recursive walk
+ * on the same UTF-8 name conversions used by the Windows wide Win32 layer. */
+static mut_result_t cat_wide_fs_paths(mut_ctx_t *c) {
+    unsigned base = mut_value(c);
+    unsigned mut  = mut_other(c, base);
+    const char *u_dir  = "wide_fs_\xE6\xB8\xAC\xE8\xA9\xA6" "_\xF0\x9F\x98\x80";
+    const char *u_sub  = "sub/\xE6\xB5\x8B\xE8\xAF\x95";
+    const char *u_file = "\xE6\x96\x87\xE4\xBB\xB6.bin";
+    char root[FCI_MAX_PATH], deep[FCI_MAX_PATH], norm[FCI_MAX_PATH];
+    char f1[FCI_MAX_PATH], f2[FCI_MAX_PATH], f3[FCI_MAX_PATH], lockp[FCI_MAX_PATH];
+    char sub_norm[256];
+    const char *why = NULL;
+    mut_result_t res = MUT_FAIL;
+    if (!mut_work_path(c, root, sizeof(root), u_dir)) {
+        return MUT_FAIL;
+    }
+    (void)snprintf(sub_norm, sizeof(sub_norm), "sub/../sub/%s",
+                   "\xE6\xB5\x8B\xE8\xAF\x95");
+    if (fci_path_join(deep, sizeof(deep), root, u_sub) != FCI_OK ||
+        fci_path_join(norm, sizeof(norm), root, sub_norm) != FCI_OK ||
+        fci_path_join(f1, sizeof(f1), deep, u_file) != FCI_OK ||
+        fci_path_join(f2, sizeof(f2), deep, "copy_\xE6\x96\x87\xE4\xBB\xB6.bin") != FCI_OK ||
+        fci_path_join(f3, sizeof(f3), deep, "moved_\xE6\x96\x87\xE4\xBB\xB6.bin") != FCI_OK ||
+        fci_path_join(lockp, sizeof(lockp), root,
+                      "lock_\xE6\xB5\x8B\xE8\xAF\x95.bin") != FCI_OK) {
+        why = "wide path join failed";
+        goto done;
+    }
+    if (fci_mkdir_p(deep, NULL) != FCI_OK || !fci_is_dir(deep) || !fci_is_dir(norm)) {
+        why = "wide mkdir_p/normalize failed";
+        goto done;
+    }
+
+    char text[96], more[96];
+    (void)snprintf(text, sizeof(text), "wide-fs-%u\n", base);
+    fci_err_t err;
+    fci_err_clear(&err);
+    if (fci_write_file_atomic(f1, text, strlen(text), 0600U, &err) != FCI_OK) {
+        why = "wide write_file_atomic failed";
+        goto done;
+    }
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    if (fci_read_file(f1, 512U, &data, &len, &err) != FCI_OK ||
+        len != strlen(text) || memcmp(data, text, len) != 0) {
+        free(data);
+        why = "wide read_file failed";
+        goto done;
+    }
+    free(data);
+    fci_stat_t st;
+    if (fci_stat_exact(f1, &st) != FCI_OK || !st.exists || st.is_dir) {
+        why = "wide stat_exact failed";
+        goto done;
+    }
+    fci_digest_t dig;
+    if (fci_blake3_file(f1, &dig, NULL, NULL) != FCI_OK) {
+        why = "wide blake3_file failed";
+        goto done;
+    }
+    (void)snprintf(more, sizeof(more), "more-%u\n", mut);
+    if (fci_append_file_bounded(f1, more, strlen(more), 4096U, &err) != FCI_OK) {
+        why = "wide append_file_bounded failed";
+        goto done;
+    }
+    if (fci_copy_file(f1, f2, &err) != FCI_OK || !fci_is_regular_file(f2)) {
+        why = "wide copy_file failed";
+        goto done;
+    }
+    if (fci_move_file(f2, f3, &err) != FCI_OK ||
+        fci_file_exists(f2) || !fci_file_exists(f3)) {
+        why = "wide move_file failed";
+        goto done;
+    }
+    if (fci_remove_file(f3) != FCI_OK || fci_file_exists(f3)) {
+        why = "wide remove_file failed";
+        goto done;
+    }
+    fci_file_lock_t lock;
+    memset(&lock, 0, sizeof(lock));
+    if (!fci_file_lock_acquire(lockp, &lock)) {
+        why = "wide file lock failed";
+        goto done;
+    }
+    fci_file_lock_release(&lock);
+
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files(root, false, &files, &err) != FCI_OK) {
+        fci_str_list_free(&files);
+        why = "wide walk_files failed";
+        goto done;
+    }
+    bool found = false;
+    for (size_t i = 0U; i < files.count; ++i) {
+        if (strstr(files.paths[i], u_file) != NULL) {
+            found = true;
+            break;
+        }
+    }
+    fci_str_list_free(&files);
+    if (!found) {
+        why = "wide walk_files missed Unicode entry";
+        goto done;
+    }
+    res = MUT_PASS;
+
+done:
+    (void)fci_remove_tree(root, NULL);
+    if (res != MUT_PASS && why != NULL) {
+        (void)snprintf(c->detail, sizeof(c->detail), "%s", why);
+    }
+    return res;
+}
+
 static mut_result_t cat_dist_sched_budget(mut_ctx_t *c) {
     unsigned base = mut_value(c);
     uint32_t timeout_ms = 1000U + (uint32_t)base * 10U;
@@ -1693,6 +1810,7 @@ static const mut_category_t k_categories[] = {
     {"rust_option_env", cat_rust_option_env},
     {"dist_sched_budget", cat_dist_sched_budget},
     {"wide_proc_spawn", cat_wide_proc_spawn},
+    {"wide_fs_paths", cat_wide_fs_paths},
     {"embed",         cat_embed},
     {"wp_include",    cat_wp_include},
     {"listing",       cat_listing},

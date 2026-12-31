@@ -417,7 +417,7 @@ fci_status_t fci_dist_archive_pack_files(const char *root_dir,
                 free(items);
                 return fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: invalid path");
             }
-            FILE *fp = fopen(open_path, "rb");
+            FILE *fp = fci_fopen_utf8(open_path, "rb");
             if (fp == NULL) {
                 free(buf);
                 free(items);
