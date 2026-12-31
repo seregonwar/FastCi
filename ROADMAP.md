@@ -92,11 +92,14 @@ Implemented and exercised in CI:
   registry packages from the release pipeline, with signed packages and
   install/upgrade documentation. (Release archives, wheel/crate assets and
   nightly prereleases exist; registry publication is not done yet.)
-- [ ] **Platform, sanitizer and fuzzing parity** (issues #174, #175): add or explicitly decide on
-  Windows ASan support, macOS `x86_64` and Windows `arm64` target support,
-  broaden mutation and upstream-parity runs across all supported toolchains,
-  and extend fuzzing beyond the weekly run (longer/soak fuzz runs and expanded
-  corpora).
+- [x] **Platform support matrix** (issue #175): `SUPPORT.md` defines Tier 1
+  platforms (Linux x86_64/aarch64 native + Fil-C, macOS ARM64, Windows x86_64
+  MSVC/MinGW) with matching CI/release coverage and explicit best-effort
+  non-goals (macOS x86_64, Windows ARM64, musl, 32-bit, BSDs).
+- [ ] **Sanitizer and fuzzing parity** (issue #174): add or explicitly decide on
+  Windows ASan support, broaden mutation and upstream-parity runs across all
+  supported toolchains, and extend fuzzing beyond the weekly run (longer/soak
+  fuzz runs and expanded corpora).
 - [x] **Windows UTF-8 / wide-path support for DLL hosts** (issue #178):
   core file/process/environment APIs convert UTF-8 to UTF-16 at the Win32
   boundary and call wide APIs, so host executables without a UTF-8

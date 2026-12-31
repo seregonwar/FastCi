@@ -4,6 +4,11 @@ All notable changes to **FastCi** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `SUPPORT.md`: official v1.0 platform support matrix with Tier 1 platform CI/release coverage, per-platform limitations and explicit best-effort non-goals; linked from README, ROADMAP and verification docs.
+
 ## [0.6.0] - 2026-12-31
 
 ### Added
