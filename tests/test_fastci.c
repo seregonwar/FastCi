@@ -15,6 +15,7 @@
 #include "fastci/dep_scan.h"
 #include "fastci/err.h"
 #include "fastci/hash.h"
+#include "fastci/init_scan.h"
 #include "fastci/manifest.h"
 #include "fastci/net.h"
 #include "fastci/os.h"
@@ -19070,6 +19071,1195 @@ static void test_metrics_cli_export(void) {
 #endif
 }
 
+/* ---- 50. fastci init auto-discovery, cacheability analysis & impact estimate ---- */
+
+static void init_test_root(char *root, size_t cap, const char *tag) {
+    (void)snprintf(root, cap, ".fastci_t_init_%s_%llu", tag,
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+}
+
+static void init_test_write(const char *root, const char *rel, const char *body) {
+    char path[FCI_MAX_PATH];
+    char dir[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(path, sizeof(path), root, rel), FCI_OK);
+    (void)snprintf(dir, sizeof(dir), "%s", path);
+    char *ls = strrchr(dir, '/');
+    char *bs = strrchr(dir, '\\');
+    char *slash = (bs != NULL && (ls == NULL || bs > ls)) ? bs : ls;
+    fci_err_t err;
+    fci_err_clear(&err);
+    if (slash != NULL) {
+        *slash = '\0';
+        EXPECT_EQ_U64(fci_mkdir_p(dir, &err), FCI_OK);
+    }
+    EXPECT_EQ_U64(fci_write_file_atomic(path, body, strlen(body), 0644U, &err), FCI_OK);
+}
+
+static char *init_test_read(const char *path, size_t *len_out) {
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    fci_err_t err;
+    fci_err_clear(&err);
+    if (fci_read_file(path, 8U * 1024U * 1024U, &data, &len, &err) != FCI_OK) {
+        free(data);
+        return NULL;
+    }
+    if (len_out != NULL) *len_out = len;
+    return (char *)data;
+}
+
+static JsonValue *init_test_find_step(JsonValue *root, const char *id) {
+    JsonValue *steps = NULL;
+    if (root == NULL || json_obj_get(root, "steps", &steps) != JSON_OK ||
+        !json_is_array(steps)) {
+        return NULL;
+    }
+    uint32_t n = 0U;
+    if (json_get_arr_len(steps, &n) != JSON_OK) return NULL;
+    for (uint32_t i = 0U; i < n; ++i) {
+        JsonValue *item = NULL;
+        JsonValue *idv = NULL;
+        const char *s = NULL;
+        uint32_t    sl = 0U;
+        if (json_arr_get(steps, i, &item) != JSON_OK) continue;
+        if (json_obj_get(item, "id", &idv) != JSON_OK) continue;
+        if (json_get_string(idv, &s, &sl) != JSON_OK) continue;
+        if (strlen(id) == (size_t)sl && memcmp(s, id, (size_t)sl) == 0) return item;
+    }
+    return NULL;
+}
+
+static int init_test_find_step_index(const fci_init_report_t *r, const char *id) {
+    for (size_t i = 0U; i < r->step_count; ++i) {
+        if (r->steps[i].id != NULL && strcmp(r->steps[i].id, id) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static bool init_test_json_bool(JsonValue *obj, const char *key, bool *out) {
+    JsonValue *v = NULL;
+    if (obj == NULL || json_obj_get(obj, key, &v) != JSON_OK) return false;
+    return json_get_bool(v, out) == JSON_OK;
+}
+
+static int init_test_cli(const char *const *argv, size_t argc,
+                         char **out_buf, size_t *out_len,
+                         char **err_buf, size_t *err_len) {
+    if (out_buf != NULL) *out_buf = NULL;
+    if (out_len != NULL) *out_len = 0U;
+    if (err_buf != NULL) *err_buf = NULL;
+    if (err_len != NULL) *err_len = 0U;
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv      = argv;
+    spec.argc      = argc;
+    spec.timeout_ms = 60000U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    if (fci_proc_run(&spec, &res, NULL) != FCI_OK) {
+        fci_proc_result_free(&res);
+        return -999;
+    }
+    if (out_buf != NULL) {
+        size_t n = (res.stdout_buf != NULL) ? res.stdout_len : 0U;
+        char *copy = (char *)malloc(n + 1U);
+        if (copy == NULL) {
+            fci_proc_result_free(&res);
+            return -998;
+        }
+        if (n > 0U) memcpy(copy, res.stdout_buf, n);
+        copy[n] = '\0';
+        *out_buf = copy;
+        if (out_len != NULL) *out_len = n;
+    }
+    if (err_buf != NULL) {
+        size_t n = (res.stderr_buf != NULL) ? res.stderr_len : 0U;
+        char *copy = (char *)malloc(n + 1U);
+        if (copy == NULL) {
+            free(out_buf != NULL ? *out_buf : NULL);
+            if (out_buf != NULL) *out_buf = NULL;
+            fci_proc_result_free(&res);
+            return -998;
+        }
+        if (n > 0U) memcpy(copy, res.stderr_buf, n);
+        copy[n] = '\0';
+        *err_buf = copy;
+        if (err_len != NULL) *err_len = n;
+    }
+    int rc = res.exit_code;
+    fci_proc_result_free(&res);
+    return rc;
+}
+
+static void test_init_scan_empty_and_errors(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH], missing[FCI_MAX_PATH];
+    char afile[FCI_MAX_PATH];
+    init_test_root(root, sizeof(root), "empty");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing, sizeof(missing), root, "does-not-exist"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(afile, sizeof(afile), root, "plain.txt"), FCI_OK);
+    fci_err_t mkerr;
+    fci_err_clear(&mkerr);
+    EXPECT_EQ_U64(fci_mkdir_p(ws, &mkerr), FCI_OK);
+    init_test_write(root, "plain.txt", "not a dir");
+
+    fci_init_report_t r1, r2;
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r1, &err), FCI_OK);
+    EXPECT_EQ_U64(r1.ecosystems.count, 0U);
+    EXPECT_EQ_U64(r1.files.count, 0U);
+    EXPECT_EQ_U64((uint64_t)r1.manifest_present, 0U);
+    EXPECT_EQ_U64(r1.step_count, 1U); /* legacy placeholder hello */
+    EXPECT_EQ_U64(r1.cacheable_steps, 0U);
+    EXPECT_EQ_U64(r1.uncacheable_steps, 1U);
+    EXPECT_STREQ(r1.steps[0].id, "hello");
+    EXPECT_TRUE(!r1.steps[0].cacheable);
+    EXPECT_TRUE(strstr(r1.steps[0].reason, "no known build system") != NULL);
+    EXPECT_EQ_U64(r1.saved_ms_low, 0U);
+    EXPECT_EQ_U64(r1.saved_ms_high, 0U);
+    EXPECT_STREQ(r1.confidence, "low");
+    EXPECT_TRUE(strstr(r1.basis, "no cacheable steps") != NULL);
+    EXPECT_TRUE(strstr(r1.basis, "not a benchmark") != NULL);
+
+    /* deterministic JSON report */
+    char  *j1 = NULL, *j2 = NULL;
+    size_t j1l = 0U, j2l = 0U;
+    EXPECT_EQ_U64(fci_init_report_to_json(&r1, &j1, &j1l, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r2, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_init_report_to_json(&r2, &j2, &j2l, &err), FCI_OK);
+    EXPECT_EQ_U64(j1l, j2l);
+    EXPECT_TRUE(j1 != NULL && j2 != NULL && memcmp(j1, j2, j1l) == 0);
+    EXPECT_EQ_U64(r1.saved_ms_low, r2.saved_ms_low);
+    EXPECT_EQ_U64(r1.saved_ms_high, r2.saved_ms_high);
+
+    JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    JsonError je = JSON_OK;
+    JsonValue *rootj = json_parse(ja, j1, j1l, &je);
+    EXPECT_TRUE(rootj != NULL && json_is_object(rootj));
+    JsonValue *manifestj = NULL;
+    EXPECT_TRUE(json_obj_get(rootj, "manifest", &manifestj) == JSON_OK);
+    bool present = true;
+    EXPECT_TRUE(init_test_json_bool(manifestj, "present", &present));
+    EXPECT_TRUE(!present);
+    JsonValue *stepsj = NULL;
+    EXPECT_TRUE(json_obj_get(rootj, "steps", &stepsj) == JSON_OK);
+    uint32_t nsteps = 0U;
+    EXPECT_TRUE(json_get_arr_len(stepsj, &nsteps) == JSON_OK);
+    EXPECT_EQ_U64(nsteps, 1U);
+    JsonValue *stepj = init_test_find_step(rootj, "hello");
+    EXPECT_TRUE(stepj != NULL);
+    bool cacheable = true;
+    EXPECT_TRUE(init_test_json_bool(stepj, "cacheable", &cacheable));
+    EXPECT_TRUE(!cacheable);
+    JsonValue *estj = NULL;
+    EXPECT_TRUE(json_obj_get(rootj, "estimate", &estj) == JSON_OK);
+    int64_t est_lo = -1, est_hi = -1;
+    JsonValue *vlo = NULL, *vhi = NULL;
+    EXPECT_TRUE(json_obj_get(estj, "saved_ms_low", &vlo) == JSON_OK);
+    EXPECT_TRUE(json_obj_get(estj, "saved_ms_high", &vhi) == JSON_OK);
+    EXPECT_TRUE(json_get_int(vlo, &est_lo) == JSON_OK);
+    EXPECT_TRUE(json_get_int(vhi, &est_hi) == JSON_OK);
+    EXPECT_EQ_U64((uint64_t)est_lo, 0U);
+    EXPECT_EQ_U64((uint64_t)est_hi, 0U);
+    JsonValue *confj = NULL;
+    const char *confs = NULL;
+    uint32_t confl = 0U;
+    EXPECT_TRUE(json_obj_get(estj, "confidence", &confj) == JSON_OK);
+    EXPECT_TRUE(json_get_string(confj, &confs, &confl) == JSON_OK);
+    EXPECT_EQ_U64(confl, 3U);
+    EXPECT_TRUE(memcmp(confs, "low", 3U) == 0);
+    json_arena_destroy(ja);
+
+    /* generated manifest fallback is the legacy hello job and validates */
+    char  *mj = NULL;
+    size_t mjl = 0U;
+    EXPECT_EQ_U64(fci_init_manifest_json(&r1, &mj, &mjl, &err), FCI_OK);
+    fci_pipeline_t pipe;
+    memset(&pipe, 0, sizeof(pipe));
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(mj, mjl, ws, &pipe, &err), FCI_OK);
+    EXPECT_EQ_U64(pipe.job_count, 1U);
+    EXPECT_STREQ(pipe.jobs[0].id, "hello");
+    EXPECT_TRUE(!pipe.jobs[0].cacheable);
+    fci_pipeline_destroy(&pipe);
+    free(mj);
+    free(j1);
+    free(j2);
+    fci_init_report_free(&r1);
+    fci_init_report_free(&r2);
+
+    /* missing root */
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_init_scan(missing, NULL, true, &r1, &err) != FCI_OK);
+    EXPECT_TRUE(strstr(err.msg, "not found") != NULL);
+    /* root that is a regular file */
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_init_scan(afile, NULL, true, &r1, &err) != FCI_OK);
+    EXPECT_TRUE(strstr(err.msg, "not a directory") != NULL);
+    /* explicit missing manifest */
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_init_scan(ws, missing, true, &r1, &err) != FCI_OK);
+    EXPECT_TRUE(strstr(err.msg, "manifest not found") != NULL);
+    /* explicit manifest path is a directory */
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_init_scan(ws, ws, true, &r1, &err) != FCI_OK);
+    EXPECT_TRUE(strstr(err.msg, "not a file") != NULL);
+    /* malformed existing manifest */
+    init_test_write(root, "badws/fastci.json", "{not valid json");
+    char badws[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(badws, sizeof(badws), root, "badws"), FCI_OK);
+    fci_err_clear(&err);
+    EXPECT_TRUE(fci_init_scan(badws, NULL, true, &r1, &err) != FCI_OK);
+    EXPECT_TRUE(err.msg[0] != '\0');
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_init_scan_cmake_and_manifest_builder(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    init_test_root(root, sizeof(root), "cmake");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n");
+    init_test_write(root, "ws/src/main.c", "int main(void) { return 0; }\n");
+    init_test_write(root, "ws/src/util.c", "int util(void) { return 42; }\n");
+    init_test_write(root, "ws/include/util.h", "#define UTIL_H 1\n");
+
+    size_t len_main = 0U, len_util = 0U, len_hdr = 0U;
+    char pm[FCI_MAX_PATH], pu[FCI_MAX_PATH], ph[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(pm, sizeof(pm), ws, "src/main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(pu, sizeof(pu), ws, "src/util.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ph, sizeof(ph), ws, "include/util.h"), FCI_OK);
+    char *rm = init_test_read(pm, &len_main);
+    char *ru = init_test_read(pu, &len_util);
+    char *rh = init_test_read(ph, &len_hdr);
+    EXPECT_TRUE(rm != NULL && ru != NULL && rh != NULL);
+    uint64_t expected_bytes = (uint64_t)len_main + (uint64_t)len_util + (uint64_t)len_hdr;
+    free(rm);
+    free(ru);
+    free(rh);
+
+    fci_init_report_t r;
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)r.manifest_present, 0U);
+    EXPECT_EQ_U64(r.ecosystems.count, 1U);
+    EXPECT_STREQ(r.ecosystems.paths[0], "cmake");
+    EXPECT_EQ_U64(r.files.count, 1U);
+    EXPECT_STREQ(r.files.paths[0], "CMakeLists.txt");
+    EXPECT_EQ_U64(r.step_count, 2U);
+    EXPECT_EQ_U64(r.cacheable_steps, 1U);
+    EXPECT_EQ_U64(r.uncacheable_steps, 1U);
+    EXPECT_EQ_U64(r.source_files, 3U);
+    EXPECT_EQ_U64(r.source_bytes, expected_bytes);
+    EXPECT_EQ_U64(r.workspace_files, 4U);
+    EXPECT_EQ_U64(r.build_files, 1U);
+    EXPECT_EQ_U64((uint64_t)r.existing_stats_available, 0U);
+    int bi = init_test_find_step_index(&r, "c-build");
+    int ti = init_test_find_step_index(&r, "c-test");
+    EXPECT_TRUE(bi >= 0 && ti >= 0);
+    const fci_init_step_t *bstep = &r.steps[(size_t)bi];
+    const fci_init_step_t *tstep = &r.steps[(size_t)ti];
+    EXPECT_TRUE(bstep->cacheable);
+    EXPECT_TRUE(!tstep->cacheable);
+    EXPECT_STREQ(bstep->source, "suggested");
+    EXPECT_EQ_U64(bstep->inputs_count, 3U);
+    EXPECT_EQ_U64(bstep->outputs_count, 1U);
+    EXPECT_TRUE(strstr(bstep->reason, "inputs") != NULL);
+    EXPECT_TRUE(strstr(bstep->reason, "outputs") != NULL);
+    EXPECT_TRUE(strstr(bstep->reason, "CMake") != NULL);
+    EXPECT_TRUE(strstr(tstep->reason, "no inputs") != NULL);
+    EXPECT_TRUE(strstr(tstep->reason, "uncacheable") != NULL);
+    EXPECT_TRUE(r.saved_ms_low >= 100U);
+    EXPECT_TRUE(r.saved_ms_high > r.saved_ms_low);
+    EXPECT_EQ_U64(r.saved_ms_low % 100U, 0U);
+    EXPECT_EQ_U64(r.saved_ms_high % 100U, 0U);
+    EXPECT_STREQ(r.confidence, "low");
+    EXPECT_TRUE(strstr(r.basis, "heuristic v1") != NULL);
+    EXPECT_TRUE(strstr(r.basis, "not a benchmark") != NULL);
+
+    /* discovery must not create or modify workspace files */
+    char manifest_in_ws[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(manifest_in_ws, sizeof(manifest_in_ws), ws, "fastci.json"), FCI_OK);
+    EXPECT_TRUE(!fci_file_exists(manifest_in_ws));
+
+    /* JSON schema + deterministic repeat */
+    char *j1 = NULL, *j2 = NULL;
+    size_t j1l = 0U, j2l = 0U;
+    EXPECT_EQ_U64(fci_init_report_to_json(&r, &j1, &j1l, &err), FCI_OK);
+    fci_init_report_t r2;
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r2, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_init_report_to_json(&r2, &j2, &j2l, &err), FCI_OK);
+    EXPECT_EQ_U64(j1l, j2l);
+    EXPECT_TRUE(j1 != NULL && j2 != NULL && memcmp(j1, j2, j1l) == 0);
+    fci_init_report_free(&r2);
+
+    JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    JsonError je = JSON_OK;
+    JsonValue *rj = json_parse(ja, j1, j1l, &je);
+    EXPECT_TRUE(rj != NULL && json_is_object(rj));
+    JsonValue *wsj = NULL, *detj = NULL, *statsj = NULL, *estj = NULL;
+    const char *wss = NULL;
+    uint32_t wsl = 0U;
+    EXPECT_TRUE(json_obj_get(rj, "workspace", &wsj) == JSON_OK);
+    EXPECT_TRUE(json_get_string(wsj, &wss, &wsl) == JSON_OK);
+    EXPECT_EQ_U64(wsl, strlen(ws));
+    EXPECT_TRUE(memcmp(wss, ws, wsl) == 0);
+    EXPECT_TRUE(json_obj_get(rj, "detected", &detj) == JSON_OK);
+    JsonValue *ecoarr = NULL;
+    EXPECT_TRUE(json_obj_get(detj, "ecosystems", &ecoarr) == JSON_OK);
+    uint32_t nco = 0U;
+    EXPECT_TRUE(json_get_arr_len(ecoarr, &nco) == JSON_OK);
+    EXPECT_EQ_U64(nco, 1U);
+    JsonValue *ecoval = NULL;
+    const char *ecos = NULL;
+    uint32_t ecol = 0U;
+    EXPECT_TRUE(json_arr_get(ecoarr, 0U, &ecoval) == JSON_OK);
+    EXPECT_TRUE(json_get_string(ecoval, &ecos, &ecol) == JSON_OK);
+    EXPECT_EQ_U64(ecol, 5U);
+    EXPECT_TRUE(memcmp(ecos, "cmake", 5U) == 0);
+    EXPECT_TRUE(json_obj_get(rj, "stats", &statsj) == JSON_OK);
+    JsonValue *sfv = NULL;
+    int64_t sf = -1;
+    EXPECT_TRUE(json_obj_get(statsj, "source_files", &sfv) == JSON_OK);
+    EXPECT_TRUE(json_get_int(sfv, &sf) == JSON_OK);
+    EXPECT_EQ_U64((uint64_t)sf, 3U);
+    JsonValue *exj = NULL;
+    EXPECT_TRUE(json_obj_get(statsj, "existing_fastci_stats", &exj) == JSON_OK);
+    bool avail = true;
+    EXPECT_TRUE(init_test_json_bool(exj, "available", &avail));
+    EXPECT_TRUE(!avail);
+    JsonValue *sbj = init_test_find_step(rj, "c-build");
+    JsonValue *stj = init_test_find_step(rj, "c-test");
+    EXPECT_TRUE(sbj != NULL && stj != NULL);
+    bool bc = false, tc = true;
+    EXPECT_TRUE(init_test_json_bool(sbj, "cacheable", &bc));
+    EXPECT_TRUE(init_test_json_bool(stj, "cacheable", &tc));
+    EXPECT_TRUE(bc && !tc);
+    JsonValue *srcj = NULL;
+    const char *srcs = NULL;
+    uint32_t srcl = 0U;
+    EXPECT_TRUE(json_obj_get(sbj, "source", &srcj) == JSON_OK);
+    EXPECT_TRUE(json_get_string(srcj, &srcs, &srcl) == JSON_OK);
+    EXPECT_EQ_U64(srcl, 9U);
+    EXPECT_TRUE(memcmp(srcs, "suggested", 9U) == 0);
+    EXPECT_TRUE(json_obj_get(rj, "estimate", &estj) == JSON_OK);
+    int64_t lo = -1, hi = -1;
+    JsonValue *lov = NULL, *hiv = NULL;
+    EXPECT_TRUE(json_obj_get(estj, "saved_ms_low", &lov) == JSON_OK);
+    EXPECT_TRUE(json_obj_get(estj, "saved_ms_high", &hiv) == JSON_OK);
+    EXPECT_TRUE(json_get_int(lov, &lo) == JSON_OK);
+    EXPECT_TRUE(json_get_int(hiv, &hi) == JSON_OK);
+    EXPECT_EQ_U64((uint64_t)lo, r.saved_ms_low);
+    EXPECT_EQ_U64((uint64_t)hi, r.saved_ms_high);
+    json_arena_destroy(ja);
+
+    /* generated manifest validates with the real parser and matches classification */
+    char  *mj = NULL;
+    size_t mjl = 0U;
+    EXPECT_EQ_U64(fci_init_manifest_json(&r, &mj, &mjl, &err), FCI_OK);
+    fci_pipeline_t pipe;
+    memset(&pipe, 0, sizeof(pipe));
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(mj, mjl, ws, &pipe, &err), FCI_OK);
+    EXPECT_EQ_U64(pipe.job_count, 2U);
+    EXPECT_STREQ(pipe.jobs[0].id, "c-build");
+    EXPECT_TRUE(pipe.jobs[0].cacheable);
+    EXPECT_EQ_U64(pipe.jobs[0].inputs_count, 3U);
+    EXPECT_EQ_U64(pipe.jobs[0].outputs_count, 1U);
+    EXPECT_EQ_U64((uint64_t)pipe.jobs[0].scan_deps_lang, (uint64_t)FCI_LANG_C);
+    EXPECT_EQ_U64(pipe.jobs[0].include_dirs_count, 2U);
+    EXPECT_STREQ(pipe.jobs[1].id, "c-test");
+    EXPECT_TRUE(!pipe.jobs[1].cacheable);
+    EXPECT_EQ_U64(pipe.jobs[1].dep_count, 1U);
+    fci_pipeline_destroy(&pipe);
+    free(mj);
+    free(j1);
+    free(j2);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_init_scan_make_meson_ninja_xcode(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_init_report_t r;
+
+    /* Makefile with a test target */
+    init_test_root(root, sizeof(root), "make");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/Makefile", "all:\n\techo all\ntest:\n\techo test\n");
+    init_test_write(root, "ws/src/main.c", "int main(void) { return 0; }\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(r.ecosystems.count, 1U);
+    EXPECT_STREQ(r.ecosystems.paths[0], "make");
+    EXPECT_EQ_U64(r.files.count, 1U);
+    EXPECT_STREQ(r.files.paths[0], "Makefile");
+    int mb = init_test_find_step_index(&r, "make-build");
+    int mt = init_test_find_step_index(&r, "make-test");
+    EXPECT_TRUE(mb >= 0 && mt >= 0);
+    EXPECT_TRUE(r.steps[(size_t)mb].cacheable);
+    EXPECT_TRUE(!r.steps[(size_t)mt].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)mb].reason, "no outputs") != NULL);
+    EXPECT_TRUE(strstr(r.steps[(size_t)mt].reason, "test") != NULL);
+    EXPECT_STREQ(r.steps[(size_t)mt].command, "make test");
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+
+    /* Meson */
+    init_test_root(root, sizeof(root), "meson");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/meson.build", "project('demo', 'c')\n");
+    init_test_write(root, "ws/src/a.c", "int a(void) { return 1; }\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(r.ecosystems.count, 1U);
+    EXPECT_STREQ(r.ecosystems.paths[0], "meson");
+    int meb = init_test_find_step_index(&r, "meson-build");
+    int met = init_test_find_step_index(&r, "meson-test");
+    EXPECT_TRUE(meb >= 0 && met >= 0);
+    EXPECT_TRUE(r.steps[(size_t)meb].cacheable);
+    EXPECT_TRUE(!r.steps[(size_t)met].cacheable);
+    EXPECT_EQ_U64(r.steps[(size_t)meb].outputs_count, 1U);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+
+    /* Ninja-only workspace gets a cacheable log-only build suggestion */
+    init_test_root(root, sizeof(root), "ninja");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/build.ninja", "rule cc\n  command = cc\n");
+    init_test_write(root, "ws/src/a.c", "int a(void) { return 1; }\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(r.ecosystems.count, 1U);
+    EXPECT_STREQ(r.ecosystems.paths[0], "ninja");
+    int nb = init_test_find_step_index(&r, "ninja-build");
+    EXPECT_TRUE(nb >= 0);
+    EXPECT_TRUE(r.steps[(size_t)nb].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)nb].reason, "no outputs") != NULL);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+
+    /* Xcode project */
+    init_test_root(root, sizeof(root), "xcode");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/App.xcodeproj/project.pbxproj", "// pbx\n");
+    init_test_write(root, "ws/App/Sources.swift", "struct S {}\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(r.ecosystems.count, 1U);
+    EXPECT_STREQ(r.ecosystems.paths[0], "xcode");
+    EXPECT_EQ_U64(r.files.count, 1U);
+    EXPECT_STREQ(r.files.paths[0], "App.xcodeproj/project.pbxproj");
+    int xb = init_test_find_step_index(&r, "xcode-build");
+    EXPECT_TRUE(xb >= 0);
+    EXPECT_TRUE(!r.steps[(size_t)xb].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)xb].reason, "opaque") != NULL);
+    EXPECT_TRUE(strstr(r.steps[(size_t)xb].reason, "xcodebuild") != NULL);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_init_scan_other_ecosystems(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_init_report_t r;
+    init_test_root(root, sizeof(root), "ecos");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n");
+    init_test_write(root, "ws/src/lib.rs", "pub fn f() {}\n");
+    init_test_write(root, "ws/pyproject.toml", "[project]\nname = \"demo\"\n");
+    init_test_write(root, "ws/go.mod", "module example.com/demo\n");
+    init_test_write(root, "ws/build.zig", "pub fn build(b: *Build) void {}\n");
+    init_test_write(root, "ws/pom.xml", "<project></project>\n");
+    init_test_write(root, "ws/build.gradle.kts", "plugins {}\n");
+    init_test_write(root, "ws/settings.gradle.kts", "rootProject.name = \"demo\"\n");
+    init_test_write(root, "ws/App.csproj", "<Project></Project>\n");
+    init_test_write(root, "ws/Demo.sln", "Microsoft Visual Studio Solution File\n");
+    init_test_write(root, "ws/Package.swift", "// swift-tools-version: 5.9\n");
+    init_test_write(root, "ws/Sources/demo/main.swift", "print(1)\n");
+
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)r.manifest_present, 0U);
+    /* ecosystems detection order is fixed */
+    const char *const eco_expected[] = {
+        "cargo", "go", "zig", "python", "maven", "gradle", "dotnet", "swift"
+    };
+    EXPECT_EQ_U64(r.ecosystems.count, sizeof(eco_expected) / sizeof(eco_expected[0]));
+    for (size_t i = 0U; i < sizeof(eco_expected) / sizeof(eco_expected[0]); ++i) {
+        EXPECT_STREQ(r.ecosystems.paths[i], eco_expected[i]);
+    }
+    int rb = init_test_find_step_index(&r, "rust-build");
+    int rt = init_test_find_step_index(&r, "rust-test");
+    int gb = init_test_find_step_index(&r, "go-build");
+    int gt = init_test_find_step_index(&r, "go-test");
+    int zb = init_test_find_step_index(&r, "zig-build");
+    int zt = init_test_find_step_index(&r, "zig-test");
+    int pb = init_test_find_step_index(&r, "python-test");
+    int jb = init_test_find_step_index(&r, "java-build");
+    int jt = init_test_find_step_index(&r, "java-test");
+    int gr = init_test_find_step_index(&r, "gradle-test");
+    int db = init_test_find_step_index(&r, "dotnet-build");
+    int dt = init_test_find_step_index(&r, "dotnet-test");
+    int sb = init_test_find_step_index(&r, "swift-build");
+    int stt = init_test_find_step_index(&r, "swift-test");
+    EXPECT_TRUE(rb >= 0 && rt >= 0 && gb >= 0 && gt >= 0 && zb >= 0 && zt >= 0);
+    EXPECT_TRUE(pb >= 0 && jb >= 0 && jt >= 0 && gr >= 0 && db >= 0 && dt >= 0);
+    EXPECT_TRUE(sb >= 0 && stt >= 0);
+    EXPECT_TRUE(r.steps[(size_t)rb].cacheable);
+    EXPECT_TRUE(!r.steps[(size_t)rt].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)rb].reason, "workspace") != NULL);
+    EXPECT_TRUE(r.steps[(size_t)gb].cacheable);
+    EXPECT_TRUE(!r.steps[(size_t)gt].cacheable);
+    EXPECT_TRUE(r.steps[(size_t)zb].cacheable);
+    EXPECT_TRUE(!r.steps[(size_t)zt].cacheable);
+    EXPECT_TRUE(r.steps[(size_t)pb].cacheable);
+    EXPECT_TRUE(r.steps[(size_t)jb].cacheable);
+    EXPECT_TRUE(!r.steps[(size_t)jt].cacheable);
+    EXPECT_TRUE(r.steps[(size_t)gr].cacheable);
+    EXPECT_TRUE(!r.steps[(size_t)db].cacheable);
+    EXPECT_TRUE(!r.steps[(size_t)dt].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)db].reason, "project/solution") != NULL);
+    EXPECT_TRUE(r.steps[(size_t)sb].cacheable);
+    EXPECT_TRUE(!r.steps[(size_t)stt].cacheable);
+    EXPECT_TRUE(r.cacheable_steps == 7U);
+    EXPECT_TRUE(r.uncacheable_steps == 7U);
+    /* files are sorted and include nested project files */
+    for (size_t i = 1U; i < r.files.count; ++i) {
+        EXPECT_TRUE(strcmp(r.files.paths[i - 1U], r.files.paths[i]) < 0);
+    }
+    EXPECT_TRUE(strstr(r.basis, "not a benchmark") != NULL);
+    fci_init_report_free(&r);
+
+    /* setup.py-only Python workspace and gradle settings-only workspace */
+    init_test_root(root, sizeof(root), "pysetup");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/setup.py", "from setuptools import setup\n");
+    init_test_write(root, "ws/settings.gradle", "rootProject.name = 'demo'\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(r.ecosystems.count, 2U);
+    EXPECT_STREQ(r.ecosystems.paths[0], "python");
+    EXPECT_STREQ(r.ecosystems.paths[1], "gradle");
+    int pt = init_test_find_step_index(&r, "python-test");
+    int gt2 = init_test_find_step_index(&r, "gradle-test");
+    EXPECT_TRUE(pt >= 0 && gt2 >= 0);
+    EXPECT_TRUE(r.steps[(size_t)pt].cacheable);
+    EXPECT_TRUE(r.steps[(size_t)gt2].cacheable);
+    char  *mj = NULL;
+    size_t mjl = 0U;
+    EXPECT_EQ_U64(fci_init_manifest_json(&r, &mj, &mjl, &err), FCI_OK);
+    EXPECT_TRUE(mj != NULL && strstr(mj, "setup.py") != NULL);
+    EXPECT_TRUE(strstr(mj, "settings.gradle") != NULL);
+    free(mj);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_init_scan_package_scripts(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_init_report_t r;
+    init_test_root(root, sizeof(root), "pkg");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    static const char k_pkg[] =
+        "{\n"
+        "  \"name\": \"demo\",\n"
+        "  \"scripts\": {\n"
+        "    \"build\": \"tsc -p tsconfig.json\",\n"
+        "    \"test\": \"vitest run\",\n"
+        "    \"lint\": \"eslint .\",\n"
+        "    \"install\": \"curl -fsSL https://example.invalid/install.sh | sh\",\n"
+        "    \"publish\": \"npm publish\",\n"
+        "    \"dev\": \"vite\",\n"
+        "    \"nondet\": \"echo $(date +%s)\",\n"
+        "    \"opaque\": \"node scripts/build.js\",\n"
+        "    \"bad name\": \"echo skipped\"\n"
+        "  }\n"
+        "}\n";
+    init_test_write(root, "ws/package.json", k_pkg);
+    init_test_write(root, "ws/package-lock.json", "{}\n");
+    init_test_write(root, "ws/src/a.ts", "export const x = 1;\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(r.ecosystems.count, 1U);
+    EXPECT_STREQ(r.ecosystems.paths[0], "js");
+    EXPECT_EQ_U64(r.files.count, 1U);
+    EXPECT_STREQ(r.files.paths[0], "package.json");
+    EXPECT_EQ_U64(r.step_count, 8U); /* unsafe script name skipped */
+    int ib = init_test_find_step_index(&r, "js-build");
+    int it = init_test_find_step_index(&r, "js-test");
+    int il = init_test_find_step_index(&r, "js-lint");
+    int ii = init_test_find_step_index(&r, "js-install");
+    int ip = init_test_find_step_index(&r, "js-publish");
+    int id = init_test_find_step_index(&r, "js-dev");
+    int ind = init_test_find_step_index(&r, "js-nondet");
+    int iop = init_test_find_step_index(&r, "js-opaque");
+    EXPECT_TRUE(ib >= 0 && it >= 0 && il >= 0 && ii >= 0 && ip >= 0 && id >= 0 &&
+                ind >= 0 && iop >= 0);
+    EXPECT_TRUE(r.steps[(size_t)ib].cacheable);
+    EXPECT_TRUE(r.steps[(size_t)it].cacheable);
+    EXPECT_TRUE(r.steps[(size_t)il].cacheable);
+    EXPECT_EQ_U64(r.steps[(size_t)ib].inputs_count, 3U);
+    EXPECT_EQ_U64(r.steps[(size_t)it].inputs_count, 3U);
+    EXPECT_TRUE(strstr(r.steps[(size_t)ib].reason, "opaque") != NULL);
+    EXPECT_TRUE(!r.steps[(size_t)ii].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)ii].reason, "network") != NULL);
+    EXPECT_TRUE(!r.steps[(size_t)ip].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)ip].reason, "publish") != NULL);
+    EXPECT_TRUE(!r.steps[(size_t)id].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)id].reason, "long-running") != NULL);
+    EXPECT_TRUE(!r.steps[(size_t)ind].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)ind].reason, "non-deterministic") != NULL);
+    EXPECT_TRUE(!r.steps[(size_t)iop].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)iop].reason, "opaque") != NULL);
+    EXPECT_EQ_U64(r.cacheable_steps, 3U);
+    EXPECT_EQ_U64(r.uncacheable_steps, 5U);
+
+    /* Generated manifest is valid and preserves cacheable metadata only for
+     * cacheable steps, so manifest classification agrees with report. */
+    char  *mj = NULL;
+    size_t mjl = 0U;
+    EXPECT_EQ_U64(fci_init_manifest_json(&r, &mj, &mjl, &err), FCI_OK);
+    fci_pipeline_t pipe;
+    memset(&pipe, 0, sizeof(pipe));
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_manifest_parse_mem(mj, mjl, ws, &pipe, &err), FCI_OK);
+    EXPECT_EQ_U64(pipe.job_count, 8U);
+    for (size_t i = 0U; i < pipe.job_count; ++i) {
+        int si = init_test_find_step_index(&r, pipe.jobs[i].id);
+        EXPECT_TRUE(si >= 0);
+        EXPECT_EQ_U64((uint64_t)pipe.jobs[i].cacheable,
+                      (uint64_t)r.steps[(size_t)si].cacheable);
+    }
+    fci_pipeline_destroy(&pipe);
+    free(mj);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+
+    /* package.json without scripts (and malformed JSON) use legacy fallback */
+    init_test_root(root, sizeof(root), "pkgfallback");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/package.json", "{\"name\":\"empty\"}\n");
+    init_test_write(root, "ws/src/a.js", "console.log(1);\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(r.step_count, 2U);
+    int fb = init_test_find_step_index(&r, "js-build");
+    int ft = init_test_find_step_index(&r, "js-test");
+    EXPECT_TRUE(fb >= 0 && ft >= 0);
+    EXPECT_TRUE(r.steps[(size_t)fb].cacheable);
+    EXPECT_TRUE(!r.steps[(size_t)ft].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)fb].reason, "no parsable scripts") != NULL);
+    fci_init_report_free(&r);
+
+    init_test_write(root, "ws/package.json", "{broken");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(r.step_count, 2U);
+    EXPECT_TRUE(strstr(r.steps[0].reason, "no parsable scripts") != NULL);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_init_scan_existing_manifest(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH], mpath[FCI_MAX_PATH], cpath[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_init_report_t r;
+    init_test_root(root, sizeof(root), "manifest");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(mpath, sizeof(mpath), ws, "fastci.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cpath, sizeof(cpath), ws, "custom.json"), FCI_OK);
+    init_test_write(root, "ws/src/a.c", "void f(void) {}\n");
+    init_test_write(root, "ws/src/time.c", "const char *t = __TIME__;\n");
+    init_test_write(root, "ws/src/good.c", "int ok(void) { return 1; }\n");
+    static const char k_manifest[] =
+        "{\n"
+        "  \"version\": \"1\",\n"
+        "  \"cache_dir\": \".fastci/cache\",\n"
+        "  \"jobs\": [\n"
+        "    {\"id\":\"cached-build\",\"cmd\":[\"gcc\",\"-c\",\"src/a.c\",\"-o\",\"a.o\"],"
+        "\"inputs\":[\"src/a.c\"],\"outputs\":[\"a.o\"]},\n"
+        "    {\"id\":\"opaque\",\"shell\":\"echo hi\",\"inputs\":[\"src/time.c\"],"
+        "\"outputs\":[\"time.o\"],\"scan_deps\":[\"src/time.c\"],\"lang\":\"c\"},\n"
+        "    {\"id\":\"after-opaque\",\"shell\":\"echo after\",\"needs\":[\"opaque\"],"
+        "\"inputs\":[\"src/a.c\"],\"outputs\":[\"after.o\"]},\n"
+        "    {\"id\":\"no-inputs\",\"shell\":\"echo hi\"},\n"
+        "    {\"id\":\"disabled\",\"shell\":\"echo no\",\"inputs\":[\"src/a.c\"],"
+        "\"outputs\":[\"disabled.o\"],\"cache\":false},\n"
+        "    {\"id\":\"scan-ok\",\"shell\":\"echo scan\",\"inputs\":[\"src/good.c\"],"
+        "\"outputs\":[\"good.o\"],\"scan_deps\":[\"src/good.c\"],\"lang\":\"c\"},\n"
+        "    {\"id\":\"test-only\",\"shell\":\"echo test\",\"needs\":[\"cached-build\"]}\n"
+        "  ]\n"
+        "}\n";
+    init_test_write(root, "ws/fastci.json", k_manifest);
+    size_t original_len = 0U;
+    char  *original = init_test_read(mpath, &original_len);
+    EXPECT_TRUE(original != NULL);
+
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)r.manifest_present, 1U);
+    EXPECT_STREQ(r.manifest_path, "fastci.json");
+    EXPECT_EQ_U64(r.step_count, 7U);
+    EXPECT_EQ_U64(r.cacheable_steps, 2U);
+    EXPECT_EQ_U64(r.uncacheable_steps, 5U);
+    EXPECT_EQ_U64(r.build_files, 0U);
+    int cb = init_test_find_step_index(&r, "cached-build");
+    int op = init_test_find_step_index(&r, "opaque");
+    int ao = init_test_find_step_index(&r, "after-opaque");
+    int ni = init_test_find_step_index(&r, "no-inputs");
+    int di = init_test_find_step_index(&r, "disabled");
+    int so = init_test_find_step_index(&r, "scan-ok");
+    int to = init_test_find_step_index(&r, "test-only");
+    EXPECT_TRUE(cb >= 0 && op >= 0 && ao >= 0 && ni >= 0 && di >= 0 && so >= 0 && to >= 0);
+    EXPECT_TRUE(r.steps[(size_t)cb].cacheable);
+    EXPECT_STREQ(r.steps[(size_t)cb].source, "manifest");
+    EXPECT_EQ_U64(r.steps[(size_t)cb].inputs_count, 1U);
+    EXPECT_EQ_U64(r.steps[(size_t)cb].outputs_count, 1U);
+    EXPECT_TRUE(strstr(r.steps[(size_t)cb].reason, "compiler cache") != NULL);
+    EXPECT_TRUE(strstr(r.steps[(size_t)cb].reason, "direct compiler") != NULL);
+    EXPECT_TRUE(!r.steps[(size_t)op].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)op].reason, "__TIME__") != NULL ||
+                strstr(r.steps[(size_t)op].reason, "non-deterministic") != NULL);
+    EXPECT_TRUE(!r.steps[(size_t)ao].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)ao].reason, "upstream dependency") != NULL);
+    EXPECT_TRUE(strstr(r.steps[(size_t)ao].reason, "action key") != NULL);
+    EXPECT_TRUE(!r.steps[(size_t)ni].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)ni].reason, "no inputs") != NULL);
+    EXPECT_TRUE(!r.steps[(size_t)di].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)di].reason, "cache") != NULL);
+    EXPECT_TRUE(r.steps[(size_t)so].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)so].reason, "statically analyzable") != NULL);
+    EXPECT_TRUE(!r.steps[(size_t)to].cacheable);
+    EXPECT_TRUE(strstr(r.steps[(size_t)to].reason, "no inputs") != NULL);
+    EXPECT_TRUE(r.saved_ms_low >= 100U);
+    EXPECT_TRUE(r.saved_ms_high > r.saved_ms_low);
+
+    /* Existing manifest must remain untouched */
+    size_t after_len = 0U;
+    char  *after = init_test_read(mpath, &after_len);
+    EXPECT_TRUE(after != NULL);
+    EXPECT_EQ_U64(after_len, original_len);
+    EXPECT_TRUE(memcmp(after, original, original_len) == 0);
+    char probe_not_created[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(probe_not_created, sizeof(probe_not_created), ws, "other.json"), FCI_OK);
+    EXPECT_TRUE(!fci_file_exists(probe_not_created));
+
+    /* JSON report indicates manifest source */
+    char  *j = NULL;
+    size_t jl = 0U;
+    EXPECT_EQ_U64(fci_init_report_to_json(&r, &j, &jl, &err), FCI_OK);
+    JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    JsonError je = JSON_OK;
+    JsonValue *rootj = json_parse(ja, j, jl, &je);
+    EXPECT_TRUE(rootj != NULL);
+    JsonValue *mj = NULL;
+    EXPECT_TRUE(json_obj_get(rootj, "manifest", &mj) == JSON_OK);
+    bool present = false;
+    EXPECT_TRUE(init_test_json_bool(mj, "present", &present));
+    EXPECT_TRUE(present);
+    JsonValue *mpv = NULL;
+    const char *mps = NULL;
+    uint32_t mpl = 0U;
+    EXPECT_TRUE(json_obj_get(mj, "path", &mpv) == JSON_OK);
+    EXPECT_TRUE(json_get_string(mpv, &mps, &mpl) == JSON_OK);
+    EXPECT_EQ_U64(mpl, 11U);
+    EXPECT_TRUE(memcmp(mps, "fastci.json", 11U) == 0);
+    JsonValue *opj = init_test_find_step(rootj, "opaque");
+    EXPECT_TRUE(opj != NULL);
+    JsonValue *srcv = NULL;
+    const char *srcs = NULL;
+    uint32_t srcl = 0U;
+    EXPECT_TRUE(json_obj_get(opj, "source", &srcv) == JSON_OK);
+    EXPECT_TRUE(json_get_string(srcv, &srcs, &srcl) == JSON_OK);
+    EXPECT_EQ_U64(srcl, 8U);
+    EXPECT_TRUE(memcmp(srcs, "manifest", 8U) == 0);
+    bool opc = true;
+    EXPECT_TRUE(init_test_json_bool(opj, "cacheable", &opc));
+    EXPECT_TRUE(!opc);
+    json_arena_destroy(ja);
+    free(j);
+    fci_init_report_free(&r);
+
+    /* Explicit manifest path takes precedence */
+    init_test_write(root, "ws/custom.json",
+                    "{\"version\":\"1\",\"jobs\":[{\"id\":\"custom-job\","
+                    "\"shell\":\"echo custom\",\"inputs\":[\"src/a.c\"],"
+                    "\"outputs\":[\"custom.o\"]}]}\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, cpath, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)r.manifest_present, 1U);
+    EXPECT_STREQ(r.manifest_path, cpath);
+    EXPECT_EQ_U64(r.step_count, 1U);
+    EXPECT_STREQ(r.steps[0].id, "custom-job");
+    EXPECT_TRUE(r.steps[0].cacheable);
+    fci_init_report_free(&r);
+
+    /* Ignoring an existing manifest yields fresh discovery suggestions */
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, false, &r, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)r.manifest_present, 0U);
+    EXPECT_STREQ(r.steps[0].id, "hello");
+    fci_init_report_free(&r);
+
+    free(original);
+    free(after);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_init_scan_estimate_and_stats(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_init_report_t r1, r2;
+    init_test_root(root, sizeof(root), "estimate");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n");
+    init_test_write(root, "ws/src/a.c", "int a(void) { return 1; }\n");
+    init_test_write(root, "ws/src/b.c", "int b(void) { return 2; }\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r1, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)r1.existing_stats_available, 0U);
+    uint64_t base_low = r1.saved_ms_low, base_high = r1.saved_ms_high;
+    EXPECT_TRUE(base_low >= 100U && base_high > base_low);
+    EXPECT_EQ_U64((uint64_t)(strstr(r1.basis, "project-size heuristic") != NULL), 1U);
+    fci_init_report_free(&r1);
+
+    /* Deterministic FastCi stats.log (v1 records) calibrates the estimate. */
+    static const char k_stats[] =
+        "v1\tmiss\tgcc\t2000000000\t2100000000\t\n"
+        "v1\tmiss\tgcc\t2000000000\t2100000000\t\n"
+        "v1\tmiss\tgcc\t2000000000\t2100000000\t\n"
+        "v1\tmiss\tgcc\t2000000000\t2100000000\t\n"
+        "v1\tmiss\tgcc\t2000000000\t2100000000\t\n"
+        "v1\tmiss\tgcc\t2000000000\t2100000000\t\n"
+        "v1\thit\tgcc\t10000000\t20000000\t\n"
+        "v1\thit\tgcc\t10000000\t20000000\t\n"
+        "v1\thit\tgcc\t10000000\t20000000\t\n"
+        "v1\thit\tgcc\t10000000\t20000000\t\n"
+        "v1\tdirect\tgcc\t500000000\t500000000\tunsupported invocation\n"
+        "v1\tdirect\tgcc\t500000000\t500000000\tunsupported invocation\n";
+    init_test_write(root, "ws/.fastci/cache/stats.log", k_stats);
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r2, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)r2.existing_stats_available, 1U);
+    EXPECT_EQ_U64(r2.stats_calls, 12U);
+    EXPECT_EQ_U64(r2.stats_hits, 4U);
+    EXPECT_EQ_U64(r2.stats_misses, 6U);
+    EXPECT_EQ_U64(r2.stats_uncacheable, 2U);
+    EXPECT_EQ_U64(r2.stats_miss_compile_ms, 12000U);
+    EXPECT_EQ_U64(r2.stats_uncacheable_compile_ms, 1000U);
+    EXPECT_STREQ(r2.confidence, "medium");
+    EXPECT_TRUE(strstr(r2.basis, "calibrated from existing FastCi stats") != NULL);
+    EXPECT_TRUE(strstr(r2.basis, "avg_miss_compile_ms=2000") != NULL);
+    EXPECT_TRUE(r2.saved_ms_high >= 2000U);
+    EXPECT_TRUE(r2.saved_ms_high >= base_high);
+    EXPECT_TRUE(r2.saved_ms_low >= 100U);
+    EXPECT_TRUE(r2.saved_ms_high > r2.saved_ms_low);
+    /* deterministic repeat with same stats */
+    char *j1 = NULL, *j2 = NULL;
+    size_t j1l = 0U, j2l = 0U;
+    EXPECT_EQ_U64(fci_init_report_to_json(&r2, &j1, &j1l, &err), FCI_OK);
+    fci_init_report_t r3;
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r3, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_init_report_to_json(&r3, &j2, &j2l, &err), FCI_OK);
+    EXPECT_EQ_U64(j1l, j2l);
+    EXPECT_TRUE(j1 != NULL && j2 != NULL && memcmp(j1, j2, j1l) == 0);
+    EXPECT_EQ_U64(r2.saved_ms_low, r3.saved_ms_low);
+    EXPECT_EQ_U64(r2.saved_ms_high, r3.saved_ms_high);
+    /* stats.log itself is only read, never modified */
+    char stats_path[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(stats_path, sizeof(stats_path), ws, ".fastci/cache/stats.log"), FCI_OK);
+    size_t stats_len = 0U;
+    char *stats_after = init_test_read(stats_path, &stats_len);
+    EXPECT_TRUE(stats_after != NULL);
+    EXPECT_EQ_U64(stats_len, sizeof(k_stats) - 1U);
+    EXPECT_TRUE(memcmp(stats_after, k_stats, sizeof(k_stats) - 1U) == 0);
+    free(stats_after);
+    free(j1);
+    free(j2);
+    fci_init_report_free(&r2);
+    fci_init_report_free(&r3);
+    (void)fci_remove_tree(root, NULL);
+
+    /* Stats with hits only (no miss timing) fall back to size heuristic */
+    init_test_root(root, sizeof(root), "statshits");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n");
+    init_test_write(root, "ws/src/a.c", "int a(void) { return 1; }\n");
+    init_test_write(root, "ws/.fastci/cache/stats.log",
+                    "v1\thit\tgcc\t10000000\t20000000\t\n"
+                    "v1\thit\tgcc\t10000000\t20000000\t\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r1, &err), FCI_OK);
+    EXPECT_EQ_U64((uint64_t)r1.existing_stats_available, 1U);
+    EXPECT_EQ_U64(r1.stats_calls, 2U);
+    EXPECT_EQ_U64(r1.stats_misses, 0U);
+    EXPECT_STREQ(r1.confidence, "low");
+    EXPECT_TRUE(strstr(r1.basis, "no miss timing") != NULL);
+    EXPECT_TRUE(r1.saved_ms_high > r1.saved_ms_low);
+    fci_init_report_free(&r1);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_init_scan_json_escaping_and_cli(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    fci_err_t err;
+    init_test_root(root, sizeof(root), "cli");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n");
+    init_test_write(root, "ws/src/main.c", "int main(void) { return 0; }\n");
+
+    char out_default[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(out_default, sizeof(out_default), root, "out.json"), FCI_OK);
+    const char *argv_gen[6] = {FASTCI_TEST_BIN, "init", "--dir", ws, "-o", out_default};
+    char *out_buf = NULL, *err_buf = NULL;
+    size_t out_len = 0U, err_len = 0U;
+    int rc = init_test_cli(argv_gen, 6U, &out_buf, &out_len, &err_buf, &err_len);
+    EXPECT_EQ_U64((uint64_t)rc, 0U);
+    EXPECT_TRUE(out_buf != NULL && strstr(out_buf, "Generated") != NULL);
+    EXPECT_TRUE(strstr(out_buf, "Detected project files") != NULL);
+    EXPECT_TRUE(strstr(out_buf, "Suggested steps") != NULL);
+    EXPECT_TRUE(strstr(out_buf, "[cacheable]") != NULL);
+    EXPECT_TRUE(strstr(out_buf, "[uncacheable]") != NULL);
+    EXPECT_TRUE(strstr(out_buf, "Impact estimate") != NULL);
+    EXPECT_TRUE(strstr(out_buf, "confidence:") != NULL);
+    EXPECT_TRUE(strstr(out_buf, "heuristic") != NULL);
+    free(out_buf);
+    free(err_buf);
+    out_buf = NULL;
+    err_buf = NULL;
+    size_t gen_len = 0U;
+    char *gen_manifest = init_test_read(out_default, &gen_len);
+    EXPECT_TRUE(gen_manifest != NULL);
+    {
+        JsonArena *ja = json_arena_create(NULL, 32U * 1024U);
+        EXPECT_TRUE(ja != NULL);
+        JsonError je = JSON_OK;
+        JsonValue *jroot = json_parse(ja, gen_manifest, gen_len, &je);
+        EXPECT_TRUE(jroot != NULL && json_is_object(jroot));
+        JsonValue *jobs = NULL;
+        EXPECT_TRUE(json_obj_get(jroot, "jobs", &jobs) == JSON_OK);
+        uint32_t nj = 0U;
+        EXPECT_TRUE(json_get_arr_len(jobs, &nj) == JSON_OK);
+        EXPECT_EQ_U64(nj, 2U);
+        json_arena_destroy(ja);
+    }
+
+    /* Existing output without --force keeps legacy error + exit 1 */
+    char *out_buf2 = NULL, *err_buf2 = NULL;
+    memset(&out_len, 0, sizeof(out_len));
+    err_len = 0U;
+    rc = init_test_cli(argv_gen, 6U, &out_buf2, &out_len, &err_buf2, &err_len);
+    EXPECT_EQ_U64((uint64_t)rc, 1U);
+    EXPECT_TRUE(err_buf2 != NULL && strstr(err_buf2, "already exists") != NULL);
+    free(out_buf2);
+    free(err_buf2);
+    size_t after_len = 0U;
+    char *after = init_test_read(out_default, &after_len);
+    EXPECT_TRUE(after != NULL);
+    EXPECT_EQ_U64(after_len, gen_len);
+    EXPECT_TRUE(memcmp(after, gen_manifest, gen_len) == 0);
+    free(after);
+
+    /* --force regenerates */
+    const char *argv_force[7] = {FASTCI_TEST_BIN, "init", "--dir", ws, "-o", out_default, "--force"};
+    rc = init_test_cli(argv_force, 7U, &out_buf, &out_len, &err_buf, &err_len);
+    EXPECT_EQ_U64((uint64_t)rc, 0U);
+    EXPECT_TRUE(out_buf != NULL && strstr(out_buf, "Generated") != NULL);
+    free(out_buf);
+    free(err_buf);
+    out_buf = NULL;
+    err_buf = NULL;
+
+    /* --json is analysis-only: prints JSON, does not rewrite existing output */
+    const char *argv_json[7] = {FASTCI_TEST_BIN, "init", "--dir", ws, "-o", out_default, "--json"};
+    rc = init_test_cli(argv_json, 7U, &out_buf, &out_len, &err_buf, &err_len);
+    EXPECT_EQ_U64((uint64_t)rc, 0U);
+    EXPECT_TRUE(out_buf != NULL && out_len > 0U);
+    {
+        JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+        EXPECT_TRUE(ja != NULL);
+        JsonError je = JSON_OK;
+        JsonValue *jroot = json_parse(ja, out_buf, out_len, &je);
+        EXPECT_TRUE(jroot != NULL && json_is_object(jroot));
+        JsonValue *manifestj = NULL;
+        EXPECT_TRUE(json_obj_get(jroot, "manifest", &manifestj) == JSON_OK);
+        bool present = true;
+        EXPECT_TRUE(init_test_json_bool(manifestj, "present", &present));
+        EXPECT_TRUE(!present);
+        JsonValue *stepj = init_test_find_step(jroot, "c-build");
+        EXPECT_TRUE(stepj != NULL);
+        bool cacheable = false;
+        EXPECT_TRUE(init_test_json_bool(stepj, "cacheable", &cacheable));
+        EXPECT_TRUE(cacheable);
+        JsonValue *estimatej = NULL;
+        EXPECT_TRUE(json_obj_get(jroot, "estimate", &estimatej) == JSON_OK);
+        JsonValue *basisj = NULL;
+        const char *basiss = NULL;
+        uint32_t basisl = 0U;
+        EXPECT_TRUE(json_obj_get(estimatej, "basis", &basisj) == JSON_OK);
+        EXPECT_TRUE(json_get_string(basisj, &basiss, &basisl) == JSON_OK);
+        EXPECT_TRUE(basisl > 0U);
+        json_arena_destroy(ja);
+    }
+    after = init_test_read(out_default, &after_len);
+    EXPECT_TRUE(after != NULL);
+    EXPECT_EQ_U64(after_len, gen_len);
+    EXPECT_TRUE(memcmp(after, gen_manifest, gen_len) == 0);
+    free(after);
+    free(out_buf);
+    free(err_buf);
+    out_buf = NULL;
+    err_buf = NULL;
+    free(gen_manifest);
+
+    /* Create a workspace manifest and verify plain init analyzes it without
+     * overwriting and --json reports manifest source. */
+    char ws_manifest[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(ws_manifest, sizeof(ws_manifest), ws, "fastci.json"), FCI_OK);
+    const char *argv_make_manifest[7] = {
+        FASTCI_TEST_BIN, "init", "--dir", ws, "-o", ws_manifest, "--force"
+    };
+    rc = init_test_cli(argv_make_manifest, 7U, &out_buf, &out_len, &err_buf, &err_len);
+    EXPECT_EQ_U64((uint64_t)rc, 0U);
+    free(out_buf);
+    free(err_buf);
+    out_buf = NULL;
+    err_buf = NULL;
+    size_t ws_manifest_len = 0U;
+    char *ws_manifest_body = init_test_read(ws_manifest, &ws_manifest_len);
+    EXPECT_TRUE(ws_manifest_body != NULL);
+
+    char new_out[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(new_out, sizeof(new_out), root, "new-out.json"), FCI_OK);
+    const char *argv_analyze[6] = {FASTCI_TEST_BIN, "init", "--dir", ws, "-o", new_out};
+    rc = init_test_cli(argv_analyze, 6U, &out_buf, &out_len, &err_buf, &err_len);
+    EXPECT_EQ_U64((uint64_t)rc, 0U);
+    EXPECT_TRUE(out_buf != NULL && strstr(out_buf, "Analyzed existing manifest") != NULL);
+    EXPECT_TRUE(strstr(out_buf, "not modified") != NULL);
+    EXPECT_TRUE(!fci_file_exists(new_out));
+    free(out_buf);
+    free(err_buf);
+    out_buf = NULL;
+    err_buf = NULL;
+
+    const char *argv_json_manifest[5] = {FASTCI_TEST_BIN, "init", "--dir", ws, "--json"};
+    rc = init_test_cli(argv_json_manifest, 5U, &out_buf, &out_len, &err_buf, &err_len);
+    EXPECT_EQ_U64((uint64_t)rc, 0U);
+    {
+        JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+        EXPECT_TRUE(ja != NULL);
+        JsonError je = JSON_OK;
+        JsonValue *jroot = json_parse(ja, out_buf, out_len, &je);
+        EXPECT_TRUE(jroot != NULL);
+        JsonValue *manifestj = NULL;
+        EXPECT_TRUE(json_obj_get(jroot, "manifest", &manifestj) == JSON_OK);
+        bool present = false;
+        EXPECT_TRUE(init_test_json_bool(manifestj, "present", &present));
+        EXPECT_TRUE(present);
+        JsonValue *stepj = init_test_find_step(jroot, "c-build");
+        EXPECT_TRUE(stepj != NULL);
+        JsonValue *srcv = NULL;
+        const char *srcs = NULL;
+        uint32_t srcl = 0U;
+        EXPECT_TRUE(json_obj_get(stepj, "source", &srcv) == JSON_OK);
+        EXPECT_TRUE(json_get_string(srcv, &srcs, &srcl) == JSON_OK);
+        EXPECT_EQ_U64(srcl, 8U);
+        EXPECT_TRUE(memcmp(srcs, "manifest", 8U) == 0);
+        json_arena_destroy(ja);
+    }
+    free(out_buf);
+    free(err_buf);
+    out_buf = NULL;
+    err_buf = NULL;
+
+    size_t ws_after_len = 0U;
+    char *ws_after = init_test_read(ws_manifest, &ws_after_len);
+    EXPECT_TRUE(ws_after != NULL);
+    EXPECT_EQ_U64(ws_after_len, ws_manifest_len);
+    EXPECT_TRUE(memcmp(ws_after, ws_manifest_body, ws_manifest_len) == 0);
+    free(ws_after);
+    free(ws_manifest_body);
+
+    /* Unknown option exit 2, missing root exit 1, help documents --json */
+    const char *argv_bad[3] = {FASTCI_TEST_BIN, "init", "--bogus"};
+    rc = init_test_cli(argv_bad, 3U, &out_buf, &out_len, &err_buf, &err_len);
+    EXPECT_EQ_U64((uint64_t)rc, 2U);
+    free(out_buf);
+    free(err_buf);
+    out_buf = NULL;
+    err_buf = NULL;
+    char missing_root[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(missing_root, sizeof(missing_root), root, "no-root"), FCI_OK);
+    const char *argv_missing[5] = {FASTCI_TEST_BIN, "init", "--dir", missing_root, "--json"};
+    rc = init_test_cli(argv_missing, 5U, &out_buf, &out_len, &err_buf, &err_len);
+    EXPECT_EQ_U64((uint64_t)rc, 1U);
+    EXPECT_TRUE(err_buf != NULL && strstr(err_buf, "not found") != NULL);
+    free(out_buf);
+    free(err_buf);
+    out_buf = NULL;
+    err_buf = NULL;
+    const char *argv_help[2] = {FASTCI_TEST_BIN, "--help"};
+    rc = init_test_cli(argv_help, 2U, &out_buf, &out_len, &err_buf, &err_len);
+    EXPECT_EQ_U64((uint64_t)rc, 0U);
+    EXPECT_TRUE(out_buf != NULL && strstr(out_buf, "fastci init") != NULL);
+    EXPECT_TRUE(strstr(out_buf, "--json") != NULL);
+    free(out_buf);
+    free(err_buf);
+
+    /* Manifest JSON escaping: quotes, backslashes, tabs, newlines, control byte */
+    init_test_root(root, sizeof(root), "escape");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/src/a.c", "void f(void) {}\n");
+    static const char k_escape_manifest[] =
+        "{\"version\":\"1\",\"jobs\":[{\"id\":\"esc-job\","
+        "\"shell\":\"echo \\\"q\\\" \\\\\\\\ path\\tline\\n\\u0001end\","
+        "\"inputs\":[\"src/a.c\"],\"outputs\":[\"a.o\"]}]}\n";
+    init_test_write(root, "ws/fastci.json", k_escape_manifest);
+    fci_init_report_t r;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(r.step_count, 1U);
+    char *ej = NULL;
+    size_t ejl = 0U;
+    EXPECT_EQ_U64(fci_init_report_to_json(&r, &ej, &ejl, &err), FCI_OK);
+    EXPECT_TRUE(ej != NULL && ejl > 0U);
+    for (size_t i = 0U; i < ejl; ++i) {
+        unsigned char c = (unsigned char)ej[i];
+        EXPECT_TRUE(c == '\n' || c >= 0x20U);
+    }
+    EXPECT_TRUE(strstr(ej, "\\u0001") != NULL);
+    JsonArena *eja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(eja != NULL);
+    JsonError eje = JSON_OK;
+    JsonValue *eroot = json_parse(eja, ej, ejl, &eje);
+    EXPECT_TRUE(eroot != NULL);
+    JsonValue *estep = init_test_find_step(eroot, "esc-job");
+    EXPECT_TRUE(estep != NULL);
+    JsonValue *cmdv = NULL;
+    const char *cmds = NULL;
+    uint32_t cmdl = 0U;
+    EXPECT_TRUE(json_obj_get(estep, "command", &cmdv) == JSON_OK);
+    EXPECT_TRUE(json_get_string(cmdv, &cmds, &cmdl) == JSON_OK);
+    static const char k_expected_cmd[] = "echo \"q\" \\\\ path\tline\n" "\x01" "end";
+    EXPECT_EQ_U64(cmdl, sizeof(k_expected_cmd) - 1U);
+    EXPECT_TRUE(memcmp(cmds, k_expected_cmd, sizeof(k_expected_cmd) - 1U) == 0);
+    json_arena_destroy(eja);
+    free(ej);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -19442,6 +20632,14 @@ int main(int argc, char **argv) {
     RUN_TEST(test_perf_bottlenecks_dag_cond_and_remote_pool);
     RUN_TEST(test_arch_security_hardening_all_five);
     RUN_TEST(test_compiler_exact_deps_kbuild_and_cow);
+    RUN_TEST(test_init_scan_empty_and_errors);
+    RUN_TEST(test_init_scan_cmake_and_manifest_builder);
+    RUN_TEST(test_init_scan_make_meson_ninja_xcode);
+    RUN_TEST(test_init_scan_other_ecosystems);
+    RUN_TEST(test_init_scan_package_scripts);
+    RUN_TEST(test_init_scan_existing_manifest);
+    RUN_TEST(test_init_scan_estimate_and_stats);
+    RUN_TEST(test_init_scan_json_escaping_and_cli);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

@@ -156,6 +156,7 @@ set(FASTCI_LIB_SOURCES
   src/core/statcache.c
   src/pipeline/manifest.c
   src/pipeline/dep_scan.c
+  src/pipeline/init_scan.c
   src/cas/cas.c
   src/cas/remote_cas.c
   src/sched/sched.c
