@@ -24,17 +24,22 @@ Implemented and exercised in CI:
   for ccache; shell-free direct execution, sanitized env, timeouts/output caps,
   strict JSON protocol, fail-closed stdout/errors and key contribution of hook
   identity, executable content, dependencies and digest inputs (`docs/hooks.md`).
-- **Remote CAS and distributed compilation**: `http://`, `https://` and
-  `file://` backends with absolute I/O deadlines and 16 MiB/256 MiB caps plus
-  `fastci remote-serve` with Bearer auth, quota eviction and read-only PR mode;
-  `dist-serve`/`dist-worker` with capability matching, `FCIA` v1 archives and OS
-  sandboxing. Pluggable Redis RESP2 and S3-compatible gateway adapters are
-  pending merge (see below).
+- **Remote CAS and distributed compilation**: `http://`, `https://`,
+  `file://`, Redis RESP2 (`redis://`, plaintext only) and S3-compatible gateway
+  (`s3://bucket?endpoint=...`, path-style, Bearer token, no SigV4) backends with
+  absolute I/O deadlines and 16 MiB/256 MiB caps plus `fastci remote-serve` with
+  Bearer auth, quota eviction and read-only PR mode; `dist-serve`/`dist-worker`
+  with capability matching, `FCIA` v1 archives and OS sandboxing.
 - **Local cache operations and reporting**: local CAS quarantine/self-heal
   (`<cache>/quarantine`, GC/stats reporting, `cache clear` cleanup), `fastci
   report` (hit/miss, per-tool, heaviest entries, near-hits), `fastci metrics`
   (Prometheus 0.0.4 and OTLP JSON), and read-only `fastci init --json`
-  workspace discovery/cacheability/impact analysis (pending merge).
+  workspace discovery/cacheability/impact analysis.
+- **Frozen contracts and path/walk invariants**: `docs/CONTRACTS.md` freezes
+  manifest/FCDM v3/FCS2 v5/CAS schema 1/Remote CAS v1/FCIA v1/FFI ABI v1 with
+  strict validation and mismatch tests; segment-aware `..` checks avoid false
+  positives while rejecting traversal; `fci_walk_files_strict()` propagates
+  enumeration errors for cache-key, packing and dependency-discovery callers.
 - **Multi-language dependency scanning**: 10-language SIMD scanner wired into
   `fastci deps` and `scan_deps` jobs, with newly closed language-form gaps and
   opaque dependency fail-closed handling.
@@ -56,27 +61,6 @@ Implemented and exercised in CI:
   nightly prereleases (`vX.Y.Z-nightly.<date>.<run>`) and continuous
   cross-platform benchmarks on `main`.
 
-## Pending Merge (in review)
-
-- **`feat/v1-contracts` (issue #171)**: `docs/CONTRACTS.md` freezes v1
-  contracts for manifest, FCDM v3, FCS2 v5, CAS schema 1, Remote CAS protocol
-  v1, FCIA v1 and FFI ABI v1, with strict manifest version/size, statcache
-  flags/NUL framing, CAS metadata schema validation and mismatch tests.
-- **`feat/init-discovery` (issue #219)**: `fastci init` workspace auto-discovery
-  (CMake, Make, Meson, Ninja, Cargo, Go, Zig, Python, `package.json` scripts,
-  Maven, Gradle, .NET, Swift, Xcode), per-step cacheability reasons and
-  deterministic heuristic impact estimate; `--json` read-only analysis.
-- **`feat/remote-backends` (issue #221)**: pluggable Redis RESP2
-  (`redis://...`, plaintext only, `rediss://` rejected) and S3-compatible
-  gateway (`s3://bucket[/prefix]?endpoint=...&region=...`, path-style, Bearer
-  token, no SigV4) backends, `FASTCI_REMOTE_URL` alias and env fallbacks
-  (`FASTCI_REDIS_USERNAME`/`PASSWORD`, `FASTCI_S3_ENDPOINT`).
-- **`fix/path-dotdot-false-positives` (issue #231)**: segment-aware parent-ref
-  checks replace substring `..` false positives across path validation.
-- **`fix/walk-files-errors` (issue #232)**: `fci_walk_files_strict()` and strict
-  cache-key/dependency/archive/restore callers propagate directory errors
-  instead of silently truncating lists.
-
 ## v0.5.0 Additions
 
 - FFI hardening and Python/Rust bindings (merged on `main`).
@@ -95,9 +79,9 @@ Implemented and exercised in CI:
   direct-mode manifests, CAS schema 1, remote CAS protocol/layout, statcache
   (`FCS2` v5), distributed `FCIA` v1 archives and FFI C ABI v1. Strict
   manifest version/size, statcache flags/NUL framing, CAS metadata schema
-  validation and mismatch tests are on `feat/v1-contracts` (pending merge);
-  unsupported/old formats are rejected or treated as clean misses, never
-  reinterpreted silently.
+  validation and mismatch tests are implemented on `main`; unsupported/old
+  formats are rejected or treated as clean misses, never reinterpreted
+  silently.
 - [x] **MSVC `link.exe` link cache** (issue #172): merged on `main`; safe
   `link.exe`/`lld-link.exe`/`cl.exe` link-mode steps are cached fail-closed with
   `.drectve` `/DEFAULTLIB` closure over CRT/SDK/static libraries, toolchain and

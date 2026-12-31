@@ -13,7 +13,7 @@ class of high-impact bug; gating tools must be green before an official release.
 | Mutation engine | stale cache hits, side outputs, env/toolchain invalidation | `fastci_mutations --seed random` |
 | libFuzzer smoke | parser/framing crashes (manifest, statcache, dep_scan, HTTP routes, distributed HTTP head) | CI clang job (10 s/target); weekly `Fuzzing` workflow in `.github/workflows/fuzz.yml` runs longer with a persisted corpus |
 | FFI ABI + bindings | C ABI layout/argument/truncation/concurrency, Python ctypes wrapper, Rust crate | `fastci_ffi_tests` (CTest), `bindings/python/tests`, `bindings/rust/fastci-ffi` in CI |
-| Contract mismatch tests | unsupported/mismatched manifest, FCDM, FCS2, CAS metadata, FCIA and FFI versions are rejected, never reinterpreted (`docs/CONTRACTS.md`) | C++/FFI contract regression tests (`feat/v1-contracts`) |
+| Contract mismatch tests | unsupported/mismatched manifest, FCDM, FCS2, CAS metadata, FCIA and FFI versions are rejected, never reinterpreted (`docs/CONTRACTS.md`) | C/FFI contract regression tests in `tests/test_fastci.c` and `tests/test_ffi.c` |
 | Upstream parity corpus | direct-vs-cached compiler contract (ccache/sccache scenarios) | `tests/upstream/parity.py` |
 | cppcheck | project-source warnings: null checks, leaks, portability | CI `static-analysis` |
 | CodeQL `security-extended` | taint, injection, memory and API misuse | `.github/workflows/codeql.yml` |
