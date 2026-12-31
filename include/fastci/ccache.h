@@ -44,6 +44,22 @@ typedef struct {
     char     reason[64];   /* why the call ran uncached ("" when it was cacheable) */
 } fci_ccache_stats_t;
 
+#define FCI_CCACHE_MAX_TOOLS 16U
+
+/* Per-tool counters derived from the tool_kind column of stats.log. */
+typedef struct {
+    char     tool[24];
+    uint64_t calls;
+    uint64_t hits;
+    uint64_t remote_hits;
+    uint64_t misses;
+    uint64_t uncacheable;
+    uint64_t failed;
+    uint64_t miss_exec_ns;
+    uint64_t hit_total_ns;
+    uint64_t direct_exec_ns;
+} fci_ccache_tool_stats_t;
+
 /* Aggregated `fastci stats` counters read from <cache_dir>/stats.log. */
 typedef struct {
     uint64_t calls;
@@ -58,6 +74,11 @@ typedef struct {
     char     top_reasons[8][64];
     uint64_t top_reason_counts[8];
     size_t   top_reason_count;
+    /* Up to FCI_CCACHE_MAX_TOOLS tools, sorted by calls desc then name asc.
+     * Overall totals above always include every record, even if more than
+     * FCI_CCACHE_MAX_TOOLS distinct tool names appear. */
+    fci_ccache_tool_stats_t tools[FCI_CCACHE_MAX_TOOLS];
+    size_t                  tool_count;
 } fci_ccache_summary_t;
 
 /* Execute compiler/build command argv[0..argc) transparently through FastCi's CAS.
