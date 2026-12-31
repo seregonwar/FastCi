@@ -4,7 +4,7 @@ All notable changes to **FastCi** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-31
 
 ### Added
 - Native Rust + GPUI desktop dashboard (`tools/dashboard`, see `docs/dashboard.md`): replace the Python/local-web dashboard with a local desktop app that switches between the GitHub accounts stored in `gh`, browses projects and Actions runs, and shows the estimated time FastCi saved in each run. `action.yml` prints `fastci stats --json` before the build so single-run savings can be told apart from totals restored with the cache; the app keeps `gh` account isolation strict, adds keyboard shortcuts, live durations, retry/error panels, copy actions, a custom theme, the FastCi icon and executable metadata, and shows each account's GitHub avatar (falling back to initials offline).
@@ -20,6 +20,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Frozen v1 compatibility contracts (issue #171): adds `docs/CONTRACTS.md` freezing v1 compatibility rules and mismatch tests for pipeline manifest (`"version": "1"`, 8 MiB cap), FCDM v3, FCS2 v5 statcache, CAS action metadata schema 1, Remote CAS protocol v1, FCIA v1 and FFI C ABI v1; enforces strict manifest version/size, statcache flags/NUL framing and CAS metadata schema validation.
 
 ### Changed
+- CI static-analysis (cppcheck) job timeout raised from 15 to 35 minutes so the full project scan completes as the codebase grows; analysis scope and failure gate are unchanged.
 - Documentation contract drift fixes (issue #214): FFI C ABI example `argc`, version/argc doc checks, full distributed capability tuple/key tags/flags/env precedence, qualified remote metadata trust and object `Content-Type`, corrected FCS2 fast/sample semantics and cache-safety test names, synced site CLI/manifest/environment/matrix references with source, fixed Rust FFI lib-dir example and `check-version.sh` SPDX header check.
 - Release, installer and CI hardening (issue #213): `install.sh` preserves unrelated prefix files, copies only FastCi libraries and installs headers; `install.ps1` fails when `fastci version` exits non-zero; `release.yml` preflight-validates dispatch tag/version, checks out the requested tag, isolates the SBOM in a read-only job with pinned action on a clean checkout, marks prereleases and adds ctest timeouts; `action.yml` fails source builds when the FFI library is missing; CodeQL stops blanket-excluding `cpp/path-injection`; `FASTCI_FUZZ` instruments `slz` and `fastci_sjson`; the repo manifest hashes the whole include directory for `pack-headers`.
 

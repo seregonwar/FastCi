@@ -164,7 +164,7 @@ fastci cache stats --json</code></pre>
 <pre data-label="Prompt Template"><code>Read https://fastci.dev/llms-full.txt and https://fastci.dev/schema/fastci.schema.json.
 Analyze this repository's build system and existing CI workflows, then:
 1. Create or optimize `fastci.json` with `"$schema"`, `"verify_inputs": "sample"`, direct-spawn `"cmd"` arrays, `"toolchain_cmd"`, `"critical_inputs"`, `"scan_deps"`, realistic critical-path `"weight"`, and `"cpu_slots"` / `"mem_mb"` limits.
-2. Update `.github/workflows/ci.yml` to use `seregonwar/FastCi@v0.5.0`, Ninja + `/Z7` on Windows, and read-only remote cache on untrusted pull requests.
+2. Update `.github/workflows/ci.yml` to use `seregonwar/FastCi@v0.6.0`, Ninja + `/Z7` on Windows, and read-only remote cache on untrusted pull requests.
 3. Run `fastci validate -f fastci.json`, `fastci plan -f fastci.json`, and `fastci run -f fastci.json --dry-run` to confirm zero errors.</code></pre>
 
       <div class="docs-pager">
@@ -191,7 +191,7 @@ Analyze this repository's build system and existing CI workflows, then:
 
   <footer class="site-footer">
     <div class="footer-inner">
-      <span>FastCi Docs · fastci.dev · v0.5.0 (pre-v1.0.0)</span>
+      <span>FastCi Docs · fastci.dev · v0.6.0 (pre-v1.0.0)</span>
       <div class="footer-links">
         <a href="../index.html">Home</a>
         <a href="../llms.txt">llms.txt</a>

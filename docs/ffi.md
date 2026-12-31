@@ -57,7 +57,7 @@ long-path manifest as the CLI.
 | Function | Description |
 | --- | --- |
 | `fastci_ffi_abi_version()` | Returns `FASTCI_FFI_ABI_VERSION` (currently `1`). Bindings should reject a mismatch. |
-| `fastci_ffi_version()` | FastCi version string (`"0.5.0"`), static storage. |
+| `fastci_ffi_version()` | FastCi version string (`"0.6.0"`), static storage. |
 | `fastci_ffi_default_cache_dir()` | Default cache directory (env/CWD based), static/env storage. |
 | `fastci_ffi_status_str(status)` | Human-readable text for a status code; `"unknown error"` for unknown values. |
 | `fastci_ffi_free(ptr)` | Frees memory returned by the `*_json` helpers. `NULL` is a no-op. Always free with the same loaded library. |

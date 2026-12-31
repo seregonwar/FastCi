@@ -79,7 +79,7 @@ build; add the trailing reading after the build so the dashboard can compare
 the two:
 
 ```yaml
-- uses: seregonwar/FastCi@v0.5.0
+- uses: seregonwar/FastCi@v0.6.0
   with:
     enable-cmake-launcher: 'true'
 - run: cmake -S . -B build -G Ninja && cmake --build build
