@@ -4,12 +4,21 @@ on:
   push:
     tags:
       - 'v*'
+  schedule:
+    # Nightly prerelease of the default branch; skipped when there are no
+    # commits since the latest published release.
+    - cron: '0 2 * * *'
   workflow_dispatch:
     inputs:
       tag:
         description: 'Release tag to build (e.g. v0.5.0); defaults to github.ref_name'
         required: false
         default: ''
+      nightly:
+        description: 'Run as a change-gated nightly prerelease of the dispatched ref'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -30,39 +39,99 @@ jobs:
       contents: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      ref: ${{ steps.tag.outputs.ref }}
+      skip: ${{ steps.tag.outputs.skip }}
+      nightly: ${{ steps.tag.outputs.nightly }}
     steps:
-      - name: Validate release tag
-        id: tag
+      - name: Resolve release mode and validate tag
+        id: mode
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_NIGHTLY: ${{ github.event.inputs.nightly }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG:-$REF_NAME}"
-          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
-            echo "::error::invalid release tag: $TAG" >&2
-            exit 1
+          nightly="false"
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$INPUT_NIGHTLY" = "true" ]; then
+            nightly="true"
+          else
+            TAG="${INPUT_TAG:-$REF_NAME}"
+            if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+              echo "::error::invalid release tag: $TAG" >&2
+              exit 1
+            fi
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "nightly=$nightly" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout repository at release tag
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ steps.tag.outputs.tag }}
+          ref: ${{ steps.mode.outputs.nightly == 'true' && github.sha || format('refs/tags/{0}', steps.mode.outputs.tag) }}
+          fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
+
+      - name: Determine release tag and change gate
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY: ${{ steps.mode.outputs.nightly }}
+          TAG: ${{ steps.mode.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$NIGHTLY" != "true" ]; then
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "nightly=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="$(sed -n 's/^project(FastCi VERSION \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          if [ -z "$base" ]; then
+            echo "::error::cannot read project version from CMakeLists.txt" >&2
+            exit 1
+          fi
+          last_tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""')"
+          if [ -n "$last_tag" ] && git rev-parse -q --verify "refs/tags/$last_tag^{commit}" >/dev/null 2>&1; then
+            changes="$(git rev-list --count "$last_tag..HEAD")"
+            if [ "$changes" -eq 0 ]; then
+              echo "No changes since latest release $last_tag; skipping nightly release."
+              echo "tag=" >> "$GITHUB_OUTPUT"
+              echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "nightly=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [ -n "$last_tag" ]; then
+            echo "::warning::latest release tag $last_tag is not present in fetched tags; proceeding with nightly"
+          fi
+          nightly_tag="v${base}-nightly.$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}"
+          echo "tag=$nightly_tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "nightly=true" >> "$GITHUB_OUTPUT"
 
       - name: Verify release tag matches project version
         shell: bash
         env:
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          SKIP: ${{ steps.tag.outputs.skip }}
         run: |
           set -euo pipefail
+          if [ "$SKIP" = "true" ]; then
+            echo "No changes since latest release; skipping build and publish."
+            exit 0
+          fi
           bash scripts/check-version.sh "$RELEASE_TAG"
 
   build-assets:
     name: Build Release (${{ matrix.id }})
     needs: preflight
+    if: needs.preflight.outputs.skip != 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -105,7 +174,7 @@ jobs:
       - name: Checkout repository with submodules
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ needs.preflight.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.ref }}
           submodules: recursive
           persist-credentials: false
 
@@ -266,6 +335,7 @@ jobs:
   package-bindings:
     name: Package Python & Rust Bindings
     needs: preflight
+    if: needs.preflight.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -274,7 +344,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ needs.preflight.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.ref }}
           persist-credentials: false
 
       - name: Build Python wheel
@@ -310,6 +380,7 @@ jobs:
   sbom:
     name: Generate SPDX JSON SBOM
     needs: preflight
+    if: needs.preflight.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -318,7 +389,7 @@ jobs:
       - name: Checkout repository at release tag
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ needs.preflight.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.ref }}
           submodules: recursive
           persist-credentials: false
 
@@ -345,6 +416,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release & SHA256SUMS
     needs: [preflight, build-assets, package-bindings, sbom]
+    if: needs.preflight.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -355,7 +427,7 @@ jobs:
       - name: Checkout repository with submodules
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ needs.preflight.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.ref }}
           submodules: recursive
           persist-credentials: false
 
@@ -396,6 +468,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          NIGHTLY: ${{ needs.preflight.outputs.nightly }}
         run: |
           set -euo pipefail
           TAG="$RELEASE_TAG"
@@ -457,6 +530,8 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
             gh release edit "$TAG" --title "FastCi ${TAG}" --notes-file /tmp/release-notes.md "${PRERELEASE_ARGS[@]}"
+          elif [ "$NIGHTLY" = "true" ]; then
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "FastCi ${TAG}" --notes-file /tmp/release-notes.md "${PRERELEASE_ARGS[@]}"
           else
             gh release create "$TAG" dist/* --verify-tag --title "FastCi ${TAG}" --notes-file /tmp/release-notes.md "${PRERELEASE_ARGS[@]}"
           fi
@@ -464,6 +539,7 @@ jobs:
   verify-action:
     name: Smoke-Test Published Action (${{ matrix.os }} / ${{ matrix.variant }})
     needs: [publish-release, preflight]
+    if: needs.preflight.outputs.skip != 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     permissions:
@@ -487,7 +563,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ needs.preflight.outputs.tag }}
+          ref: ${{ needs.preflight.outputs.ref }}
           persist-credentials: false
 
       - name: Run FastCi GitHub Action against published release
