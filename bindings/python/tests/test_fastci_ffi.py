@@ -229,6 +229,30 @@ class FastCiFFITests(unittest.TestCase):
             summary = self.client.ccache_summary(cache)
             self.assertGreaterEqual(summary.calls, 1)
 
+    def test_unicode_child_executable_and_args(self) -> None:
+        if sys.platform != "win32":
+            self.skipTest("Windows-wide CreateProcess regression")
+        cli = Path(self.client.library_path).with_name("fastci.exe")
+        if not cli.is_file():
+            self.skipTest("fastci.exe is not installed next to fastci_ffi.dll")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bindir = root / "bin_測試_😀"
+            bindir.mkdir()
+            exe = bindir / "fastci_copy.exe"
+            shutil.copy2(cli, exe)
+            src = root / "input_測試.txt"
+            src.write_text("unicode-child-args", encoding="utf-8")
+            out = root / "out_測試.slz"
+            cache = root / "cache"
+            cache.mkdir()
+            result = self.client.ccache_exec(
+                [str(exe), "pack", str(out), str(src)], cache_dir=cache
+            )
+            self.assertEqual(result.status, 0, result.error)
+            self.assertEqual(result.exit_code, 0, result.error)
+            self.assertTrue(out.is_file())
+
     def test_json_string_escaping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "cache"
