@@ -124,6 +124,8 @@ static void print_usage(void) {
         "  fastci stats        (alias for 'fastci cache stats': hits, misses, why uncacheable)\n"
         "  fastci metrics      [--cache-dir DIR] [--format prometheus|otel-json]\n"
         "                      (export cache/CAS stats as Prometheus 0.0.4 or OTLP JSON)\n"
+        "  fastci report       [--cache-dir DIR] [--top N] [--json]\n"
+        "                      (hits/misses, time saved, heaviest entries, near-hits)\n"
         "  fastci emit-gha     [-f fastci.json] [-o .github/workflows/fastci.yml]\n"
         "                      [--unsafe-win-defender-exclude]\n"
         "  fastci bench        [--iters N] [--json]\n"
@@ -645,10 +647,9 @@ static int print_compiler_stats(const char *cdir, bool json, const fci_cas_stats
     }
     uint64_t cacheable = s.hits + s.remote_hits + s.misses;
     uint64_t hits      = s.hits + s.remote_hits;
-    /* Saved time: each hit would otherwise have cost an average miss compile. */
-    double avg_miss = s.misses == 0U ? 0.0 : ns_to_s(s.miss_exec_ns) / (double)s.misses;
-    double saved    = avg_miss * (double)hits - ns_to_s(s.hit_total_ns);
-    if (saved < 0.0) saved = 0.0;
+    /* Shared with metrics export and `fastci report` so estimates cannot diverge. */
+    uint64_t saved_ns  = fci_report_estimated_time_saved_ns(&s);
+    double   saved     = ns_to_s(saved_ns);
     if (json) {
         printf("{\"cache_dir\":\"");
         print_json_escaped(cdir);
@@ -770,6 +771,102 @@ static int cmd_metrics(int argc, char **argv) {
         rc = 1;
     } else if (fflush(stdout) != 0) {
         fprintf(stderr, "fastci metrics: failed to flush output\n");
+        rc = 1;
+    }
+    free(out);
+    return rc;
+}
+
+static void print_report_usage(FILE *out) {
+    fprintf(out,
+        "Usage: fastci report [--cache-dir DIR] [--top N] [--json]\n"
+        "Show local cache hit/miss breakdown, estimated time saved, heaviest\n"
+        "cache entries and near-hit candidates (inputs changed slightly).\n"
+        "  --cache-dir DIR   Cache directory (default: FASTCI_CACHE_DIR or .fastci/cache)\n"
+        "  --top N           Max heaviest entries and near-hits to list (1..1000, default 10)\n"
+        "  --json            Emit stable machine-readable JSON\n");
+}
+
+static int cmd_report(int argc, char **argv) {
+    const char *cdir = fci_ccache_default_cache_dir();
+    size_t      top_n = FCI_REPORT_DEFAULT_TOP;
+    bool        json  = false;
+
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_report_usage(stdout);
+            return 0;
+        } else if (strcmp(argv[i], "--cache-dir") == 0 || strcmp(argv[i], "--cache") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "fastci report: %s requires a directory\n", argv[i]);
+                return 2;
+            }
+            cdir = argv[++i];
+        } else if (strncmp(argv[i], "--cache-dir=", 12U) == 0 ||
+                   strncmp(argv[i], "--cache=", 8U) == 0) {
+            const char *val = strchr(argv[i], '=');
+            val = (val != NULL) ? (val + 1) : "";
+            if (val[0] == '\0') {
+                fprintf(stderr, "fastci report: %s requires a directory\n", argv[i]);
+                return 2;
+            }
+            cdir = val;
+        } else if (strcmp(argv[i], "--top") == 0 || strncmp(argv[i], "--top=", 6U) == 0) {
+            const char *val = NULL;
+            if (strcmp(argv[i], "--top") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "fastci report: --top requires a value\n");
+                    return 2;
+                }
+                val = argv[++i];
+            } else {
+                val = argv[i] + 6;
+            }
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(val, 1U, FCI_REPORT_MAX_TOP, &v)) {
+                fprintf(stderr,
+                        "fastci report: invalid --top '%s' (expected 1..%u)\n",
+                        val, (unsigned)FCI_REPORT_MAX_TOP);
+                return 2;
+            }
+            top_n = (size_t)v;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            json = true;
+        } else {
+            fprintf(stderr, "fastci report: unknown option '%s'\n", argv[i]);
+            print_report_usage(stderr);
+            return 2;
+        }
+    }
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_report_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    if (fci_report_collect(cdir, top_n, &snap, &err) != FCI_OK) {
+        fprintf(stderr, "fastci report: %s\n", err.msg);
+        return 1;
+    }
+    char  *out = NULL;
+    size_t len = 0U;
+    fci_status_t st = json
+        ? fci_report_render_json(&snap, &out, &len, &err)
+        : fci_report_render_text(&snap, &out, &len, &err);
+    fci_report_snapshot_free(&snap);
+    if (st != FCI_OK) {
+        fprintf(stderr, "fastci report: %s\n", err.msg);
+        return 1;
+    }
+#if defined(_WIN32)
+    /* Keep LF line endings for machine-readable JSON/text through pipes. */
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
+    int rc = 0;
+    if (len > 0U && fwrite(out, 1U, len, stdout) != len) {
+        fprintf(stderr, "fastci report: failed to write output\n");
+        rc = 1;
+    } else if (fflush(stdout) != 0) {
+        fprintf(stderr, "fastci report: failed to flush output\n");
         rc = 1;
     }
     free(out);
@@ -1884,6 +1981,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "unpack") == 0)   return cmd_unpack(argc, argv);
     if (strcmp(cmd, "cache") == 0)    return cmd_cache(argc, argv);
     if (strcmp(cmd, "metrics") == 0)  return cmd_metrics(argc, argv);
+    if (strcmp(cmd, "report") == 0)   return cmd_report(argc, argv);
     if (strcmp(cmd, "stats") == 0) {
         /* `fastci stats [opts]` == `fastci cache stats [opts]` */
         char **cargv = (char **)calloc((size_t)argc + 2U, sizeof(char *));
@@ -1908,8 +2006,9 @@ int main(int argc, char **argv) {
      *   - Cargo: RUSTC_WRAPPER=fastci (`fastci /path/to/rustc <args...>`)
      *   - CMake: -DCMAKE_C_COMPILER_LAUNCHER=fastci (`fastci /usr/bin/cc <args...>`)
      *   - CMake: -DCMAKE_<LANG>_LINKER_LAUNCHER=fastci. GCC/Clang link through the compiler
-     *     driver; MSVC and clang-cl call link.exe / lld-link.exe directly, which run uncached
-     *     exactly as under `fastci wrap --`. */
+     *     driver; MSVC and clang-cl call link.exe / lld-link.exe directly. Safe MSVC
+     *     link.exe / lld-link.exe and cl link-mode steps are cached fail-closed (unmodeled
+     *     options or ambiguous inputs run direct exactly as under `fastci wrap --`). */
     {
         const char *slash  = strrchr(cmd, '/');
         const char *bslash = strrchr(cmd, '\\');
