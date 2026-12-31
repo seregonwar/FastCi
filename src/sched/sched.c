@@ -569,7 +569,8 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
         if (st != FCI_OK) {
             return st;
         }
-        if ((dres.has_computed_include || dres.unresolved_asm_include ||
+        if ((dres.has_computed_include || dres.has_opaque_dep ||
+             dres.unresolved_asm_include ||
              dres.has_asm_file_directive || dres.has_import_directive ||
              dres.has_time_macros) && out_uncacheable != NULL) {
             fci_dep_scan_result_free(&dres);

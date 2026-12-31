@@ -31,6 +31,7 @@ typedef struct {
     uint64_t       bytes_scanned;
     size_t         unresolved_system_includes;
     bool           unresolved_asm_include; /* .include/.incbin operand the scanner could not resolve */
+    bool           has_opaque_dep;        /* scanner found a language dependency form it cannot model statically */
     bool           has_asm_file_directive; /* C/C++ source or header contains inline .incbin/.include */
     bool           has_import_directive;  /* C/C++ source or header uses #import (MSVC .tlh/.tli side outputs) */
     bool           has_computed_include; /* true if #include/#import/#include_next used non-literal operand */

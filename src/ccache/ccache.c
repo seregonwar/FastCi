@@ -3880,7 +3880,7 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
         fci_blake3_update(&h, edig.bytes, 32U);
     }
     fci_blake3_update(&h, dres.combined_digest.bytes, 32U);
-    const bool rust_deps_ok = !dres.rust_env_opaque;
+    const bool rust_deps_ok = !dres.rust_env_opaque && !dres.has_opaque_dep;
     if (rust_deps_ok) {
         fci_str_list_sort(&dres.rust_env_names);
         hash_str(&h, "rust_env_deps_v1");
@@ -4033,7 +4033,8 @@ static bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
     }
     st_local->scan_ns        = fci_now_ns() - t_scan;
     st_local->headers_hashed = dres.files_scanned;
-    if (dst != FCI_OK || dres.has_time_macros || dres.has_import_directive) {
+    if (dst != FCI_OK || dres.has_time_macros || dres.has_import_directive ||
+        dres.has_opaque_dep) {
         fci_dep_scan_result_free(&dres);
         free(norm_flags);
         return false;
@@ -8203,6 +8204,8 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         const char *bail_reason = NULL;
         if (src_lang == FCI_LANG_ASM && dres.unresolved_asm_include) {
             bail_reason = "unresolved assembly include";
+        } else if (dres.has_opaque_dep) {
+            bail_reason = "opaque dependency scan";
         } else if (dres.has_asm_file_directive) {
             bail_reason = "inline assembly reads files";
         } else if (is_msvc && dres.has_import_directive) {

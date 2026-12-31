@@ -13590,6 +13590,250 @@ static void test_os_pal_edge_cases_audit(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+static void test_dep_write_rel(const char *root, const char *rel, const char *body,
+                               fci_err_t *err) {
+    char path[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(path, sizeof(path), root, rel), FCI_OK);
+    char dir[FCI_MAX_PATH];
+    (void)snprintf(dir, sizeof(dir), "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash != NULL) {
+        *slash = '\0';
+        EXPECT_EQ_U64(fci_mkdir_p(dir, err), FCI_OK);
+    }
+    EXPECT_EQ_U64(fci_write_file_atomic(path, body, strlen(body), 0644U, err), FCI_OK);
+}
+
+/* Regression coverage for language-specific import/embed forms that previously
+ * left pipeline scan_deps digests unchanged after editing a dependency. */
+static void test_dep_scanner_language_forms(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_depforms_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+
+    /* Go: //go:embed directory tree, same-line import block, wildcard opaque. */
+    test_dep_write_rel(root, "go/main.go",
+        "package main\n"
+        "import _ \"embed\"\n"
+        "//go:embed assets\n"
+        "var content embed.FS\n", &err);
+    test_dep_write_rel(root, "go/assets/a.txt", "v1", &err);
+    test_dep_write_rel(root, "go/assets/sub/b.txt", "nested-v1", &err);
+    test_dep_write_rel(root, "go2/main.go",
+        "package main\n"
+        "import ( \"example/a\"; \"example/b\" )\n", &err);
+    test_dep_write_rel(root, "go2/a/a.go", "package a\n", &err);
+    test_dep_write_rel(root, "go2/b/b.go", "package b\n", &err);
+    test_dep_write_rel(root, "go3/main.go",
+        "package main\n"
+        "import _ \"embed\"\n"
+        "//go:embed assets/*.txt\n"
+        "var content embed.FS\n", &err);
+    test_dep_write_rel(root, "go3/assets/a.txt", "wild", &err);
+    {
+        const char *go_ent[1] = {"go/main.go"};
+        const char *go_sdirs[1] = {"go"};
+        fci_dep_scan_result_t g1, g2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_GO, root, go_ent, 1U, go_sdirs, 1U,
+                                   NULL, false, &g1, &err), FCI_OK);
+        EXPECT_EQ_U64(g1.files_scanned, 3U);
+        test_dep_write_rel(root, "go/assets/sub/b.txt", "nested-v2", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_GO, root, go_ent, 1U, go_sdirs, 1U,
+                                   NULL, false, &g2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&g1.combined_digest, &g2.combined_digest));
+        fci_dep_scan_result_free(&g1);
+        fci_dep_scan_result_free(&g2);
+
+        const char *go2_ent[1] = {"go2/main.go"};
+        const char *go2_sdirs[1] = {"go2"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_GO, root, go2_ent, 1U, go2_sdirs, 1U,
+                                   NULL, false, &g1, &err), FCI_OK);
+        EXPECT_EQ_U64(g1.files_scanned, 3U);
+        fci_dep_scan_result_free(&g1);
+
+        const char *go3_ent[1] = {"go3/main.go"};
+        const char *go3_sdirs[1] = {"go3"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_GO, root, go3_ent, 1U, go3_sdirs, 1U,
+                                   NULL, false, &g1, &err), FCI_OK);
+        EXPECT_TRUE(g1.has_opaque_dep);
+        fci_dep_scan_result_free(&g1);
+    }
+
+    /* Zig: multiline @import/@embedFile with trailing comma; computed embed opaque. */
+    test_dep_write_rel(root, "zig/main.zig",
+        "const m = @import(\n    \"math.zig\",\n);\n"
+        "const d = @embedFile(\"tbl.bin\",);\n", &err);
+    test_dep_write_rel(root, "zig/math.zig", "pub fn x() void {}\n", &err);
+    test_dep_write_rel(root, "zig/tbl.bin", "abc", &err);
+    test_dep_write_rel(root, "zig2/main.zig",
+        "const d = @embedFile(\"tbl\" ++ \".bin\");\n", &err);
+    {
+        const char *zig_ent[1] = {"zig/main.zig"};
+        fci_dep_scan_result_t z1, z2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ZIG, root, zig_ent, 1U, NULL, 0U,
+                                   NULL, false, &z1, &err), FCI_OK);
+        EXPECT_EQ_U64(z1.files_scanned, 3U);
+        test_dep_write_rel(root, "zig/math.zig", "pub fn x() void { 1; }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ZIG, root, zig_ent, 1U, NULL, 0U,
+                                   NULL, false, &z2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&z1.combined_digest, &z2.combined_digest));
+        fci_dep_scan_result_free(&z1);
+        fci_dep_scan_result_free(&z2);
+
+        const char *zig2_ent[1] = {"zig2/main.zig"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_ZIG, root, zig2_ent, 1U, NULL, 0U,
+                                   NULL, false, &z1, &err), FCI_OK);
+        EXPECT_TRUE(z1.has_opaque_dep);
+        fci_dep_scan_result_free(&z1);
+    }
+
+    /* Python: semicolon-separated statements, inline suites, # inside strings. */
+    test_dep_write_rel(root, "py/a.py",
+        "import helpers; import other\n"
+        "if True: import inline_mod\n"
+        "x = \"#\"; import after\n", &err);
+    test_dep_write_rel(root, "py/helpers.py", "x = 1\n", &err);
+    test_dep_write_rel(root, "py/other.py", "y = 1\n", &err);
+    test_dep_write_rel(root, "py/inline_mod.py", "z = 1\n", &err);
+    test_dep_write_rel(root, "py/after.py", "w = 1\n", &err);
+    {
+        const char *py_ent[1] = {"py/a.py"};
+        fci_dep_scan_result_t p1, p2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, py_ent, 1U, NULL, 0U,
+                                   NULL, false, &p1, &err), FCI_OK);
+        EXPECT_EQ_U64(p1.files_scanned, 5U);
+        test_dep_write_rel(root, "py/inline_mod.py", "z = 2\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, py_ent, 1U, NULL, 0U,
+                                   NULL, false, &p2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&p1.combined_digest, &p2.combined_digest));
+        fci_dep_scan_result_free(&p1);
+        fci_dep_scan_result_free(&p2);
+    }
+
+    /* Java/Kotlin: wildcard packages, static wildcard and nested type imports. */
+    test_dep_write_rel(root, "java/Wild.java",
+        "import app.*;\nimport other.*;\npublic class Wild {}\n", &err);
+    test_dep_write_rel(root, "java/StaticWild.java",
+        "import static app.Util.*;\npublic class StaticWild {}\n", &err);
+    test_dep_write_rel(root, "java/Nested.java",
+        "import app.Outer.Inner;\npublic class Nested {}\n", &err);
+    test_dep_write_rel(root, "java/app/Util.java", "package app;\npublic class Util {}\n", &err);
+    test_dep_write_rel(root, "java/app/Outer.java",
+        "package app;\npublic class Outer { public static class Inner {} }\n", &err);
+    test_dep_write_rel(root, "java/other/Extra.java", "package other;\npublic class Extra {}\n", &err);
+    test_dep_write_rel(root, "kt/Main.kt", "import app.*\nfun main() {}\n", &err);
+    test_dep_write_rel(root, "kt/app/Ul.kt", "package app\nfun x() {}\n", &err);
+    {
+        const char *jw_ent[1] = {"java/Wild.java"};
+        const char *js_ent[1] = {"java/StaticWild.java"};
+        const char *jn_ent[1] = {"java/Nested.java"};
+        const char *j_dirs[1] = {"java"};
+        const char *kt_ent[1] = {"kt/Main.kt"};
+        const char *kt_dirs[1] = {"kt"};
+        fci_dep_scan_result_t j1, j2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, jw_ent, 1U, j_dirs, 1U,
+                                   NULL, false, &j1, &err), FCI_OK);
+        EXPECT_EQ_U64(j1.files_scanned, 4U);
+        test_dep_write_rel(root, "java/app/Util.java",
+            "package app;\npublic class Util { int v = 2; }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, jw_ent, 1U, j_dirs, 1U,
+                                   NULL, false, &j2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&j1.combined_digest, &j2.combined_digest));
+        fci_dep_scan_result_free(&j1);
+        fci_dep_scan_result_free(&j2);
+
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, js_ent, 1U, j_dirs, 1U,
+                                   NULL, false, &j1, &err), FCI_OK);
+        EXPECT_EQ_U64(j1.files_scanned, 2U);
+        fci_dep_scan_result_free(&j1);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, jn_ent, 1U, j_dirs, 1U,
+                                   NULL, false, &j1, &err), FCI_OK);
+        EXPECT_EQ_U64(j1.files_scanned, 2U);
+        fci_dep_scan_result_free(&j1);
+
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JAVA, root, kt_ent, 1U, kt_dirs, 1U,
+                                   NULL, false, &j1, &err), FCI_OK);
+        EXPECT_EQ_U64(j1.files_scanned, 2U);
+        fci_dep_scan_result_free(&j1);
+    }
+
+    /* Swift: attributes, access modifiers and import kinds. */
+    test_dep_write_rel(root, "Sources/App/App.swift",
+        "@testable import Lib\n"
+        "import struct Lib.Thing\n"
+        "@_exported import Other\n"
+        "public import Third\n", &err);
+    test_dep_write_rel(root, "Sources/Lib/Lib.swift", "public struct Thing {}\n", &err);
+    test_dep_write_rel(root, "Sources/Other/O.swift", "public struct O {}\n", &err);
+    test_dep_write_rel(root, "Sources/Third/T.swift", "public struct T {}\n", &err);
+    {
+        const char *sw_ent[1] = {"Sources/App/App.swift"};
+        fci_dep_scan_result_t s1, s2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_SWIFT, root, sw_ent, 1U, NULL, 0U,
+                                   NULL, false, &s1, &err), FCI_OK);
+        EXPECT_EQ_U64(s1.files_scanned, 4U);
+        test_dep_write_rel(root, "Sources/Lib/Lib.swift",
+            "public struct Thing { var v = 1 }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_SWIFT, root, sw_ent, 1U, NULL, 0U,
+                                   NULL, false, &s2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&s1.combined_digest, &s2.combined_digest));
+        fci_dep_scan_result_free(&s1);
+        fci_dep_scan_result_free(&s2);
+    }
+
+    /* JS/TS: multiple static imports per line and comments next to import. */
+    test_dep_write_rel(root, "js/a.js",
+        "import { a } from './a'; import { b } from './b';\n"
+        "import/* comment */ x from './c';\n"
+        "export { y } from './d';\n", &err);
+    test_dep_write_rel(root, "js/a.ts", "export const a = 1;\n", &err);
+    test_dep_write_rel(root, "js/b.ts", "export const b = 1;\n", &err);
+    test_dep_write_rel(root, "js/c.ts", "export const x = 1;\n", &err);
+    test_dep_write_rel(root, "js/d.ts", "export const y = 1;\n", &err);
+    {
+        const char *js_ent[1] = {"js/a.js"};
+        fci_dep_scan_result_t j1, j2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, js_ent, 1U, NULL, 0U,
+                                   NULL, false, &j1, &err), FCI_OK);
+        EXPECT_EQ_U64(j1.files_scanned, 5U);
+        test_dep_write_rel(root, "js/b.ts", "export const b = 2;\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, js_ent, 1U, NULL, 0U,
+                                   NULL, false, &j2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&j1.combined_digest, &j2.combined_digest));
+        fci_dep_scan_result_free(&j1);
+        fci_dep_scan_result_free(&j2);
+    }
+
+    /* C#: using alias and multiple directives on one line. */
+    test_dep_write_rel(root, "cs/Program.cs",
+        "using Alias = app.Util;\n"
+        "using app2; using other;\n"
+        "class Program {}\n", &err);
+    test_dep_write_rel(root, "cs/app/Util.cs", "namespace app { class Util {} }\n", &err);
+    test_dep_write_rel(root, "cs/app2/A.cs", "namespace app2 { class A {} }\n", &err);
+    test_dep_write_rel(root, "cs/other/B.cs", "namespace other { class B {} }\n", &err);
+    {
+        const char *cs_ent[1] = {"cs/Program.cs"};
+        const char *cs_dirs[1] = {"cs"};
+        fci_dep_scan_result_t c1, c2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_CSHARP, root, cs_ent, 1U, cs_dirs, 1U,
+                                   NULL, false, &c1, &err), FCI_OK);
+        EXPECT_EQ_U64(c1.files_scanned, 4U);
+        test_dep_write_rel(root, "cs/other/B.cs",
+            "namespace other { class B { int v = 1; } }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_CSHARP, root, cs_ent, 1U, cs_dirs, 1U,
+                                   NULL, false, &c2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&c1.combined_digest, &c2.combined_digest));
+        fci_dep_scan_result_free(&c1);
+        fci_dep_scan_result_free(&c2);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 static void test_dep_scan_audit_regressions(void) {
     char root[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_dep121_%llu", (unsigned long long)fci_now_ns());
@@ -16376,6 +16620,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_token_and_fragmented_ping);
     RUN_TEST(test_cli_json_escape_and_gc_max_mb_overflow);
     RUN_TEST(test_os_pal_edge_cases_audit);
+    RUN_TEST(test_dep_scanner_language_forms);
     RUN_TEST(test_dep_scan_audit_regressions);
     RUN_TEST(test_ccache_audit_regressions);
     RUN_TEST(test_sched_remote_report_bench_audit);

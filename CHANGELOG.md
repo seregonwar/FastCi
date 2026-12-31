@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- Multi-language dependency scanning now tracks valid import/embed forms that previously left `scan_deps` digests unchanged and could restore stale pipeline outputs: Go `//go:embed` directory trees, multi-pattern/quoted embeds and same-line `import (...)` blocks (wildcard/computed embed patterns are treated as opaque/uncacheable); Zig multiline/trailing-comma `@import`/`@embedFile` and computed operands (opaque); Python semicolon-separated statements, inline compound-statement suites (`if x: import y`) and `#` inside string literals; Java/Kotlin wildcard package imports, static wildcard imports, nested/member imports and multiple imports on one line; Swift attributed (`@testable`, `@_exported`), access-modified (`public`, `private`, ...) and kind-qualified (`import struct Module.Type`) imports; JS/TS multiple static imports per line and comments between `import`/`export`/`from`/specifier; C# `using Alias = Ns.Type;` aliases and multiple using directives on one line.
+- Added `fci_dep_scan_result_t.has_opaque_dep`: when a language scanner encounters a dependency form it cannot resolve statically, pipeline scheduling and compiler-cache paths now run the job/command uncached instead of hashing a partial graph. Added mutation-engine category `dep_scan` (Go embedded directory mutation) and regression test `test_dep_scanner_language_forms`.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added
