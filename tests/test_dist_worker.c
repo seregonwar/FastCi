@@ -983,6 +983,15 @@ static void test_phase2_args_and_archive_safety(void) {
     EXPECT_TRUE(fci_dist_worker_arg_safe_ex("c", "archive", "-I."));
     EXPECT_TRUE(fci_dist_worker_arg_safe_ex("c", "archive", "-DFOO=1"));
     EXPECT_TRUE(fci_dist_worker_arg_safe_ex("c", "archive", "-UBAR"));
+    /* Macro aliases must not smuggle asm/_Pragma/include keywords into an archive. */
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "archive", "-DA=__asm__"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "archive", "-DA=asm"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "archive", "-DA=__asm"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "archive", "-DA=_Pragma"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "archive", "-DA=__has_include"));
+    EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("msvc-c", "archive", "/DA=__asm__"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("c", "archive", "-DFOO=bar_baz"));
+    EXPECT_TRUE(fci_dist_worker_arg_safe_ex("c", "archive", "-DABC=1"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "preproc", "-Iinc"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "archive", "-I../escape"));
     EXPECT_TRUE(!fci_dist_worker_arg_safe_ex("c", "archive", "-I/etc"));
@@ -1010,11 +1019,22 @@ static void test_phase2_args_and_archive_safety(void) {
     const char *bad_c2 = "#include \"/etc/passwd\"\n";
     const char *bad_c3 = "#embed \"inc/val.h\"\n";
     const char *bad_c4 = "#include_next \"val.h\"\n";
+    const char *bad_c5 =
+        "#define CAT(a,b) a##b\nCAT(__as,m__)(\".incbin \\\"/etc/passwd\\\"\");\n";
+    const char *bad_c6 =
+        "#define CAT(a,b) a %:%: b\nCAT(__as,m__)(\".incbin \\\"/etc/passwd\\\"\");\n";
+    const char *bad_c7 =
+        "#define CAT(a,b) a ??=??= b\nCAT(__as,m__)(\".incbin \\\"/etc/passwd\\\"\");\n";
+    const char *safe_c2 = "#define STR(x) #x\n#define ADD(a,b) ((a)+(b))\nint v = ADD(1, 2);\n";
     EXPECT_TRUE(fci_dist_worker_archive_source_safe((const uint8_t *)safe_c, strlen(safe_c), false));
     EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c1, strlen(bad_c1), false));
     EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c2, strlen(bad_c2), false));
     EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c3, strlen(bad_c3), false));
     EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c4, strlen(bad_c4), false));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c5, strlen(bad_c5), false));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c6, strlen(bad_c6), false));
+    EXPECT_TRUE(!fci_dist_worker_archive_source_safe((const uint8_t *)bad_c7, strlen(bad_c7), false));
+    EXPECT_TRUE(fci_dist_worker_archive_source_safe((const uint8_t *)safe_c2, strlen(safe_c2), false));
 
     const char *safe_rs = "mod helper;\npub fn f() -> i32 { 42 }\n";
     const char *safe_rs2 =
