@@ -27,6 +27,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#  include <fcntl.h>
+#  include <io.h>
+#endif
 
 static char  *g_scrubbed_secrets[16];
 static size_t g_scrubbed_secret_count = 0U;
@@ -116,6 +120,8 @@ static void print_usage(void) {
         "  fastci unpack       <archive> <dest_dir> [-j N]\n"
         "  fastci cache        <stats|zero|gc|clear> [--cache-dir DIR] [--max-mb N] [--json]\n"
         "  fastci stats        (alias for 'fastci cache stats': hits, misses, why uncacheable)\n"
+        "  fastci metrics      [--cache-dir DIR] [--format prometheus|otel-json]\n"
+        "                      (export cache/CAS stats as Prometheus 0.0.4 or OTLP JSON)\n"
         "  fastci emit-gha     [-f fastci.json] [-o .github/workflows/fastci.yml]\n"
         "                      [--unsafe-win-defender-exclude]\n"
         "  fastci bench        [--iters N] [--json]\n"
@@ -692,6 +698,77 @@ static int print_compiler_stats(const char *cdir, bool json, const fci_cas_stats
         }
     }
     return 0;
+}
+
+static void print_metrics_usage(FILE *out) {
+    fprintf(out,
+        "Usage: fastci metrics [--cache-dir DIR] [--format prometheus|otel-json]\n"
+        "Export compiler-cache and CAS statistics as native metrics.\n"
+        "  --cache-dir DIR   Cache directory (default: FASTCI_CACHE_DIR or .fastci/cache)\n"
+        "  --format FORMAT   prometheus (text 0.0.4, default) or otel-json (OTLP JSON)\n");
+}
+
+static int cmd_metrics(int argc, char **argv) {
+    const char *cdir        = fci_ccache_default_cache_dir();
+    const char *format_name = "prometheus";
+
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_metrics_usage(stdout);
+            return 0;
+        } else if (strcmp(argv[i], "--cache-dir") == 0 || strcmp(argv[i], "--cache") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "fastci metrics: %s requires a directory\n", argv[i]);
+                return 2;
+            }
+            cdir = argv[++i];
+        } else if (strncmp(argv[i], "--cache-dir=", 12U) == 0) {
+            cdir = argv[i] + 12;
+        } else if (strcmp(argv[i], "--format") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "fastci metrics: --format requires a value\n");
+                return 2;
+            }
+            format_name = argv[++i];
+        } else if (strncmp(argv[i], "--format=", 9U) == 0) {
+            format_name = argv[i] + 9;
+        } else {
+            fprintf(stderr, "fastci metrics: unknown option '%s'\n", argv[i]);
+            print_metrics_usage(stderr);
+            return 2;
+        }
+    }
+
+    fci_metrics_format_t fmt;
+    if (fci_metrics_format_from_name(format_name, &fmt) != FCI_OK) {
+        fprintf(stderr,
+                "fastci metrics: invalid --format '%s' (expected prometheus or otel-json)\n",
+                format_name);
+        return 2;
+    }
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    char  *out = NULL;
+    size_t len = 0U;
+    if (fci_metrics_collect(cdir, fmt, &out, &len, &err) != FCI_OK) {
+        fprintf(stderr, "fastci metrics: %s\n", err.msg);
+        return 1;
+    }
+#if defined(_WIN32)
+    /* Machine-readable metrics must use LF line endings even through a pipe. */
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
+    int rc = 0;
+    if (len > 0U && fwrite(out, 1U, len, stdout) != len) {
+        fprintf(stderr, "fastci metrics: failed to write output\n");
+        rc = 1;
+    } else if (fflush(stdout) != 0) {
+        fprintf(stderr, "fastci metrics: failed to flush output\n");
+        rc = 1;
+    }
+    free(out);
+    return rc;
 }
 
 static int cmd_cache(int argc, char **argv) {
@@ -1795,6 +1872,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "pack") == 0)     return cmd_pack(argc, argv);
     if (strcmp(cmd, "unpack") == 0)   return cmd_unpack(argc, argv);
     if (strcmp(cmd, "cache") == 0)    return cmd_cache(argc, argv);
+    if (strcmp(cmd, "metrics") == 0)  return cmd_metrics(argc, argv);
     if (strcmp(cmd, "stats") == 0) {
         /* `fastci stats [opts]` == `fastci cache stats [opts]` */
         char **cargv = (char **)calloc((size_t)argc + 2U, sizeof(char *));
