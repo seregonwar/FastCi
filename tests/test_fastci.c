@@ -15007,6 +15007,43 @@ static void test_dep_scan_issue211_stale_cache_fixes(void) {
                                    NULL, false, &r1, &err), FCI_OK);
         EXPECT_TRUE(r1.has_opaque_dep);
         fci_dep_scan_result_free(&r1);
+
+        /* libFuzzer regression: non-ASCII byte must advance the scanner (K 0xfe
+         * previously looped forever) and imports after it must still resolve. */
+        {
+            const uint8_t raw[2] = {0x4bU, 0xfeU};
+            char np[FCI_MAX_PATH];
+            EXPECT_EQ_U64(fci_path_join(np, sizeof(np), root, "py211/nonascii/bin.py"),
+                          FCI_OK);
+            EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+            char ndir[FCI_MAX_PATH];
+            EXPECT_EQ_U64(fci_path_join(ndir, sizeof(ndir), root, "py211/nonascii"),
+                          FCI_OK);
+            EXPECT_EQ_U64(fci_mkdir_p(ndir, &err), FCI_OK);
+            EXPECT_EQ_U64(fci_write_file_atomic(np, raw, sizeof(raw), 0644U, &err),
+                          FCI_OK);
+        }
+        {
+            const uint8_t raw[] = {'K', 0xfe, '\n', 'i', 'm', 'p', 'o', 'r', 't',
+                                   ' ', 'd', 'e', 'p', '\n'};
+            char mp[FCI_MAX_PATH];
+            EXPECT_EQ_U64(fci_path_join(mp, sizeof(mp), root, "py211/nonascii/mixed.py"),
+                          FCI_OK);
+            EXPECT_EQ_U64(fci_write_file_atomic(mp, raw, sizeof(raw), 0644U, &err),
+                          FCI_OK);
+        }
+        test_dep_write_rel(root, "py211/nonascii/dep.py", "DEP = 1\n", &err);
+        const char *na_ent[1] = {"py211/nonascii/bin.py"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, na_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 1U);
+        fci_dep_scan_result_free(&r1);
+        const char *mx_ent[1] = {"py211/nonascii/mixed.py"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, mx_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 2U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        fci_dep_scan_result_free(&r1);
     }
 
     /* 3. Swift: multiline strings and nested block comments must not hide imports. */

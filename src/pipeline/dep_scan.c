@@ -4418,7 +4418,8 @@ static void scan_python_buffer(const uint8_t *buf, size_t len,
             }
             if (isalpha(c) || c == (uint8_t)'_' || c >= 0x80U) {
                 size_t s0 = i;
-                while (i < line_len && is_ident_char(line[i])) {
+                while (i < line_len &&
+                       (is_ident_char(line[i]) || line[i] >= 0x80U)) {
                     i++;
                 }
                 size_t tlen = i - s0;
