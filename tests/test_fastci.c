@@ -18915,15 +18915,15 @@ static void test_report_render_json_and_text(void) {
     entries[1].size_bytes = 80U;
     entries[1].meta_bytes = 0U;
 
-    fci_report_near_hit_t near[1];
-    memset(near, 0, sizeof(near));
-    near[0].key = nkey;
-    near[0].changed_path = npath;
-    near[0].inputs_total = 3U;
-    near[0].inputs_unchanged = 2U;
-    near[0].inputs_changed = 1U;
-    near[0].inputs_missing = 0U;
-    near[0].similarity = 2.0 / 3.0;
+    fci_report_near_hit_t near_items[1];
+    memset(near_items, 0, sizeof(near_items));
+    near_items[0].key = nkey;
+    near_items[0].changed_path = npath;
+    near_items[0].inputs_total = 3U;
+    near_items[0].inputs_unchanged = 2U;
+    near_items[0].inputs_changed = 1U;
+    near_items[0].inputs_missing = 0U;
+    near_items[0].similarity = 2.0 / 3.0;
 
     fci_report_snapshot_t snap;
     memset(&snap, 0, sizeof(snap));
@@ -18958,7 +18958,7 @@ static void test_report_render_json_and_text(void) {
     snap.blob_entries = 1U;
     snap.manifest_entries = 3U;
     snap.entries_truncated = true;
-    snap.near_hits = near;
+    snap.near_hits = near_items;
     snap.near_hit_count = 1U;
     snap.near_hits_total = 4U;
     snap.manifests_scanned = 5U;
