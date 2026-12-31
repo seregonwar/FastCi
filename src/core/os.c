@@ -774,14 +774,25 @@ static wchar_t *win_join_abs_wide(const wchar_t *base, size_t blen,
     }
     bool base_sep = (blen > 0U && (base[blen - 1U] == L'\\' || base[blen - 1U] == L'/'));
     bool rel_sep  = (rlen > 0U && (rel[0] == L'\\' || rel[0] == L'/'));
+    if (base_sep && rel_sep) {
+        rel++;
+        rlen--;
+        rel_sep = false;
+    }
     size_t sep = (base_sep || rel_sep) ? 0U : 1U;
-    if (rlen > (size_t)0x7FFFFFFEU) {
+    if (rlen > (size_t)0x7FFFFFFEU || blen > (size_t)0x7FFFFFFEU) {
         return NULL;
     }
-    if (blen > (size_t)0x7FFFFFFEU - rlen - sep - 1U) {
+    size_t total = blen + rlen;
+    if (total > (size_t)0x7FFFFFFEU) {
         return NULL;
     }
-    size_t total = blen + sep + rlen;
+    if (sep != 0U) {
+        total += 1U;
+        if (total > (size_t)0x7FFFFFFEU) {
+            return NULL;
+        }
+    }
     wchar_t *out = (wchar_t *)malloc((total + 1U) * sizeof(wchar_t));
     if (out == NULL) {
         return NULL;
@@ -2543,7 +2554,10 @@ fci_status_t fci_remove_file(const char *path) {
 
 #if defined(FCI_OS_WINDOWS)
 static fci_status_t win_remove_tree_wide(const wchar_t *wpath, const char *display,
-                                         fci_err_t *err) {
+                                         unsigned depth, fci_err_t *err) {
+    if (depth > 256U) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "remove directory nesting depth exceeded");
+    }
     DWORD attrs = GetFileAttributesW(wpath);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         return FCI_OK;
@@ -2593,7 +2607,7 @@ static fci_status_t win_remove_tree_wide(const wchar_t *wpath, const char *displ
                 child.ptr[pos++] = L'\\';
             }
             memcpy(child.ptr + pos, fd.cFileName, (nlen + 1U) * sizeof(wchar_t));
-            fci_status_t rc = win_remove_tree_wide(child.ptr, display, err);
+            fci_status_t rc = win_remove_tree_wide(child.ptr, display, depth + 1U, err);
             fci_win_wstr_free(&child);
             if (rc != FCI_OK) {
                 FindClose(h);
@@ -2619,7 +2633,7 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
     if (!fci_win_wpath_from_utf8(path, &wp)) {
         return fci_err_set(err, FCI_ERR_IO, "remove invalid path failed: %s", path);
     }
-    fci_status_t rc = win_remove_tree_wide(wp.ptr, path, err);
+    fci_status_t rc = win_remove_tree_wide(wp.ptr, path, 0U, err);
     fci_win_wstr_free(&wp);
     return rc;
 #else
