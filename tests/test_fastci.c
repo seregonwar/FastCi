@@ -16,12 +16,15 @@
 #include "fastci/err.h"
 #include "fastci/hash.h"
 #include "fastci/manifest.h"
+#include "fastci/net.h"
 #include "fastci/os.h"
 #include "fastci/remote_cas.h"
 #include "fastci/report.h"
 #include "fastci/sched.h"
 #include "fastci/statcache.h"
 #include "fastci/types.h"
+
+#include "json_pal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -9195,6 +9198,508 @@ static void test_remote_cas_http_framing_security(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- 22b. Remote CAS wall-clock deadlines & out-of-band file limits (#212) ---- */
+static bool test_rc_make_parent_dirs(const char *file_path) {
+    char dir[FCI_MAX_PATH];
+    size_t n = strlen(file_path);
+    if (n >= sizeof(dir)) return false;
+    memcpy(dir, file_path, n + 1U);
+    char *s1  = strrchr(dir, '/');
+    char *s2  = strrchr(dir, '\\');
+    char *sep = (s1 > s2) ? s1 : s2;
+    if (sep == NULL || sep == dir) return true;
+    *sep = '\0';
+    return fci_mkdir_p(dir, NULL) == FCI_OK;
+}
+
+static void test_remote_cas_file_limits(void) {
+    enum {
+        TEST_RC_MAX_META = 16 * 1024 * 1024,
+        TEST_RC_MAX_BODY = 256 * 1024 * 1024
+    };
+    char root[FCI_MAX_PATH], remote_dir[FCI_MAX_PATH], remote_url[FCI_MAX_PATH + 16U];
+    char cas_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rlim_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(remote_dir, sizeof(remote_dir), root, "remote"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cas_dir, sizeof(cas_dir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(remote_dir, NULL), FCI_OK);
+    (void)snprintf(remote_url, sizeof(remote_url), "file://%s", remote_dir);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cas_dir, 1U, &err), FCI_OK);
+
+    fci_remote_cas_opts_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.url        = remote_url;
+    opts.timeout_ms = 2000U;
+    opts.read_only  = true;
+    fci_remote_cas_t *rc = fci_remote_cas_open(&opts, &err);
+    EXPECT_TRUE(rc != NULL);
+
+    /* Oversized metadata (> 16 MiB) must be rejected before copying/reading. */
+    fci_digest_t key;
+    char         hex[65];
+    fci_blake3("oversized-meta-key", 19U, &key);
+    fci_digest_to_hex(&key, hex);
+    char meta_path[FCI_MAX_PATH + 128U];
+    (void)snprintf(meta_path, sizeof(meta_path), "%s/ac/%.2s/%s.json",
+                   remote_dir, hex, hex);
+    EXPECT_TRUE(test_rc_make_parent_dirs(meta_path));
+    {
+        FILE *fp = fci_fopen_utf8(meta_path, "wb");
+        EXPECT_TRUE(fp != NULL);
+        uint8_t *zbuf = (uint8_t *)calloc(1U, 1024U * 1024U);
+        EXPECT_TRUE(zbuf != NULL);
+        bool wrote_ok = true;
+        for (unsigned i = 0U; i < 17U; ++i) {
+            if (fwrite(zbuf, 1U, 1024U * 1024U, fp) != 1024U * 1024U) {
+                wrote_ok = false;
+                break;
+            }
+        }
+        free(zbuf);
+        EXPECT_EQ_U64(fclose(fp), 0);
+        EXPECT_TRUE(wrote_ok);
+    }
+    fci_remote_cas_stats_t before, after;
+    fci_remote_cas_stats(rc, &before);
+    uint64_t t0  = fci_now_ns();
+    bool     hit = true;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc, &cas, &key, &hit), FCI_OK);
+    uint64_t elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+    EXPECT_TRUE(!hit);
+    EXPECT_TRUE(elapsed_ms < 3000ULL);
+    fci_remote_cas_stats(rc, &after);
+    EXPECT_TRUE(after.errors > before.errors);
+
+    /* Oversized blob (> 256 MiB, sparse) must be rejected from stat alone. */
+    fci_blake3("oversized-blob-key", 19U, &key);
+    fci_digest_to_hex(&key, hex);
+    char blob_path[FCI_MAX_PATH + 128U];
+    (void)snprintf(blob_path, sizeof(blob_path), "%s/blobs/%.2s/%s.blob",
+                   remote_dir, hex, hex);
+    EXPECT_TRUE(test_rc_make_parent_dirs(blob_path));
+    bool made_sparse = false;
+#if defined(FCI_OS_WINDOWS)
+    HANDLE h = CreateFileA(blob_path, GENERIC_WRITE, 0U, NULL, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG)TEST_RC_MAX_BODY + 1LL;
+        made_sparse = (SetFilePointerEx(h, li, NULL, FILE_BEGIN) != 0);
+        if (made_sparse) made_sparse = (SetEndOfFile(h) != 0);
+        CloseHandle(h);
+    }
+#else
+    int fd = open(blob_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        made_sparse = (ftruncate(fd, (off_t)TEST_RC_MAX_BODY + 1) == 0);
+        (void)close(fd);
+    }
+#endif
+    EXPECT_TRUE(made_sparse);
+    fci_remote_cas_stats(rc, &before);
+    t0  = fci_now_ns();
+    hit = true;
+    EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas, &key, &hit), FCI_OK);
+    elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+    EXPECT_TRUE(!hit && elapsed_ms < 3000ULL);
+    fci_remote_cas_stats(rc, &after);
+    EXPECT_TRUE(after.errors > before.errors);
+
+#if !defined(FCI_OS_WINDOWS)
+    /* Symlink to /dev/zero and a FIFO must be rejected without blocking/reading. */
+    char special_path[FCI_MAX_PATH + 128U];
+    fci_blake3("symlink-zero-key", 17U, &key);
+    fci_digest_to_hex(&key, hex);
+    (void)snprintf(special_path, sizeof(special_path), "%s/blobs/%.2s/%s.blob",
+                   remote_dir, hex, hex);
+    EXPECT_TRUE(test_rc_make_parent_dirs(special_path));
+    if (symlink("/dev/zero", special_path) == 0) {
+        fci_remote_cas_stats(rc, &before);
+        t0  = fci_now_ns();
+        hit = true;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas, &key, &hit), FCI_OK);
+        elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+        EXPECT_TRUE(!hit && elapsed_ms < 2000ULL);
+        fci_remote_cas_stats(rc, &after);
+        EXPECT_TRUE(after.errors > before.errors);
+        (void)unlink(special_path);
+    }
+    fci_blake3("fifo-blob-key", 14U, &key);
+    fci_digest_to_hex(&key, hex);
+    (void)snprintf(special_path, sizeof(special_path), "%s/blobs/%.2s/%s.blob",
+                   remote_dir, hex, hex);
+    EXPECT_TRUE(test_rc_make_parent_dirs(special_path));
+    if (mkfifo(special_path, 0600) == 0) {
+        fci_remote_cas_stats(rc, &before);
+        t0  = fci_now_ns();
+        hit = true;
+        EXPECT_EQ_U64(fci_remote_cas_fetch_blob(rc, &cas, &key, &hit), FCI_OK);
+        elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+        EXPECT_TRUE(!hit && elapsed_ms < 2000ULL);
+        fci_remote_cas_stats(rc, &after);
+        EXPECT_TRUE(after.errors > before.errors);
+        (void)unlink(special_path);
+    }
+#endif
+
+    fci_remote_cas_close(rc);
+    (void)fci_remove_tree(root, NULL);
+}
+
+typedef struct {
+    uint16_t     port;
+    bool         body_mode;
+    volatile int ready;
+    bool         closed;
+    bool         saw_http;
+    uint64_t     elapsed_ms;
+} test_slowloris_arg_t;
+
+static void test_slowloris_thread(void *arg) {
+    test_slowloris_arg_t *a = (test_slowloris_arg_t *)arg;
+    char port_str[16];
+    (void)snprintf(port_str, sizeof(port_str), "%u", (unsigned)a->port);
+    fci_sock_t s = fci_sock_connect_host("127.0.0.1", port_str, 3000U);
+    if (s == FCI_INVALID_SOCK) {
+        a->ready = 1;
+        return;
+    }
+    fci_sock_set_nodelay(s);
+    char init[512];
+    int  n = 0;
+    if (a->body_mode) {
+        char hex[65];
+        memset(hex, 'a', 64U);
+        hex[64] = '\0';
+        n = snprintf(init, sizeof(init),
+                     "PUT /cas/%s HTTP/1.1\r\n"
+                     "Host: 127.0.0.1\r\n"
+                     "Content-Length: 64\r\n"
+                     "Connection: close\r\n\r\nx",
+                     hex);
+    } else {
+        n = snprintf(init, sizeof(init),
+                     "GET /healthz HTTP/1.1\r\n"
+                     "Host: 127.0.0.1\r\n"
+                     "X-Slow: ");
+    }
+    if (n <= 0 || (size_t)n >= sizeof(init) ||
+        !fci_sock_send_all(s, (const uint8_t *)init, (size_t)n)) {
+        a->ready = 1;
+        a->closed = true;
+        fci_sock_close(s);
+        return;
+    }
+    uint64_t start = fci_now_ns();
+    a->ready = 1;
+    uint64_t deadline   = start + 2500ULL * 1000000ULL;
+    uint64_t next_send  = start + 25ULL * 1000000ULL;
+    char     resp[512];
+    size_t   rpos = 0U;
+    bool     closed = false;
+    while (fci_now_ns() < deadline) {
+        uint64_t now = fci_now_ns();
+        if (now >= next_send) {
+            uint8_t ch = (uint8_t)'a';
+            if (!fci_sock_send_all(s, &ch, 1U)) {
+                closed = true;
+                break;
+            }
+            next_send = now + 25ULL * 1000000ULL;
+        }
+        uint64_t wait_until = next_send;
+        if (wait_until > deadline) wait_until = deadline;
+        uint64_t slice = fci_now_ns() + 20ULL * 1000000ULL;
+        if (slice > wait_until) slice = wait_until;
+        int w = fci_sock_wait_ready(s, false, slice);
+        if (w < 0) {
+            closed = true;
+            break;
+        }
+        if (w > 0 && rpos + 1U < sizeof(resp)) {
+            int64_t rn = 0;
+            fci_net_io_result_t rr = fci_sock_recv_some_deadline(
+                s, (uint8_t *)resp + rpos, sizeof(resp) - 1U - rpos,
+                fci_now_ns() + 100ULL * 1000000ULL, &rn);
+            if (rr == FCI_NET_IO_OK && rn > 0) {
+                rpos += (size_t)rn;
+                resp[rpos] = '\0';
+                if (strstr(resp, "HTTP/1.1 ") != NULL) a->saw_http = true;
+                if (strstr(resp, "HTTP/1.1 408") != NULL) {
+                    closed = true;
+                    break;
+                }
+            } else if (rr != FCI_NET_IO_TIMEOUT) {
+                closed = true;
+                break;
+            }
+        }
+    }
+    a->elapsed_ms = (fci_now_ns() - start) / 1000000ULL;
+    a->closed     = closed;
+    fci_sock_close(s);
+}
+
+static void test_remote_cas_http_slowloris_deadline(void) {
+    char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rslow_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(srv_dir, NULL), FCI_OK);
+
+    uint16_t       bound_port = 0U;
+    volatile int   ready      = 0;
+    test_srv_arg_t srv_arg;
+    memset(&srv_arg, 0, sizeof(srv_arg));
+    srv_arg.opts.storage_dir    = srv_dir;
+    srv_arg.opts.bind_host      = "127.0.0.1";
+    srv_arg.opts.port           = 0U;
+    srv_arg.opts.workers        = 2U;
+    srv_arg.opts.max_requests   = 2U; /* body-trickle PUT + /healthz */
+    srv_arg.opts.timeout_ms     = 400U;
+    srv_arg.opts.bound_port_out = &bound_port;
+    srv_arg.opts.ready_flag     = &ready;
+    srv_arg.opts.quiet          = true;
+
+#if defined(FCI_OS_WINDOWS)
+    uintptr_t sth = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+    EXPECT_TRUE(sth != 0U);
+#else
+    pthread_t sth;
+    EXPECT_EQ_U64((uint64_t)pthread_create(&sth, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+    for (uint32_t w = 0U; w < 400U && !ready; ++w) {
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(ready != 0 && bound_port != 0U);
+
+    test_slowloris_arg_t args[2];
+    fci_thread_t        *threads[2];
+    memset(args, 0, sizeof(args));
+    memset(threads, 0, sizeof(threads));
+    for (unsigned i = 0U; i < 2U; ++i) {
+        args[i].port      = bound_port;
+        args[i].body_mode = (i == 1U);
+        threads[i]        = fci_thread_create(test_slowloris_thread, &args[i]);
+        EXPECT_TRUE(threads[i] != NULL);
+    }
+    for (uint32_t w = 0U; w < 400U; ++w) {
+        if (args[0].ready && args[1].ready) break;
+        test_sleep_ms(5U);
+    }
+    EXPECT_TRUE(args[0].ready && args[1].ready);
+    test_sleep_ms(50U); /* let both workers dequeue the slow connections */
+
+    char url[128];
+    (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)bound_port);
+    fci_remote_cas_opts_t popts;
+    memset(&popts, 0, sizeof(popts));
+    popts.url        = url;
+    popts.timeout_ms = 3000U;
+    popts.read_only  = true;
+    fci_remote_cas_t *rc_ping = fci_remote_cas_open(&popts, NULL);
+    fci_status_t      pst      = FCI_ERR_IO;
+    uint64_t          ping_ms  = 0U;
+    if (rc_ping != NULL) {
+        uint64_t rtt = 0U;
+        char     detail[128];
+        uint64_t pt0 = fci_now_ns();
+        pst = fci_remote_cas_ping(rc_ping, &rtt, detail, sizeof(detail));
+        ping_ms = (fci_now_ns() - pt0) / 1000000ULL;
+        fci_remote_cas_close(rc_ping);
+    }
+    for (unsigned i = 0U; i < 2U; ++i) {
+        if (threads[i] != NULL) fci_thread_join(threads[i]);
+    }
+#if defined(FCI_OS_WINDOWS)
+    (void)WaitForSingleObject((HANDLE)sth, 5000U);
+    CloseHandle((HANDLE)sth);
+#else
+    (void)pthread_join(sth, NULL);
+#endif
+    EXPECT_EQ_U64(pst, FCI_OK);
+    EXPECT_TRUE(ping_ms < 3000ULL);
+    for (unsigned i = 0U; i < 2U; ++i) {
+        EXPECT_TRUE(args[i].closed);
+        EXPECT_TRUE(args[i].elapsed_ms >= 150ULL && args[i].elapsed_ms < 2500ULL);
+    }
+    EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+    (void)fci_remove_tree(root, NULL);
+}
+
+typedef struct {
+    fci_sock_t listen_sock;
+    bool       body_mode;
+    bool       accepted;
+} test_trickle_srv_t;
+
+static bool test_trickle_listener_open(test_trickle_srv_t *s, uint16_t *port_out) {
+    fci_net_init_once();
+    fci_sock_t fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == FCI_INVALID_SOCK) return false;
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one,
+                     FCI_SOCKLEN_CAST(sizeof(one)));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port   = 0;
+    (void)inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (bind(fd, (const struct sockaddr *)&addr, FCI_SOCKLEN_CAST(sizeof(addr))) != 0 ||
+        listen(fd, 4) != 0) {
+        fci_sock_close(fd);
+        return false;
+    }
+#if defined(FCI_OS_WINDOWS)
+    int alen = (int)sizeof(addr);
+#else
+    socklen_t alen = (socklen_t)sizeof(addr);
+#endif
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
+        fci_sock_close(fd);
+        return false;
+    }
+    *port_out      = ntohs(addr.sin_port);
+    s->listen_sock = fd;
+    return true;
+}
+
+static void test_trickle_srv_thread(void *arg) {
+    test_trickle_srv_t *s = (test_trickle_srv_t *)arg;
+    fci_sock_t c = accept(s->listen_sock, NULL, NULL);
+    if (c == FCI_INVALID_SOCK) return;
+    s->accepted = true;
+    fci_sock_set_nodelay(c);
+    fci_sock_set_timeouts(c, 2000U);
+    char hex[65];
+    memset(hex, '0', 64U);
+    hex[64] = '\0';
+    char hdr[320];
+    int  hn = snprintf(hdr, sizeof(hdr),
+                       "HTTP/1.1 200 OK\r\n"
+                       "Server: fastci-trickle-test\r\n"
+                       "Content-Type: application/octet-stream\r\n"
+                       "Content-Length: 128\r\n"
+                       "X-FastCi-Blake3: %s\r\n"
+                       "Connection: close\r\n\r\n",
+                       hex);
+    uint64_t deadline = fci_now_ns() + 1200ULL * 1000000ULL;
+    bool     alive    = (hn > 0 && (size_t)hn < sizeof(hdr));
+    if (alive && !s->body_mode) {
+        for (size_t i = 0U; i < (size_t)hn && alive && fci_now_ns() < deadline; ++i) {
+            if (!fci_sock_send_all(c, (const uint8_t *)(hdr + i), 1U)) {
+                alive = false;
+                break;
+            }
+            fci_sleep_ms(25U);
+        }
+    } else if (alive) {
+        if (!fci_sock_send_all(c, (const uint8_t *)hdr, (size_t)hn)) {
+            alive = false;
+        }
+        uint8_t b = 0U;
+        while (alive && fci_now_ns() < deadline) {
+            if (!fci_sock_send_all(c, &b, 1U)) {
+                alive = false;
+                break;
+            }
+            fci_sleep_ms(25U);
+        }
+    }
+    (void)alive;
+    fci_sock_close(c);
+}
+
+static void test_remote_cas_client_io_deadlines(void) {
+    char root[FCI_MAX_PATH], cas_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rcto_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cas_dir, sizeof(cas_dir), root, "cas"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cas_dir, 1U, &err), FCI_OK);
+
+    for (unsigned mode = 0U; mode < 2U; ++mode) {
+        test_trickle_srv_t srv;
+        memset(&srv, 0, sizeof(srv));
+        uint16_t port = 0U;
+        EXPECT_TRUE(test_trickle_listener_open(&srv, &port));
+        srv.body_mode = (mode == 1U);
+        fci_thread_t *th = fci_thread_create(test_trickle_srv_thread, &srv);
+        EXPECT_TRUE(th != NULL);
+        char url[128];
+        (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)port);
+        fci_remote_cas_opts_t ropts;
+        memset(&ropts, 0, sizeof(ropts));
+        ropts.url        = url;
+        ropts.timeout_ms = 350U;
+        ropts.read_only  = true;
+        fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+        EXPECT_TRUE(rc != NULL);
+        fci_digest_t key;
+        fci_blake3("client-trickle-key", 19U, &key);
+        fci_remote_cas_stats_t before, after;
+        fci_remote_cas_stats(rc, &before);
+        bool     hit = true;
+        uint64_t t0  = fci_now_ns();
+        fci_status_t st = fci_remote_cas_fetch_blob(rc, &cas, &key, &hit);
+        uint64_t elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+        fci_remote_cas_stats(rc, &after);
+        fci_thread_join(th);
+        fci_sock_close(srv.listen_sock);
+        EXPECT_TRUE(srv.accepted);
+        EXPECT_EQ_U64(st, FCI_OK);
+        EXPECT_TRUE(!hit);
+        EXPECT_TRUE(after.errors > before.errors);
+        EXPECT_TRUE(elapsed_ms >= 150ULL && elapsed_ms < 1500ULL);
+        fci_remote_cas_close(rc);
+    }
+
+    /* Client PUT response-header deadline against a trickling server. */
+    {
+        test_trickle_srv_t srv;
+        memset(&srv, 0, sizeof(srv));
+        uint16_t port = 0U;
+        EXPECT_TRUE(test_trickle_listener_open(&srv, &port));
+        srv.body_mode = false;
+        fci_thread_t *th = fci_thread_create(test_trickle_srv_thread, &srv);
+        EXPECT_TRUE(th != NULL);
+        char url[128];
+        (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)port);
+        fci_remote_cas_opts_t ropts;
+        memset(&ropts, 0, sizeof(ropts));
+        ropts.url        = url;
+        ropts.timeout_ms = 350U;
+        fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+        EXPECT_TRUE(rc != NULL);
+        const char *body = "client-put-timeout-payload";
+        fci_digest_t key;
+        fci_blake3(body, strlen(body), &key);
+        EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas, &key, body, strlen(body), &err), FCI_OK);
+        fci_remote_cas_stats_t before, after;
+        fci_remote_cas_stats(rc, &before);
+        uint64_t t0 = fci_now_ns();
+        fci_status_t st = fci_remote_cas_push_blob_checked(rc, &cas, &key);
+        uint64_t elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+        fci_remote_cas_stats(rc, &after);
+        fci_thread_join(th);
+        fci_sock_close(srv.listen_sock);
+        EXPECT_TRUE(srv.accepted);
+        EXPECT_TRUE(st != FCI_OK);
+        EXPECT_TRUE(after.errors > before.errors);
+        EXPECT_TRUE(elapsed_ms >= 150ULL && elapsed_ms < 1500ULL);
+        fci_remote_cas_close(rc);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 22a. Concurrent PUT/GET: headers must match the body version ---- */
 static bool test_http_ieq_n(const char *a, const char *b, size_t n) {
     for (size_t i = 0U; i < n; ++i) {
@@ -17129,6 +17634,499 @@ static void test_posix_remove_tree_symlink_safety(void) {
 }
 #endif
 
+/* ---- Issue #224: native Prometheus & OpenTelemetry-friendly metrics export ---- */
+static JsonValue *metrics_test_obj(JsonValue *obj, const char *key) {
+    JsonValue *v = NULL;
+    if (obj == NULL || json_obj_get(obj, key, &v) != JSON_OK) return NULL;
+    return v;
+}
+
+static bool metrics_test_json_string_eq(JsonValue *v, const char *expect) {
+    const char *s = NULL;
+    uint32_t    slen = 0U;
+    if (v == NULL || json_get_string(v, &s, &slen) != JSON_OK) return false;
+    size_t elen = strlen(expect);
+    return (size_t)slen == elen && memcmp(s, expect, elen) == 0;
+}
+
+static JsonValue *metrics_test_find_metric(JsonValue *metrics, const char *name) {
+    uint32_t count = 0U;
+    if (metrics == NULL || json_get_arr_len(metrics, &count) != JSON_OK) return NULL;
+    for (uint32_t i = 0U; i < count; ++i) {
+        JsonValue *m = NULL;
+        if (json_arr_get(metrics, i, &m) != JSON_OK) continue;
+        if (metrics_test_json_string_eq(metrics_test_obj(m, "name"), name)) return m;
+    }
+    return NULL;
+}
+
+static bool metrics_test_otel_as_int(JsonValue *metric, bool gauge, const char *expect) {
+    if (metric == NULL) return false;
+    JsonValue *box = metrics_test_obj(metric, gauge ? "gauge" : "sum");
+    if (box == NULL) return false;
+    /* Exactly one of sum/gauge must be present. */
+    if (metrics_test_obj(metric, gauge ? "sum" : "gauge") != NULL) return false;
+    JsonValue *dps = metrics_test_obj(box, "dataPoints");
+    JsonValue *dp  = NULL;
+    if (dps == NULL || json_arr_get(dps, 0U, &dp) != JSON_OK) return false;
+    return metrics_test_json_string_eq(metrics_test_obj(dp, "asInt"), expect);
+}
+
+static bool metrics_test_otel_unit(JsonValue *metric, const char *expect) {
+    return metric != NULL && metrics_test_json_string_eq(metrics_test_obj(metric, "unit"), expect);
+}
+
+static bool metrics_test_otel_attr(JsonValue *attrs, const char *key, const char *expect) {
+    uint32_t count = 0U;
+    if (attrs == NULL || json_get_arr_len(attrs, &count) != JSON_OK) return false;
+    for (uint32_t i = 0U; i < count; ++i) {
+        JsonValue *attr = NULL;
+        if (json_arr_get(attrs, i, &attr) != JSON_OK) continue;
+        if (!metrics_test_json_string_eq(metrics_test_obj(attr, "key"), key)) continue;
+        JsonValue *val = metrics_test_obj(attr, "value");
+        if (metrics_test_json_string_eq(metrics_test_obj(val, "stringValue"), expect)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#if defined(FASTCI_TEST_BIN)
+static void metrics_test_prom_escape(const char *s, char *out, size_t cap) {
+    if (cap == 0U) return;
+    size_t n = 0U;
+    out[0] = '\0';
+    for (const unsigned char *p = (const unsigned char *)s; p != NULL && *p != '\0'; ++p) {
+        const char *rep = NULL;
+        char single[2];
+        single[0] = (char)*p;
+        single[1] = '\0';
+        if (*p == '\\') rep = "\\\\";
+        else if (*p == '"') rep = "\\\"";
+        else if (*p == '\n') rep = "\\n";
+        else if (*p < 0x20U || *p == 0x7FU) rep = " ";
+        else rep = single;
+        size_t rl = strlen(rep);
+        if (n + rl >= cap) break;
+        memcpy(out + n, rep, rl);
+        n += rl;
+        out[n] = '\0';
+    }
+}
+
+static bool metrics_test_prom_line(const char *text, const char *name,
+                                   const char *esc_label, const char *esc_reason,
+                                   const char *value) {
+    char line[4096];
+    int  n;
+    if (esc_reason != NULL) {
+        n = snprintf(line, sizeof(line), "%s{cache_dir=\"%s\",reason=\"%s\"} %s\n",
+                     name, esc_label, esc_reason, value);
+    } else {
+        n = snprintf(line, sizeof(line), "%s{cache_dir=\"%s\"} %s\n",
+                     name, esc_label, value);
+    }
+    return n > 0 && (size_t)n < sizeof(line) && strstr(text, line) != NULL;
+}
+
+static bool metrics_test_run_cli(const char *const *argv, size_t argc,
+                                 fci_proc_result_t *res, fci_err_t *err) {
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = argc;
+    spec.timeout_ms       = 30000U;
+    spec.max_output_bytes = 1024U * 1024U;
+    memset(res, 0, sizeof(*res));
+    return fci_proc_run(&spec, res, err) == FCI_OK && !res->timed_out;
+}
+#endif /* FASTCI_TEST_BIN */
+
+static void test_metrics_native_export_render(void) {
+    fci_ccache_summary_t sum;
+    memset(&sum, 0, sizeof(sum));
+    sum.calls           = 13U;
+    sum.hits            = 5U;
+    sum.remote_hits     = 2U;
+    sum.misses          = 3U;
+    sum.uncacheable     = 2U;
+    sum.failed          = 1U;
+    sum.miss_exec_ns    = 900000000ULL;
+    sum.hit_total_ns    = 150000000ULL;
+    sum.direct_exec_ns  = 400000000ULL;
+    const char *reason0 = "reason \"q\" \\ path\nline";
+    const char *reason1 = "unsupported invocation";
+    EXPECT_TRUE(strlen(reason0) < sizeof(sum.top_reasons[0]));
+    EXPECT_TRUE(strlen(reason1) < sizeof(sum.top_reasons[0]));
+    memcpy(sum.top_reasons[0], reason0, strlen(reason0) + 1U);
+    memcpy(sum.top_reasons[1], reason1, strlen(reason1) + 1U);
+    sum.top_reason_counts[0] = 2U;
+    sum.top_reason_counts[1] = 1U;
+    sum.top_reason_count     = 2U;
+
+    fci_cas_stats_t cas;
+    memset(&cas, 0, sizeof(cas));
+    cas.entry_count         = 4U;
+    cas.total_archive_bytes = 1000U;
+    cas.total_meta_bytes    = 250U;
+    cas.total_logical_bytes = 4096U;
+
+    const char *label = "cache \"q\" \\ dir\nline";
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* Format name parsing. */
+    fci_metrics_format_t fmt = FCI_METRICS_PROMETHEUS;
+    EXPECT_EQ_U64(fci_metrics_format_from_name("prometheus", &fmt), FCI_OK);
+    EXPECT_EQ_U64(fmt, FCI_METRICS_PROMETHEUS);
+    EXPECT_EQ_U64(fci_metrics_format_from_name("otel-json", &fmt), FCI_OK);
+    EXPECT_EQ_U64(fmt, FCI_METRICS_OTEL_JSON);
+    EXPECT_EQ_U64(fci_metrics_format_from_name("", &fmt), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_metrics_format_from_name("bogus", &fmt), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_metrics_format_from_name(NULL, &fmt), FCI_ERR_INVAL);
+
+    /* Exact Prometheus text 0.0.4 output, including label escaping/order. */
+    char  *prom = NULL;
+    size_t plen = 0U;
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, FCI_METRICS_PROMETHEUS,
+                                     &prom, &plen, &err), FCI_OK);
+    EXPECT_TRUE(prom != NULL && plen > 0U && strlen(prom) == plen);
+    EXPECT_TRUE(prom[plen - 1U] == '\n');
+    static const char *const expected_lines[] = {
+        "# HELP fastci_cache_calls_total Total compiler-cache wrapper invocations recorded in stats.log.",
+        "# TYPE fastci_cache_calls_total counter",
+        "fastci_cache_calls_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 13",
+        "# HELP fastci_cache_hits_total Local compiler-cache hits (excludes remote hits).",
+        "# TYPE fastci_cache_hits_total counter",
+        "fastci_cache_hits_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 5",
+        "# HELP fastci_cache_remote_hits_total Compiler-cache hits served from the remote cache.",
+        "# TYPE fastci_cache_remote_hits_total counter",
+        "fastci_cache_remote_hits_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 2",
+        "# HELP fastci_cache_misses_total Compiler-cache misses that executed the compiler.",
+        "# TYPE fastci_cache_misses_total counter",
+        "fastci_cache_misses_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 3",
+        "# HELP fastci_cache_uncacheable_total Compiler-cache calls that were bypassed as uncacheable.",
+        "# TYPE fastci_cache_uncacheable_total counter",
+        "fastci_cache_uncacheable_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 2",
+        "# HELP fastci_cache_failed_total Compiler-cache calls where the wrapped tool exited non-zero.",
+        "# TYPE fastci_cache_failed_total counter",
+        "fastci_cache_failed_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1",
+        "# HELP fastci_cache_miss_exec_ns_total Compiler execution time on cache misses, in nanoseconds.",
+        "# TYPE fastci_cache_miss_exec_ns_total counter",
+        "fastci_cache_miss_exec_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 900000000",
+        "# HELP fastci_cache_hit_time_ns_total Wall time spent serving cache hits (including restore), in nanoseconds.",
+        "# TYPE fastci_cache_hit_time_ns_total counter",
+        "fastci_cache_hit_time_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 150000000",
+        "# HELP fastci_cache_direct_exec_ns_total Compiler execution time on uncacheable calls, in nanoseconds.",
+        "# TYPE fastci_cache_direct_exec_ns_total counter",
+        "fastci_cache_direct_exec_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 400000000",
+        "# HELP fastci_cache_time_saved_ns_total Estimated time saved by cache hits in nanoseconds (hits x average miss compile time minus hit time).",
+        "# TYPE fastci_cache_time_saved_ns_total gauge",
+        "fastci_cache_time_saved_ns_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1950000000",
+        "# HELP fastci_cache_cas_entries Number of entries in the local CAS (actions and blobs).",
+        "# TYPE fastci_cache_cas_entries gauge",
+        "fastci_cache_cas_entries{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 4",
+        "# HELP fastci_cache_cas_archive_bytes Total archive/blob bytes stored in the local CAS.",
+        "# TYPE fastci_cache_cas_archive_bytes gauge",
+        "fastci_cache_cas_archive_bytes{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1000",
+        "# HELP fastci_cache_cas_meta_bytes Total metadata bytes stored in the local CAS.",
+        "# TYPE fastci_cache_cas_meta_bytes gauge",
+        "fastci_cache_cas_meta_bytes{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 250",
+        "# HELP fastci_cache_cas_total_bytes Total archive/blob plus metadata bytes stored in the local CAS.",
+        "# TYPE fastci_cache_cas_total_bytes gauge",
+        "fastci_cache_cas_total_bytes{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\"} 1250",
+        "# HELP fastci_cache_uncacheable_reasons_total Uncacheable compiler-cache calls grouped by reason.",
+        "# TYPE fastci_cache_uncacheable_reasons_total counter",
+        "fastci_cache_uncacheable_reasons_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\",reason=\"reason \\\"q\\\" \\\\ path\\nline\"} 2",
+        "fastci_cache_uncacheable_reasons_total{cache_dir=\"cache \\\"q\\\" \\\\ dir\\nline\",reason=\"unsupported invocation\"} 1"
+    };
+    char expected[8192];
+    size_t off = 0U;
+    for (size_t i = 0U; i < sizeof(expected_lines) / sizeof(expected_lines[0]); ++i) {
+        int n = snprintf(expected + off, sizeof(expected) - off, "%s\n", expected_lines[i]);
+        EXPECT_TRUE(n > 0 && (size_t)n < sizeof(expected) - off);
+        off += (size_t)n;
+    }
+    EXPECT_EQ_U64(plen, off);
+    EXPECT_TRUE(memcmp(prom, expected, off) == 0);
+    free(prom);
+
+    /* OTLP JSON output: parse with sJson and verify resource/scope/metrics. */
+    char  *otel = NULL;
+    size_t olen = 0U;
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, FCI_METRICS_OTEL_JSON,
+                                     &otel, &olen, &err), FCI_OK);
+    EXPECT_TRUE(otel != NULL && olen > 0U && strlen(otel) == olen);
+    EXPECT_TRUE(otel[olen - 1U] == '\n');
+
+    JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    JsonError jerr = JSON_OK;
+    JsonValue *root = json_parse(ja, otel, olen, &jerr);
+    EXPECT_TRUE(root != NULL && jerr == JSON_OK);
+    free(otel);
+
+    JsonValue *attrs = json_path(root, "resourceMetrics[0].resource.attributes", NULL);
+    JsonValue *metrics = json_path(root, "resourceMetrics[0].scopeMetrics[0].metrics", NULL);
+    EXPECT_TRUE(attrs != NULL && metrics != NULL);
+    EXPECT_TRUE(metrics_test_otel_attr(attrs, "service.name", "fastci"));
+    EXPECT_TRUE(metrics_test_otel_attr(attrs, "service.version", FCI_VERSION_STR));
+    EXPECT_TRUE(metrics_test_otel_attr(attrs, "fastci.cache_dir", label));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "resourceMetrics[0].scopeMetrics[0].scope.name", NULL), "fastci"));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "resourceMetrics[0].scopeMetrics[0].scope.version", NULL),
+        FCI_VERSION_STR));
+
+    uint32_t mcount = 0U;
+    EXPECT_EQ_U64(json_get_arr_len(metrics, &mcount), JSON_OK);
+    EXPECT_EQ_U64(mcount, 15U);
+
+    static const struct {
+        const char *name;
+        const char *unit;
+        const char *value;
+        bool        gauge;
+    } expm[] = {
+        {"fastci_cache_calls_total", "1", "13", false},
+        {"fastci_cache_hits_total", "1", "5", false},
+        {"fastci_cache_remote_hits_total", "1", "2", false},
+        {"fastci_cache_misses_total", "1", "3", false},
+        {"fastci_cache_uncacheable_total", "1", "2", false},
+        {"fastci_cache_failed_total", "1", "1", false},
+        {"fastci_cache_miss_exec_ns_total", "ns", "900000000", false},
+        {"fastci_cache_hit_time_ns_total", "ns", "150000000", false},
+        {"fastci_cache_direct_exec_ns_total", "ns", "400000000", false},
+        {"fastci_cache_time_saved_ns_total", "ns", "1950000000", true},
+        {"fastci_cache_cas_entries", "1", "4", true},
+        {"fastci_cache_cas_archive_bytes", "By", "1000", true},
+        {"fastci_cache_cas_meta_bytes", "By", "250", true},
+        {"fastci_cache_cas_total_bytes", "By", "1250", true}
+    };
+    for (size_t i = 0U; i < sizeof(expm) / sizeof(expm[0]); ++i) {
+        JsonValue *m = metrics_test_find_metric(metrics, expm[i].name);
+        EXPECT_TRUE(m != NULL);
+        EXPECT_TRUE(metrics_test_otel_unit(m, expm[i].unit));
+        EXPECT_TRUE(metrics_test_otel_as_int(m, expm[i].gauge, expm[i].value));
+        if (!expm[i].gauge) {
+            JsonValue *sbox = metrics_test_obj(m, "sum");
+            JsonValue *mono = metrics_test_obj(sbox, "isMonotonic");
+            JsonValue *temp = metrics_test_obj(sbox, "aggregationTemporality");
+            bool    bv = false;
+            int64_t iv = 0;
+            EXPECT_TRUE(mono != NULL && json_get_bool(mono, &bv) == JSON_OK && bv);
+            EXPECT_TRUE(temp != NULL && json_get_int(temp, &iv) == JSON_OK && iv == 2);
+        }
+    }
+
+    JsonValue *rmetric = metrics_test_find_metric(metrics, "fastci_cache_uncacheable_reasons_total");
+    EXPECT_TRUE(rmetric != NULL);
+    EXPECT_TRUE(metrics_test_otel_unit(rmetric, "1"));
+    JsonValue *rsum = metrics_test_obj(rmetric, "sum");
+    JsonValue *rdps = metrics_test_obj(rsum, "dataPoints");
+    uint32_t   rcount = 0U;
+    EXPECT_EQ_U64(json_get_arr_len(rdps, &rcount), JSON_OK);
+    EXPECT_EQ_U64(rcount, 2U);
+    for (uint32_t i = 0U; i < 2U; ++i) {
+        JsonValue *dp = NULL;
+        EXPECT_EQ_U64(json_arr_get(rdps, i, &dp), JSON_OK);
+        EXPECT_TRUE(metrics_test_json_string_eq(metrics_test_obj(dp, "asInt"),
+                                                i == 0U ? "2" : "1"));
+        EXPECT_TRUE(metrics_test_otel_attr(metrics_test_obj(dp, "attributes"), "reason",
+                                           i == 0U ? reason0 : reason1));
+    }
+    json_arena_destroy(ja);
+
+    /* NULL snapshot renders zero metrics; invalid arguments/format error. */
+    char  *zero = NULL;
+    size_t zlen = 0U;
+    EXPECT_EQ_U64(fci_metrics_render(NULL, NULL, NULL, FCI_METRICS_PROMETHEUS,
+                                     &zero, &zlen, &err), FCI_OK);
+    EXPECT_TRUE(zero != NULL && zlen > 0U);
+    EXPECT_TRUE(strstr(zero, "fastci_cache_calls_total{cache_dir=\"\"} 0\n") != NULL);
+    EXPECT_TRUE(strstr(zero, "fastci_cache_cas_total_bytes{cache_dir=\"\"} 0\n") != NULL);
+    free(zero);
+    zero = NULL;
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, FCI_METRICS_PROMETHEUS,
+                                     NULL, &zlen, &err), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_metrics_render(&sum, &cas, label, (fci_metrics_format_t)99,
+                                     &zero, &zlen, &err), FCI_ERR_INVAL);
+    EXPECT_TRUE(zero == NULL);
+}
+
+static void test_metrics_cli_export(void) {
+#if defined(FASTCI_TEST_BIN)
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], missing[FCI_MAX_PATH];
+    char cache[FCI_MAX_PATH], slog[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    char rel[96];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_metrics_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing, sizeof(missing), root, "no-such-cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(slog, sizeof(slog), cache, "stats.log"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(cache, &err), FCI_OK);
+
+    fci_proc_result_t res;
+
+    /* Missing cache dir: zero metrics, exit 0, directory is not created. */
+    const char *margv[6] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", missing,
+                            "--format", "prometheus"};
+    EXPECT_TRUE(metrics_test_run_cli(margv, 6U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && res.stdout_len > 0U);
+    EXPECT_TRUE(res.stdout_buf[res.stdout_len - 1U] == '\n');
+    char esc_missing[FCI_MAX_PATH * 2U];
+    metrics_test_prom_escape(missing, esc_missing, sizeof(esc_missing));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_calls_total",
+                                       esc_missing, NULL, "0"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_misses_total",
+                                       esc_missing, NULL, "0"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_entries",
+                                       esc_missing, NULL, "0"));
+    EXPECT_TRUE(strstr(res.stdout_buf, "# HELP fastci_cache_calls_total ") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "# TYPE fastci_cache_calls_total counter\n") != NULL);
+    EXPECT_TRUE(!fci_file_exists(missing) && !fci_is_dir(missing));
+    fci_proc_result_free(&res);
+
+    /* Known stats.log + one 5-byte CAS blob. */
+    const char *log_text =
+        "v1\thit\tgcc\t5\t20\t\n"
+        "v1\thit\tgcc\t5\t20\t\n"
+        "v1\trhit\tgcc\t5\t30\t\n"
+        "v1\tmiss\tgcc\t1000\t1100\t\n"
+        "v1\tmiss\tgcc\t2000\t2100\t\n"
+        "v1\tdirect\tclang\t50\t60\tunsupported \"quoted\" reason\n"
+        "v1\tfail\tgcc\t10\t90\tcompiler failed\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(slog, log_text, strlen(log_text), 0644U, &err), FCI_OK);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cache, 1U, &err), FCI_OK);
+    fci_digest_t blob_key;
+    fci_blake3("metrics-blob", 12U, &blob_key);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas, &blob_key, "hello", 5U, &err), FCI_OK);
+
+    char esc_cache[FCI_MAX_PATH * 2U];
+    char esc_reason[512];
+    metrics_test_prom_escape(cache, esc_cache, sizeof(esc_cache));
+    metrics_test_prom_escape("unsupported \"quoted\" reason", esc_reason, sizeof(esc_reason));
+
+    const char *pargv[5] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", cache,
+                            "--format=prometheus"};
+    EXPECT_TRUE(metrics_test_run_cli(pargv, 5U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && res.stdout_len > 0U);
+    EXPECT_TRUE(res.stdout_buf[res.stdout_len - 1U] == '\n');
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_calls_total", esc_cache, NULL, "7"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_hits_total", esc_cache, NULL, "2"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_remote_hits_total", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_misses_total", esc_cache, NULL, "2"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_uncacheable_total", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_failed_total", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_miss_exec_ns_total", esc_cache, NULL, "3000"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_hit_time_ns_total", esc_cache, NULL, "70"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_direct_exec_ns_total", esc_cache, NULL, "50"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_time_saved_ns_total", esc_cache, NULL, "4430"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_entries", esc_cache, NULL, "1"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_archive_bytes", esc_cache, NULL, "5"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_meta_bytes", esc_cache, NULL, "0"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_cas_total_bytes", esc_cache, NULL, "5"));
+    EXPECT_TRUE(metrics_test_prom_line(res.stdout_buf, "fastci_cache_uncacheable_reasons_total",
+                                       esc_cache, esc_reason, "1"));
+    fci_proc_result_free(&res);
+
+    /* OTLP JSON output from the same cache parses with sJson. */
+    const char *oargv[6] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", cache,
+                            "--format", "otel-json"};
+    EXPECT_TRUE(metrics_test_run_cli(oargv, 6U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && res.stdout_len > 0U);
+    EXPECT_TRUE(res.stdout_buf[res.stdout_len - 1U] == '\n');
+    JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    JsonError  jerr = JSON_OK;
+    JsonValue *proot = json_parse(ja, res.stdout_buf, res.stdout_len, &jerr);
+    EXPECT_TRUE(proot != NULL && jerr == JSON_OK);
+    JsonValue *oattrs = json_path(proot, "resourceMetrics[0].resource.attributes", NULL);
+    JsonValue *ometrics = json_path(proot, "resourceMetrics[0].scopeMetrics[0].metrics", NULL);
+    EXPECT_TRUE(oattrs != NULL && ometrics != NULL);
+    EXPECT_TRUE(metrics_test_otel_attr(oattrs, "fastci.cache_dir", cache));
+    JsonValue *om = metrics_test_find_metric(ometrics, "fastci_cache_calls_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, false, "7"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_misses_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, false, "2"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_remote_hits_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, false, "1"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_time_saved_ns_total");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, true, "4430"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_cas_entries");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, true, "1"));
+    om = metrics_test_find_metric(ometrics, "fastci_cache_cas_archive_bytes");
+    EXPECT_TRUE(om != NULL && metrics_test_otel_as_int(om, true, "5"));
+    JsonValue *rompt = metrics_test_find_metric(ometrics, "fastci_cache_uncacheable_reasons_total");
+    EXPECT_TRUE(rompt != NULL);
+    JsonValue *rdps = metrics_test_obj(metrics_test_obj(rompt, "sum"), "dataPoints");
+    JsonValue *rdp  = NULL;
+    EXPECT_EQ_U64(json_arr_get(rdps, 0U, &rdp), JSON_OK);
+    EXPECT_TRUE(metrics_test_json_string_eq(metrics_test_obj(rdp, "asInt"), "1"));
+    EXPECT_TRUE(metrics_test_otel_attr(metrics_test_obj(rdp, "attributes"), "reason",
+                                       "unsupported \"quoted\" reason"));
+    json_arena_destroy(ja);
+    fci_proc_result_free(&res);
+
+    /* Invalid format and unknown option return usage errors. */
+    const char *bargv[6] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", cache,
+                            "--format", "xml"};
+    EXPECT_TRUE(metrics_test_run_cli(bargv, 6U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 2U);
+    EXPECT_TRUE(res.stderr_buf != NULL && strstr(res.stderr_buf, "invalid --format") != NULL);
+    EXPECT_TRUE(res.stdout_len == 0U);
+    fci_proc_result_free(&res);
+
+    const char *uargv[3] = {FASTCI_TEST_BIN, "metrics", "--bogus"};
+    EXPECT_TRUE(metrics_test_run_cli(uargv, 3U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 2U);
+    EXPECT_TRUE(res.stderr_buf != NULL && strstr(res.stderr_buf, "unknown option") != NULL);
+    fci_proc_result_free(&res);
+
+    const char *hargv[3] = {FASTCI_TEST_BIN, "metrics", "--help"};
+    EXPECT_TRUE(metrics_test_run_cli(hargv, 3U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL &&
+                strstr(res.stdout_buf, "Usage: fastci metrics") != NULL &&
+                strstr(res.stdout_buf, "prometheus") != NULL &&
+                strstr(res.stdout_buf, "otel-json") != NULL);
+    fci_proc_result_free(&res);
+
+    const char *tophelp[2] = {FASTCI_TEST_BIN, "--help"};
+    EXPECT_TRUE(metrics_test_run_cli(tophelp, 2U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && strstr(res.stdout_buf, "fastci metrics") != NULL);
+    fci_proc_result_free(&res);
+
+#if !defined(FCI_OS_WINDOWS)
+    /* POSIX allows quotes/backslashes in directory names: CLI label escaping. */
+    char special[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(special, sizeof(special), root, "cache \"q\" \\ dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(special, &err), FCI_OK);
+    char sesc[FCI_MAX_PATH * 2U];
+    metrics_test_prom_escape(special, sesc, sizeof(sesc));
+    const char *sargv[5] = {FASTCI_TEST_BIN, "metrics", "--cache-dir", special,
+                            "--format=prometheus"};
+    EXPECT_TRUE(metrics_test_run_cli(sargv, 5U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL &&
+                metrics_test_prom_line(res.stdout_buf, "fastci_cache_calls_total",
+                                       sesc, NULL, "0"));
+    EXPECT_TRUE(strstr(res.stdout_buf, "cache \\\"q\\\" \\\\ dir") != NULL);
+    fci_proc_result_free(&res);
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -17412,6 +18410,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_concurrent_put_prune_stress);
     RUN_TEST(test_remote_cas_http_framing_storm);
     RUN_TEST(test_remote_cas_action_prune_stress);
+    RUN_TEST(test_remote_cas_file_limits);
+    RUN_TEST(test_remote_cas_http_slowloris_deadline);
+    RUN_TEST(test_remote_cas_client_io_deadlines);
 #if defined(FCI_OS_WINDOWS)
     RUN_TEST(test_remote_cas_long_storage_path);
 #endif
@@ -17468,6 +18469,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_dep_scan_audit_regressions);
     RUN_TEST(test_ccache_audit_regressions);
     RUN_TEST(test_sched_remote_report_bench_audit);
+    RUN_TEST(test_metrics_native_export_render);
+    RUN_TEST(test_metrics_cli_export);
     RUN_TEST(test_ccache_remote_cache_hit_and_integrity);
     RUN_TEST(test_proc_clear_env);
     RUN_TEST(test_proc_run_concurrent_no_pipe_leak);

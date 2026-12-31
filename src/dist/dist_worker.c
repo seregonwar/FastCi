@@ -129,6 +129,36 @@ static bool dw_ident_ok(const char *s) {
     return true;
 }
 
+static bool dw_macro_token_forbidden(const char *tok, size_t len) {
+    static const char *const k_bad[] = {
+        "asm", "__asm", "__asm__", "_Pragma", "__pragma", "pragma",
+        "__has_include", "__has_include_next", "__has_embed",
+        "include", "include_next", "embed", "import",
+        "incbin", "macro", "altmacro"
+    };
+    for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); ++i) {
+        if (strlen(k_bad[i]) == len && memcmp(tok, k_bad[i], len) == 0) return true;
+    }
+    return false;
+}
+
+static bool dw_macro_value_ok(const char *val) {
+    if (val == NULL) return false;
+    for (const char *p = val; *p != '\0';) {
+        unsigned char c = (unsigned char)*p;
+        if (isalpha(c) || c == '_') {
+            const char *start = p;
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            if (dw_macro_token_forbidden(start, (size_t)(p - start))) return false;
+        } else if (isdigit(c) || c == '.' || c == '+' || c == '-') {
+            p++;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool dw_macro_def_ok(const char *s) {
     if (s == NULL || s[0] == '\0') return false;
     const char *eq = strchr(s, '=');
@@ -139,14 +169,10 @@ static bool dw_macro_def_ok(const char *s) {
     memcpy(name, s, nlen);
     name[nlen] = '\0';
     if (!dw_ident_ok(name)) return false;
+    if (dw_macro_token_forbidden(name, nlen)) return false;
     const char *val = eq + 1;
     if (val[0] == '\0') return true;
-    for (const char *p = val; *p != '\0'; ++p) {
-        unsigned char c = (unsigned char)*p;
-        if (isalnum(c) || c == '_' || c == '.' || c == '+' || c == '-') continue;
-        return false;
-    }
-    return true;
+    return dw_macro_value_ok(val);
 }
 
 static bool dw_str_in_list(const char *s, const char *const *list, size_t count) {
@@ -1060,6 +1086,14 @@ static bool dw_scan_c_source(const uint8_t *buf, size_t len, bool archive_mode) 
                 continue;
             }
         }
+        /* Reject token pasting (##, %:%: or trigraph-spelled digraphs) and
+         * trigraph '#' so preprocessing cannot synthesize asm/_Pragma/include
+         * tokens or hide them from the literal scanners. */
+        if (ch == '#' && dw_peek_at(&sc, 1U) == '#') return false;
+        if (ch == '%' && dw_peek_at(&sc, 1U) == ':' &&
+            dw_peek_at(&sc, 2U) == '%' && dw_peek_at(&sc, 3U) == ':') return false;
+        if (ch == '?' && dw_peek_at(&sc, 1U) == '?' &&
+            dw_peek_at(&sc, 2U) == '=') return false;
 
         /* Preprocessor directives: recognize '#', digraph '%:', and trigraph '??='. */
         bool is_hash = false;

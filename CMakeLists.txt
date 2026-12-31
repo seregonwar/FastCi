@@ -68,6 +68,12 @@ else()
   add_subdirectory(third_party/slibz EXCLUDE_FROM_ALL)
 endif()
 
+if(FASTCI_FUZZ AND NOT MSVC AND NOT FASTCI_IS_FILC)
+  # Instrument all parsed C code linked into the fuzz harnesses.
+  target_compile_options(slz PRIVATE
+    -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer -g)
+endif()
+
 # ---- Third-party library 2: sJson (https://github.com/seregonwar/sJson) ----
 # Isolated compilation unit so FastCi's -Werror flags do not trip on third-party code.
 add_library(fastci_sjson STATIC src/vendor/sjson_unit.c)
@@ -78,7 +84,8 @@ if(FASTCI_SANITIZE AND NOT MSVC AND NOT FASTCI_IS_FILC)
   target_link_options(fastci_sjson PUBLIC -fsanitize=address,undefined)
 endif()
 if(FASTCI_FUZZ AND NOT MSVC AND NOT FASTCI_IS_FILC)
-  target_compile_options(fastci_sjson PRIVATE -fsanitize=fuzzer-no-link)
+  target_compile_options(fastci_sjson PRIVATE
+    -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer -g)
 endif()
 
 # ---- FastCi Assembly kernels (SaRCAsm ELF/Mach-O + Windows x64 MASM64) ----

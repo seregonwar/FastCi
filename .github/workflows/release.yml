@@ -4,12 +4,21 @@ on:
   push:
     tags:
       - 'v*'
+  schedule:
+    # Nightly prerelease of the default branch; skipped when there are no
+    # commits since the latest published release.
+    - cron: '0 2 * * *'
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build (defaults to github.ref_name)'
+        description: 'Release tag to build (e.g. v0.5.0); defaults to github.ref_name'
         required: false
         default: ''
+      nightly:
+        description: 'Run as a change-gated nightly prerelease of the dispatched ref'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -22,8 +31,107 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    name: Validate Release Tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      ref: ${{ steps.tag.outputs.ref }}
+      skip: ${{ steps.tag.outputs.skip }}
+      nightly: ${{ steps.tag.outputs.nightly }}
+    steps:
+      - name: Resolve release mode and validate tag
+        id: mode
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_NIGHTLY: ${{ github.event.inputs.nightly }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          nightly="false"
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$INPUT_NIGHTLY" = "true" ]; then
+            nightly="true"
+          else
+            TAG="${INPUT_TAG:-$REF_NAME}"
+            if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'; then
+              echo "::error::invalid release tag: $TAG" >&2
+              exit 1
+            fi
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          fi
+          echo "nightly=$nightly" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.mode.outputs.nightly == 'true' && github.sha || format('refs/tags/{0}', steps.mode.outputs.tag) }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Determine release tag and change gate
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY: ${{ steps.mode.outputs.nightly }}
+          TAG: ${{ steps.mode.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$NIGHTLY" != "true" ]; then
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "nightly=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="$(sed -n 's/^project(FastCi VERSION \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          if [ -z "$base" ]; then
+            echo "::error::cannot read project version from CMakeLists.txt" >&2
+            exit 1
+          fi
+          last_tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""')"
+          if [ -n "$last_tag" ] && git rev-parse -q --verify "refs/tags/$last_tag^{commit}" >/dev/null 2>&1; then
+            changes="$(git rev-list --count "$last_tag..HEAD")"
+            if [ "$changes" -eq 0 ]; then
+              echo "No changes since latest release $last_tag; skipping nightly release."
+              echo "tag=" >> "$GITHUB_OUTPUT"
+              echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "nightly=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          elif [ -n "$last_tag" ]; then
+            echo "::warning::latest release tag $last_tag is not present in fetched tags; proceeding with nightly"
+          fi
+          nightly_tag="v${base}-nightly.$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}"
+          echo "tag=$nightly_tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "nightly=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify release tag matches project version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          SKIP: ${{ steps.tag.outputs.skip }}
+        run: |
+          set -euo pipefail
+          if [ "$SKIP" = "true" ]; then
+            echo "No changes since latest release; skipping build and publish."
+            exit 0
+          fi
+          bash scripts/check-version.sh "$RELEASE_TAG"
+
   build-assets:
     name: Build Release (${{ matrix.id }})
+    needs: preflight
+    if: needs.preflight.outputs.skip != 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -66,22 +174,9 @@ jobs:
       - name: Checkout repository with submodules
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.preflight.outputs.ref }}
           submodules: recursive
           persist-credentials: false
-
-      - name: Resolve release version tag
-        id: ver
-        shell: bash
-        run: |
-          TAG="${{ github.event.inputs.tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'; then
-            echo "invalid release tag: $TAG" >&2
-            exit 1
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Cache Fil-C ${{ env.FILC_VERSION }} (${{ matrix.arch }})
         id: cache-filc
@@ -107,14 +202,16 @@ jobs:
       - name: Build, test & package (Linux Native / macOS ARM64)
         if: matrix.os != 'windows' && matrix.variant == 'native'
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           set -euo pipefail
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFASTCI_ASM=ON -DFASTCI_TESTS=ON
           if command -v nproc >/dev/null 2>&1; then JOBS="$(nproc)"; else JOBS="$(sysctl -n hw.ncpu)"; fi
           cmake --build build -j "$JOBS"
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --timeout 300 --output-on-failure
 
-          VER="${{ steps.ver.outputs.tag }}"
+          VER="$RELEASE_TAG"
           ASSET="fastci-${VER}-${{ matrix.id }}.tar.gz"
           mkdir -p dist stage/lib stage/include
           cp build/fastci LICENSE README.md stage/
@@ -135,6 +232,8 @@ jobs:
       - name: Build, test & package self-contained Fil-C bundle (Linux)
         if: matrix.variant == 'filc'
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           set -euo pipefail
           FILC_ROOT="$HOME/filc-toolchain/filc-${FILC_VERSION}-linux-${{ matrix.arch }}"
@@ -147,9 +246,9 @@ jobs:
             -DFASTCI_ASM=ON \
             -DFASTCI_TESTS=ON
           cmake --build build-filc -j "$(nproc)"
-          FUGC_VERIFY=1 ctest --test-dir build-filc --output-on-failure
+          FUGC_VERIFY=1 ctest --test-dir build-filc --timeout 300 --output-on-failure
 
-          VER="${{ steps.ver.outputs.tag }}"
+          VER="$RELEASE_TAG"
           ASSET="fastci-${VER}-${{ matrix.id }}.tar.gz"
           mkdir -p dist stage/lib
           cp LICENSE README.md stage/
@@ -207,15 +306,17 @@ jobs:
       - name: Build, test & package (Windows x86_64 MSVC + MASM64)
         if: matrix.os == 'windows'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cmake -S . -B build-win -DFASTCI_ASM=ON -DFASTCI_TESTS=ON
           cmake --build build-win --config Release --parallel
           $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          cmd /c "call `"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" >nul && ctest --test-dir build-win -C Release --output-on-failure"
+          cmd /c "call `"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" >nul && ctest --test-dir build-win -C Release --timeout 300 --output-on-failure"
 
-          $ver = "${{ steps.ver.outputs.tag }}"
+          $ver = $env:RELEASE_TAG
           $asset = "fastci-$ver-${{ matrix.id }}.zip"
           New-Item -ItemType Directory -Force -Path dist, stage, stage\include | Out-Null
           Copy-Item build-win\Release\fastci.exe, build-win\Release\fastci_ffi.dll, build-win\Release\fastci_ffi.lib, LICENSE, README.md stage\
@@ -233,6 +334,8 @@ jobs:
 
   package-bindings:
     name: Package Python & Rust Bindings
+    needs: preflight
+    if: needs.preflight.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -241,6 +344,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.preflight.outputs.ref }}
           persist-credentials: false
 
       - name: Build Python wheel
@@ -273,9 +377,46 @@ jobs:
           path: bindings-dist/*
           if-no-files-found: error
 
+  sbom:
+    name: Generate SPDX JSON SBOM
+    needs: preflight
+    if: needs.preflight.outputs.skip != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository at release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      # Runs in a dedicated read-only job on the clean source checkout (before
+      # release artifacts exist) so the third-party action never sees write or
+      # OIDC/attestation tokens and the SBOM describes only the source tree.
+      - name: Generate SPDX JSON SBOM
+        # Pinned to v0.24.0 (commit e22c389904149dbc22b58101806040fa8d37a610).
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610
+        with:
+          path: .
+          format: spdx-json
+          output-file: fastci-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-sbom
+          path: fastci-sbom.spdx.json
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release & SHA256SUMS
-    needs: [build-assets, package-bindings]
+    needs: [preflight, build-assets, package-bindings, sbom]
+    if: needs.preflight.outputs.skip != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -286,17 +427,9 @@ jobs:
       - name: Checkout repository with submodules
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.preflight.outputs.ref }}
           submodules: recursive
           persist-credentials: false
-
-      - name: Verify release tag matches project version
-        run: |
-          set -euo pipefail
-          TAG="${{ github.event.inputs.tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          bash scripts/check-version.sh "$TAG"
 
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
@@ -304,15 +437,6 @@ jobs:
           pattern: release-*
           path: dist
           merge-multiple: true
-
-      - name: Generate SPDX JSON SBOM
-        uses: anchore/sbom-action@v0
-        with:
-          path: .
-          format: spdx-json
-          output-file: dist/fastci-sbom.spdx.json
-          upload-artifact: false
-          upload-release-assets: false
 
       - name: Generate SHA256SUMS.txt
         run: |
@@ -343,12 +467,11 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+          NIGHTLY: ${{ needs.preflight.outputs.nightly }}
         run: |
           set -euo pipefail
-          TAG="${{ github.event.inputs.tag }}"
-          if [ -z "$TAG" ]; then
-            TAG="${GITHUB_REF_NAME}"
-          fi
+          TAG="$RELEASE_TAG"
 
           cat > /tmp/release-notes.md <<EOF
           ## FastCi ${TAG}
@@ -399,16 +522,24 @@ jobs:
           See [CHANGELOG.md](https://github.com/seregonwar/FastCi/blob/${TAG}/CHANGELOG.md) for the full list of changes.
           EOF
 
+          PRERELEASE_ARGS=()
+          case "$TAG" in
+            *-*) PRERELEASE_ARGS=(--prerelease) ;;
+          esac
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --title "FastCi ${TAG}" --notes-file /tmp/release-notes.md
+            gh release edit "$TAG" --title "FastCi ${TAG}" --notes-file /tmp/release-notes.md "${PRERELEASE_ARGS[@]}"
+          elif [ "$NIGHTLY" = "true" ]; then
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "FastCi ${TAG}" --notes-file /tmp/release-notes.md "${PRERELEASE_ARGS[@]}"
           else
-            gh release create "$TAG" dist/* --verify-tag --title "FastCi ${TAG}" --notes-file /tmp/release-notes.md
+            gh release create "$TAG" dist/* --verify-tag --title "FastCi ${TAG}" --notes-file /tmp/release-notes.md "${PRERELEASE_ARGS[@]}"
           fi
 
   verify-action:
     name: Smoke-Test Published Action (${{ matrix.os }} / ${{ matrix.variant }})
-    needs: publish-release
+    needs: [publish-release, preflight]
+    if: needs.preflight.outputs.skip != 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     permissions:
@@ -432,20 +563,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.preflight.outputs.ref }}
           persist-credentials: false
-
-      - name: Resolve tag
-        id: ver
-        shell: bash
-        run: |
-          TAG="${{ github.event.inputs.tag }}"
-          if [ -z "$TAG" ]; then TAG="${GITHUB_REF_NAME}"; fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Run FastCi GitHub Action against published release
         uses: ./
         with:
-          version: ${{ steps.ver.outputs.tag }}
+          version: ${{ needs.preflight.outputs.tag }}
           variant: ${{ matrix.variant }}
           enable-cmake-launcher: 'true'
           enable-rustc-wrapper: 'true'
