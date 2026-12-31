@@ -5755,6 +5755,101 @@ static void test_stats_log_rollover(void) {
 /* Two statcache instances opened before either flush both start empty. The
  * second flush must merge the first instance's entries, not overwrite them:
  * concurrent processes lose each other's hashes with last-writer-wins. */
+/* A truncated statcache record, wrong count or trailing garbage (even with a
+ * recomputed CRC) must discard the whole cache file rather than loading a
+ * partial table. */
+static void test_statcache_reject_malformed_framing(void) {
+    char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], f1[FCI_MAX_PATH], f2[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_scframe_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(sc_path, sizeof(sc_path), root, "statcache.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f1, sizeof(f1), root, "a.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f2, sizeof(f2), root, "b.bin"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *p1 = "statcache-frame-alpha-111";
+    const char *p2 = "statcache-frame-beta-222";
+    EXPECT_EQ_U64(fci_write_file_atomic(f1, p1, strlen(p1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(f2, p2, strlen(p2), 0644U, &err), FCI_OK);
+
+    fci_statcache_t *sc = fci_statcache_open(sc_path);
+    EXPECT_TRUE(sc != NULL);
+    fci_digest_t d;
+    bool hit = false;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f2, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    EXPECT_EQ_U64(fci_statcache_flush(sc, &err), FCI_OK);
+    fci_statcache_close(sc);
+
+    /* Baseline: valid cache hits. */
+    sc = fci_statcache_open(sc_path);
+    hit = false;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(hit);
+    fci_statcache_close(sc);
+
+    uint8_t *raw = NULL;
+    size_t   raw_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(sc_path, 1024U * 1024U, &raw, &raw_len, &err), FCI_OK);
+    EXPECT_TRUE(raw != NULL && raw_len >= 48U + 2U * 96U);
+
+    /* Wrong count fields (1 or 3 instead of 2) leave the CRC untouched and
+     * previously loaded a partial table. */
+    for (unsigned bad_count = 1U; bad_count <= 3U; bad_count += 2U) {
+        uint8_t *mut = (uint8_t *)malloc(raw_len);
+        EXPECT_TRUE(mut != NULL);
+        if (mut == NULL) {
+            free(raw);
+            return;
+        }
+        memcpy(mut, raw, raw_len);
+        mut[8]  = (uint8_t)(bad_count & 0xFFU);
+        mut[9]  = (uint8_t)((bad_count >> 8U) & 0xFFU);
+        mut[10] = 0U;
+        mut[11] = 0U;
+        EXPECT_EQ_U64(fci_write_file_atomic(sc_path, mut, raw_len, 0600U, &err), FCI_OK);
+        free(mut);
+        sc = fci_statcache_open(sc_path);
+        const char *files[2] = {f1, f2};
+        for (size_t i = 0U; i < 2U; ++i) {
+            hit = true;
+            EXPECT_EQ_U64(fci_statcache_hash_file(sc, files[i], &d, NULL, &hit, &err), FCI_OK);
+            EXPECT_TRUE(!hit);
+        }
+        fci_statcache_close(sc);
+    }
+
+    /* Trailing garbage with a valid recomputed CRC: previously accepted the
+     * original records and ignored the tail. */
+    uint8_t *tail = (uint8_t *)malloc(raw_len + 1U);
+    EXPECT_TRUE(tail != NULL);
+    if (tail == NULL) {
+        free(raw);
+        return;
+    }
+    memcpy(tail, raw, raw_len);
+    tail[raw_len] = 0xAAU;
+    uint32_t crc = fci_crc32c(tail + 16U, raw_len + 1U - 16U);
+    tail[12] = (uint8_t)(crc & 0xFFU);
+    tail[13] = (uint8_t)((crc >> 8U) & 0xFFU);
+    tail[14] = (uint8_t)((crc >> 16U) & 0xFFU);
+    tail[15] = (uint8_t)((crc >> 24U) & 0xFFU);
+    EXPECT_EQ_U64(fci_write_file_atomic(sc_path, tail, raw_len + 1U, 0600U, &err), FCI_OK);
+    free(tail);
+    free(raw);
+
+    sc = fci_statcache_open(sc_path);
+    hit = true;
+    EXPECT_EQ_U64(fci_statcache_hash_file(sc, f1, &d, NULL, &hit, &err), FCI_OK);
+    EXPECT_TRUE(!hit);
+    fci_statcache_close(sc);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 static void test_statcache_flush_merge(void) {
     char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], scpath[FCI_MAX_PATH];
     char f1[FCI_MAX_PATH], f2[FCI_MAX_PATH];
@@ -15381,6 +15476,64 @@ static void test_audit_regressions_128_core(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Corrupting covered FCDM header fields (combined_digest or version) must
+ * invalidate the direct-mode manifest and force a recompile; a fresh compile
+ * rewrites a valid manifest that hits again. */
+static bool test_direct_manifest_crc_roundtrip(const fci_ccache_opts_t *copts,
+                                               const char *cdir, const char *obj,
+                                               const char *const *argv, size_t argc) {
+    fci_err_t err;
+    fci_err_clear(&err);
+    char mdir[FCI_MAX_PATH], mpath[FCI_MAX_PATH];
+    if (fci_path_join(mdir, sizeof(mdir), cdir, "manifests") != FCI_OK) return false;
+    fci_str_list_t list;
+    memset(&list, 0, sizeof(list));
+    if (fci_walk_files(mdir, false, &list, &err) != FCI_OK || list.count == 0U) {
+        fci_str_list_free(&list);
+        return false;
+    }
+    if (fci_path_join(mpath, sizeof(mpath), mdir, list.paths[0]) != FCI_OK) {
+        fci_str_list_free(&list);
+        return false;
+    }
+    fci_str_list_free(&list);
+
+    uint8_t *raw = NULL;
+    size_t   raw_len = 0U;
+    if (fci_read_file(mpath, 1024U * 1024U, &raw, &raw_len, &err) != FCI_OK ||
+        raw == NULL || raw_len < 88U) {
+        free(raw);
+        return false;
+    }
+    /* New manifests carry FCDM v3 with CRC over the full header. */
+    if (raw[0] != 'F' || raw[1] != 'C' || raw[2] != 'D' || raw[3] != 'M' ||
+        raw[4] != 3U || raw[5] != 0U || raw[6] != 0U || raw[7] != 0U) {
+        free(raw);
+        return false;
+    }
+    /* Tamper with combined_digest without updating the CRC. A loader that
+     * accepted it would use the corrupted digest and miss the object cache;
+     * CRC rejection falls back to compiler scanning and still hits. */
+    raw[16] ^= 0xFFU;
+    if (fci_write_file_atomic(mpath, raw, raw_len, 0644U, &err) != FCI_OK) {
+        free(raw);
+        return false;
+    }
+    free(raw);
+    (void)fci_remove_file(obj);
+    fci_ccache_stats_t st;
+    if (fci_ccache_exec(copts, argv, argc, &st, &err) != FCI_OK ||
+        st.exit_code != 0 || !st.cache_hit) {
+        return false;
+    }
+    (void)fci_remove_file(obj);
+    if (fci_ccache_exec(copts, argv, argc, &st, &err) != FCI_OK ||
+        st.exit_code != 0 || !st.cache_hit) {
+        return false;
+    }
+    return true;
+}
+
 static void test_perf_hotpath_manifest_statcache_and_simd(void) {
     char root[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_perf_%llu",
@@ -15604,6 +15757,7 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
         EXPECT_EQ_U64(fci_write_file_atomic(hdr1, "#define VAL 33\n", 15U, 0644U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cc_argv, 7U, &s4, &err), FCI_OK);
         EXPECT_TRUE(!s4.cache_hit && s4.exit_code == 0);
+        EXPECT_TRUE(test_direct_manifest_crc_roundtrip(&copts, cdir, obj, cc_argv, 7U));
         {
             fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
             fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
@@ -15651,6 +15805,7 @@ static void test_perf_hotpath_manifest_statcache_and_simd(void) {
         EXPECT_EQ_U64(fci_write_file_atomic(hdr1, "#define VAL 33\n", 15U, 0644U, &err), FCI_OK);
         EXPECT_EQ_U64(fci_ccache_exec(&copts, cl_argv, 7U, &s4, &err), FCI_OK);
         EXPECT_TRUE(!s4.cache_hit && s4.exit_code == 0);
+        EXPECT_TRUE(test_direct_manifest_crc_roundtrip(&copts, cdir, obj, cl_argv, 7U));
         {
             fci_proc_spec_t ls; memset(&ls, 0, sizeof(ls)); ls.argv = link_argv; ls.argc = 4U;
             fci_proc_result_t lr; EXPECT_EQ_U64(fci_proc_run(&ls, &lr, NULL), FCI_OK);
@@ -16770,6 +16925,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_cpp_modules_not_cached);
     RUN_TEST(test_toolchain_prefix_not_stale);
     RUN_TEST(test_statcache_and_fast_io);
+    RUN_TEST(test_statcache_reject_malformed_framing);
     RUN_TEST(test_windows_long_cache_path);
     RUN_TEST(test_cross_process_cache_gc_stress);
     RUN_TEST(test_compile_cache_cross_process_gc);
