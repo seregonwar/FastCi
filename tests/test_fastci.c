@@ -22093,7 +22093,25 @@ static void test_hooks_pipeline_e2e(void) {
     EXPECT_EQ_U64(fci_sched_run(&p4, &sopts, &s, &err), FCI_OK);
     EXPECT_TRUE(s.success && s.jobs_cached == 1U);
     fci_run_summary_free(&s);
-    EXPECT_EQ_U64(fci_append_file(copy_path, "X", 1U, &err), FCI_OK);
+    {
+        uint8_t *hook_bytes = NULL;
+        size_t   hook_len   = 0U;
+        EXPECT_EQ_U64(fci_read_file(copy_path, 64U * 1024U * 1024U,
+                                    &hook_bytes, &hook_len, &err), FCI_OK);
+        uint8_t *edited = (uint8_t *)malloc(hook_len + 1U);
+        EXPECT_TRUE(edited != NULL);
+        memcpy(edited, hook_bytes, hook_len);
+        edited[hook_len] = (uint8_t)'X';
+        /* Atomic replace avoids transient ETXTBSY while a just-exited hook
+         * executable's old inode is still being torn down on slow runners. */
+        EXPECT_EQ_U64(fci_write_file_atomic(copy_path, edited, hook_len + 1U,
+                                            0755U, &err), FCI_OK);
+#if !defined(FCI_OS_WINDOWS)
+        EXPECT_EQ_U64((uint64_t)chmod(copy_path, 0755), 0U);
+#endif
+        free(edited);
+        free(hook_bytes);
+    }
     EXPECT_EQ_U64(fci_sched_run(&p4, &sopts, &s, &err), FCI_OK);
     EXPECT_TRUE(s.success && s.jobs_passed == 1U && s.jobs_cached == 0U);
     fci_run_summary_free(&s);
