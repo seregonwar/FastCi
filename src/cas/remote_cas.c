@@ -463,7 +463,7 @@ void fci_remote_cas_stats(fci_remote_cas_t *rc, fci_remote_cas_stats_t *out) {
 
 /* Create a fresh temp file with non-world-writable permissions. */
 static FILE *rc_open_temp_exclusive(const char *path) {
-    return fci_fopen_exclusive(path, "wb", 0644U);
+    return fci_fopen_exclusive(path, "wb", 0644U, false);
 }
 
 /* ============================================================================

@@ -767,6 +767,98 @@ static bool win_wpath_normalize(const wchar_t *src, bool is_unc,
     return true;
 }
 
+/* Resolve a relative wide path to an absolute one. GetFullPathNameW is tried
+ * first; if it rejects a relative path whose resolved length exceeds MAX_PATH
+ * on a non-longPathAware host, join GetCurrentDirectoryW manually so the
+ * subsequent extended-length normalization still succeeds. */
+static wchar_t *win_resolve_relative_wide(const wchar_t *rp, DWORD *len_out) {
+    if (rp == NULL || len_out == NULL) {
+        return NULL;
+    }
+    DWORD need = GetFullPathNameW(rp, 0U, NULL, NULL);
+    if (need > 0U) {
+        size_t need_bytes = (size_t)need * sizeof(wchar_t);
+        if (need_bytes / sizeof(wchar_t) != (size_t)need) {
+            return NULL;
+        }
+        wchar_t *abs = (wchar_t *)malloc(need_bytes);
+        if (abs != NULL) {
+            DWORD got = GetFullPathNameW(rp, need, abs, NULL);
+            if (got > 0U && got < need) {
+                *len_out = got;
+                return abs;
+            }
+            free(abs);
+        }
+    }
+
+    if (rp[0] == L'\0' || (win_is_ascii_drive(rp[0]) && rp[1] == L':')) {
+        return NULL;
+    }
+    DWORD cneed = GetCurrentDirectoryW(0U, NULL);
+    if (cneed == 0U) {
+        return NULL;
+    }
+    size_t cbytes = (size_t)cneed * sizeof(wchar_t);
+    if (cbytes / sizeof(wchar_t) != (size_t)cneed) {
+        return NULL;
+    }
+    wchar_t *cwd = (wchar_t *)malloc(cbytes);
+    if (cwd == NULL) {
+        return NULL;
+    }
+    DWORD clen = GetCurrentDirectoryW(cneed, cwd);
+    if (clen == 0U || clen >= cneed) {
+        free(cwd);
+        return NULL;
+    }
+    size_t rlen = wcslen(rp);
+    if (rlen > (size_t)0x7FFFFFFEU) {
+        free(cwd);
+        return NULL;
+    }
+    bool rooted = (rp[0] == L'\\' || rp[0] == L'/');
+    size_t total;
+    if (rooted) {
+        if (clen < 2U || !win_is_ascii_drive(cwd[0]) || cwd[1] != L':') {
+            free(cwd);
+            return NULL;
+        }
+        total = 2U + rlen + 1U;
+    } else {
+        bool need_sep = (cwd[clen - 1U] != L'\\' && cwd[clen - 1U] != L'/');
+        total = (size_t)clen + (need_sep ? 1U : 0U) + rlen + 1U;
+    }
+    if (total > (size_t)0x7FFFFFFFU) {
+        free(cwd);
+        return NULL;
+    }
+    wchar_t *abs = (wchar_t *)malloc(total * sizeof(wchar_t));
+    if (abs == NULL) {
+        free(cwd);
+        return NULL;
+    }
+    size_t pos = 0U;
+    if (rooted) {
+        abs[pos++] = cwd[0];
+        abs[pos++] = L':';
+        memcpy(abs + pos, rp, rlen * sizeof(wchar_t));
+        pos += rlen;
+    } else {
+        memcpy(abs, cwd, (size_t)clen * sizeof(wchar_t));
+        pos = (size_t)clen;
+        if (cwd[clen - 1U] != L'\\' && cwd[clen - 1U] != L'/') {
+            abs[pos++] = L'\\';
+        }
+        memcpy(abs + pos, rp, rlen * sizeof(wchar_t));
+        pos += rlen;
+    }
+    abs[pos] = L'\0';
+    free(cwd);
+    *len_out = (DWORD)pos;
+    return abs;
+}
+
 bool fci_win_wpath_from_utf8(const char *path, fci_win_wstr_t *out) {
     if (path == NULL || path[0] == '\0' || out == NULL) {
         return false;
@@ -805,24 +897,9 @@ bool fci_win_wpath_from_utf8(const char *path, fci_win_wstr_t *out) {
     } else if (rlen >= 2U && rp[0] == L'\\' && rp[1] == L'\\') {
         ok = win_wpath_normalize(rp + 2U, true, out);
     } else {
-        DWORD need = GetFullPathNameW(rp, 0U, NULL, NULL);
-        if (need == 0U) {
-            fci_win_wstr_free(&raw);
-            return false;
-        }
-        size_t abs_bytes = (size_t)need * sizeof(wchar_t);
-        if (abs_bytes / sizeof(wchar_t) != (size_t)need) {
-            fci_win_wstr_free(&raw);
-            return false;
-        }
-        wchar_t *abs = (wchar_t *)malloc(abs_bytes);
+        DWORD got = 0U;
+        wchar_t *abs = win_resolve_relative_wide(rp, &got);
         if (abs == NULL) {
-            fci_win_wstr_free(&raw);
-            return false;
-        }
-        DWORD got = GetFullPathNameW(rp, need, abs, NULL);
-        if (got == 0U || got >= need) {
-            free(abs);
             fci_win_wstr_free(&raw);
             return false;
         }
@@ -1069,12 +1146,14 @@ FILE *fci_fopen_utf8(const char *path, const char *mode) {
 #if defined(FCI_OS_WINDOWS)
     fci_win_wstr_t wp;
     if (!fci_win_wpath_from_utf8(path, &wp)) {
+        errno = EINVAL;
         return NULL;
     }
     wchar_t wmode[32];
     size_t  mlen = strlen(mode);
     if (mlen >= sizeof(wmode) / sizeof(wmode[0])) {
         fci_win_wstr_free(&wp);
+        errno = EINVAL;
         return NULL;
     }
     for (size_t i = 0U; i <= mlen; ++i) {
@@ -1088,14 +1167,18 @@ FILE *fci_fopen_utf8(const char *path, const char *mode) {
 #endif
 }
 
-FILE *fci_fopen_exclusive(const char *path, const char *mode, uint32_t create_mode) {
+FILE *fci_fopen_exclusive(const char *path, const char *mode, uint32_t create_mode,
+                         bool exact_mode) {
     if (path == NULL || mode == NULL) {
+        errno = EINVAL;
         return NULL;
     }
 #if defined(FCI_OS_WINDOWS)
     (void)create_mode;
+    (void)exact_mode;
     fci_win_wstr_t wp;
     if (!fci_win_wpath_from_utf8(path, &wp)) {
+        errno = EINVAL;
         return NULL;
     }
     int fd = -1;
@@ -1123,7 +1206,9 @@ FILE *fci_fopen_exclusive(const char *path, const char *mode, uint32_t create_mo
         (void)close(fd);
         return NULL;
     }
-    (void)fchmod(fd, (mode_t)(create_mode & 0777U));
+    if (exact_mode) {
+        (void)fchmod(fd, (mode_t)(create_mode & 0777U));
+    }
     return fp;
 #endif
 }
@@ -1749,10 +1834,15 @@ static bool win_delete_file_retry_w(const wchar_t *wpath) {
 static bool win_delete_file_retry(const char *path) {
     fci_win_wstr_t wp;
     if (!fci_win_wpath_from_utf8(path, &wp)) {
+        SetLastError(ERROR_INVALID_NAME);
         return false;
     }
-    bool ok = win_delete_file_retry_w(wp.ptr);
+    bool  ok = win_delete_file_retry_w(wp.ptr);
+    DWORD le = ok ? 0UL : GetLastError();
     fci_win_wstr_free(&wp);
+    if (!ok) {
+        SetLastError(le);
+    }
     return ok;
 }
 
@@ -1799,15 +1889,21 @@ static bool win_move_replace_retry(const char *src, const char *dst) {
     fci_win_wstr_t ws;
     fci_win_wstr_t wd;
     if (!fci_win_wpath_from_utf8(src, &ws)) {
+        SetLastError(ERROR_INVALID_NAME);
         return false;
     }
     if (!fci_win_wpath_from_utf8(dst, &wd)) {
         fci_win_wstr_free(&ws);
+        SetLastError(ERROR_INVALID_NAME);
         return false;
     }
-    bool ok = win_move_replace_retry_w(ws.ptr, wd.ptr);
+    bool  ok = win_move_replace_retry_w(ws.ptr, wd.ptr);
+    DWORD le = ok ? 0UL : GetLastError();
     fci_win_wstr_free(&wd);
     fci_win_wstr_free(&ws);
+    if (!ok) {
+        SetLastError(le);
+    }
     return ok;
 }
 
@@ -1886,7 +1982,7 @@ fci_status_t fci_write_file_atomic(const char *path, const void *data, size_t le
     }
 
     uint32_t file_mode = (mode != 0U) ? mode : 0644U;
-    FILE *fp = fci_fopen_exclusive(tmp_path, "wb", file_mode);
+    FILE *fp = fci_fopen_exclusive(tmp_path, "wb", file_mode, true);
     if (fp == NULL) {
         return fci_err_set(err, FCI_ERR_IO, "cannot create temp file: %s", tmp_path);
     }
@@ -2409,8 +2505,12 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
     }
 
 #if defined(FCI_OS_WINDOWS)
+    /* Pin one normalized absolute path so recursive child paths never re-resolve
+     * a relative input against a concurrently changing process cwd. */
+    char wbuf[FCI_MAX_PATH + 8U];
+    const char *wpath8 = fci_path_long(path, wbuf, sizeof(wbuf));
     fci_win_wstr_t wp;
-    if (!fci_win_wpath_from_utf8(path, &wp)) {
+    if (!fci_win_wpath_from_utf8(wpath8, &wp)) {
         return fci_err_set(err, FCI_ERR_IO, "remove invalid path failed: %s", path);
     }
     DWORD attrs = GetFileAttributesW(wp.ptr);
@@ -2457,7 +2557,7 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
                 return fci_err_set(err, FCI_ERR_NOMEM, "out of memory converting path");
             }
             char child[FCI_MAX_PATH];
-            bool have_child = fci_path_join(child, sizeof(child), path, name8) == FCI_OK;
+            bool have_child = fci_path_join(child, sizeof(child), wpath8, name8) == FCI_OK;
             free(name8);
             if (have_child) {
                 fci_status_t rc = fci_remove_tree(child, err);
