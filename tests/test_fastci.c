@@ -20291,6 +20291,1050 @@ static void test_metrics_cli_export(void) {
 #endif
 }
 
+/* ---- Issue #220: rich local cache report ---- */
+static void report_test_root(char *out, size_t cap, const char *tag) {
+    static unsigned seq = 0U;
+    char cwd[FCI_MAX_PATH];
+    char rel[128];
+    out[0] = '\0';
+    if (fci_getcwd(cwd, sizeof(cwd), NULL) != FCI_OK) return;
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_%s_%llu_%u", tag,
+                   (unsigned long long)fci_now_ns(), (unsigned)(++seq));
+    if (fci_path_join(out, cap, cwd, rel) != FCI_OK) out[0] = '\0';
+}
+
+static void report_test_norm(char *s) {
+    for (; s != NULL && *s != '\0'; ++s) {
+        if (*s == '\\') *s = '/';
+    }
+}
+
+static bool report_test_write_bytes(const char *path, size_t n, uint8_t fill) {
+    size_t cap = (n == 0U) ? 1U : n;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (buf == NULL) return false;
+    memset(buf, (int)fill, n);
+    fci_err_t err;
+    fci_err_clear(&err);
+    bool ok = fci_write_file_atomic(path, buf, n, 0644U, &err) == FCI_OK;
+    free(buf);
+    return ok;
+}
+
+static bool report_test_cache_file(const char *cache, const char *rel,
+                                   size_t sz, uint8_t fill) {
+    char full[FCI_MAX_PATH];
+    int n = snprintf(full, sizeof(full), "%s/%s", cache, rel);
+    if (n <= 0 || (size_t)n >= sizeof(full)) return false;
+    char dir[FCI_MAX_PATH];
+    memcpy(dir, full, strlen(full) + 1U);
+    char *slash = strrchr(dir, '/');
+    char *bs    = strrchr(dir, '\\');
+    if (bs != NULL && (slash == NULL || bs > slash)) slash = bs;
+    if (slash == NULL) return false;
+    *slash = '\0';
+    fci_err_t err;
+    fci_err_clear(&err);
+    if (fci_mkdir_p(dir, &err) != FCI_OK) return false;
+    return report_test_write_bytes(full, sz, fill);
+}
+
+static bool report_test_manifest_path(const char *cache, const char *key,
+                                      char *out, size_t cap) {
+    if (key == NULL || strlen(key) < 2U) return false;
+    int n = snprintf(out, cap, "%s/manifests/%.2s/%s.man", cache, key, key);
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool report_test_write_manifest(const char *cache, const char *key_hex,
+                                       const char *const *paths,
+                                       const fci_digest_t *digests, size_t n) {
+    if (key_hex == NULL || strlen(key_hex) < 2U || paths == NULL ||
+        digests == NULL || n == 0U) {
+        return false;
+    }
+    size_t total = 88U;
+    for (size_t i = 0U; i < n; ++i) {
+        total += 96U + strlen(paths[i]);
+    }
+    uint8_t *buf = (uint8_t *)calloc(1U, total);
+    if (buf == NULL) return false;
+    fci_store_le32(buf + 0U, 0x4D444346U); /* FCDM */
+    fci_store_le32(buf + 4U, 3U);
+    fci_store_le32(buf + 8U, 0U);
+    fci_store_le32(buf + 12U, (uint32_t)n);
+    memset(buf + 16U, 0x5A, 32U); /* combined digest (not used by near-hit scan) */
+    size_t off = 88U;
+    for (size_t i = 0U; i < n; ++i) {
+        size_t plen = strlen(paths[i]);
+        fci_store_le32(buf + off, (uint32_t)plen);
+        memcpy(buf + off + 64U, digests[i].bytes, 32U);
+        off += 96U;
+        memcpy(buf + off, paths[i], plen);
+        off += plen;
+    }
+    static const uint8_t zero_crc[4] = {0U, 0U, 0U, 0U};
+    uint32_t crc = fci_crc32c(buf, 48U);
+    crc = fci_crc32c_update(crc, zero_crc, sizeof(zero_crc));
+    crc = fci_crc32c_update(crc, buf + 52U, total - 52U);
+    fci_store_le32(buf + 48U, crc);
+
+    char mpath[FCI_MAX_PATH];
+    bool ok = report_test_manifest_path(cache, key_hex, mpath, sizeof(mpath));
+    if (ok) {
+        char dir[FCI_MAX_PATH];
+        memcpy(dir, mpath, strlen(mpath) + 1U);
+        char *slash = strrchr(dir, '/');
+        char *bs    = strrchr(dir, '\\');
+        if (bs != NULL && (slash == NULL || bs > slash)) slash = bs;
+        if (slash == NULL) {
+            ok = false;
+        } else {
+            *slash = '\0';
+            fci_err_t err;
+            fci_err_clear(&err);
+            ok = fci_mkdir_p(dir, &err) == FCI_OK &&
+                 fci_write_file_atomic(mpath, buf, total, 0644U, &err) == FCI_OK;
+        }
+    }
+    free(buf);
+    return ok;
+}
+
+static void report_test_key(char out[65], char c) {
+    memset(out, (int)c, 64U);
+    out[64] = '\0';
+}
+
+static bool report_test_json_u64(JsonValue *v, uint64_t expect) {
+    int64_t iv = -1;
+    if (v == NULL || json_get_int(v, &iv) != JSON_OK || iv < 0) return false;
+    return (uint64_t)iv == expect;
+}
+
+static bool report_test_json_num(JsonValue *v, double expect, double eps) {
+    double dv = 0.0;
+    if (v == NULL || json_get_number(v, &dv) != JSON_OK) return false;
+    double d = dv - expect;
+    if (d < 0.0) d = -d;
+    return d <= eps;
+}
+
+static bool report_test_json_bool(JsonValue *v, bool expect) {
+    bool bv = false;
+    return v != NULL && json_get_bool(v, &bv) == JSON_OK && bv == expect;
+}
+
+static bool report_test_parse_json(JsonArena *ja, const char *text, size_t len,
+                                   JsonValue **root_out) {
+    JsonError jerr = JSON_OK;
+    JsonValue *root = json_parse(ja, text, len, &jerr);
+    if (root == NULL || jerr != JSON_OK) return false;
+    *root_out = root;
+    return true;
+}
+
+static void test_report_stats_time_saved_and_tools(void) {
+    char root[FCI_MAX_PATH], cache[FCI_MAX_PATH], slog[FCI_MAX_PATH];
+    report_test_root(root, sizeof(root), "report_stats");
+    EXPECT_TRUE(root[0] != '\0');
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(slog, sizeof(slog), cache, "stats.log"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(cache, &err), FCI_OK);
+
+    const char *log_text =
+        "v1\thit\tgcc\t100\t1000\t\n"
+        "v1\thit\tgcc\t100\t1000\t\n"
+        "v1\trhit\tgcc\t100\t2000\t\n"
+        "v1\tmiss\tgcc\t1000000\t1100000\t\n"
+        "v1\tmiss\tclang\t2000000\t2100000\t\n"
+        "v1\tdirect\tclang\t50000\t60000\tunsupported \"quoted\" reason\n"
+        "v1\tdirect\trustc\t70000\t80000\tother reason\n"
+        "v1\tfail\tgcc\t10\t90\tcompiler failed\n"
+        "v1\tfail\trustc\t20\t100\tcompiler failed too\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(slog, log_text, strlen(log_text), 0644U, &err),
+                  FCI_OK);
+
+    fci_ccache_summary_t s;
+    EXPECT_EQ_U64(fci_ccache_summary(cache, &s, &err), FCI_OK);
+    EXPECT_EQ_U64(s.calls, 9U);
+    EXPECT_EQ_U64(s.hits, 2U);
+    EXPECT_EQ_U64(s.remote_hits, 1U);
+    EXPECT_EQ_U64(s.misses, 2U);
+    EXPECT_EQ_U64(s.uncacheable, 2U);
+    EXPECT_EQ_U64(s.failed, 2U);
+    EXPECT_EQ_U64(s.miss_exec_ns, 3000000U);
+    EXPECT_EQ_U64(s.hit_total_ns, 4000U);
+    EXPECT_EQ_U64(s.direct_exec_ns, 120000U);
+    EXPECT_EQ_U64(s.top_reason_count, 2U);
+    EXPECT_STREQ(s.top_reasons[0], "unsupported \"quoted\" reason");
+    EXPECT_STREQ(s.top_reasons[1], "other reason");
+    EXPECT_EQ_U64(s.tool_count, 3U);
+    EXPECT_STREQ(s.tools[0].tool, "gcc");
+    EXPECT_EQ_U64(s.tools[0].calls, 5U);
+    EXPECT_EQ_U64(s.tools[0].hits, 2U);
+    EXPECT_EQ_U64(s.tools[0].remote_hits, 1U);
+    EXPECT_EQ_U64(s.tools[0].misses, 1U);
+    EXPECT_EQ_U64(s.tools[0].uncacheable, 0U);
+    EXPECT_EQ_U64(s.tools[0].failed, 1U);
+    EXPECT_EQ_U64(s.tools[0].miss_exec_ns, 1000000U);
+    EXPECT_EQ_U64(s.tools[0].hit_total_ns, 4000U);
+    EXPECT_STREQ(s.tools[1].tool, "clang");
+    EXPECT_EQ_U64(s.tools[1].calls, 2U);
+    EXPECT_EQ_U64(s.tools[1].misses, 1U);
+    EXPECT_EQ_U64(s.tools[1].uncacheable, 1U);
+    EXPECT_EQ_U64(s.tools[1].miss_exec_ns, 2000000U);
+    EXPECT_EQ_U64(s.tools[1].direct_exec_ns, 50000U);
+    EXPECT_STREQ(s.tools[2].tool, "rustc");
+    EXPECT_EQ_U64(s.tools[2].calls, 2U);
+    EXPECT_EQ_U64(s.tools[2].uncacheable, 1U);
+    EXPECT_EQ_U64(s.tools[2].failed, 1U);
+    EXPECT_EQ_U64(s.tools[2].direct_exec_ns, 70000U);
+
+    /* Shared time-saved helper: hits=3, avg miss=1.5ms, hit time=4us. */
+    uint64_t saved = fci_report_estimated_time_saved_ns(&s);
+    EXPECT_EQ_U64(saved, 4496000U);
+
+    char *prom = NULL;
+    size_t plen = 0U;
+    EXPECT_EQ_U64(fci_metrics_render(&s, NULL, "statcache", FCI_METRICS_PROMETHEUS,
+                                     &prom, &plen, &err), FCI_OK);
+    EXPECT_TRUE(prom != NULL &&
+                strstr(prom, "fastci_cache_time_saved_ns_total{cache_dir=\"statcache\"} 4496000\n") != NULL);
+    free(prom);
+
+    fci_ccache_summary_t edge;
+    memset(&edge, 0, sizeof(edge));
+    EXPECT_EQ_U64(fci_report_estimated_time_saved_ns(NULL), 0U);
+    EXPECT_EQ_U64(fci_report_estimated_time_saved_ns(&edge), 0U);
+    edge.hits = 1U;
+    edge.miss_exec_ns = 100U;
+    EXPECT_EQ_U64(fci_report_estimated_time_saved_ns(&edge), 0U); /* no misses */
+    edge.misses = 1U;
+    edge.hit_total_ns = 150U;
+    EXPECT_EQ_U64(fci_report_estimated_time_saved_ns(&edge), 0U); /* clamped */
+    edge.hit_total_ns = 40U;
+    EXPECT_EQ_U64(fci_report_estimated_time_saved_ns(&edge), 60U);
+    edge.miss_exec_ns = UINT64_MAX;
+    edge.misses = 1U;
+    edge.hits = 2U;
+    edge.hit_total_ns = 0U;
+    EXPECT_EQ_U64(fci_report_estimated_time_saved_ns(&edge), UINT64_MAX); /* saturates */
+
+    fci_report_snapshot_t snap;
+    EXPECT_EQ_U64(fci_report_collect(cache, 10U, &snap, &err), FCI_OK);
+    EXPECT_EQ_U64(snap.estimated_time_saved_ns, 4496000U);
+    EXPECT_EQ_U64(snap.total_exec_ns, 3120000U);
+    EXPECT_EQ_U64(snap.stats.tool_count, 3U);
+    EXPECT_EQ_U64(snap.entries_total, 0U);
+    EXPECT_EQ_U64(snap.bytes_total, 0U);
+    EXPECT_EQ_U64(snap.near_hits_total, 0U);
+    fci_report_snapshot_free(&snap);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_report_heaviest_entries(void) {
+    char root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    report_test_root(root, sizeof(root), "report_heavy");
+    EXPECT_TRUE(root[0] != '\0');
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(cache, &err), FCI_OK);
+
+    char ka[65], kb[65], kc[65], kd[65], ke[65], kf[65], kg[65];
+    report_test_key(ka, 'a');
+    report_test_key(kb, 'b');
+    report_test_key(kc, 'c');
+    report_test_key(kd, 'd');
+    report_test_key(ke, 'e');
+    report_test_key(kf, 'f');
+    report_test_key(kg, 'g');
+    char rel[256];
+
+    /* Archive a: 100B object + 20B meta = 120B. */
+    (void)snprintf(rel, sizeof(rel), "meta/aa/%s.json", ka);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 20U, 'm'));
+    (void)snprintf(rel, sizeof(rel), "objects/aa/%s.slz", ka);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 100U, 'o'));
+    /* Meta-only archive g: 5B meta, missing object tolerated. */
+    (void)snprintf(rel, sizeof(rel), "meta/gg/%s.json", kg);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 5U, 'm'));
+    /* Orphan object f: skipped (no matching meta). */
+    (void)snprintf(rel, sizeof(rel), "objects/ff/%s.slz", kf);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 999U, 'o'));
+    /* Blobs: 150B b/d tie (key asc), 10B e. */
+    (void)snprintf(rel, sizeof(rel), "blobs/bb/%s.blob", kb);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 150U, 'b'));
+    (void)snprintf(rel, sizeof(rel), "blobs/dd/%s.blob", kd);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 150U, 'd'));
+    (void)snprintf(rel, sizeof(rel), "blobs/ee/%s.blob", ke);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 10U, 'e'));
+    /* Corrupt manifest c (counted for size, skipped/reported invalid near-hit). */
+    (void)snprintf(rel, sizeof(rel), "manifests/cc/%s.man", kc);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 90U, 'X'));
+    /* Stale staging names and unrelated extensions are skipped. */
+    EXPECT_TRUE(report_test_cache_file(cache, "blobs/aa/stale.tmp.1.blob", 500U, 's'));
+    EXPECT_TRUE(report_test_cache_file(cache, "blobs/aa/x.part", 500U, 'p'));
+    EXPECT_TRUE(report_test_cache_file(cache, "blobs/aa/readme.txt", 500U, 't'));
+
+    fci_report_snapshot_t snap;
+    EXPECT_EQ_U64(fci_report_collect(cache, 3U, &snap, &err), FCI_OK);
+    EXPECT_EQ_U64(snap.entries_total, 6U);
+    EXPECT_EQ_U64(snap.bytes_total, 525U);
+    EXPECT_EQ_U64(snap.archive_entries, 2U);
+    EXPECT_EQ_U64(snap.blob_entries, 3U);
+    EXPECT_EQ_U64(snap.manifest_entries, 1U);
+    EXPECT_EQ_U64(snap.entry_count, 3U);
+    EXPECT_EQ_U64(snap.manifests_invalid, 1U);
+    EXPECT_EQ_U64(snap.manifests_scanned, 0U);
+    EXPECT_EQ_U64(snap.near_hit_count, 0U);
+    EXPECT_TRUE(!snap.entries_truncated);
+    EXPECT_STREQ(snap.entries[0].type, "blob");
+    EXPECT_STREQ(snap.entries[0].key, kb);
+    EXPECT_EQ_U64(snap.entries[0].size_bytes, 150U);
+    EXPECT_EQ_U64(snap.entries[0].meta_bytes, 0U);
+    EXPECT_STREQ(snap.entries[1].type, "blob");
+    EXPECT_STREQ(snap.entries[1].key, kd);
+    EXPECT_EQ_U64(snap.entries[1].size_bytes, 150U);
+    EXPECT_STREQ(snap.entries[2].type, "archive");
+    EXPECT_STREQ(snap.entries[2].key, ka);
+    EXPECT_EQ_U64(snap.entries[2].size_bytes, 120U);
+    EXPECT_EQ_U64(snap.entries[2].meta_bytes, 20U);
+    fci_report_snapshot_free(&snap);
+
+    EXPECT_EQ_U64(fci_report_collect(cache, 6U, &snap, &err), FCI_OK);
+    EXPECT_EQ_U64(snap.entry_count, 6U);
+    static const char *const exp_type[6] = {
+        "blob", "blob", "archive", "manifest", "blob", "archive"
+    };
+    static const char exp_keys[6] = {'b', 'd', 'a', 'c', 'e', 'g'};
+    static const uint64_t exp_size[6] = {150U, 150U, 120U, 90U, 10U, 5U};
+    static const uint64_t exp_meta[6] = {0U, 0U, 20U, 0U, 0U, 5U};
+    for (size_t i = 0U; i < 6U; ++i) {
+        char expect_key[65];
+        report_test_key(expect_key, exp_keys[i]);
+        EXPECT_STREQ(snap.entries[i].type, exp_type[i]);
+        EXPECT_STREQ(snap.entries[i].key, expect_key);
+        EXPECT_EQ_U64(snap.entries[i].size_bytes, exp_size[i]);
+        EXPECT_EQ_U64(snap.entries[i].meta_bytes, exp_meta[i]);
+    }
+    fci_report_snapshot_free(&snap);
+
+    EXPECT_EQ_U64(fci_report_collect(cache, 1U, &snap, &err), FCI_OK);
+    EXPECT_EQ_U64(snap.entry_count, 1U);
+    EXPECT_STREQ(snap.entries[0].key, kb);
+    fci_report_snapshot_free(&snap);
+
+#if !defined(FCI_OS_WINDOWS)
+    /* Symlinked files inside the cache must never be followed or counted. */
+    {
+        char outside[FCI_MAX_PATH], linkdir[FCI_MAX_PATH], linkpath[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(outside, sizeof(outside), root, "outside.bin"), FCI_OK);
+        EXPECT_TRUE(report_test_write_bytes(outside, 1000U, 'z'));
+        EXPECT_EQ_U64(fci_path_join(linkdir, sizeof(linkdir), cache, "blobs/bb"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(linkdir, &err), FCI_OK);
+        int ln = snprintf(linkpath, sizeof(linkpath), "%s/external.blob", linkdir);
+        EXPECT_TRUE(ln > 0 && (size_t)ln < sizeof(linkpath));
+        EXPECT_EQ_U64((uint64_t)symlink(outside, linkpath), 0U);
+        EXPECT_EQ_U64(fci_report_collect(cache, 10U, &snap, &err), FCI_OK);
+        EXPECT_EQ_U64(snap.entries_total, 6U);
+        EXPECT_EQ_U64(snap.bytes_total, 525U);
+        for (size_t i = 0U; i < snap.entry_count; ++i) {
+            EXPECT_TRUE(strcmp(snap.entries[i].key, "external") != 0);
+        }
+        fci_report_snapshot_free(&snap);
+    }
+#endif
+
+    /* Invalid options are rejected without creating state. */
+    memset(&snap, 0, sizeof(snap));
+    EXPECT_EQ_U64(fci_report_collect(cache, 0U, &snap, &err), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_report_collect(cache, FCI_REPORT_MAX_TOP + 1U, &snap, &err),
+                  FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_report_collect(cache, 1U, NULL, &err), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_report_collect_with_threshold(cache, 1U, 101U, &snap, &err),
+                  FCI_ERR_INVAL);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_report_near_hits(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    report_test_root(root, sizeof(root), "report_near");
+    EXPECT_TRUE(root[0] != '\0');
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(ws, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cache, &err), FCI_OK);
+
+    const char *ca = "alpha-v1", *cb = "beta-v1", *cc = "gamma-v1", *cd = "delta-v1";
+    char fa[FCI_MAX_PATH], fb[FCI_MAX_PATH], fc[FCI_MAX_PATH], fd[FCI_MAX_PATH];
+    char fmiss[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(fa, sizeof(fa), ws, "a.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fb, sizeof(fb), ws, "b.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fc, sizeof(fc), ws, "c.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fd, sizeof(fd), ws, "d.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fmiss, sizeof(fmiss), ws, "missing.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(fa, ca, strlen(ca), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(fb, cb, strlen(cb), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(fc, cc, strlen(cc), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(fd, cd, strlen(cd), 0644U, &err), FCI_OK);
+    report_test_norm(fa);
+    report_test_norm(fb);
+    report_test_norm(fc);
+    report_test_norm(fd);
+    report_test_norm(fmiss);
+
+    fci_digest_t da, db, dc, dd, old_b, old_c, old_a;
+    fci_blake3(ca, strlen(ca), &da);
+    fci_blake3(cb, strlen(cb), &db);
+    fci_blake3(cc, strlen(cc), &dc);
+    fci_blake3(cd, strlen(cd), &dd);
+    fci_blake3("beta-old", 8U, &old_b);
+    fci_blake3("gamma-old", 9U, &old_c);
+    fci_blake3("alpha-old", 9U, &old_a);
+
+    char k1[65], k2[65], k3[65], k4[65], k5[65], k6[65], k7[65], k8[65];
+    report_test_key(k1, '1');
+    report_test_key(k2, '2');
+    report_test_key(k3, '3');
+    report_test_key(k4, '4');
+    report_test_key(k5, '5');
+    report_test_key(k6, '6');
+    report_test_key(k7, '7');
+    report_test_key(k8, '8');
+
+    /* M1: 1/2 unchanged (50%) -> near-hit. */
+    {
+        const char *paths[2] = {fa, fb};
+        const fci_digest_t digs[2] = {da, old_b};
+        EXPECT_TRUE(report_test_write_manifest(cache, k1, paths, digs, 2U));
+    }
+    /* M2: 1/3 unchanged (33.3%) -> only with threshold <= 33. */
+    {
+        const char *paths[3] = {fa, fb, fc};
+        const fci_digest_t digs[3] = {da, old_b, old_c};
+        EXPECT_TRUE(report_test_write_manifest(cache, k2, paths, digs, 3U));
+    }
+    /* M3: exact match -> not a near-hit. */
+    {
+        const char *paths[2] = {fa, fb};
+        const fci_digest_t digs[2] = {da, db};
+        EXPECT_TRUE(report_test_write_manifest(cache, k3, paths, digs, 2U));
+    }
+    /* M4: all inputs changed -> not a near-hit even at threshold 0. */
+    {
+        const char *paths[2] = {fa, fb};
+        const fci_digest_t digs[2] = {old_a, old_b};
+        EXPECT_TRUE(report_test_write_manifest(cache, k4, paths, digs, 2U));
+    }
+    /* M5: 1/2 unchanged, 1 missing -> near-hit with missing count. */
+    {
+        const char *paths[2] = {fa, fmiss};
+        const fci_digest_t digs[2] = {da, da};
+        EXPECT_TRUE(report_test_write_manifest(cache, k5, paths, digs, 2U));
+    }
+    /* M6: valid manifest with a flipped byte -> CRC mismatch (invalid). */
+    {
+        const char *paths[1] = {fa};
+        const fci_digest_t digs[1] = {da};
+        EXPECT_TRUE(report_test_write_manifest(cache, k6, paths, digs, 1U));
+        char mp[FCI_MAX_PATH];
+        EXPECT_TRUE(report_test_manifest_path(cache, k6, mp, sizeof(mp)));
+        uint8_t *buf = NULL;
+        size_t len = 0U;
+        EXPECT_EQ_U64(fci_read_file(mp, 1024U * 1024U, &buf, &len, &err), FCI_OK);
+        EXPECT_TRUE(buf != NULL && len > 100U);
+        buf[len - 1U] ^= 0xFFU;
+        EXPECT_EQ_U64(fci_write_file_atomic(mp, buf, len, 0644U, &err), FCI_OK);
+        free(buf);
+    }
+    /* M7: garbage manifest file (invalid). */
+    {
+        EXPECT_TRUE(report_test_cache_file(cache, "manifests/77/garbage.man", 13U, 'g'));
+    }
+    /* M8: 2/4 unchanged (50%) -> near-hit. */
+    {
+        const char *paths[4] = {fa, fb, fc, fd};
+        const fci_digest_t digs[4] = {da, old_b, old_c, dd};
+        EXPECT_TRUE(report_test_write_manifest(cache, k8, paths, digs, 4U));
+    }
+
+    fci_report_snapshot_t snap;
+    EXPECT_EQ_U64(fci_report_collect(cache, 10U, &snap, &err), FCI_OK);
+    EXPECT_EQ_U64(snap.manifests_scanned, 6U);
+    EXPECT_EQ_U64(snap.manifests_invalid, 2U);
+    EXPECT_EQ_U64(snap.near_hits_total, 3U);
+    EXPECT_EQ_U64(snap.near_hit_count, 3U);
+    EXPECT_EQ_U64(snap.entries_total, 8U);
+    EXPECT_EQ_U64(snap.manifest_entries, 8U);
+    EXPECT_EQ_U64(snap.near_threshold_pct, 50U);
+    EXPECT_STREQ(snap.near_hits[0].key, k1);
+    EXPECT_EQ_U64(snap.near_hits[0].inputs_total, 2U);
+    EXPECT_EQ_U64(snap.near_hits[0].inputs_unchanged, 1U);
+    EXPECT_EQ_U64(snap.near_hits[0].inputs_changed, 1U);
+    EXPECT_EQ_U64(snap.near_hits[0].inputs_missing, 0U);
+    EXPECT_STREQ(snap.near_hits[0].changed_path, fb);
+    EXPECT_TRUE(snap.near_hits[0].similarity > 0.499 && snap.near_hits[0].similarity < 0.501);
+    EXPECT_STREQ(snap.near_hits[1].key, k5);
+    EXPECT_EQ_U64(snap.near_hits[1].inputs_changed, 0U);
+    EXPECT_EQ_U64(snap.near_hits[1].inputs_missing, 1U);
+    EXPECT_STREQ(snap.near_hits[1].changed_path, fmiss);
+    EXPECT_STREQ(snap.near_hits[2].key, k8);
+    EXPECT_EQ_U64(snap.near_hits[2].inputs_total, 4U);
+    EXPECT_EQ_U64(snap.near_hits[2].inputs_unchanged, 2U);
+    EXPECT_EQ_U64(snap.near_hits[2].inputs_changed, 2U);
+    EXPECT_STREQ(snap.near_hits[2].changed_path, fb);
+    fci_report_snapshot_free(&snap);
+
+    /* --top bounds stored near-hits but not detected total. */
+    EXPECT_EQ_U64(fci_report_collect(cache, 2U, &snap, &err), FCI_OK);
+    EXPECT_EQ_U64(snap.near_hits_total, 3U);
+    EXPECT_EQ_U64(snap.near_hit_count, 2U);
+    EXPECT_STREQ(snap.near_hits[0].key, k1);
+    EXPECT_STREQ(snap.near_hits[1].key, k5);
+    fci_report_snapshot_free(&snap);
+
+    /* Threshold boundary: 1/3 = 33.3% passes at 33, fails at 34. */
+    EXPECT_EQ_U64(fci_report_collect_with_threshold(cache, 10U, 33U, &snap, &err), FCI_OK);
+    EXPECT_EQ_U64(snap.near_hits_total, 4U);
+    EXPECT_EQ_U64(snap.near_hit_count, 4U);
+    EXPECT_STREQ(snap.near_hits[0].key, k1);
+    EXPECT_STREQ(snap.near_hits[1].key, k5);
+    EXPECT_STREQ(snap.near_hits[2].key, k8);
+    EXPECT_STREQ(snap.near_hits[3].key, k2);
+    EXPECT_EQ_U64(snap.near_hits[3].inputs_total, 3U);
+    EXPECT_EQ_U64(snap.near_hits[3].inputs_unchanged, 1U);
+    EXPECT_EQ_U64(snap.near_hits[3].inputs_changed, 2U);
+    EXPECT_STREQ(snap.near_hits[3].changed_path, fb);
+    EXPECT_TRUE(snap.near_hits[3].similarity > 0.333 && snap.near_hits[3].similarity < 0.334);
+    fci_report_snapshot_free(&snap);
+
+    EXPECT_EQ_U64(fci_report_collect_with_threshold(cache, 10U, 34U, &snap, &err), FCI_OK);
+    EXPECT_EQ_U64(snap.near_hits_total, 3U);
+    EXPECT_EQ_U64(snap.near_hit_count, 3U);
+    fci_report_snapshot_free(&snap);
+
+    /* Threshold 0 still requires at least one unchanged input. */
+    EXPECT_EQ_U64(fci_report_collect_with_threshold(cache, 10U, 0U, &snap, &err), FCI_OK);
+    EXPECT_EQ_U64(snap.near_hits_total, 4U);
+    fci_report_snapshot_free(&snap);
+
+    /* Threshold 100 requires all inputs unchanged, which is excluded as an exact hit. */
+    EXPECT_EQ_U64(fci_report_collect_with_threshold(cache, 10U, 100U, &snap, &err), FCI_OK);
+    EXPECT_EQ_U64(snap.near_hits_total, 0U);
+    EXPECT_EQ_U64(snap.near_hit_count, 0U);
+    fci_report_snapshot_free(&snap);
+
+    EXPECT_EQ_U64(fci_report_collect_with_threshold(cache, 10U, 101U, &snap, &err),
+                  FCI_ERR_INVAL);
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_report_render_json_and_text(void) {
+    char cache_dir[] = "cache \"q\" \\ dir\nline";
+    char reason[] = "bad \"reason\"\n\x01";
+    char toolname[] = "g\"cc";
+    char key0[] = "k\"1\\";
+    char key1[] = "blob\tkey";
+    char nkey[] = "n\"1";
+    char npath[] = "p\t\"x\\y";
+
+    fci_report_entry_t entries[2];
+    memset(entries, 0, sizeof(entries));
+    entries[0].type = (char *)"archive";
+    entries[0].key = key0;
+    entries[0].size_bytes = 120U;
+    entries[0].meta_bytes = 20U;
+    entries[1].type = (char *)"blob";
+    entries[1].key = key1;
+    entries[1].size_bytes = 80U;
+    entries[1].meta_bytes = 0U;
+
+    fci_report_near_hit_t near_items[1];
+    memset(near_items, 0, sizeof(near_items));
+    near_items[0].key = nkey;
+    near_items[0].changed_path = npath;
+    near_items[0].inputs_total = 3U;
+    near_items[0].inputs_unchanged = 2U;
+    near_items[0].inputs_changed = 1U;
+    near_items[0].inputs_missing = 0U;
+    near_items[0].similarity = 2.0 / 3.0;
+
+    fci_report_snapshot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.cache_dir = cache_dir;
+    snap.stats.calls = 4U;
+    snap.stats.hits = 1U;
+    snap.stats.remote_hits = 1U;
+    snap.stats.misses = 1U;
+    snap.stats.uncacheable = 1U;
+    snap.stats.failed = 0U;
+    snap.stats.miss_exec_ns = 1000000U;
+    snap.stats.hit_total_ns = 1000U;
+    snap.stats.direct_exec_ns = 500000U;
+    memcpy(snap.stats.top_reasons[0], reason, strlen(reason) + 1U);
+    snap.stats.top_reason_counts[0] = 1U;
+    snap.stats.top_reason_count = 1U;
+    memcpy(snap.stats.tools[0].tool, toolname, strlen(toolname) + 1U);
+    snap.stats.tools[0].calls = 4U;
+    snap.stats.tools[0].hits = 1U;
+    snap.stats.tools[0].remote_hits = 1U;
+    snap.stats.tools[0].misses = 1U;
+    snap.stats.tools[0].uncacheable = 1U;
+    snap.stats.tools[0].failed = 0U;
+    snap.stats.tool_count = 1U;
+    snap.estimated_time_saved_ns = 1999000U;
+    snap.total_exec_ns = 1500000U;
+    snap.entries = entries;
+    snap.entry_count = 2U;
+    snap.entries_total = 5U;
+    snap.bytes_total = 999U;
+    snap.archive_entries = 1U;
+    snap.blob_entries = 1U;
+    snap.manifest_entries = 3U;
+    snap.entries_truncated = true;
+    snap.near_hits = near_items;
+    snap.near_hit_count = 1U;
+    snap.near_hits_total = 4U;
+    snap.manifests_scanned = 5U;
+    snap.manifests_invalid = 2U;
+    snap.near_scan_truncated = true;
+    snap.near_threshold_pct = 50U;
+    snap.top_n = 10U;
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    char *json = NULL;
+    size_t jlen = 0U;
+    EXPECT_EQ_U64(fci_report_render_json(&snap, &json, &jlen, &err), FCI_OK);
+    EXPECT_TRUE(json != NULL && jlen > 0U && strlen(json) == jlen);
+    EXPECT_TRUE(json[jlen - 1U] == '\n');
+    for (size_t i = 0U; i + 1U < jlen; ++i) {
+        unsigned char c = (unsigned char)json[i];
+        EXPECT_TRUE(c >= 0x20U && c != '\r');
+    }
+    EXPECT_TRUE(strstr(json, "\\u0001") != NULL);
+    EXPECT_TRUE(strstr(json, "bad \\\"reason\\\"\\n\\u0001") != NULL);
+    EXPECT_TRUE(strstr(json, "k\\\"1\\\\") != NULL);
+
+    JsonArena *ja = json_arena_create(NULL, 128U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    JsonValue *root = NULL;
+    EXPECT_TRUE(report_test_parse_json(ja, json, jlen, &root));
+    free(json);
+    EXPECT_TRUE(metrics_test_json_string_eq(json_path(root, "cache_dir", NULL),
+                                            cache_dir));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.calls", NULL), 4U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.local_hits", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.remote_hits", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.misses", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.uncacheable", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.failed", NULL), 0U));
+    EXPECT_TRUE(report_test_json_num(json_path(root, "stats.hit_rate", NULL),
+                                     0.6667, 0.0002));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.miss_exec_ns", NULL),
+                                     1000000U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.direct_exec_ns", NULL),
+                                     500000U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.hit_time_ns", NULL),
+                                     1000U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.total_exec_ns", NULL),
+                                     1500000U));
+    EXPECT_TRUE(report_test_json_u64(
+        json_path(root, "stats.estimated_time_saved_ns", NULL), 1999000U));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "stats.uncacheable_reasons[0].reason", NULL), reason));
+    EXPECT_TRUE(report_test_json_u64(
+        json_path(root, "stats.uncacheable_reasons[0].count", NULL), 1U));
+    EXPECT_TRUE(metrics_test_json_string_eq(json_path(root, "stats.tools[0].tool", NULL),
+                                            toolname));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.tools[0].calls", NULL), 4U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.tools[0].local_hits", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.tools[0].remote_hits", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.tools[0].misses", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.tools[0].uncacheable", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.tools[0].failed", NULL), 0U));
+    EXPECT_TRUE(report_test_json_num(json_path(root, "stats.tools[0].hit_rate", NULL),
+                                     0.6667, 0.0002));
+
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "cache.entries_total", NULL), 5U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "cache.bytes_total", NULL), 999U));
+    EXPECT_TRUE(report_test_json_bool(json_path(root, "cache.entries_truncated", NULL), true));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "cache.archives", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "cache.blobs", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "cache.manifests", NULL), 3U));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "cache.top_entries[0].type", NULL), "archive"));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "cache.top_entries[0].key", NULL), key0));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "cache.top_entries[0].size_bytes", NULL),
+                                     120U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "cache.top_entries[0].meta_bytes", NULL),
+                                     20U));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "cache.top_entries[1].type", NULL), "blob"));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "cache.top_entries[1].key", NULL), key1));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "cache.top_entries[1].size_bytes", NULL),
+                                     80U));
+
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "near_hits.threshold_pct", NULL), 50U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "near_hits.manifests_scanned", NULL), 5U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "near_hits.manifests_invalid", NULL), 2U));
+    EXPECT_TRUE(report_test_json_bool(json_path(root, "near_hits.truncated", NULL), true));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "near_hits.total", NULL), 4U));
+    EXPECT_TRUE(metrics_test_json_string_eq(json_path(root, "near_hits.items[0].key", NULL),
+                                            nkey));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "near_hits.items[0].inputs_total", NULL), 3U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "near_hits.items[0].inputs_unchanged", NULL), 2U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "near_hits.items[0].inputs_changed", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "near_hits.items[0].inputs_missing", NULL), 0U));
+    EXPECT_TRUE(report_test_json_num(json_path(root, "near_hits.items[0].similarity", NULL),
+                                     0.6667, 0.0002));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(root, "near_hits.items[0].changed_path", NULL), npath));
+    json_arena_destroy(ja);
+
+    char *text = NULL;
+    size_t tlen = 0U;
+    EXPECT_EQ_U64(fci_report_render_text(&snap, &text, &tlen, &err), FCI_OK);
+    EXPECT_TRUE(text != NULL && tlen > 0U && strlen(text) == tlen);
+    EXPECT_TRUE(text[tlen - 1U] == '\n');
+    EXPECT_TRUE(strstr(text, "Compiler cache (hit/miss breakdown)") != NULL);
+    EXPECT_TRUE(strstr(text, "calls: 4") != NULL);
+    EXPECT_TRUE(strstr(text, "local hits: 1") != NULL);
+    EXPECT_TRUE(strstr(text, "remote hits: 1") != NULL);
+    EXPECT_TRUE(strstr(text, "hit rate: 66.67%") != NULL);
+    EXPECT_TRUE(strstr(text, "estimated time saved: 1.999 ms") != NULL);
+    EXPECT_TRUE(strstr(text, "per-tool breakdown:") != NULL);
+    EXPECT_TRUE(strstr(text, toolname) != NULL);
+    EXPECT_TRUE(strstr(text, "Heaviest cache entries (top 2 of 5, 999 bytes total; "
+                             "1 archives, 1 blobs, 3 manifests)") != NULL);
+    EXPECT_TRUE(strstr(text, "archive k\"1\\ 120 bytes (meta 20 bytes)") != NULL);
+    EXPECT_TRUE(strstr(text, "scan capped") != NULL);
+    EXPECT_TRUE(strstr(text, "Near-hits (>= 50% unchanged inputs; showing 1 of 4; "
+                             "scanned 5 manifests, 2 invalid)") != NULL);
+    EXPECT_TRUE(strstr(text, "n\"1 similarity 66.67% (2/3 unchanged, 1 changed, 0 missing)") != NULL);
+    EXPECT_TRUE(strstr(text, "changed: p\t\"x\\y") != NULL);
+    EXPECT_TRUE(strstr(text, "near-hit scan truncated") != NULL);
+    free(text);
+
+    /* Empty snapshot renders zeros and empty arrays. */
+    fci_report_snapshot_t empty;
+    memset(&empty, 0, sizeof(empty));
+    empty.cache_dir = (char *)"none";
+    empty.near_threshold_pct = FCI_REPORT_NEAR_DEFAULT_PCT;
+    json = NULL;
+    jlen = 0U;
+    EXPECT_EQ_U64(fci_report_render_json(&empty, &json, &jlen, &err), FCI_OK);
+    EXPECT_TRUE(json != NULL && jlen > 0U && json[jlen - 1U] == '\n');
+    ja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    root = NULL;
+    EXPECT_TRUE(report_test_parse_json(ja, json, jlen, &root));
+    free(json);
+    EXPECT_TRUE(report_test_json_u64(json_path(root, "stats.calls", NULL), 0U));
+    uint32_t arrn = 99U;
+    EXPECT_EQ_U64(json_get_arr_len(json_path(root, "stats.tools", NULL), &arrn), JSON_OK);
+    EXPECT_EQ_U64(arrn, 0U);
+    arrn = 99U;
+    EXPECT_EQ_U64(json_get_arr_len(json_path(root, "cache.top_entries", NULL), &arrn), JSON_OK);
+    EXPECT_EQ_U64(arrn, 0U);
+    arrn = 99U;
+    EXPECT_EQ_U64(json_get_arr_len(json_path(root, "near_hits.items", NULL), &arrn), JSON_OK);
+    EXPECT_EQ_U64(arrn, 0U);
+    json_arena_destroy(ja);
+    text = NULL;
+    tlen = 0U;
+    EXPECT_EQ_U64(fci_report_render_text(&empty, &text, &tlen, &err), FCI_OK);
+    EXPECT_TRUE(text != NULL &&
+                strstr(text, "Compiler cache (hit/miss breakdown)") != NULL &&
+                strstr(text, "Heaviest cache entries") != NULL &&
+                strstr(text, "Near-hits") != NULL &&
+                strstr(text, "(none)") != NULL);
+    free(text);
+
+    /* Invalid renderer arguments. */
+    EXPECT_EQ_U64(fci_report_render_json(NULL, &json, &jlen, &err), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_report_render_text(&snap, NULL, &tlen, &err), FCI_ERR_INVAL);
+    EXPECT_EQ_U64(fci_report_render_json(&snap, &json, NULL, &err), FCI_ERR_INVAL);
+}
+
+#if defined(FASTCI_TEST_BIN)
+static void report_test_cli_error(const char *const *argv, size_t argc,
+                                  const char *needle) {
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    EXPECT_TRUE(metrics_test_run_cli(argv, argc, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 2U);
+    EXPECT_TRUE(res.stdout_len == 0U);
+    EXPECT_TRUE(res.stderr_buf != NULL && strstr(res.stderr_buf, needle) != NULL);
+    fci_proc_result_free(&res);
+}
+#endif
+
+static void test_report_cli(void) {
+#if defined(FASTCI_TEST_BIN)
+    char root[FCI_MAX_PATH], missing[FCI_MAX_PATH];
+    report_test_root(root, sizeof(root), "report_cli");
+    EXPECT_TRUE(root[0] != '\0');
+    EXPECT_EQ_U64(fci_path_join(missing, sizeof(missing), root, "no-such-cache"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_proc_result_t res;
+
+    /* Missing cache dir: zeros/empty arrays, exit 0, directory not created. */
+    const char *margv[5] = {FASTCI_TEST_BIN, "report", "--cache-dir", missing, "--json"};
+    EXPECT_TRUE(metrics_test_run_cli(margv, 5U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && res.stdout_len > 0U);
+    EXPECT_TRUE(res.stdout_buf[res.stdout_len - 1U] == '\n');
+    for (size_t i = 0U; i + 1U < res.stdout_len; ++i) {
+        EXPECT_TRUE((unsigned char)res.stdout_buf[i] >= 0x20U &&
+                    res.stdout_buf[i] != '\r');
+    }
+    EXPECT_TRUE(!fci_file_exists(missing) && !fci_is_dir(missing));
+    JsonArena *ja = json_arena_create(NULL, 64U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    JsonValue *rootv = NULL;
+    EXPECT_TRUE(report_test_parse_json(ja, res.stdout_buf, res.stdout_len, &rootv));
+    EXPECT_TRUE(metrics_test_json_string_eq(json_path(rootv, "cache_dir", NULL), missing));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.calls", NULL), 0U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.local_hits", NULL), 0U));
+    EXPECT_TRUE(report_test_json_num(json_path(rootv, "stats.hit_rate", NULL), 0.0, 0.0001));
+    uint32_t arrn = 99U;
+    EXPECT_EQ_U64(json_get_arr_len(json_path(rootv, "stats.tools", NULL), &arrn), JSON_OK);
+    EXPECT_EQ_U64(arrn, 0U);
+    arrn = 99U;
+    EXPECT_EQ_U64(json_get_arr_len(json_path(rootv, "cache.top_entries", NULL), &arrn), JSON_OK);
+    EXPECT_EQ_U64(arrn, 0U);
+    arrn = 99U;
+    EXPECT_EQ_U64(json_get_arr_len(json_path(rootv, "near_hits.items", NULL), &arrn), JSON_OK);
+    EXPECT_EQ_U64(arrn, 0U);
+    json_arena_destroy(ja);
+    fci_proc_result_free(&res);
+
+    const char *thargv[4] = {FASTCI_TEST_BIN, "report", "--cache-dir", missing};
+    EXPECT_TRUE(metrics_test_run_cli(thargv, 4U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL &&
+                strstr(res.stdout_buf, "Compiler cache (hit/miss breakdown)") != NULL &&
+                strstr(res.stdout_buf, "Heaviest cache entries") != NULL &&
+                strstr(res.stdout_buf, "Near-hits") != NULL &&
+                strstr(res.stdout_buf, "(none)") != NULL &&
+                strchr(res.stdout_buf, '\r') == NULL);
+    fci_proc_result_free(&res);
+
+    /* Populated cache: stats.log + archive + blobs + one near-hit manifest. */
+    char cache[FCI_MAX_PATH], ws[FCI_MAX_PATH], slog[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(slog, sizeof(slog), cache, "stats.log"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cache, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(ws, &err), FCI_OK);
+    const char *log_text =
+        "v1\thit\tgcc\t100\t1000\t\n"
+        "v1\thit\tgcc\t100\t2000\t\n"
+        "v1\trhit\tgcc\t100\t3000\t\n"
+        "v1\tmiss\tgcc\t1000000\t1100000\t\n"
+        "v1\tmiss\tclang\t2000000\t2100000\t\n"
+        "v1\tdirect\tclang\t50000\t60000\tunsupported\n"
+        "v1\tfail\trustc\t10\t20\tboom\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(slog, log_text, strlen(log_text), 0644U, &err),
+                  FCI_OK);
+
+    char ka[65], kb[65], kc[65], kd[65];
+    report_test_key(ka, 'a');
+    report_test_key(kb, 'b');
+    report_test_key(kc, 'c');
+    report_test_key(kd, 'd');
+    char rel[256];
+    (void)snprintf(rel, sizeof(rel), "meta/cc/%s.json", kc);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 10U, 'm'));
+    (void)snprintf(rel, sizeof(rel), "objects/cc/%s.slz", kc);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 100U, 'o'));
+    (void)snprintf(rel, sizeof(rel), "blobs/aa/%s.blob", ka);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 50U, 'a'));
+    (void)snprintf(rel, sizeof(rel), "blobs/bb/%s.blob", kb);
+    EXPECT_TRUE(report_test_cache_file(cache, rel, 20U, 'b'));
+
+    char f1[FCI_MAX_PATH], f2[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(f1, sizeof(f1), ws, "f1.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(f2, sizeof(f2), ws, "f2.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(f1, "one", 3U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(f2, "two", 3U, 0644U, &err), FCI_OK);
+    report_test_norm(f1);
+    report_test_norm(f2);
+    fci_digest_t d1, d2old;
+    fci_blake3("one", 3U, &d1);
+    fci_blake3("two-old", 7U, &d2old);
+    const char *mpaths[2] = {f1, f2};
+    const fci_digest_t mdigs[2] = {d1, d2old};
+    EXPECT_TRUE(report_test_write_manifest(cache, kd, mpaths, mdigs, 2U));
+    char mpath[FCI_MAX_PATH];
+    EXPECT_TRUE(report_test_manifest_path(cache, kd, mpath, sizeof(mpath)));
+    fci_stat_t mst;
+    memset(&mst, 0, sizeof(mst));
+    EXPECT_EQ_U64(fci_stat(mpath, &mst), FCI_OK);
+    EXPECT_TRUE(mst.exists && mst.size > 0U);
+    uint64_t expect_bytes = 180U + mst.size;
+
+    const char *jargv[7] = {FASTCI_TEST_BIN, "report", "--cache-dir", cache,
+                            "--json", "--top", "2"};
+    EXPECT_TRUE(metrics_test_run_cli(jargv, 7U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && res.stdout_len > 0U);
+    EXPECT_TRUE(res.stdout_buf[res.stdout_len - 1U] == '\n');
+    for (size_t i = 0U; i + 1U < res.stdout_len; ++i) {
+        EXPECT_TRUE((unsigned char)res.stdout_buf[i] >= 0x20U &&
+                    res.stdout_buf[i] != '\r');
+    }
+    ja = json_arena_create(NULL, 128U * 1024U);
+    EXPECT_TRUE(ja != NULL);
+    rootv = NULL;
+    EXPECT_TRUE(report_test_parse_json(ja, res.stdout_buf, res.stdout_len, &rootv));
+    EXPECT_TRUE(metrics_test_json_string_eq(json_path(rootv, "cache_dir", NULL), cache));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.calls", NULL), 7U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.local_hits", NULL), 2U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.remote_hits", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.misses", NULL), 2U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.uncacheable", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.failed", NULL), 1U));
+    EXPECT_TRUE(report_test_json_num(json_path(rootv, "stats.hit_rate", NULL), 0.6, 0.0002));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.miss_exec_ns", NULL), 3000000U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.direct_exec_ns", NULL), 50000U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.hit_time_ns", NULL), 6000U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.total_exec_ns", NULL), 3050000U));
+    EXPECT_TRUE(report_test_json_u64(
+        json_path(rootv, "stats.estimated_time_saved_ns", NULL), 4494000U));
+    EXPECT_TRUE(report_test_json_u64(
+        json_path(rootv, "stats.uncacheable_reasons[0].count", NULL), 1U));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(rootv, "stats.uncacheable_reasons[0].reason", NULL), "unsupported"));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(rootv, "stats.tools[0].tool", NULL), "gcc"));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.tools[0].calls", NULL), 4U));
+    EXPECT_TRUE(report_test_json_num(
+        json_path(rootv, "stats.tools[0].hit_rate", NULL), 0.75, 0.0002));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(rootv, "stats.tools[1].tool", NULL), "clang"));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.tools[1].uncacheable", NULL), 1U));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(rootv, "stats.tools[2].tool", NULL), "rustc"));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "stats.tools[2].failed", NULL), 1U));
+
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "cache.entries_total", NULL), 4U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "cache.bytes_total", NULL),
+                                     expect_bytes));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "cache.archives", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "cache.blobs", NULL), 2U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "cache.manifests", NULL), 1U));
+    arrn = 99U;
+    EXPECT_EQ_U64(json_get_arr_len(json_path(rootv, "cache.top_entries", NULL), &arrn), JSON_OK);
+    EXPECT_EQ_U64(arrn, 2U);
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(rootv, "cache.top_entries[0].type", NULL), "manifest"));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(rootv, "cache.top_entries[0].key", NULL), kd));
+    EXPECT_TRUE(report_test_json_u64(
+        json_path(rootv, "cache.top_entries[0].size_bytes", NULL), mst.size));
+    EXPECT_TRUE(report_test_json_u64(
+        json_path(rootv, "cache.top_entries[0].meta_bytes", NULL), 0U));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(rootv, "cache.top_entries[1].type", NULL), "archive"));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(rootv, "cache.top_entries[1].key", NULL), kc));
+    EXPECT_TRUE(report_test_json_u64(
+        json_path(rootv, "cache.top_entries[1].size_bytes", NULL), 110U));
+    EXPECT_TRUE(report_test_json_u64(
+        json_path(rootv, "cache.top_entries[1].meta_bytes", NULL), 10U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "near_hits.total", NULL), 1U));
+    EXPECT_TRUE(report_test_json_u64(json_path(rootv, "near_hits.manifests_scanned", NULL), 1U));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(rootv, "near_hits.items[0].key", NULL), kd));
+    EXPECT_TRUE(report_test_json_u64(
+        json_path(rootv, "near_hits.items[0].inputs_changed", NULL), 1U));
+    EXPECT_TRUE(report_test_json_num(
+        json_path(rootv, "near_hits.items[0].similarity", NULL), 0.5, 0.0002));
+    EXPECT_TRUE(metrics_test_json_string_eq(
+        json_path(rootv, "near_hits.items[0].changed_path", NULL), f2));
+    json_arena_destroy(ja);
+    fci_proc_result_free(&res);
+
+    char cache_arg[FCI_MAX_PATH + 16U];
+    int ca_n = snprintf(cache_arg, sizeof(cache_arg), "--cache-dir=%s", cache);
+    EXPECT_TRUE(ca_n > 0 && (size_t)ca_n < sizeof(cache_arg));
+    const char *hargv[4] = {FASTCI_TEST_BIN, "report", cache_arg, "--top=2"};
+    EXPECT_TRUE(metrics_test_run_cli(hargv, 4U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL);
+    EXPECT_TRUE(strchr(res.stdout_buf, '\r') == NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "Compiler cache (hit/miss breakdown)") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "calls: 7") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "local hits: 2") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "remote hits: 1") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "hit rate: 60.00%") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "estimated time saved: 4.494 ms") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "per-tool breakdown:") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "- gcc: calls=4") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "Heaviest cache entries (top 2 of 4,") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "manifest ") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, kd) != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "archive ") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, kc) != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "110 bytes (meta 10 bytes)") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "Near-hits (>= 50% unchanged inputs; showing 1 of 1;") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, kd) != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, "similarity 50.00%") != NULL);
+    EXPECT_TRUE(strstr(res.stdout_buf, f2) != NULL);
+    fci_proc_result_free(&res);
+
+    /* Invalid arguments return usage exit code 2. */
+    const char *b1[3] = {FASTCI_TEST_BIN, "report", "--bogus"};
+    report_test_cli_error(b1, 3U, "unknown option");
+    const char *b2[3] = {FASTCI_TEST_BIN, "report", "--top"};
+    report_test_cli_error(b2, 3U, "requires a value");
+    const char *b3[4] = {FASTCI_TEST_BIN, "report", "--top", "0"};
+    report_test_cli_error(b3, 4U, "invalid --top");
+    const char *b4[4] = {FASTCI_TEST_BIN, "report", "--top", "abc"};
+    report_test_cli_error(b4, 4U, "invalid --top");
+    const char *b5[4] = {FASTCI_TEST_BIN, "report", "--top", "1001"};
+    report_test_cli_error(b5, 4U, "invalid --top");
+    const char *b6[3] = {FASTCI_TEST_BIN, "report", "--cache-dir"};
+    report_test_cli_error(b6, 3U, "requires a directory");
+    const char *b7[3] = {FASTCI_TEST_BIN, "report", "--cache-dir="};
+    report_test_cli_error(b7, 3U, "requires a directory");
+    const char *b8[3] = {FASTCI_TEST_BIN, "report", "positional"};
+    report_test_cli_error(b8, 3U, "unknown option");
+
+    const char *help[3] = {FASTCI_TEST_BIN, "report", "--help"};
+    EXPECT_TRUE(metrics_test_run_cli(help, 3U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL &&
+                strstr(res.stdout_buf, "Usage: fastci report") != NULL &&
+                strstr(res.stdout_buf, "--top") != NULL &&
+                strstr(res.stdout_buf, "--json") != NULL);
+    fci_proc_result_free(&res);
+    const char *tophelp[2] = {FASTCI_TEST_BIN, "--help"};
+    EXPECT_TRUE(metrics_test_run_cli(tophelp, 2U, &res, &err));
+    EXPECT_EQ_U64((uint64_t)res.exit_code, 0U);
+    EXPECT_TRUE(res.stdout_buf != NULL && strstr(res.stdout_buf, "fastci report") != NULL);
+    fci_proc_result_free(&res);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -20661,6 +21705,11 @@ int main(int argc, char **argv) {
     RUN_TEST(test_sched_remote_report_bench_audit);
     RUN_TEST(test_metrics_native_export_render);
     RUN_TEST(test_metrics_cli_export);
+    RUN_TEST(test_report_stats_time_saved_and_tools);
+    RUN_TEST(test_report_heaviest_entries);
+    RUN_TEST(test_report_near_hits);
+    RUN_TEST(test_report_render_json_and_text);
+    RUN_TEST(test_report_cli);
     RUN_TEST(test_ccache_remote_cache_hit_and_integrity);
     RUN_TEST(test_proc_clear_env);
     RUN_TEST(test_proc_run_concurrent_no_pipe_leak);
