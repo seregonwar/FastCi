@@ -1256,6 +1256,100 @@ done:
 #endif
 }
 
+static bool mut_files_equal(const char *a, const char *b) {
+    uint8_t *da = NULL, *db = NULL;
+    size_t   la = 0U, lb = 0U;
+    bool oka = (fci_read_file(a, 4U * 1024U * 1024U, &da, &la, NULL) == FCI_OK);
+    bool okb = (fci_read_file(b, 4U * 1024U * 1024U, &db, &lb, NULL) == FCI_OK);
+    bool eq = oka && okb && la == lb && (la == 0U || memcmp(da, db, la) == 0);
+    free(da);
+    free(db);
+    return eq;
+}
+
+/* Pipeline scan_deps mutation: a Go //go:embed directory must invalidate a
+ * cached job when a nested embedded file changes. */
+static mut_result_t cat_dep_scan(mut_ctx_t *c) {
+    char dir[FCI_MAX_PATH], assets[FCI_MAX_PATH], main_go[FCI_MAX_PATH];
+    char asset_txt[FCI_MAX_PATH], manifest[FCI_MAX_PATH], out_slz[FCI_MAX_PATH];
+    char base_slz[FCI_MAX_PATH], exp_slz[FCI_MAX_PATH];
+    if (!mut_work_path(c, dir, sizeof(dir), "depscan") ||
+        !mut_work_path(c, assets, sizeof(assets), "depscan/assets") ||
+        !mut_work_path(c, main_go, sizeof(main_go), "depscan/main.go") ||
+        !mut_work_path(c, asset_txt, sizeof(asset_txt), "depscan/assets/a.txt") ||
+        !mut_work_path(c, manifest, sizeof(manifest), "depscan/fastci.json") ||
+        !mut_work_path(c, out_slz, sizeof(out_slz), "depscan/out.slz") ||
+        !mut_work_path(c, base_slz, sizeof(base_slz), "depscan/base.slz") ||
+        !mut_work_path(c, exp_slz, sizeof(exp_slz), "depscan/expected.slz")) {
+        return MUT_FAIL;
+    }
+    if (fci_mkdir_p(assets, NULL) != FCI_OK) return MUT_FAIL;
+    const char *go_src =
+        "package main\n"
+        "import _ \"embed\"\n"
+        "//go:embed assets\n"
+        "var content embed.FS\n";
+    const char *manifest_text =
+        "{\n"
+        "  \"name\": \"dep-scan-mut\",\n"
+        "  \"jobs\": [{\n"
+        "    \"id\": \"pack\",\n"
+        "    \"cmd\": [\"${env.FASTCI_MUT_BIN}\", \"pack\", \"out.slz\", \"assets/a.txt\"],\n"
+        "    \"scan_deps\": [\"main.go\"],\n"
+        "    \"outputs\": [\"out.slz\"]\n"
+        "  }]\n"
+        "}\n";
+    if (!mut_write_text(main_go, go_src, 0644U) ||
+        !mut_write_text(manifest, manifest_text, 0644U)) {
+        return MUT_FAIL;
+    }
+    unsigned base = mut_value(c);
+    unsigned mut  = mut_other(c, base);
+    char body[64];
+    (void)snprintf(body, sizeof(body), "base-%u\n", base);
+    if (!mut_write_text(asset_txt, body, 0644U)) return MUT_FAIL;
+
+    char saved_bin[1024];
+    bool had_bin = mut_env_save("FASTCI_MUT_BIN", saved_bin, sizeof(saved_bin));
+    mut_env_set("FASTCI_MUT_BIN", FASTCI_TEST_BIN);
+
+    const char *run_argv[8] = {
+        FASTCI_TEST_BIN, "run", "-f", "fastci.json", "--cache-dir", c->cache,
+        "--verify-inputs", "strict"
+    };
+    const char *pack_argv[5] = {
+        FASTCI_TEST_BIN, "pack", "expected.slz", "assets/a.txt", NULL
+    };
+    int code = 0;
+    mut_result_t res = MUT_FAIL;
+    if (!mut_run_proc(dir, run_argv, 8U, &code, NULL, 0U) || code != 0 ||
+        fci_copy_file(out_slz, base_slz, NULL) != FCI_OK) {
+        goto done;
+    }
+    /* Warm run with unchanged inputs must restore the same archive. */
+    if (remove(out_slz) != 0) goto done;
+    if (!mut_run_proc(dir, run_argv, 8U, &code, NULL, 0U) || code != 0 ||
+        !mut_files_equal(out_slz, base_slz)) {
+        res = MUT_SKIP;
+        goto done;
+    }
+    /* Mutate a nested embedded file; cached output must not be reused. */
+    (void)snprintf(body, sizeof(body), "mut-%u\n", mut);
+    if (!mut_write_text(asset_txt, body, 0644U)) goto done;
+    if (remove(out_slz) != 0) goto done;
+    if (!mut_run_proc(dir, run_argv, 8U, &code, NULL, 0U) || code != 0) goto done;
+    if (!mut_run_proc(dir, pack_argv, 4U, &code, NULL, 0U) || code != 0) goto done;
+    if (!mut_files_equal(out_slz, exp_slz)) {
+        (void)snprintf(c->detail, sizeof(c->detail),
+                       "stale cached archive after embedded directory mutation");
+        goto done;
+    }
+    res = MUT_PASS;
+done:
+    mut_env_set("FASTCI_MUT_BIN", had_bin ? saved_bin : NULL);
+    return res;
+}
+
 static const mut_category_t k_categories[] = {
     {"header",        cat_header},
     {"include_shadow", cat_shadow},
@@ -1274,7 +1368,8 @@ static const mut_category_t k_categories[] = {
     {"listing",       cat_listing},
     {"msvc_cl",       cat_msvc_cl},
     {"framework",     cat_framework},
-    {"sysroot",       cat_sysroot}
+    {"sysroot",       cat_sysroot},
+    {"dep_scan",      cat_dep_scan}
 };
 
 static bool mut_probe(const char *tool) {
