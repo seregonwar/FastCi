@@ -2629,6 +2629,95 @@ static fci_status_t win_remove_tree_wide(const wchar_t *wpath, const char *displ
     }
     return FCI_OK;
 }
+#else
+/* Remove `name` relative to `parent_fd` without following symlinks at any
+ * step. All operations stay anchored to opened directory descriptors so a
+ * concurrent replacement with a symlink or file cannot redirect deletion
+ * outside the tree (CodeQL cpp/toctou-race-condition). */
+static fci_status_t posix_remove_tree_at(int parent_fd, const char *name,
+                                         const char *display, unsigned depth,
+                                         fci_err_t *err) {
+    if (depth > 256U) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "remove directory nesting depth exceeded");
+    }
+    int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    for (unsigned attempt = 0U; attempt < 4U; ++attempt) {
+        int fd = openat(parent_fd, name, flags);
+        if (fd < 0) {
+            int e = errno;
+            if (e == ENOENT) {
+                return FCI_OK;
+            }
+            if (e == ELOOP || e == ENOTDIR) {
+                /* Regular file, FIFO, socket or symlink: unlink the entry
+                 * itself (never its target). If a concurrent replacement
+                 * turned it into a directory, retry with the directory path. */
+                if (unlinkat(parent_fd, name, 0) == 0) {
+                    return FCI_OK;
+                }
+                int ue = errno;
+                if (ue == ENOENT) {
+                    return FCI_OK;
+                }
+                if (ue == EISDIR || ue == EPERM) {
+                    continue;
+                }
+                return fci_err_set(err, FCI_ERR_IO, "unlink failed: %s (%s)",
+                                   display, strerror(ue));
+            }
+            return fci_err_set(err, FCI_ERR_IO, "opendir failed: %s (%s)",
+                               display, strerror(e));
+        }
+
+        DIR *d = fdopendir(fd);
+        if (d == NULL) {
+            int e = errno;
+            (void)close(fd);
+            return fci_err_set(err, FCI_ERR_IO, "fdopendir failed: %s (%s)",
+                               display, strerror(e));
+        }
+        int dir_fd = dirfd(d);
+        fci_status_t rc = FCI_OK;
+        for (;;) {
+            errno = 0;
+            struct dirent *de = readdir(d);
+            if (de == NULL) {
+                if (errno != 0) {
+                    int re = errno;
+                    rc = fci_err_set(err, FCI_ERR_IO, "readdir failed: %s (%s)",
+                                     display, strerror(re));
+                }
+                break;
+            }
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
+                continue;
+            }
+            char child[FCI_MAX_PATH];
+            (void)snprintf(child, sizeof(child), "%s/%s", display, de->d_name);
+            rc = posix_remove_tree_at(dir_fd, de->d_name, child, depth + 1U, err);
+            if (rc != FCI_OK) {
+                break;
+            }
+        }
+        (void)closedir(d);
+        if (rc != FCI_OK) {
+            return rc;
+        }
+        if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0) {
+            int ue = errno;
+            if (ue == ENOENT) {
+                return FCI_OK;
+            }
+            return fci_err_set(err, FCI_ERR_IO, "rmdir failed: %s (%s)",
+                               display, strerror(ue));
+        }
+        return FCI_OK;
+    }
+    return fci_err_set(err, FCI_ERR_IO, "remove failed: %s changed during removal", display);
+}
 #endif
 
 fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
@@ -2645,39 +2734,7 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
     fci_win_wstr_free(&wp);
     return rc;
 #else
-    struct stat lst;
-    if (lstat(path, &lst) != 0) {
-        return FCI_OK;
-    }
-    if (!S_ISDIR(lst.st_mode)) {
-        if (unlink(path) != 0) {
-            return fci_err_set(err, FCI_ERR_IO, "unlink failed: %s (%s)", path, strerror(errno));
-        }
-        return FCI_OK;
-    }
-
-    DIR *d = opendir(path);
-    if (d != NULL) {
-        struct dirent *de;
-        while ((de = readdir(d)) != NULL) {
-            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
-                continue;
-            }
-            char child[FCI_MAX_PATH];
-            if (fci_path_join(child, sizeof(child), path, de->d_name) == FCI_OK) {
-                fci_status_t rc = fci_remove_tree(child, err);
-                if (rc != FCI_OK) {
-                    closedir(d);
-                    return rc;
-                }
-            }
-        }
-        closedir(d);
-    }
-    if (rmdir(path) != 0) {
-        return fci_err_set(err, FCI_ERR_IO, "rmdir failed: %s (%s)", path, strerror(errno));
-    }
-    return FCI_OK;
+    return posix_remove_tree_at(AT_FDCWD, path, path, 0U, err);
 #endif
 }
 

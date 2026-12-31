@@ -17056,6 +17056,77 @@ static void test_posix_fopen_exclusive_fdopen_failure_cleanup(void) {
     EXPECT_TRUE(fp == NULL);
     EXPECT_TRUE(!exists);
 }
+
+/* Issue #228 (CodeQL alert 879): remove_tree must operate relative to opened
+ * directory descriptors and never follow symlinks or escape the tree. */
+static void test_posix_remove_tree_symlink_safety(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], ext[FCI_MAX_PATH];
+    char ext_sub[FCI_MAX_PATH], ext_file[FCI_MAX_PATH], ext_link_target[FCI_MAX_PATH];
+    char child_dir[FCI_MAX_PATH], child_sub[FCI_MAX_PATH], child_file[FCI_MAX_PATH];
+    char link_dir[FCI_MAX_PATH], link_file[FCI_MAX_PATH], root_link[FCI_MAX_PATH];
+    char missing[FCI_MAX_PATH];
+    char abs_ext[FCI_MAX_PATH];
+    bool have_cwd = getcwd(cwd, sizeof(cwd)) != NULL;
+    EXPECT_TRUE(have_cwd);
+
+    uint64_t stamp = (uint64_t)fci_now_ns();
+    (void)snprintf(root, sizeof(root), ".fastci_t_rmtree_%llu", (unsigned long long)stamp);
+    (void)snprintf(ext, sizeof(ext), ".fastci_t_rmtree_ext_%llu", (unsigned long long)stamp);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(ext, NULL), FCI_OK);
+
+    EXPECT_EQ_U64(fci_path_join(ext_file, sizeof(ext_file), ext, "sentinel"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(ext_file, "keep-me", 7U, 0644U, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ext_sub, sizeof(ext_sub), ext, "sub"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(ext_sub, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ext_link_target, sizeof(ext_link_target), ext_sub, "keep"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(ext_link_target, "still-here", 10U, 0644U, NULL), FCI_OK);
+
+    /* Nested real directory to remove, plus symlinks to external directory/file
+     * stored inside it (targets are absolute so a following bug would escape). */
+    EXPECT_EQ_U64(fci_path_join(child_dir, sizeof(child_dir), root, "dir"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(child_sub, sizeof(child_sub), child_dir, "nested"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(child_sub, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(child_file, sizeof(child_file), child_sub, "data.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(child_file, "payload", 7U, 0644U, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(abs_ext, sizeof(abs_ext), cwd, ext), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(link_dir, sizeof(link_dir), child_dir, "outlink"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(link_file, sizeof(link_file), child_dir, "filelink"), FCI_OK);
+    EXPECT_TRUE(symlink(abs_ext, link_dir) == 0);
+    EXPECT_TRUE(symlink(ext_file, link_file) == 0);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_remove_tree(root, &err), FCI_OK);
+    EXPECT_TRUE(!fci_file_exists(root));
+    EXPECT_TRUE(fci_is_dir(ext));
+    EXPECT_TRUE(fci_file_exists(ext_file));
+    EXPECT_TRUE(fci_is_dir(ext_sub));
+    EXPECT_TRUE(fci_file_exists(ext_link_target));
+    uint8_t *buf = NULL;
+    size_t blen = 0U;
+    EXPECT_EQ_U64(fci_read_file(ext_file, 64U, &buf, &blen, NULL), FCI_OK);
+    EXPECT_EQ_U64(blen, 7U);
+    EXPECT_TRUE(buf != NULL && memcmp(buf, "keep-me", 7U) == 0);
+    free(buf);
+
+    /* A root argument that is itself a symlink to a directory must remove only
+     * the link, never the target directory or its contents. */
+    (void)snprintf(root_link, sizeof(root_link), ".fastci_t_rmtree_link_%llu",
+                   (unsigned long long)stamp);
+    EXPECT_TRUE(symlink(abs_ext, root_link) == 0);
+    EXPECT_EQ_U64(fci_remove_tree(root_link, &err), FCI_OK);
+    struct stat lst;
+    EXPECT_TRUE(lstat(root_link, &lst) != 0 && errno == ENOENT);
+    EXPECT_TRUE(fci_file_exists(ext_file));
+    EXPECT_TRUE(fci_file_exists(ext_link_target));
+
+    /* Missing paths are a successful no-op. */
+    EXPECT_EQ_U64(fci_path_join(missing, sizeof(missing), root, "never-existed"), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_tree(missing, &err), FCI_OK);
+
+    (void)fci_remove_tree(ext, NULL);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -17327,6 +17398,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_posix_nonregular_file_guard);
     RUN_TEST(test_posix_file_lock_serializes_threads);
     RUN_TEST(test_posix_fopen_exclusive_fdopen_failure_cleanup);
+    RUN_TEST(test_posix_remove_tree_symlink_safety);
 #endif
     RUN_TEST(test_multilang_wrap_cache);
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);
