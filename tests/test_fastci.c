@@ -1842,6 +1842,105 @@ static void test_link_cache_ld_script(void) {
 #endif
 }
 
+/* ---- 8g2. Thin archives reference external members that must be hashed ---- */
+static void test_link_cache_thin_archive(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *ar = fci_getenv("AR");
+    if (ar == NULL || ar[0] == '\0') ar = "ar";
+    const char *probe_cc[2] = {cc, "--version"};
+    const char *probe_ar[2] = {ar, "--version"};
+    if (!link_test_run(probe_cc, 2U) || !link_test_run(probe_ar, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], dep_src[FCI_MAX_PATH];
+    char dep_obj[FCI_MAX_PATH], libthin[FCI_MAX_PATH], main_src[FCI_MAX_PATH];
+    char main_obj[FCI_MAX_PATH], app[FCI_MAX_PATH], app2[FCI_MAX_PATH];
+    char direct[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_thin_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), root, "dep.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_obj, sizeof(dep_obj), root, "dep.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(libthin, sizeof(libthin), root, "libthin.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app2, sizeof(app2), root, "app2"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct, sizeof(direct), root, "direct"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *dep1 = "int dep(void) { return 1; }\n";
+    const char *dep2 = "int dep(void) { return 2; }\n";
+    const char *main_text = "int dep(void); int main(void) { return dep() == 1 ? 0 : 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_text, strlen(main_text), 0644U, &err), FCI_OK);
+    const char *cc_dep[5] = {cc, "-c", dep_src, "-o", dep_obj};
+    const char *cc_main[5] = {cc, "-c", main_src, "-o", main_obj};
+    const char *ar_argv[5] = {ar, "rcsT", libthin, dep_obj, NULL};
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    EXPECT_TRUE(link_test_run(cc_main, 5U));
+    if (!link_test_run(ar_argv, 4U)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    /* Toolchains without thin-archive support skip the regression. */
+    const char *probe_link[7] = {cc, main_obj, "-L", root, "-lthin", "-o", direct};
+    if (!link_test_run(probe_link, 7U)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[7] = {cc, main_obj, "-L", root, "-lthin", "-o", app};
+    const char *run_app[2] = {app, NULL};
+    fci_ccache_stats_t st1, st2, st3, st4, st5;
+    int code = -1;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 7U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 0);
+
+    /* Overwrite the object referenced by the thin archive without rebuilding
+     * the archive: its bytes (and command line) stay unchanged. */
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep2, strlen(dep2), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 7U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && !st2.cache_hit && fci_file_exists(app));
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 1);
+
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 7U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && st3.cache_hit && fci_file_exists(app));
+
+    /* Explicit thin archive inputs use the same transitive member hashing. */
+    const char *explicit_argv[6] = {cc, main_obj, libthin, "-o", app2, NULL};
+    const char *run_app2[2] = {app2, NULL};
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, explicit_argv, 5U, &st4, &err), FCI_OK);
+    EXPECT_EQ_U64(st4.exit_code, 0);
+    EXPECT_TRUE(st4.cacheable && !st4.cache_hit);
+    EXPECT_TRUE(link_test_exit(run_app2, 1U, &code) && code == 1);
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    EXPECT_EQ_U64(fci_remove_file(app2), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, explicit_argv, 5U, &st5, &err), FCI_OK);
+    EXPECT_EQ_U64(st5.exit_code, 0);
+    EXPECT_TRUE(st5.cacheable && !st5.cache_hit && fci_file_exists(app2));
+    EXPECT_TRUE(link_test_exit(run_app2, 1U, &code) && code == 0);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8h. Compiler specs files are inputs: a content change must not hit ---- */
 static void test_specs_file_change_not_cached(void) {
 #if !defined(FCI_OS_WINDOWS)
@@ -16639,6 +16738,7 @@ int main(int argc, char **argv) {
 #endif
     RUN_TEST(test_link_cache_library);
     RUN_TEST(test_link_cache_ld_script);
+    RUN_TEST(test_link_cache_thin_archive);
     RUN_TEST(test_link_filelist_not_cached);
     RUN_TEST(test_link_sanitizer_not_cached);
     RUN_TEST(test_link_script_attached_not_cached);

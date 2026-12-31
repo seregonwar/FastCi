@@ -1425,6 +1425,78 @@ static mut_result_t cat_link_script(mut_ctx_t *c) {
     return MUT_PASS;
 }
 
+/* Thin-archive mutation: the object referenced by a GNU thin archive is
+ * rebuilt in place while the archive and command line stay unchanged. */
+static mut_result_t cat_link_thin_archive(mut_ctx_t *c) {
+    if (!c->has_cc || !c->has_ar) return MUT_SKIP;
+    unsigned base = mut_value(c);
+    unsigned mut  = mut_other(c, base);
+    char depsrc[FCI_MAX_PATH], mainsrc[FCI_MAX_PATH];
+    char app[FCI_MAX_PATH], probe[FCI_MAX_PATH], text[256];
+    if (!mut_work_path(c, depsrc, sizeof(depsrc), "thin_dep.c") ||
+        !mut_work_path(c, mainsrc, sizeof(mainsrc), "thin_main.c") ||
+        !mut_work_path(c, app, sizeof(app), "thin_app" MUT_EXE_EXT) ||
+        !mut_work_path(c, probe, sizeof(probe), "thin_probe" MUT_EXE_EXT)) {
+        return MUT_FAIL;
+    }
+    (void)snprintf(text, sizeof(text), "int thin_dep(void) { return %u; }\n", base);
+    if (!mut_write_text(depsrc, text, 0644U)) return MUT_FAIL;
+    const char *main_text =
+        "int thin_dep(void); int main(void) { return thin_dep(); }\n";
+    if (!mut_write_text(mainsrc, main_text, 0644U)) return MUT_FAIL;
+
+    int code = 0;
+    if (!mut_compile(c, c->work, false, c->cc, NULL, 0U, "thin_dep.c", "thin_dep.o",
+                     &code) || code != 0 ||
+        !mut_compile(c, c->work, false, c->cc, NULL, 0U, "thin_main.c", "thin_main.o",
+                     &code) || code != 0) {
+        return MUT_FAIL;
+    }
+    const char *ar_argv[4] = {c->ar, "rcsT", "libthintest.a", "thin_dep.o"};
+    if (!mut_run_proc(c->work, ar_argv, 4U, &code, NULL, 0U) || code != 0) {
+        return MUT_FAIL;
+    }
+    const char *extra[2] = {"-L.", "-lthintest"};
+    if (!mut_link(c, c->work, false, c->cc, extra, 2U, "thin_main.o", "thin_probe",
+                  &code) || code != 0) {
+        return MUT_SKIP;
+    }
+    const char *run_probe[1] = {probe};
+    if (!mut_run_proc(c->work, run_probe, 1U, &code, NULL, 0U) ||
+        code != (int)base) {
+        return MUT_SKIP;
+    }
+
+    if (!mut_link(c, c->work, true, c->cc, extra, 2U, "thin_main.o", "thin_app",
+                  &code) || code != 0) {
+        return MUT_FAIL;
+    }
+    const char *run_app[1] = {app};
+    if (!mut_run_proc(c->work, run_app, 1U, &code, NULL, 0U) ||
+        code != (int)base) {
+        return MUT_FAIL;
+    }
+
+    (void)snprintf(text, sizeof(text), "int thin_dep(void) { return %u; }\n", mut);
+    if (!mut_write_text(depsrc, text, 0644U)) return MUT_FAIL;
+    if (!mut_compile(c, c->work, false, c->cc, NULL, 0U, "thin_dep.c", "thin_dep.o",
+                     &code) || code != 0) {
+        return MUT_FAIL;
+    }
+    if (fci_remove_file(app) != FCI_OK) return MUT_FAIL;
+    if (!mut_link(c, c->work, true, c->cc, extra, 2U, "thin_main.o", "thin_app",
+                  &code) || code != 0) {
+        return MUT_FAIL;
+    }
+    if (!mut_run_proc(c->work, run_app, 1U, &code, NULL, 0U) ||
+        code != (int)mut) {
+        (void)snprintf(c->detail, sizeof(c->detail),
+                       "stale cached link after thin archive member mutation");
+        return MUT_FAIL;
+    }
+    return MUT_PASS;
+}
+
 static const mut_category_t k_categories[] = {
     {"header",        cat_header},
     {"include_shadow", cat_shadow},
@@ -1445,7 +1517,8 @@ static const mut_category_t k_categories[] = {
     {"framework",     cat_framework},
     {"sysroot",       cat_sysroot},
     {"dep_scan",      cat_dep_scan},
-    {"link_script",   cat_link_script}
+    {"link_script",   cat_link_script},
+    {"link_thin_archive", cat_link_thin_archive}
 };
 
 static bool mut_probe(const char *tool) {

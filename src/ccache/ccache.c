@@ -36,6 +36,7 @@
 #  include <windows.h>
 #else
 #  include <dirent.h>
+#  include <fcntl.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
 #endif
@@ -2136,6 +2137,37 @@ static bool link_hash_ld_ref(const char *dir, const char *ref,
  * too, otherwise a glibc/library update leaves the link key unchanged. Both
  * absolute and relative (script-dir/CWD) filenames are followed; unresolved
  * file-looking references make the link uncacheable instead of stale. */
+static void link_path_dirname(const char *path, char *dir, size_t cap) {
+    if (cap == 0U) return;
+    const char *slash  = strrchr(path, '/');
+    const char *bslash = strrchr(path, '\\');
+    if (bslash != NULL && (slash == NULL || bslash > slash)) {
+        slash = bslash;
+    }
+    if (slash == NULL) {
+        dir[0] = '.';
+        dir[1] = '\0';
+        return;
+    }
+    size_t n = (size_t)(slash - path);
+    if (n == 0U) {
+        if (cap >= 2U) {
+            dir[0] = slash[0];
+            dir[1] = '\0';
+        } else {
+            dir[0] = '\0';
+        }
+        return;
+    }
+    if (n < cap) {
+        memcpy(dir, path, n);
+        dir[n] = '\0';
+    } else {
+        dir[0] = '.';
+        dir[1] = '\0';
+    }
+}
+
 static bool link_hash_ld_script(const char *path, const uint8_t *data, size_t len,
                                 fci_statcache_t *sc, fci_blake3_t *acc,
                                 bool *hash_error, unsigned depth,
@@ -2172,19 +2204,7 @@ static bool link_hash_ld_script(const char *path, const uint8_t *data, size_t le
     }
 
     char dir[FCI_MAX_PATH];
-    const char *slash = strrchr(path, '/');
-    const char *bslash = strrchr(path, '\\');
-    if (bslash != NULL && (slash == NULL || bslash > slash)) {
-        slash = bslash;
-    }
-    if (slash != NULL && (size_t)(slash - path) < sizeof(dir)) {
-        size_t dlen = (size_t)(slash - path);
-        memcpy(dir, path, dlen);
-        dir[dlen] = '\0';
-    } else {
-        dir[0] = '.';
-        dir[1] = '\0';
-    }
+    link_path_dirname(path, dir, sizeof(dir));
 
     enum {
         LINK_LD_PEND_NONE = 0,
@@ -2289,8 +2309,185 @@ static bool link_hash_ld_script(const char *path, const uint8_t *data, size_t le
     return true;
 }
 
-/* Hash the transitive contents of a linker script input. Returns false only
- * when an input cannot be safely modeled; ordinary binary inputs return true. */
+enum {
+    LINK_SCRIPT_MAX_BYTES     = 64U * 1024U,
+    LINK_THIN_ARCHIVE_MAX     = 16U * 1024U * 1024U,
+    LINK_THIN_MEMBER_MAX      = 100000U
+};
+
+static bool link_read_file_prefix(const char *path, uint8_t *out, size_t n) {
+#if defined(FCI_OS_WINDOWS)
+    char wbuf[FCI_MAX_PATH + 16U];
+    const char *wp = fci_path_long(path, wbuf, sizeof(wbuf));
+    HANDLE h = CreateFileA(wp, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD got = 0U;
+    bool ok = ReadFile(h, out, (DWORD)n, &got, NULL) != 0 && got == (DWORD)n;
+    CloseHandle(h);
+    return ok;
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return false;
+    }
+    size_t got = 0U;
+    while (got < n) {
+        ssize_t r = read(fd, out + got, n - got);
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
+    (void)close(fd);
+    return got == n;
+#endif
+}
+
+static bool link_ld_decimal(const uint8_t *field, size_t n, uint64_t *out) {
+    size_t i = 0U;
+    while (i < n && (field[i] == ' ' || field[i] == '\t')) i++;
+    uint64_t v = 0U;
+    bool any = false;
+    while (i < n && field[i] >= '0' && field[i] <= '9') {
+        unsigned d = (unsigned)(field[i] - '0');
+        if (v > (UINT64_MAX - d) / 10U) return false;
+        v = v * 10U + d;
+        any = true;
+        i++;
+    }
+    while (i < n && (field[i] == ' ' || field[i] == '\t' || field[i] == '\0')) i++;
+    if (!any || i != n) return false;
+    *out = v;
+    return true;
+}
+
+static bool link_thin_name_at(const uint8_t *tab, size_t tab_len, uint64_t off,
+                              char *out, size_t cap) {
+    if (tab == NULL || off >= (uint64_t)tab_len) {
+        return false;
+    }
+    size_t s = (size_t)off;
+    size_t e = s;
+    while (e < tab_len && tab[e] != '\n' && tab[e] != '\0') e++;
+    size_t len = e - s;
+    if (len > 0U && tab[s + len - 1U] == '/') len--;
+    if (len == 0U || len + 1U > cap) {
+        return false;
+    }
+    memcpy(out, tab + s, len);
+    out[len] = '\0';
+    return true;
+}
+
+/* GNU/LLVM thin archives store member paths instead of member bytes, so the
+ * archive digest alone does not change when a referenced object is rebuilt.
+ * Hash every external member's content (transitively) or make the link
+ * uncacheable when the thin archive cannot be parsed/resolved. */
+static bool link_hash_thin_archive(const char *path, const uint8_t *data, size_t len,
+                                   fci_statcache_t *sc, fci_blake3_t *acc,
+                                   bool *hash_error, unsigned depth,
+                                   const link_resolve_t *resolve) {
+    if (len < 8U || memcmp(data, "!<thin>\n", 8U) != 0) {
+        return true;
+    }
+    if (depth >= 8U) {
+        *hash_error = true;
+        return false;
+    }
+    char dir[FCI_MAX_PATH];
+    link_path_dirname(path, dir, sizeof(dir));
+
+    const uint8_t *longtab = NULL;
+    size_t         longlen = 0U;
+    size_t         pos     = 8U;
+    unsigned       members = 0U;
+    while (pos < len) {
+        if (len - pos < 60U || data[pos + 58U] != (uint8_t)'`' ||
+            data[pos + 59U] != (uint8_t)'\n') {
+            *hash_error = true;
+            return false;
+        }
+        const uint8_t *hdr = data + pos;
+        char           name[17];
+        size_t         nn = 16U;
+        while (nn > 0U && (hdr[nn - 1U] == ' ' || hdr[nn - 1U] == '\0')) nn--;
+        memcpy(name, hdr, nn);
+        name[nn] = '\0';
+        uint64_t msize = 0U;
+        if (!link_ld_decimal(hdr + 48U, 10U, &msize)) {
+            *hash_error = true;
+            return false;
+        }
+        pos += 60U;
+
+        bool symtab = strcmp(name, "/") == 0 || strcmp(name, "/SYM64/") == 0 ||
+                      strcmp(name, "//SYM64/") == 0;
+        bool ltab = strcmp(name, "//") == 0;
+        if (symtab || ltab) {
+            if (msize > (uint64_t)(len - pos)) {
+                *hash_error = true;
+                return false;
+            }
+            if (ltab) {
+                longtab = data + pos;
+                longlen = (size_t)msize;
+            }
+            pos += (size_t)msize;
+            if ((pos & 1U) != 0U && pos < len) pos++;
+            continue;
+        }
+
+        char member[FCI_MAX_PATH];
+        if (name[0] == '/' && name[1] >= '0' && name[1] <= '9') {
+            uint64_t off = 0U;
+            for (const char *q = name + 1; *q != '\0'; ++q) {
+                if (*q < '0' || *q > '9') {
+                    *hash_error = true;
+                    return false;
+                }
+                unsigned d = (unsigned)(*q - '0');
+                if (off > (UINT64_MAX - d) / 10U) {
+                    *hash_error = true;
+                    return false;
+                }
+                off = off * 10U + d;
+            }
+            if (!link_thin_name_at(longtab, longlen, off, member, sizeof(member))) {
+                *hash_error = true;
+                return false;
+            }
+        } else if (name[0] == '/' || name[0] == '#' || name[0] == '\0') {
+            *hash_error = true;
+            return false;
+        } else {
+            size_t ml = strlen(name);
+            while (ml > 0U && name[ml - 1U] == '/') name[--ml] = '\0';
+            if (ml == 0U || ml + 1U > sizeof(member)) {
+                *hash_error = true;
+                return false;
+            }
+            memcpy(member, name, ml + 1U);
+        }
+        if (++members > LINK_THIN_MEMBER_MAX) {
+            *hash_error = true;
+            return false;
+        }
+        if (!link_hash_ld_ref(dir, member, sc, acc, hash_error, depth, resolve)) {
+            return false;
+        }
+    }
+    if (pos != len) {
+        *hash_error = true;
+        return false;
+    }
+    return true;
+}
+
+/* Hash the transitive contents of a linker script or thin archive input.
+ * Returns false only when an input cannot be safely modeled; ordinary binary
+ * inputs return true. */
 static bool link_hash_file_refs(const char *path, fci_statcache_t *sc,
                                 fci_blake3_t *acc, bool *hash_error, unsigned depth,
                                 const link_resolve_t *resolve) {
@@ -2300,17 +2497,48 @@ static bool link_hash_file_refs(const char *path, fci_statcache_t *sc,
     }
     fci_stat_t st;
     if (fci_stat(path, &st) != FCI_OK || !st.exists || st.is_dir ||
-        st.size < 4U || st.size > 64U * 1024U) {
+        st.size < 4U) {
         return true;
+    }
+    if (st.size <= (uint64_t)LINK_SCRIPT_MAX_BYTES) {
+        uint8_t *data = NULL;
+        size_t   len  = 0U;
+        if (fci_read_file(path, LINK_SCRIPT_MAX_BYTES, &data, &len, NULL) != FCI_OK ||
+            data == NULL) {
+            free(data);
+            return true;
+        }
+        bool ok;
+        if (len >= 8U && memcmp(data, "!<thin>\n", 8U) == 0) {
+            ok = link_hash_thin_archive(path, data, len, sc, acc, hash_error, depth,
+                                        resolve);
+        } else {
+            ok = link_hash_ld_script(path, data, len, sc, acc, hash_error, depth,
+                                     resolve);
+        }
+        free(data);
+        return ok;
+    }
+
+    uint8_t magic[8];
+    if (!link_read_file_prefix(path, magic, sizeof(magic)) ||
+        memcmp(magic, "!<thin>\n", 8U) != 0) {
+        return true;
+    }
+    if (st.size > (uint64_t)LINK_THIN_ARCHIVE_MAX) {
+        *hash_error = true;
+        return false;
     }
     uint8_t *data = NULL;
     size_t   len  = 0U;
-    if (fci_read_file(path, 64U * 1024U, &data, &len, NULL) != FCI_OK || data == NULL) {
+    if (fci_read_file(path, LINK_THIN_ARCHIVE_MAX, &data, &len, NULL) != FCI_OK ||
+        data == NULL || len < 8U) {
         free(data);
-        return true;
+        *hash_error = true;
+        return false;
     }
-    bool ok = link_hash_ld_script(path, data, len, sc, acc, hash_error, depth,
-                                  resolve);
+    bool ok = link_hash_thin_archive(path, data, len, sc, acc, hash_error, depth,
+                                     resolve);
     free(data);
     return ok;
 }
