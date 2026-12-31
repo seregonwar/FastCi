@@ -1741,9 +1741,14 @@ static bool link_wl_unsupported(const char *arg) {
         "-lazy_framework", "-upward_framework",
         "--library", "--library-path",
         "-Map", "-map", "--dependency-file", "--output-def",
-        "--output-exp", "--object_path_lto", "--pdb"
+        "--output-exp", "--object_path_lto", "--pdb",
+        "--sysroot", "-sysroot", "-syslibroot", "--syslibroot",
+        "-rpath-link", "--rpath-link", "--plugin", "-plugin",
+        "--load", "-load", "--symbol-ordering-file",
+        "--call-graph-ordering-file", "--why-extract"
     };
-    if (strcmp(arg, "-T") == 0) {
+    if (strcmp(arg, "-T") == 0 || strcmp(arg, "-R") == 0 ||
+        (arg[0] == '-' && arg[1] == 'R' && arg[2] != '\0')) {
         return true;
     }
     /* Reject linker response files (-Wl,@file, @file) and -Wl,-L / -Wl,-l passthroughs
@@ -1794,6 +1799,203 @@ static bool link_wl_unsupported(const char *arg) {
         }
     }
     return false;
+}
+
+/* Classify one linker argument passed through -Wl, or -Xlinker. Linker options
+ * that can read additional files, load plugins or write extra side outputs are
+ * rejected by link_wl_unsupported above. The remaining options are split into
+ * ones that take no operand, ones that consume the following linker token as a
+ * literal value, and bare file inputs which must be hashed by content.
+ * Unknown options fail closed (uncacheable) instead of being silently ignored. */
+static int link_ld_opt_kind(const char *tok) {
+    static const char *const k_noarg[] = {
+        "-(", "-)", "-t",
+        "--whole-archive", "--no-whole-archive",
+        "--start-group", "--end-group", "--start-lib", "--end-lib",
+        "--as-needed", "--no-as-needed",
+        "--copy-dt-needed-entries", "--no-copy-dt-needed-entries",
+        "--push-state", "--pop-state",
+        "--add-needed", "--no-add-needed",
+        "-Bstatic", "-Bdynamic", "-Bgroup", "-Bshareable", "-Bforcearchive",
+        "--shared", "-shared", "--static", "-static",
+        "--pie", "-pie", "--no-pie", "-no-pie",
+        "--static-pie", "-static-pie",
+        "-r", "--relocatable", "-i",
+        "-s", "--strip-all", "-S", "--strip-debug", "--strip-dwo",
+        "-x", "--discard-all", "-X", "--discard-locals",
+        "-N", "--omagic", "-n", "--nmagic", "-d", "-dc", "-dp",
+        "-q", "--emit-relocs", "-M", "--print-map", "--cref",
+        "--gc-sections", "--no-gc-sections", "--gc-keep-exported",
+        "--check-sections", "--no-check-sections", "--sort-common",
+        "--no-define-common", "--define-common",
+        "--no-keep-memory", "--reduce-memory-overheads",
+        "--allow-shlib-undefined", "--no-allow-shlib-undefined",
+        "--allow-multiple-definition", "--no-allow-multiple-definition",
+        "--no-undefined", "--undefined-version", "--no-undefined-version",
+        "--fatal-warnings", "--no-fatal-warnings",
+        "--warn-common", "--no-warn-common",
+        "--warn-constructors", "--no-warn-constructors",
+        "--warn-execstack", "--no-warn-execstack",
+        "--error-execstack", "--no-error-execstack",
+        "--warn-multiple-gp", "--no-warn-multiple-gp",
+        "--warn-once", "--no-warn-once",
+        "--warn-section-align", "--no-warn-section-align",
+        "--warn-shared-textrel", "--no-warn-shared-textrel",
+        "--warn-unresolved-symbols", "--no-warn-unresolved-symbols",
+        "--warn-rwx-segments", "--no-warn-rwx-segments",
+        "--warn-mismatch", "--no-warn-mismatch",
+        "--enable-new-dtags", "--disable-new-dtags",
+        "--export-dynamic", "-E", "--no-export-dynamic",
+        "--dynamic-list-data", "--eh-frame-hdr", "--no-eh-frame-hdr",
+        "--enable-relro", "--disable-relro",
+        "--rosegment", "--no-rosegment", "--noinhibit-exec",
+        "--print-gc-sections", "--no-print-gc-sections",
+        "--print-memory-usage", "--no-print-memory-usage",
+        "--trace", "--verbose", "-V", "--version", "-v", "--help",
+        "--demangle", "--no-demangle",
+        "--default-imported-symver", "--no-default-imported-symver",
+        "--unique", "--use-android-relr-tags", "--no-use-android-relr-tags",
+        "--no-ld-generated-unwind-info", "--relax", "--no-relax",
+        "--no-gnu-unique", "--apply-dynamic-relocs", "--no-apply-dynamic-relocs",
+        "--no-color", "--build-id", "--color", "--threads", "--stats",
+        "--enable-auto-image-base", "--disable-auto-image-base",
+        "--enable-auto-import", "--disable-auto-import",
+        "--enable-runtime-pseudo-reloc", "--disable-runtime-pseudo-reloc",
+        "--enable-reloc-section", "--disable-reloc-section",
+        "--dynamicbase", "--disable-dynamicbase",
+        "--high-entropy-va", "--disable-high-entropy-va",
+        "--nxcompat", "--disable-nxcompat",
+        "--tsaware", "--disable-tsaware",
+        "--large-address-aware", "--disable-large-address-aware",
+        "--enable-stdcall-fixup", "--disable-stdcall-fixup",
+        "--export-all-symbols", "--exclude-all-symbols",
+        "--insert-timestamp", "--no-insert-timestamp", "--dll",
+        "--dead_strip", "-dead_strip",
+        "--dead_strip_dylibs", "-dead_strip_dylibs",
+        "-no_dead_strip_inits_and_terms", "-flat_namespace",
+        "-two_levelnamespace", "-single_module", "-multi_module",
+        "-no_weak_imports", "-bind_at_load", "-dynamic", "-dylib",
+        "-bundle", "-execute", "-preload", "-all_load", "-ObjC"
+    };
+    static const char *const k_value[] = {
+        "-e", "--entry", "-u", "--undefined", "--require-defined",
+        "-init", "--init", "-fini", "--fini", "-z",
+        "-rpath", "--rpath", "-soname", "-h", "--soname",
+        "-b", "--format", "-m", "--emulation", "-A", "--architecture",
+        "--dynamic-linker", "-dynamic-linker",
+        "--hash-style", "--sort-section", "--orphan-handling",
+        "--section-start", "--defsym", "--wrap",
+        "--exclude-libs", "--exclude-symbols", "--auxiliary", "--filter",
+        "--export-dynamic-symbol",
+        "--image-base", "--stack", "--subsystem",
+        "--major-image-version", "--minor-image-version",
+        "--major-os-version", "--minor-os-version",
+        "--major-subsystem-version", "--minor-subsystem-version",
+        "--file-alignment", "--section-alignment", "--heap",
+        "-install_name", "--install_name",
+        "-compatibility_version", "--compatibility_version",
+        "-current_version", "--current_version",
+        "-weak_reference_mismatches", "--weak_reference_mismatches", "-arch"
+    };
+    static const char *const k_attached[] = {
+        "--entry=", "--undefined=", "--require-defined=",
+        "--init=", "--fini=", "--rpath=", "--soname=",
+        "--dynamic-linker=", "--hash-style=", "--sort-section=",
+        "--orphan-handling=", "--section-start=", "--defsym=", "--wrap=",
+        "--exclude-libs=", "--exclude-symbols=", "--auxiliary=", "--filter=",
+        "--export-dynamic-symbol=", "--build-id=", "--color=",
+        "--pack-dyn-relocs=", "--thread-count=", "--threads=",
+        "--image-base=", "--stack=", "--subsystem=",
+        "--major-image-version=", "--minor-image-version=",
+        "--major-os-version=", "--minor-os-version=",
+        "--major-subsystem-version=", "--minor-subsystem-version=",
+        "--file-alignment=", "--section-alignment=", "--heap=",
+        "-install_name=", "--install_name=",
+        "-compatibility_version=", "--compatibility_version=",
+        "-current_version=", "--current_version=",
+        "-weak_reference_mismatches=", "--weak_reference_mismatches=",
+        "-rpath=", "-soname=", "-h=", "-z=",
+        "-Ttext=", "-Tdata=", "-Tbss=", "-Ttext-segment=", "-Tsection-start=",
+        "--enable-auto-image-base=", "-e=", "-u=", "-b=", "-m=", "-A=",
+        "-init=", "-fini=", "-arch="
+    };
+    for (size_t i = 0U; i < sizeof(k_noarg) / sizeof(k_noarg[0]); ++i) {
+        if (strcmp(tok, k_noarg[i]) == 0) return 1;
+    }
+    for (size_t i = 0U; i < sizeof(k_value) / sizeof(k_value[0]); ++i) {
+        if (strcmp(tok, k_value[i]) == 0) return 2;
+    }
+    for (size_t i = 0U; i < sizeof(k_attached) / sizeof(k_attached[0]); ++i) {
+        size_t n = strlen(k_attached[i]);
+        if (strncmp(tok, k_attached[i], n) == 0 && tok[n] != '\0') return 1;
+    }
+    for (size_t i = 0U; i < sizeof(k_value) / sizeof(k_value[0]); ++i) {
+        size_t n = strlen(k_value[i]);
+        if (strncmp(tok, k_value[i], n) == 0 && tok[n] == '=' && tok[n + 1U] != '\0') {
+            return 1;
+        }
+    }
+    if (tok[0] == '-' && tok[1] == 'z' && tok[2] != '\0') {
+        return 1; /* -z<keyword> joined form, no file operand */
+    }
+    return 0;
+}
+
+typedef struct {
+    bool pending_value;
+} link_ld_state_t;
+
+typedef enum {
+    LINK_TOK_BAD = 0,
+    LINK_TOK_STRING,
+    LINK_TOK_FILE
+} link_tok_action_t;
+
+static link_tok_action_t link_ld_next_action(link_ld_state_t *st, const char *tok) {
+    if (tok == NULL || tok[0] == '\0') {
+        return LINK_TOK_BAD;
+    }
+    if (st->pending_value) {
+        st->pending_value = false;
+        return LINK_TOK_STRING;
+    }
+    if (tok[0] == '-') {
+        if (link_wl_unsupported(tok)) {
+            return LINK_TOK_BAD;
+        }
+        int kind = link_ld_opt_kind(tok);
+        if (kind == 1) {
+            return LINK_TOK_STRING;
+        }
+        if (kind == 2) {
+            st->pending_value = true;
+            return LINK_TOK_STRING;
+        }
+        return LINK_TOK_BAD;
+    }
+    return LINK_TOK_FILE;
+}
+
+/* Extract the next comma-separated segment of a -Wl, argument. Returns 1 on a
+ * segment, 0 at the end, and -1 for an empty/oversized/trailing segment. */
+static int link_wl_next_segment(const char *arg, size_t *pos, char *out, size_t cap) {
+    const char *s = arg + *pos;
+    if (*s == '\0') {
+        return 0;
+    }
+    const char *comma = strchr(s, ',');
+    size_t      len   = (comma != NULL) ? (size_t)(comma - s) : strlen(s);
+    if (len == 0U || len >= cap || (comma != NULL && comma[1] == '\0')) {
+        return -1;
+    }
+    memcpy(out, s, len);
+    out[len] = '\0';
+    if (comma != NULL) {
+        *pos = (size_t)(comma - arg) + 1U;
+    } else {
+        *pos = strlen(arg);
+    }
+    return 1;
 }
 
 typedef struct {
@@ -2561,6 +2763,56 @@ static bool link_hash_file_refs(const char *path, fci_statcache_t *sc,
                                      resolve);
     free(data);
     return ok;
+}
+
+/* Hash a file input named by a linker option stream (-Wl, or -Xlinker).
+ * Existence and content are checked directly; bare filenames are also resolved
+ * through the linker search paths. Archives/scripts recurse through
+ * link_hash_file_refs so thin archives and ld scripts invalidate the key. */
+static bool link_hash_linker_file(const char *path, fci_statcache_t *sc,
+                                  fci_blake3_t *acc, bool *hash_error,
+                                  const link_resolve_t *resolve) {
+    fci_stat_t st;
+    if (fci_stat(path, &st) == FCI_OK && st.exists && !st.is_dir) {
+        fci_digest_t fd;
+        fci_err_t    herr;
+        fci_err_clear(&herr);
+        if (fci_statcache_hash_file(sc, path, &fd, NULL, NULL, &herr) != FCI_OK) {
+            *hash_error = true;
+            return false;
+        }
+        hash_str(acc, "linker-input");
+        fci_blake3_update(acc, fd.bytes, 32U);
+        bool refs_herr = false;
+        if (!link_hash_file_refs(path, sc, acc, &refs_herr, 0U, resolve) ||
+            refs_herr) {
+            *hash_error = true;
+            return false;
+        }
+        return true;
+    }
+    if (strchr(path, '/') == NULL && strchr(path, '\\') == NULL &&
+        resolve != NULL && resolve->parse_argv != NULL &&
+        strlen(path) + 2U < FCI_MAX_PATH) {
+        char exact[FCI_MAX_PATH];
+        exact[0] = ':';
+        (void)snprintf(exact + 1, sizeof(exact) - 1U, "%s", path);
+        fci_digest_t ld;
+        bool         herr = false;
+        if (link_library_digest(resolve->parse_argv, resolve->parse_argc, exact,
+                                sc, resolve->defaults, &ld, &herr, 0U)) {
+            hash_str(acc, "linker-search");
+            hash_str(acc, path);
+            fci_blake3_update(acc, ld.bytes, 32U);
+            return true;
+        }
+        if (herr) {
+            *hash_error = true;
+            return false;
+        }
+    }
+    *hash_error = true;
+    return false;
 }
 
 static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
@@ -3388,6 +3640,8 @@ static void link_fuse_ld_hash(fci_blake3_t *h, const char *const *argv, size_t a
     fci_blake3_update(h, meta, 16U);
 }
 
+static void cc_hash_diag_and_codegen_env(fci_blake3_t *h);
+
 static bool try_exec_link(const fci_ccache_opts_t *opts,
                           const char *const *argv, size_t argc,
                           const char *const *parse_argv, size_t parse_argc,
@@ -3408,8 +3662,19 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     bool              has_object  = false;
     bool              bad         = false;
 
+    link_ld_state_t ld_state;
+    memset(&ld_state, 0, sizeof(ld_state));
+    char ld_tok[FCI_MAX_PATH];
+
     for (size_t i = 1U; i < parse_argc && !bad; ++i) {
-        const char *a = parse_argv[i];
+        const char *a    = parse_argv[i];
+        bool        is_wl = strncmp(a, "-Wl,", 4U) == 0;
+        bool        is_xl = strcmp(a, "-Xlinker") == 0 ||
+                            strncmp(a, "-Xlinker=", 9U) == 0;
+        if (ld_state.pending_value && !is_wl && !is_xl) {
+            bad = true;
+            break;
+        }
         if (strcmp(a, "-o") == 0) {
             if (i + 1U >= parse_argc) {
                 return false;
@@ -3421,7 +3686,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
             link_out = a + 2;
             continue;
         }
-        if (strncmp(a, "-Wl,", 4U) == 0) {
+        if (is_wl) {
             char tmp[FCI_MAX_PATH];
             int  m = link_wl_output(a, "--out-implib", tmp, sizeof(tmp));
             if (m != 0) {
@@ -3438,21 +3703,59 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
                 ++extra_count;
                 continue;
             }
-            if (link_wl_unsupported(a)) {
+            if (link_wl_unsupported(a) || a[4] == '\0') {
+                bad = true;
+                break;
+            }
+            size_t pos  = 4U;
+            int    have = 0;
+            int    sr   = 0;
+            while ((sr = link_wl_next_segment(a, &pos, ld_tok, sizeof(ld_tok))) > 0) {
+                have = 1;
+                link_tok_action_t act = link_ld_next_action(&ld_state, ld_tok);
+                if (act == LINK_TOK_BAD) {
+                    bad = true;
+                    break;
+                }
+                if (act == LINK_TOK_FILE) {
+                    ++input_count;
+                    if (link_input_ext(ld_tok)) {
+                        has_object = true;
+                    }
+                }
+            }
+            if (bad || sr < 0 || !have) {
                 bad = true;
                 break;
             }
             continue;
         }
-        if (strcmp(a, "-Xlinker") == 0) {
-            if (i + 1U >= parse_argc) {
+        if (is_xl) {
+            const char *xarg;
+            if (strcmp(a, "-Xlinker") == 0) {
+                if (i + 1U >= parse_argc) {
+                    bad = true;
+                    break;
+                }
+                xarg = parse_argv[++i];
+            } else {
+                xarg = a + 9U;
+            }
+            if (xarg[0] == '\0' || link_wl_unsupported(xarg) ||
+                cc_ascii_icontains(xarg, "--out-implib")) {
                 bad = true;
                 break;
             }
-            const char *xarg = parse_argv[++i];
-            if (link_wl_unsupported(xarg) || cc_ascii_icontains(xarg, "--out-implib")) {
+            link_tok_action_t act = link_ld_next_action(&ld_state, xarg);
+            if (act == LINK_TOK_BAD) {
                 bad = true;
                 break;
+            }
+            if (act == LINK_TOK_FILE) {
+                ++input_count;
+                if (link_input_ext(xarg)) {
+                    has_object = true;
+                }
             }
             continue;
         }
@@ -3518,6 +3821,9 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
         }
     }
 
+    if (ld_state.pending_value) {
+        bad = true;
+    }
     if (bad || link_out == NULL || link_out[0] == '\0' ||
         !has_object || input_count == 0U) {
         return false;
@@ -3608,7 +3914,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     hash_str(&lh, out_base);
 
     static const char *const k_link_env[] = {
-        "LIBRARY_PATH", "LD_LIBRARY_PATH", "COMPILER_PATH",
+        "LIBRARY_PATH", "LD_LIBRARY_PATH", "LD_RUN_PATH", "COMPILER_PATH",
         "GCC_EXEC_PREFIX", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE"
     };
     for (size_t i = 0U; i < sizeof(k_link_env) / sizeof(k_link_env[0]); ++i) {
@@ -3620,6 +3926,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
             hash_str(&lh, ev);
         }
     }
+    cc_hash_diag_and_codegen_env(&lh);
 
     bool ok = true;
     link_fuse_ld_hash(&lh, parse_argv, parse_argc, &ok);
@@ -3630,6 +3937,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
             ok = false;
         }
     }
+    memset(&ld_state, 0, sizeof(ld_state));
     for (size_t i = 1U; i < parse_argc && ok; ++i) {
         const char *a = parse_argv[i];
         if (strcmp(a, "-o") == 0) {
@@ -3645,7 +3953,67 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
                 hash_str(&lh, "out-implib");
                 continue;
             }
-            hash_str(&lh, a);
+            if (a[4] == '\0') {
+                ok = false;
+                break;
+            }
+            size_t pos  = 4U;
+            int    have = 0;
+            int    sr   = 0;
+            while ((sr = link_wl_next_segment(a, &pos, ld_tok, sizeof(ld_tok))) > 0) {
+                have = 1;
+                link_tok_action_t act = link_ld_next_action(&ld_state, ld_tok);
+                if (act == LINK_TOK_BAD) {
+                    ok = false;
+                    break;
+                }
+                if (act == LINK_TOK_STRING) {
+                    hash_str(&lh, "linker-arg");
+                    hash_str(&lh, ld_tok);
+                } else {
+                    hash_str(&lh, "linker-file");
+                    bool fherr = false;
+                    if (!link_hash_linker_file(ld_tok, sc, &lh, &fherr, &resolve) ||
+                        fherr) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok && (sr < 0 || !have)) {
+                ok = false;
+            }
+            continue;
+        }
+        if (strcmp(a, "-Xlinker") == 0 || strncmp(a, "-Xlinker=", 9U) == 0) {
+            const char *xarg;
+            if (strcmp(a, "-Xlinker") == 0) {
+                if (i + 1U >= parse_argc) {
+                    ok = false;
+                    break;
+                }
+                xarg = parse_argv[++i];
+            } else {
+                xarg = a + 9U;
+            }
+            link_tok_action_t act = link_ld_next_action(&ld_state, xarg);
+            if (act == LINK_TOK_BAD) {
+                ok = false;
+                break;
+            }
+            hash_str(&lh, "linker-arg");
+            hash_str(&lh, "-Xlinker");
+            if (act == LINK_TOK_STRING) {
+                hash_str(&lh, xarg);
+            } else {
+                hash_str(&lh, "linker-file");
+                bool fherr = false;
+                if (!link_hash_linker_file(xarg, sc, &lh, &fherr, &resolve) ||
+                    fherr) {
+                    ok = false;
+                    break;
+                }
+            }
             continue;
         }
         if (strcmp(a, "-L") == 0) {

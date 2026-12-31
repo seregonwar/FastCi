@@ -1603,6 +1603,232 @@ static void test_link_cache(void) {
 #endif
 }
 
+/* ---- 8b2. Linker file inputs in -Wl, segments and -Xlinker values ---- */
+static void test_link_cache_linker_arg_inputs(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *ar = fci_getenv("AR");
+    if (ar == NULL || ar[0] == '\0') ar = "ar";
+    const char *probe_cc[2] = {cc, "--version"};
+    const char *probe_ar[2] = {ar, "--version"};
+    if (!link_test_run(probe_cc, 2U) || !link_test_run(probe_ar, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], dep_src[FCI_MAX_PATH];
+    char dep_obj[FCI_MAX_PATH], main_src[FCI_MAX_PATH], main_obj[FCI_MAX_PATH];
+    char lib[FCI_MAX_PATH], libimpl[FCI_MAX_PATH], script[FCI_MAX_PATH];
+    char app[FCI_MAX_PATH], direct[FCI_MAX_PATH];
+    char wl_whole[FCI_MAX_PATH * 2U], wl_plain[FCI_MAX_PATH + 16U];
+    char wl_script[FCI_MAX_PATH + 16U];
+    (void)snprintf(root, sizeof(root), ".fastci_t_linkargs_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), root, "dep.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_obj, sizeof(dep_obj), root, "dep.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lib, sizeof(lib), root, "libdep.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(libimpl, sizeof(libimpl), root, "libimpl.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(script, sizeof(script), root, "dep.ld"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(direct, sizeof(direct), root, "direct"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *dep1 = "int fci_dep(void) { return 17; }\n";
+    const char *dep2 = "int fci_dep(void) { return 29; }\n";
+    const char *main_text = "int fci_dep(void); int main(void) { return fci_dep(); }\n";
+    const char *script_text = "GROUP ( \"libimpl.a\" )\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_text, strlen(main_text),
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(script, script_text, strlen(script_text),
+                                        0644U, &err), FCI_OK);
+    const char *cc_dep[5] = {cc, "-c", dep_src, "-o", dep_obj};
+    const char *cc_main[5] = {cc, "-c", main_src, "-o", main_obj};
+    EXPECT_TRUE(link_test_run(cc_main, 5U));
+
+    (void)snprintf(wl_whole, sizeof(wl_whole),
+                   "-Wl,--whole-archive,%s,--no-whole-archive", lib);
+    (void)snprintf(wl_plain, sizeof(wl_plain), "-Wl,%s", lib);
+    (void)snprintf(wl_script, sizeof(wl_script), "-Wl,%s", script);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *run_app[1] = {app};
+    int code = -1;
+
+    for (unsigned form = 0U; form < 3U; ++form) {
+        const char *extra[2];
+        size_t      extra_n = 1U;
+        if (form == 0U) {
+            extra[0] = wl_whole;
+        } else if (form == 1U) {
+            extra[0] = wl_plain;
+        } else {
+            extra[0] = "-Xlinker";
+            extra[1] = lib;
+            extra_n  = 2U;
+        }
+        const char *link_argv[8];
+        size_t      n = 0U;
+        link_argv[n++] = cc;
+        link_argv[n++] = main_obj;
+        for (size_t i = 0U; i < extra_n; ++i) link_argv[n++] = extra[i];
+        link_argv[n++] = "-o";
+        link_argv[n++] = app;
+        link_argv[n]   = NULL;
+
+        EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err),
+                      FCI_OK);
+        EXPECT_TRUE(link_test_run(cc_dep, 5U));
+        const char *ar_argv[5] = {ar, "rcs", lib, dep_obj};
+        EXPECT_TRUE(link_test_run(ar_argv, 4U));
+
+        const char *probe_argv[8];
+        size_t      pn = 0U;
+        probe_argv[pn++] = cc;
+        probe_argv[pn++] = main_obj;
+        for (size_t i = 0U; i < extra_n; ++i) probe_argv[pn++] = extra[i];
+        probe_argv[pn++] = "-o";
+        probe_argv[pn++] = direct;
+        probe_argv[pn]   = NULL;
+        if (!link_test_run(probe_argv, pn)) {
+            continue;
+        }
+
+        (void)fci_remove_file(app);
+        fci_ccache_stats_t st1, st2, st3;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, n, &st1, &err), FCI_OK);
+        EXPECT_EQ_U64(st1.exit_code, 0);
+        EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 17);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep2, strlen(dep2), 0644U, &err),
+                      FCI_OK);
+        EXPECT_TRUE(link_test_run(cc_dep, 5U));
+        EXPECT_TRUE(link_test_run(ar_argv, 4U));
+        EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, n, &st2, &err), FCI_OK);
+        EXPECT_EQ_U64(st2.exit_code, 0);
+        EXPECT_TRUE(st2.cacheable && !st2.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 29);
+
+        EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, n, &st3, &err), FCI_OK);
+        EXPECT_EQ_U64(st3.exit_code, 0);
+        EXPECT_TRUE(st3.cacheable && st3.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 29);
+    }
+
+    /* A GNU ld script passed through -Wl, must recurse into its archive. */
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err),
+                  FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    const char *arl_argv[5] = {ar, "rcs", libimpl, dep_obj};
+    EXPECT_TRUE(link_test_run(arl_argv, 4U));
+    const char *script_probe[7] = {cc, main_obj, "-L", root, wl_script, "-o", direct};
+    if (link_test_run(script_probe, 7U)) {
+        const char *script_argv[7] = {cc, main_obj, "-L", root, wl_script, "-o", app};
+        (void)fci_remove_file(app);
+        fci_ccache_stats_t s1, s2;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, script_argv, 7U, &s1, &err), FCI_OK);
+        EXPECT_EQ_U64(s1.exit_code, 0);
+        EXPECT_TRUE(s1.cacheable && !s1.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 17);
+
+        EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep2, strlen(dep2), 0644U, &err),
+                      FCI_OK);
+        EXPECT_TRUE(link_test_run(cc_dep, 5U));
+        EXPECT_TRUE(link_test_run(arl_argv, 4U));
+        EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, script_argv, 7U, &s2, &err), FCI_OK);
+        EXPECT_EQ_U64(s2.exit_code, 0);
+        EXPECT_TRUE(s2.cacheable && !s2.cache_hit);
+        EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 29);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 8b3. Link key includes LD_RUN_PATH and diagnostic/locale env ---- */
+static void test_link_cache_env_key(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe_cc[2] = {cc, "--version"};
+    if (!link_test_run(probe_cc, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    char app[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_linkenv_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cdir, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *text = "int main(void) { return 0; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, text, strlen(text), 0644U, &err), FCI_OK);
+    const char *cc_src[5] = {cc, "-c", src, "-o", obj};
+    EXPECT_TRUE(link_test_run(cc_src, 5U));
+
+    test_env_slot_t slot[2];
+    slot[0].name = "LD_RUN_PATH";
+    slot[1].name = "LANG";
+    test_env_save_all(slot, 2U);
+    test_env_set_var("LD_RUN_PATH", "/opt/fastci_rpath_one");
+    test_env_set_var("LANG", "C");
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[4] = {cc, obj, "-o", app};
+    fci_ccache_stats_t st1, st2, st3, st4, st5;
+
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LD_RUN_PATH", "/opt/fastci_rpath_two");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && !st2.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LD_RUN_PATH", "/opt/fastci_rpath_one");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && st3.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LANG", "it_IT.UTF-8");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st4, &err), FCI_OK);
+    EXPECT_EQ_U64(st4.exit_code, 0);
+    EXPECT_TRUE(st4.cacheable && !st4.cache_hit && fci_file_exists(app));
+
+    test_env_set_var("LANG", "C");
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st5, &err), FCI_OK);
+    EXPECT_EQ_U64(st5.exit_code, 0);
+    EXPECT_TRUE(st5.cacheable && st5.cache_hit && fci_file_exists(app));
+
+    test_env_restore_all(slot, 2U);
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 #if defined(FCI_OS_WINDOWS) && !defined(_MSC_VER)
 /* MinGW/clang64 shared-library link caching: both the DLL and the
  * --out-implib side output must be restored on a cache hit. */
@@ -16733,6 +16959,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ccache_mj_side_output);
     RUN_TEST(test_preprocessed_computed_include_cache);
     RUN_TEST(test_link_cache);
+    RUN_TEST(test_link_cache_linker_arg_inputs);
+    RUN_TEST(test_link_cache_env_key);
 #if defined(FCI_OS_WINDOWS) && !defined(_MSC_VER)
     RUN_TEST(test_link_cache_mingw_dll_implib);
 #endif
