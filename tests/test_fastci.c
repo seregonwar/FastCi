@@ -9185,6 +9185,162 @@ static void test_ccache_rsp_and_toolchain_fingerprint(void) {
 #endif
 }
 
+/* ---- 16b. Compiler sub-tool identity must follow PATH (as/ld lookup) ---- */
+static void test_ccache_toolset_path_identity(void) {
+#if !defined(FCI_OS_WINDOWS)
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+    char compiler[FCI_MAX_PATH], as1[FCI_MAX_PATH], as2[FCI_MAX_PATH];
+    char path1[FCI_MAX_PATH * 2U], path2[FCI_MAX_PATH * 2U];
+    (void)snprintf(root, sizeof(root), ".fastci_t_toolset_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir,     sizeof(cdir),     root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(compiler, sizeof(compiler), root, "bin/fakecc"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(as1,      sizeof(as1),      root, "tools1/as"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(as2,      sizeof(as2),      root, "tools2/as"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src,      sizeof(src),      root, "src/unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj,      sizeof(obj),      root, "unit.o"), FCI_OK);
+    {
+        char t1dir[FCI_MAX_PATH], t2dir[FCI_MAX_PATH];
+        if (fci_path_join(t1dir, sizeof(t1dir), root, "tools1") == FCI_OK &&
+            fci_path_join(t2dir, sizeof(t2dir), root, "tools2") == FCI_OK) {
+            (void)snprintf(path1, sizeof(path1), "%s:/usr/bin:/bin", t1dir);
+            (void)snprintf(path2, sizeof(path2), "%s:/usr/bin:/bin", t2dir);
+        } else {
+            path1[0] = '\0';
+            path2[0] = '\0';
+        }
+    }
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+
+    /* Fake driver: the compile result depends on whichever `as` PATH resolves;
+     * -print-search-dirs names no tool directory so cc_tool_resolve() must use
+     * PATH for as/ld, as it does for a real GCC install. */
+    static const char k_cc_script[] =
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  case \"$a\" in\n"
+        "    --version) printf 'fakecc 1.0\\n'; exit 0 ;;\n"
+        "    -dumpmachine) printf 'x86_64-fake\\n'; exit 0 ;;\n"
+        "    -print-search-dirs) printf 'install: /nonexistent/\\n"
+        "programs: =/nonexistent/\\nlibraries: =/nonexistent/\\n'; exit 0 ;;\n"
+        "  esac\n"
+        "done\n"
+        "is_e=0; is_v=0\n"
+        "for a in \"$@\"; do\n"
+        "  case \"$a\" in -E) is_e=1 ;; -v) is_v=1 ;; esac\n"
+        "done\n"
+        "if [ \"$is_e\" = 1 ] && [ \"$is_v\" = 1 ]; then\n"
+        "  printf '#include <...> search starts here:\\n /tmp/fake-inc\\n"
+        "End of search list.\\n' >&2\n"
+        "  exit 0\n"
+        "fi\n"
+        "out=''; mf=''; src=''; prev=''\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$prev\" = o ]; then out=\"$a\"; prev=''; continue; fi\n"
+        "  if [ \"$prev\" = mf ]; then mf=\"$a\"; prev=''; continue; fi\n"
+        "  case \"$a\" in\n"
+        "    -o) prev=o ;;\n"
+        "    -MF) prev=mf ;;\n"
+        "    -*) ;;\n"
+        "    *.c) src=\"$a\" ;;\n"
+        "  esac\n"
+        "done\n"
+        "if [ -n \"$out\" ]; then\n"
+        "  tag=$(as)\n"
+        "  printf 'OBJ-%s\\n' \"$tag\" > \"$out\"\n"
+        "fi\n"
+        "if [ -n \"$mf\" ]; then\n"
+        "  printf '%s: %s\\n' \"$out\" \"$src\" > \"$mf\"\n"
+        "fi\n"
+        "exit 0\n";
+    static const char k_as1[] = "#!/bin/sh\nprintf 'AS_ONE'\n";
+    static const char k_as2[] = "#!/bin/sh\nprintf 'AS_TWO'\n";
+    static const char k_src[] = "int fci_toolset_fn(void) { return 1; }\n";
+
+    EXPECT_EQ_U64(fci_write_file_atomic(compiler, k_cc_script, strlen(k_cc_script),
+                                        0755U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(as1, k_as1, strlen(k_as1), 0755U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(as2, k_as2, strlen(k_as2), 0755U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, k_src, strlen(k_src), 0644U, &err), FCI_OK);
+
+    const char *argv[5] = {compiler, "-c", src, "-o", obj};
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+
+    test_env_slot_t saved[1];
+    saved[0].name = "PATH";
+    test_env_save_all(saved, 1U);
+
+    fci_ccache_stats_t s1, s2, s3;
+    memset(&s1, 0, sizeof(s1));
+    memset(&s2, 0, sizeof(s2));
+    memset(&s3, 0, sizeof(s3));
+    fci_err_t e1, e2, e3;
+    fci_err_clear(&e1);
+    fci_err_clear(&e2);
+    fci_err_clear(&e3);
+    char o1[64], o2[64], o3[64];
+    memset(o1, 0, sizeof(o1));
+    memset(o2, 0, sizeof(o2));
+    memset(o3, 0, sizeof(o3));
+
+    test_env_set_var("PATH", path1);
+    fci_status_t st1 = fci_ccache_exec(&copts, argv, 5U, &s1, &e1);
+    {
+        uint8_t *data = NULL;
+        size_t   len  = 0U;
+        if (fci_read_file(obj, sizeof(o1) - 1U, &data, &len, NULL) == FCI_OK && data != NULL &&
+            len < sizeof(o1)) {
+            memcpy(o1, data, len);
+        }
+        free(data);
+    }
+    (void)fci_remove_file(obj);
+
+    test_env_set_var("PATH", path2);
+    fci_status_t st2 = fci_ccache_exec(&copts, argv, 5U, &s2, &e2);
+    {
+        uint8_t *data = NULL;
+        size_t   len  = 0U;
+        if (fci_read_file(obj, sizeof(o2) - 1U, &data, &len, NULL) == FCI_OK && data != NULL &&
+            len < sizeof(o2)) {
+            memcpy(o2, data, len);
+        }
+        free(data);
+    }
+    (void)fci_remove_file(obj);
+
+    /* Same PATH on the next invocation must hit the rebuilt entry. */
+    fci_status_t st3 = fci_ccache_exec(&copts, argv, 5U, &s3, &e3);
+    {
+        uint8_t *data = NULL;
+        size_t   len  = 0U;
+        if (fci_read_file(obj, sizeof(o3) - 1U, &data, &len, NULL) == FCI_OK && data != NULL &&
+            len < sizeof(o3)) {
+            memcpy(o3, data, len);
+        }
+        free(data);
+    }
+    test_env_restore_all(saved, 1U);
+
+    EXPECT_EQ_U64(st1, FCI_OK);
+    EXPECT_TRUE(s1.exit_code == 0 && s1.cacheable && !s1.cache_hit);
+    EXPECT_STREQ(o1, "OBJ-AS_ONE\n");
+    EXPECT_EQ_U64(st2, FCI_OK);
+    EXPECT_TRUE(s2.exit_code == 0 && s2.cacheable && !s2.cache_hit);
+    EXPECT_STREQ(o2, "OBJ-AS_TWO\n");
+    EXPECT_EQ_U64(st3, FCI_OK);
+    EXPECT_TRUE(s3.exit_code == 0 && s3.cacheable && s3.cache_hit);
+    EXPECT_STREQ(o3, "OBJ-AS_TWO\n");
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 17. Multi-threaded HTTP/1.1 Keep-Alive Remote CAS + ping healthcheck ---- */
 typedef struct {
     const char        *url;
@@ -27488,6 +27644,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_remote_cas_blob_integrity_and_parallel);
     RUN_TEST(test_remote_cas_http_server_and_integrity);
     RUN_TEST(test_ccache_rsp_and_toolchain_fingerprint);
+    RUN_TEST(test_ccache_toolset_path_identity);
     RUN_TEST(test_remote_cas_mt_keepalive_and_ping);
     RUN_TEST(test_remote_cas_prune_preserves_staging);
     RUN_TEST(test_remote_cas_concurrent_put_prune_stress);

@@ -6946,7 +6946,7 @@ static bool cc_toolset_get(const char *const *parse_argv, size_t parse_argc,
 
     fci_blake3_t kh;
     fci_blake3_init(&kh);
-    hash_str(&kh, "fastci-tools-v3");
+    hash_str(&kh, "fastci-tools-v4");
     hash_str(&kh, resolved);
     if (ci->has_stat) {
         uint8_t meta[16];
@@ -6957,7 +6957,10 @@ static bool cc_toolset_get(const char *const *parse_argv, size_t parse_argc,
     for (size_t i = 1U; i < n; ++i) {
         hash_str(&kh, args[i]);
     }
-    static const char *const k_env[] = {"COMPILER_PATH", "GCC_EXEC_PREFIX"};
+    /* PATH participates in sub-tool lookup (cc1/as/ld fallbacks in
+     * cc_tool_resolve and the driver's own program search): switching PATH to
+     * a directory with a different as/ld must re-probe and invalidate the key. */
+    static const char *const k_env[] = {"COMPILER_PATH", "GCC_EXEC_PREFIX", "PATH"};
     for (size_t i = 0U; i < sizeof(k_env) / sizeof(k_env[0]); ++i) {
         const char *ev = fci_getenv(k_env[i]);
         hash_str(&kh, k_env[i]);
