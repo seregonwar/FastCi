@@ -136,6 +136,137 @@ int64_t fci_sock_recv_some(fci_sock_t s, uint8_t *buf, size_t cap) {
 #endif
 }
 
+int fci_sock_wait_ready(fci_sock_t s, bool for_write, uint64_t deadline_ns) {
+    if (s == FCI_INVALID_SOCK) return -1;
+#if defined(FCI_OS_WINDOWS)
+    for (;;) {
+        uint64_t now = fci_now_ns();
+        if (now >= deadline_ns) return 0;
+        uint64_t rem_ms = (deadline_ns - now + 999999ULL) / 1000000ULL;
+        if (rem_ms == 0ULL) rem_ms = 1ULL;
+        if (rem_ms > 0x7FFFFFFFULL) rem_ms = 0x7FFFFFFFULL;
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(s, &fds);
+        struct timeval tv;
+        tv.tv_sec  = (long)(rem_ms / 1000ULL);
+        tv.tv_usec = (long)((rem_ms % 1000ULL) * 1000ULL);
+        int sr = select(0, for_write ? NULL : &fds, for_write ? &fds : NULL, NULL, &tv);
+        if (sr > 0) return 1;
+        if (sr == 0) return 0;
+        int we = WSAGetLastError();
+        if (we == WSAEINTR) continue;
+        return -1;
+    }
+#else
+    for (;;) {
+        uint64_t now = fci_now_ns();
+        if (now >= deadline_ns) return 0;
+        uint64_t rem_ms = (deadline_ns - now + 999999ULL) / 1000000ULL;
+        if (rem_ms == 0ULL) rem_ms = 1ULL;
+        int poll_ms = (rem_ms > (uint64_t)INT_MAX) ? INT_MAX : (int)rem_ms;
+        struct pollfd pfd;
+        pfd.fd      = s;
+        pfd.events  = for_write ? POLLOUT : POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, poll_ms);
+        if (pr > 0) {
+            if ((pfd.revents & POLLNVAL) != 0) return -1;
+            return 1;
+        }
+        if (pr == 0) return 0;
+        if (errno == EINTR) continue;
+        return -1;
+    }
+#endif
+}
+
+fci_net_io_result_t fci_sock_recv_some_deadline(fci_sock_t s, uint8_t *buf, size_t cap,
+                                                uint64_t deadline_ns, int64_t *n_out) {
+    if (n_out != NULL) *n_out = 0;
+    if (s == FCI_INVALID_SOCK || buf == NULL) return FCI_NET_IO_ERROR;
+    if (cap > 1048576U) cap = 1048576U;
+    for (;;) {
+        int ready = fci_sock_wait_ready(s, false, deadline_ns);
+        if (ready == 0) return FCI_NET_IO_TIMEOUT;
+        if (ready < 0) return FCI_NET_IO_ERROR;
+#if defined(FCI_OS_WINDOWS)
+        int n = recv(s, (char *)buf, (int)cap, 0);
+        if (n >= 0) {
+            if (n_out != NULL) *n_out = (int64_t)n;
+            return FCI_NET_IO_OK;
+        }
+        int we = WSAGetLastError();
+        if (we == WSAEINTR) continue;
+        if (we == WSAEWOULDBLOCK || we == WSAETIMEDOUT) {
+            if (fci_now_ns() >= deadline_ns) return FCI_NET_IO_TIMEOUT;
+            continue;
+        }
+        return FCI_NET_IO_ERROR;
+#else
+        ssize_t n = recv(s, buf, cap, 0);
+        if (n >= 0) {
+            if (n_out != NULL) *n_out = (int64_t)n;
+            return FCI_NET_IO_OK;
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (fci_now_ns() >= deadline_ns) return FCI_NET_IO_TIMEOUT;
+            continue;
+        }
+        return FCI_NET_IO_ERROR;
+#endif
+    }
+}
+
+fci_net_io_result_t fci_sock_send_all_deadline(fci_sock_t s, const uint8_t *buf, size_t len,
+                                               uint64_t deadline_ns) {
+    if (s == FCI_INVALID_SOCK || (buf == NULL && len > 0U)) return FCI_NET_IO_ERROR;
+    size_t sent = 0U;
+    while (sent < len) {
+        int ready = fci_sock_wait_ready(s, true, deadline_ns);
+        if (ready == 0) return FCI_NET_IO_TIMEOUT;
+        if (ready < 0) return FCI_NET_IO_ERROR;
+        size_t rem = len - sent;
+        if (rem > 1048576U) rem = 1048576U;
+#if defined(FCI_OS_WINDOWS)
+        int n = send(s, (const char *)(buf + sent), (int)rem, 0);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0) {
+            int we = WSAGetLastError();
+            if (we == WSAEINTR) continue;
+            if (we == WSAEWOULDBLOCK || we == WSAETIMEDOUT) {
+                if (fci_now_ns() >= deadline_ns) return FCI_NET_IO_TIMEOUT;
+                continue;
+            }
+        }
+        return FCI_NET_IO_ERROR;
+#else
+        int flags = 0;
+#  if defined(MSG_NOSIGNAL)
+        flags = MSG_NOSIGNAL;
+#  endif
+        ssize_t n = send(s, buf + sent, rem, flags);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (fci_now_ns() >= deadline_ns) return FCI_NET_IO_TIMEOUT;
+                continue;
+            }
+        }
+        return FCI_NET_IO_ERROR;
+#endif
+    }
+    return FCI_NET_IO_OK;
+}
+
 bool fci_sock_connect_timed(fci_sock_t s, const struct sockaddr *addr,
                             size_t addr_len, uint32_t timeout_ms) {
     if (timeout_ms == 0U) timeout_ms = (uint32_t)FCI_NET_DEFAULT_TIMEOUT_MS;
