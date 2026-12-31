@@ -374,6 +374,10 @@ static fci_status_t cas_paths(const fci_cas_t *cas, const fci_digest_t *key,
             return fci_err_set(err, FCI_ERR_LIMIT, "CAS meta path too long");
         }
     }
+    if ((obj_path != NULL && fci_path_has_parent_ref(obj_path)) ||
+        (meta_path != NULL && fci_path_has_parent_ref(meta_path))) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid CAS action path");
+    }
     return FCI_OK;
 }
 
@@ -386,7 +390,7 @@ static fci_status_t cas_blob_path(const fci_cas_t *cas, const fci_digest_t *key,
     if (n < 0 || (size_t)n >= blob_cap) {
         return fci_err_set(err, FCI_ERR_LIMIT, "CAS blob path too long");
     }
-    if (strstr(blob_path, "..") != NULL) {
+    if (fci_path_has_parent_ref(blob_path)) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid CAS blob path");
     }
     return FCI_OK;
@@ -400,34 +404,12 @@ static fci_status_t cas_blob_path(const fci_cas_t *cas, const fci_digest_t *key,
 #define CAS_Q_REASON_CAP 256U
 #define CAS_Q_EVENT_NAME_CAP 128U
 
-static bool cas_path_has_parent_segment(const char *path) {
-    if (path == NULL) {
-        return true;
-    }
-    const char *p = path;
-    while (*p != '\0') {
-        const char *seg = p;
-        size_t      len = 0U;
-        while (p[len] != '\0' && p[len] != '/' && p[len] != '\\') {
-            len++;
-        }
-        if (len == 2U && seg[0] == '.' && seg[1] == '.') {
-            return true;
-        }
-        p += len;
-        if (*p == '/' || *p == '\\') {
-            p++;
-        }
-    }
-    return false;
-}
-
 static fci_status_t cas_quarantine_root_path(const fci_cas_t *cas, char *out, size_t cap) {
     int n = snprintf(out, cap, "%s/quarantine", cas->root_dir);
     if (n < 0 || (size_t)n >= cap) {
         return FCI_ERR_LIMIT;
     }
-    if (cas_path_has_parent_segment(out)) {
+    if (fci_path_has_parent_ref(out)) {
         return FCI_ERR_UNSAFE;
     }
     return FCI_OK;
@@ -511,7 +493,7 @@ static fci_status_t cas_quarantine_locked(const fci_cas_t *cas, const char *hex,
         if (en < 0 || (size_t)en >= sizeof(qevent)) {
             return fci_err_set(err, FCI_ERR_LIMIT, "CAS quarantine event path too long");
         }
-        if (cas_path_has_parent_segment(qevent)) {
+        if (fci_path_has_parent_ref(qevent)) {
             return fci_err_set(err, FCI_ERR_UNSAFE, "unsafe CAS quarantine event path");
         }
         if (fci_file_exists(qevent) || fci_is_dir(qevent)) {
@@ -591,7 +573,7 @@ static fci_status_t cas_quarantine_entry(const fci_cas_t *cas, const fci_digest_
     if (st != FCI_OK) {
         return st;
     }
-    if (cas_path_has_parent_segment(obj_path) || cas_path_has_parent_segment(meta_path)) {
+    if (fci_path_has_parent_ref(obj_path) || fci_path_has_parent_ref(meta_path)) {
         return fci_err_set(err, FCI_ERR_UNSAFE, "unsafe CAS quarantine path");
     }
     char hex[65];
@@ -601,7 +583,7 @@ static fci_status_t cas_quarantine_entry(const fci_cas_t *cas, const fci_digest_
     int  ln = snprintf(lock_path, sizeof(lock_path), "%s/tmp/q_%s.lock",
                        cas->root_dir, hex);
     bool can_lock = (ln > 0 && (size_t)ln < sizeof(lock_path) &&
-                     !cas_path_has_parent_segment(lock_path));
+                     !fci_path_has_parent_ref(lock_path));
 
     cas_q_lock();
     fci_file_lock_t file_lock;
@@ -700,6 +682,9 @@ fci_status_t fci_cas_open(fci_cas_t *cas, const char *root_dir, uint32_t threads
                            "invalid character in CAS root (non-ACP cache path?)");
     }
 #endif
+    if (fci_path_has_parent_ref(root_dir)) {
+        return fci_err_set(err, FCI_ERR_UNSAFE, "unsafe CAS root path");
+    }
     memset(cas, 0, sizeof(*cas));
     size_t len = strlen(root_dir);
     if (len >= sizeof(cas->root_dir) - 64U) {
@@ -1211,7 +1196,7 @@ fci_status_t fci_cas_get_blob(const fci_cas_t *cas, const fci_digest_t *key,
     fci_err_t rerr;
     fci_err_clear(&rerr);
     int64_t src_mtime_ns = 0;
-    if (strstr(bpath, "..") != NULL) {
+    if (fci_path_has_parent_ref(bpath)) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid CAS blob path");
     }
     st = fci_restore_file_meta(bpath, dest_path, &src_mtime_ns, &rerr);

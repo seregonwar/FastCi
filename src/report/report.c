@@ -1258,7 +1258,7 @@ static bool report_manifest_parse(const uint8_t *data, size_t len,
         memcpy(pbuf, data + off, (size_t)plen);
         pbuf[plen] = '\0';
         off += (size_t)plen;
-        if (strstr(pbuf, "..") != NULL) return false;
+        if (fci_path_has_parent_ref(pbuf)) return false;
     }
 
     out->paths = (char **)calloc((size_t)file_count, sizeof(char *));
@@ -1284,7 +1284,7 @@ static bool report_manifest_parse(const uint8_t *data, size_t len,
         }
         memcpy(pbuf, data + off, (size_t)plen);
         pbuf[plen] = '\0';
-        if (strstr(pbuf, "..") != NULL) {
+        if (fci_path_has_parent_ref(pbuf)) {
             report_manifest_free(out);
             return false;
         }

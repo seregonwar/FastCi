@@ -678,10 +678,10 @@ static void hash_compiler_identity_ex(fci_blake3_t *h, const char *cmd,
              * spawns --version / -dumpmachine; peers read the cached 32-byte digest. */
             fci_file_lock_t tc_lock;
             memset(&tc_lock, 0, sizeof(tc_lock));
-            if (have_tc_path && strstr(tc_file, "..") == NULL) {
+            if (have_tc_path && !fci_path_has_parent_ref(tc_file)) {
                 char lpath[FCI_MAX_PATH + 104U];
                 int ln = snprintf(lpath, sizeof(lpath), "%s.lock", tc_file);
-                if (ln > 0 && (size_t)ln < sizeof(lpath) && strstr(lpath, "..") == NULL) {
+                if (ln > 0 && (size_t)ln < sizeof(lpath) && !fci_path_has_parent_ref(lpath)) {
                     (void)fci_file_lock_acquire(lpath, &tc_lock);
                     uint8_t *vdata = NULL;
                     size_t   vlen  = 0;
@@ -6624,7 +6624,7 @@ static bool cc_implicit_incdirs(const char *const *parse_argv, size_t parse_argc
     bool have_path = false;
     if (fci_path_join(idir, sizeof(idir), cdir, "incdirs") == FCI_OK) {
         int pn = snprintf(ipath, sizeof(ipath), "%s/%s", idir, khex);
-        have_path = (pn > 0 && (size_t)pn < sizeof(ipath) && strstr(ipath, "..") == NULL);
+        have_path = (pn > 0 && (size_t)pn < sizeof(ipath) && !fci_path_has_parent_ref(ipath));
     }
     if (have_path && cc_pathvec_load(ipath, out)) {
         free(args);
@@ -6636,7 +6636,7 @@ static bool cc_implicit_incdirs(const char *const *parse_argv, size_t parse_argc
     if (have_path) {
         char lpath[FCI_MAX_PATH + 104U];
         int ln = snprintf(lpath, sizeof(lpath), "%s.lock", ipath);
-        if (ln > 0 && (size_t)ln < sizeof(lpath) && strstr(lpath, "..") == NULL) {
+        if (ln > 0 && (size_t)ln < sizeof(lpath) && !fci_path_has_parent_ref(lpath)) {
             (void)fci_file_lock_acquire(lpath, &inc_lock);
             if (cc_pathvec_load(ipath, out)) {
                 fci_file_lock_release(&inc_lock);
@@ -6973,7 +6973,7 @@ static bool cc_toolset_get(const char *const *parse_argv, size_t parse_argc,
     bool have_path = false;
     if (fci_path_join(tdir, sizeof(tdir), cdir, "toolchains") == FCI_OK) {
         int pn = snprintf(tpath, sizeof(tpath), "%s/%s.tools", tdir, khex);
-        have_path = (pn > 0 && (size_t)pn < sizeof(tpath) && strstr(tpath, "..") == NULL);
+        have_path = (pn > 0 && (size_t)pn < sizeof(tpath) && !fci_path_has_parent_ref(tpath));
     }
     char paths[CC_TOOL_COUNT][FCI_MAX_PATH];
     memset(paths, 0, sizeof(paths));
@@ -6984,7 +6984,7 @@ static bool cc_toolset_get(const char *const *parse_argv, size_t parse_argc,
         if (have_path) {
             char lpath[FCI_MAX_PATH + 104U];
             int ln = snprintf(lpath, sizeof(lpath), "%s.lock", tpath);
-            if (ln > 0 && (size_t)ln < sizeof(lpath) && strstr(lpath, "..") == NULL) {
+            if (ln > 0 && (size_t)ln < sizeof(lpath) && !fci_path_has_parent_ref(lpath)) {
                 (void)fci_file_lock_acquire(lpath, &tlock);
                 loaded = cc_toolset_load_cache(tpath, paths);
             }
@@ -7269,7 +7269,7 @@ static bool cc_norm_abs_path(const char *cwd, const char *path, char *out, size_
         w += seg_len[i];
     }
     out[w] = '\0';
-    if (strstr(out, "..") != NULL) {
+    if (fci_path_has_parent_ref(out)) {
         return false;
     }
     return w > 0U;
@@ -7528,7 +7528,7 @@ static bool cc_dep_manifest_path(const char *cdir, const fci_digest_t *key,
     char hex[65];
     fci_digest_to_hex(key, hex);
     int n = snprintf(out, cap, "%s/manifests/%.2s/%s.man", cdir, hex, hex);
-    return (n > 0 && (size_t)n < cap && strstr(out, "..") == NULL);
+    return (n > 0 && (size_t)n < cap && !fci_path_has_parent_ref(out));
 }
 
 /* Per-file safety scan bits persisted in statcache.bin upper flag bits
@@ -7664,7 +7664,7 @@ static bool cc_make_tmp_dep_path(const char *cdir, char *out, size_t cap) {
 #endif
     int n = snprintf(out, cap, "%s/dep_%lu_%llu_%llu.d", tdir, pid,
                      (unsigned long long)fci_now_ns(), (unsigned long long)seq);
-    return (n > 0 && (size_t)n < cap && strstr(out, "..") == NULL);
+    return (n > 0 && (size_t)n < cap && !fci_path_has_parent_ref(out));
 }
 
 /* Parse a GNU Make dependency file emitted by GCC/Clang (-MD/-MMD/-M).
@@ -8056,7 +8056,7 @@ static bool cc_add_implicit_pch_files(fci_str_list_t *deps, const char *cwd) {
         for (size_t k = 0U; k < files.count && ok; ++k) {
             char full[FCI_MAX_PATH];
             if (fci_path_join(full, sizeof(full), cand, files.paths[k]) != FCI_OK ||
-                strstr(full, "..") != NULL ||
+                fci_path_has_parent_ref(full) ||
                 !cc_str_list_push_unique(deps, full)) {
                 ok = false;
             }
@@ -8458,7 +8458,7 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
             continue;
         }
         const char  *abs_p = items[i].abs_path;
-        if (abs_p == NULL || abs_p[0] == '\0' || strstr(abs_p, "..") != NULL) {
+        if (abs_p == NULL || abs_p[0] == '\0' || fci_path_has_parent_ref(abs_p)) {
             ok = false;
             break;
         }
@@ -8801,7 +8801,7 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
                                     fci_digest_t *combined_out,
                                     size_t *files_out,
                                     fci_str_list_t *stale_files_out) {
-    if (man_path == NULL || man_path[0] == '\0' || strstr(man_path, "..") != NULL ||
+    if (man_path == NULL || man_path[0] == '\0' || fci_path_has_parent_ref(man_path) ||
         combined_out == NULL || files_out == NULL) {
         return false;
     }
@@ -8855,7 +8855,7 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
         memcpy(pbuf, data + off, (size_t)plen);
         pbuf[plen] = '\0';
         off += (size_t)plen;
-        if (strstr(pbuf, "..") != NULL) {
+        if (fci_path_has_parent_ref(pbuf)) {
             free(data);
             return false;
         }
@@ -8925,7 +8925,7 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
         off += (size_t)plen;
         if (all_verified) {
             bool verified = false;
-            if (strstr(pbuf, "..") == NULL) {
+            if (!fci_path_has_parent_ref(pbuf)) {
                 verified = fci_statcache_verify_record(pbuf, sample_key, verify_mode, &rec);
             }
             if (!verified) {
@@ -8954,7 +8954,7 @@ static bool cc_dep_manifest_try_hit(const char *man_path,
                 memcpy(pbuf, data + soff, (size_t)plen);
                 pbuf[plen] = '\0';
                 soff += (size_t)plen;
-                if (strstr(pbuf, "..") != NULL ||
+                if (fci_path_has_parent_ref(pbuf) ||
                     !cc_str_list_push_unique(stale_files_out, pbuf)) {
                     fci_str_list_free(stale_files_out);
                     break;
@@ -9148,10 +9148,10 @@ static bool cc_dep_manifest_save_files(const char *man_path,
         char        abs_fp[FCI_MAX_PATH];
         const char *key_p = NULL;
         if (cc_norm_abs_path(cwd, fp, abs_fp, sizeof(abs_fp)) &&
-            strstr(abs_fp, "..") == NULL &&
+            !fci_path_has_parent_ref(abs_fp) &&
             fci_statcache_get_record(sc, abs_fp, &frecs[i])) {
             key_p = abs_fp;
-        } else if (strstr(fp, "..") == NULL &&
+        } else if (!fci_path_has_parent_ref(fp) &&
                    fci_statcache_get_record(sc, fp, &frecs[i])) {
             key_p = fp;
         }
@@ -9287,7 +9287,7 @@ static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
         memcpy(pbuf, data + off, (size_t)plen);
         pbuf[plen] = '\0';
         off += (size_t)plen;
-        if (strstr(pbuf, "..") != NULL || !cc_norm_abs_path(cwd, pbuf, norm, sizeof(norm))) {
+        if (fci_path_has_parent_ref(pbuf) || !cc_norm_abs_path(cwd, pbuf, norm, sizeof(norm))) {
             return false;
         }
         fci_stat_t dst;
@@ -9328,7 +9328,7 @@ static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
         memcpy(pbuf, data + off, (size_t)plen);
         pbuf[plen] = '\0';
         off += (size_t)plen;
-        if (strstr(pbuf, "..") != NULL ||
+        if (fci_path_has_parent_ref(pbuf) ||
             !cc_norm_abs_path(cwd, pbuf, norm, sizeof(norm)) ||
             !cc_str_list_push_unique(files_out, norm)) {
             fci_str_list_free(files_out);
@@ -10694,7 +10694,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     fci_str_list_t stale_files;
     memset(&stale_files, 0, sizeof(stale_files));
     bool manifest_hit = have_man_path &&
-                        strstr(man_path, "..") == NULL &&
+                        !fci_path_has_parent_ref(man_path) &&
                         cc_dep_manifest_try_hit(man_path, vmode,
                                                 cc_outs, cc_out_count,
                                                 &combined_dep_digest, &man_files,
