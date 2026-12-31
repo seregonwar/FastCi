@@ -126,7 +126,7 @@ typedef struct {
     uint32_t    workers;      /* worker pool threads (0 = auto, capped 1..64) */
     uint64_t    max_mb;       /* optional soft storage quota in MiB (0 = unlimited) */
     uint32_t    max_requests; /* 0 = serve indefinitely */
-    uint32_t    timeout_ms;   /* per-request I/O deadline base (0 = default 2000 ms) */
+    uint32_t    timeout_ms;   /* per-request I/O deadline base (0 = default 5000 ms) */
     uint16_t   *bound_port_out; /* optional: receives actual bound port before accept loop */
     volatile int *ready_flag;   /* optional: set to 1 once listening */
     bool        quiet;        /* suppress startup stdout banner */

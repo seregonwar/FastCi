@@ -35,7 +35,7 @@ enum {
     RC_HDR_BUF_MAX     = 16384U,
     RC_IO_CHUNK        = 65536U,
     RC_DEFAULT_TO_MS   = 10000U,
-    RC_SRV_DEFAULT_TO_MS = 2000U,
+    RC_SRV_DEFAULT_TO_MS = 5000U,
     RC_SRV_QUEUE_CAP   = 128U,
     RC_SRV_MAX_WORKERS = 64U,
     RC_KA_POOL_MAX     = 16U
@@ -162,13 +162,13 @@ static void rc_derive_sign_key(const char *secret, uint8_t key_out[FCI_BLAKE3_OU
     memcpy(key_out, d.bytes, FCI_BLAKE3_OUT_LEN);
 }
 
-/* Absolute I/O budget: base timeout plus a small, capped allowance for large
- * payloads (4 MiB/s throughput floor, max +5 s) so legitimate large uploads
+/* Absolute I/O budget: base timeout plus an allowance for large payloads
+ * (4 MiB/s throughput floor, capped at +60 s) so legitimate large uploads
  * stay bounded without letting declared Content-Length extend a slowloris. */
 static uint32_t rc_io_budget_ms(uint32_t base_ms, uint64_t bytes) {
     if (base_ms == 0U) base_ms = RC_DEFAULT_TO_MS;
     uint64_t extra_ms = (bytes / (4ULL * 1024ULL * 1024ULL)) * 1000ULL;
-    if (extra_ms > 5000ULL) extra_ms = 5000ULL;
+    if (extra_ms > 60000ULL) extra_ms = 60000ULL;
     uint64_t total = (uint64_t)base_ms + extra_ms;
     if (total > (uint64_t)UINT32_MAX) total = (uint64_t)UINT32_MAX;
     return (uint32_t)total;
