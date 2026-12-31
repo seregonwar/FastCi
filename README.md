@@ -427,6 +427,7 @@ Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds 
 | [`docs/cache-safety.md`](docs/cache-safety.md) | Cache-key invariants, statcache/hooks/quarantine/remote-CAS trust model and the PR checklist for cache changes |
 | [`docs/verification.md`](docs/verification.md) | Hardening matrix: sanitizers, Fil-C, CodeQL, cppcheck, TSan, contract mismatch tests, Safe C adoption rules and release gates |
 | [`SECURITY.md`](SECURITY.md) | Memory safety, path-traversal defense, cache integrity, Defender policy & reporting |
+| [`SUPPORT.md`](SUPPORT.md) | Official v1.0 platform support matrix, per-platform limitations and non-goals |
 | [`ROADMAP.md`](ROADMAP.md) | Current baseline, v0.6.0 additions, recent hardening and v1.0.0 readiness checklist |
 | [`CHANGELOG.md`](CHANGELOG.md) | Release history and unreleased feature/fix batch |
 | [`LICENSE`](LICENSE) | GNU General Public License v3.0 (`GPL-3.0-only`) |

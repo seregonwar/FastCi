@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 - Fuzz coverage for hook registries and hook stdout JSON (`fuzz/fuzz_hooks.c`), wired into CI smoke runs; scheduled continuous fuzzing now runs 300 s per target (six targets) with the persisted corpus.
+- `SUPPORT.md`: official v1.0 platform support matrix with Tier 1 platform CI/release coverage, per-platform limitations and explicit best-effort non-goals; linked from README, ROADMAP and verification docs.
 
 ## [0.6.0] - 2026-12-31
 
