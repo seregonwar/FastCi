@@ -1726,6 +1726,11 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
         return fci_err_set(err, FCI_ERR_INVAL, "invalid manifest_parse arguments");
     }
     memset(out, 0, sizeof(*out));
+    if (json_len > (size_t)FCI_MAX_MANIFEST_BYTES) {
+        return fci_err_set(err, FCI_ERR_LIMIT,
+                           "manifest exceeds FCI_MAX_MANIFEST_BYTES (%u bytes)",
+                           (unsigned)FCI_MAX_MANIFEST_BYTES);
+    }
     expansion_budget_t exp_budget;
     memset(&exp_budget, 0, sizeof(exp_budget));
     if (!fci_arena_init(&out->arena, 32U * 1024U)) {
@@ -1748,6 +1753,33 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
                            msg ? msg : "root must be object");
     }
 
+    JsonValue *v = NULL;
+    /* Pipeline manifest schema v1: absent version means legacy/v1; any other
+     * explicit value or non-string is rejected rather than silently ignored. */
+    if (json_obj_get(root, "version", &v) == JSON_OK) {
+        if (!json_is_string(v)) {
+            json_arena_destroy(ja);
+            fci_arena_destroy(&out->arena);
+            return fci_err_set(err, FCI_ERR_PARSE,
+                               "manifest 'version' must be the string \"1\"");
+        }
+        const char *vs   = NULL;
+        uint32_t    vlen = 0;
+        if (json_get_string(v, &vs, &vlen) != JSON_OK || vs == NULL ||
+            vlen != 1U || vs[0] != '1') {
+            json_arena_destroy(ja);
+            fci_arena_destroy(&out->arena);
+            return fci_err_set(err, FCI_ERR_UNSUP,
+                               "unsupported manifest version (expected \"1\")");
+        }
+    }
+    out->version = fci_arena_strdup(&out->arena, "1");
+    if (out->version == NULL) {
+        json_arena_destroy(ja);
+        fci_arena_destroy(&out->arena);
+        return fci_err_set(err, FCI_ERR_NOMEM, "arena OOM for manifest version");
+    }
+
     /* Workspace root */
     if (workspace_root != NULL && workspace_root[0] != '\0') {
         out->workspace_root = fci_arena_strdup(&out->arena, workspace_root);
@@ -1761,17 +1793,10 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
         out->workspace_root = fci_arena_strdup(&out->arena, cwd);
     }
 
-    JsonValue *v = NULL;
     if (json_obj_get(root, "name", &v) == JSON_OK && json_is_string(v)) {
         out->name = arena_dup_json_str(&out->arena, v);
     } else {
         out->name = fci_arena_strdup(&out->arena, "fastci-pipeline");
-    }
-
-    if (json_obj_get(root, "version", &v) == JSON_OK && json_is_string(v)) {
-        out->version = arena_dup_json_str(&out->arena, v);
-    } else {
-        out->version = fci_arena_strdup(&out->arena, "1");
     }
 
     if (json_obj_get(root, "cache_dir", &v) == JSON_OK && json_is_string(v)) {

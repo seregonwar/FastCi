@@ -1,20 +1,25 @@
 //! Workers / Fleet view: encrypted private-LAN worker management, pairing,
 //! dispatch and job log inspector.
+//!
+//! The page is intentionally split into two focused sub-tabs (Workers and
+//! Jobs). Pairing details collapse once workers are connected and activity /
+//! security details live behind an explicit toggle, so the common workflow
+//! stays compact.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, FontWeight, Role};
 use worker_net::WorkerRole;
 
-use crate::app::DashboardApp;
+use crate::app::{DashboardApp, FleetTab};
 use crate::fleet::{self, FleetJob, JobState};
 use crate::format::format_time;
 use crate::icons;
 use crate::text_input::FilterInput;
 use crate::theme::Palette;
 use crate::ui::{
-    callout, code_with_copy, color, copy_chip, icon, mono_font, paragraph, primary_button,
-    secondary_button, state_panel, tile,
+    callout, color, copy_chip, icon, mono_font, paragraph, primary_button, secondary_button,
+    state_panel,
 };
 
 fn now_ms_local() -> u64 {
@@ -57,15 +62,6 @@ pub(crate) fn render_fleet(
 ) -> AnyElement {
     let fleet = &app.fleet;
     let mut children: Vec<AnyElement> = Vec::new();
-    children.push(callout(
-        palette,
-        "info",
-        vec![div()
-            .child(
-                "Every worker channel is encrypted and authenticated with Noise XXpsk3 (X25519, ChaCha20-Poly1305, BLAKE2s). Pair only on a private network or VPN.",
-            )
-            .into_any_element()],
-    ));
     if let Some(error) = &fleet.server_error {
         children.push(callout(
             palette,
@@ -78,23 +74,11 @@ pub(crate) fn render_fleet(
             palette,
             icons::SERVER,
             palette.ink3,
-            "Secure worker server is stopped",
-            vec![
-                paragraph(
-                    "Start the worker server to pair other machines on your private network. Compile workers run build commands; Publish workers can release artifacts, so pair only machines you trust.",
-                    palette.ink2,
-                ),
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .text_size(px(13.))
-                    .text_color(color(palette.ink3))
-                    .child("• Listens on port 8788 on all interfaces (override with FASTCI_DASHBOARD_PORT).")
-                    .child("• Generates a 128-bit pairing code and shows a pinned controller fingerprint.")
-                    .child("• Jobs run without a shell in a fresh scratch directory with a timeout and output cap.")
-                    .into_any_element(),
-            ],
+            "Worker server is stopped",
+            vec![paragraph(
+                "Start the server to pair Compile and Publish workers on this private network. All worker channels are encrypted with Noise XXpsk3.",
+                palette.ink2,
+            )],
             vec![primary_button(
                 "start-fleet-server",
                 "Start worker server",
@@ -104,88 +88,274 @@ pub(crate) fn render_fleet(
                 |app, cx| app.start_fleet_server(cx),
             )],
         ));
-    } else {
-        children.push(render_fleet_summary(app, palette));
-        children.push(render_fleet_server_card(app, palette, cx));
-        children.push(render_workers_section(app, palette, cx));
-        children.push(render_dispatch_panel(app, palette, cx));
-        children.push(render_jobs_section(app, palette, cx));
-        children.push(render_fleet_activity(app, palette));
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .children(children)
+            .into_any_element();
+    }
+
+    children.push(render_server_bar(app, palette, cx));
+    children.push(render_fleet_tabs(app, palette, cx));
+    match app.fleet_tab {
+        FleetTab::Workers => {
+            if app.fleet_pairing_open || fleet.workers.is_empty() {
+                children.push(render_pairing_panel(app, palette, cx));
+            }
+            children.push(render_workers_section(app, palette, cx));
+            children.push(render_dispatch_panel(app, palette, cx));
+            if app.fleet_activity_open {
+                children.push(render_fleet_activity(app, palette));
+            }
+        }
+        FleetTab::Jobs => {
+            children.push(render_jobs_section(app, palette, cx));
+        }
     }
     div()
         .flex()
         .flex_col()
-        .gap(px(16.))
+        .gap(px(14.))
         .children(children)
         .into_any_element()
 }
 
-fn render_fleet_summary(app: &DashboardApp, palette: Palette) -> AnyElement {
+fn render_server_bar(
+    app: &DashboardApp,
+    palette: Palette,
+    cx: &mut Context<DashboardApp>,
+) -> AnyElement {
     let fleet = &app.fleet;
+    let bind = fleet
+        .local_addr()
+        .unwrap_or_else(|| "0.0.0.0:8788".parse().unwrap());
+    let endpoint = fleet::display_endpoint(bind, None);
+    let workers = fleet.workers.len();
     let busy = fleet.workers.iter().filter(|worker| worker.busy).count();
-    let running = fleet
-        .jobs
-        .iter()
-        .filter(|job| job.state == JobState::Running)
-        .count();
-    let failed = fleet
-        .jobs
-        .iter()
-        .filter(|job| {
-            matches!(
-                job.state,
-                JobState::Failed | JobState::TimedOut | JobState::Rejected
-            )
-        })
-        .count();
+    let jobs = fleet.jobs.len();
+    let copied_endpoint = app.copied.as_deref() == Some("server-endpoint");
+
     div()
+        .p(px(14.))
+        .bg(color(palette.subtle))
+        .border_1()
+        .border_color(color(palette.border))
+        .rounded(px(8.))
         .flex()
         .flex_row()
+        .items_center()
         .flex_wrap()
-        .gap(px(12.))
-        .child(tile(
-            "Workers online",
-            fleet.workers.len().to_string(),
-            Some(format!(
-                "{} Compile · {} Publish",
-                fleet.workers_with_role(WorkerRole::Compile),
-                fleet.workers_with_role(WorkerRole::Publish)
-            )),
-            icons::USERS,
-            format!("{} workers online", fleet.workers.len()),
+        .gap(px(10.))
+        .child(div().size(px(9.)).rounded(px(5.)).bg(color(palette.ok)))
+        .child(
+            div()
+                .text_size(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color(palette.ink))
+                .child("Server running"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .py(px(3.))
+                .bg(color(palette.bg))
+                .border_1()
+                .border_color(color(palette.border))
+                .rounded(px(4.))
+                .font_family(mono_font())
+                .text_size(px(12.))
+                .text_color(color(palette.ink2))
+                .child(endpoint.clone())
+                .child(copy_chip(
+                    "server-endpoint",
+                    &endpoint,
+                    if copied_endpoint { "Copied" } else { "Copy" },
+                    palette,
+                    cx,
+                )),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(color(palette.ink3))
+                .child(format!(
+                    "{workers} online · {busy} busy · {jobs} job{}",
+                    if jobs == 1 { "" } else { "s" }
+                )),
+        )
+        .child(div().flex_1())
+        .child(secondary_button(
+            "stop-fleet-server",
+            "Stop server",
+            Some(icons::STOP),
             palette,
-        ))
-        .child(tile(
-            "Busy workers",
-            busy.to_string(),
-            Some(format!(
-                "{} idle for the selected role",
-                fleet.idle_workers_with_role(fleet.dispatch_role)
-            )),
-            icons::ACTIVITY,
-            format!("{busy} busy workers"),
-            palette,
-        ))
-        .child(tile(
-            "Dispatched jobs",
-            fleet.jobs.len().to_string(),
-            Some(format!("{running} running · {failed} failed")),
-            icons::TERMINAL,
-            format!("{} dispatched jobs", fleet.jobs.len()),
-            palette,
-        ))
-        .child(tile(
-            "Transport",
-            "Noise".to_owned(),
-            Some("X25519 · ChaCha20-Poly1305".to_owned()),
-            icons::LOCK,
-            "Noise encrypted transport".to_owned(),
-            palette,
+            cx,
+            |app, cx| app.stop_fleet_server(cx),
         ))
         .into_any_element()
 }
 
-fn render_fleet_server_card(
+fn compact_button(
+    id: String,
+    label: String,
+    icon_data: Option<&'static [u8]>,
+    active: bool,
+    palette: Palette,
+    cx: &mut Context<DashboardApp>,
+    action: impl Fn(&mut DashboardApp, &mut Context<DashboardApp>) + 'static,
+) -> AnyElement {
+    let mut button = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.))
+        .h(px(30.))
+        .px(px(9.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(color(if active {
+            palette.border
+        } else {
+            palette.subtle
+        }))
+        .bg(color(if active { palette.bg } else { palette.subtle }))
+        .hover(move |style| style.bg(color(palette.bg)))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color(if active { palette.ink } else { palette.ink2 }))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| action(this, cx)));
+    if let Some(icon_data) = icon_data {
+        button = button.child(icon(
+            icon_data,
+            13.,
+            if active { palette.ink } else { palette.ink3 },
+        ));
+    }
+    button.child(label).into_any_element()
+}
+
+fn render_fleet_tabs(
+    app: &DashboardApp,
+    palette: Palette,
+    cx: &mut Context<DashboardApp>,
+) -> AnyElement {
+    let fleet = &app.fleet;
+    let tab = |id: &'static str,
+               label: &'static str,
+               count: usize,
+               target: FleetTab,
+               selected: bool,
+               palette: Palette,
+               cx: &mut Context<DashboardApp>| {
+        div()
+            .id(id)
+            .role(Role::Tab)
+            .aria_label(label)
+            .aria_selected(selected)
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .font_weight(if selected {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(color(if selected { palette.ink } else { palette.ink2 }))
+            .when(selected, move |d| {
+                d.bg(color(palette.bg))
+                    .border_1()
+                    .border_color(color(palette.border))
+            })
+            .when(!selected, move |d| {
+                d.hover(move |style| style.bg(color(palette.bg)))
+            })
+            .on_click(
+                cx.listener(move |this, _: &ClickEvent, _, cx| this.set_fleet_tab(target, cx)),
+            )
+            .child(label)
+            .child(
+                div()
+                    .px(px(5.))
+                    .rounded(px(4.))
+                    .bg(color(palette.muted))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(palette.ink3))
+                    .child(count.to_string()),
+            )
+            .into_any_element()
+    };
+
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.))
+        .child(tab(
+            "fleet-tab-workers",
+            "Workers",
+            fleet.workers.len(),
+            FleetTab::Workers,
+            app.fleet_tab == FleetTab::Workers,
+            palette,
+            cx,
+        ))
+        .child(tab(
+            "fleet-tab-jobs",
+            "Jobs",
+            fleet.jobs.len(),
+            FleetTab::Jobs,
+            app.fleet_tab == FleetTab::Jobs,
+            palette,
+            cx,
+        ))
+        .child(div().flex_1());
+    if app.fleet_tab == FleetTab::Workers {
+        if !fleet.workers.is_empty() {
+            row = row.child(compact_button(
+                "toggle-fleet-pairing".to_owned(),
+                if app.fleet_pairing_open {
+                    "Hide pairing"
+                } else {
+                    "Pair another worker"
+                }
+                .to_owned(),
+                Some(icons::PLUS),
+                app.fleet_pairing_open,
+                palette,
+                cx,
+                |app, cx| app.toggle_fleet_pairing(cx),
+            ));
+        }
+        row = row.child(compact_button(
+            "toggle-fleet-activity".to_owned(),
+            "Activity & security".to_owned(),
+            Some(icons::INFO),
+            app.fleet_activity_open,
+            palette,
+            cx,
+            |app, cx| app.toggle_fleet_activity(cx),
+        ));
+    }
+    row.into_any_element()
+}
+
+fn render_pairing_panel(
     app: &DashboardApp,
     palette: Palette,
     cx: &mut Context<DashboardApp>,
@@ -205,96 +375,100 @@ fn render_fleet_server_card(
     );
     let copied_code = app.copied.as_deref() == Some("pairing-code");
     let copied_fp = app.copied.as_deref() == Some("server-fingerprint");
-    let copied_endpoint = app.copied.as_deref() == Some("server-endpoint");
     let copied_compile = app.copied.as_deref() == Some("worker-command-compile");
     let copied_publish = app.copied.as_deref() == Some("worker-command-publish");
 
-    let card = div()
-        .p(px(18.))
+    let copy_command = |id: &'static str,
+                        key: &'static str,
+                        text: String,
+                        label: &'static str,
+                        copied: bool,
+                        palette: Palette,
+                        cx: &mut Context<DashboardApp>| {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label.to_owned())
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .h(px(32.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(color(palette.border))
+            .bg(color(palette.bg))
+            .hover(move |style| style.bg(color(palette.muted)))
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(color(if copied { palette.ok } else { palette.ink2 }))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.copy_to_clipboard(&text, key, cx)
+            }))
+            .child(icon(
+                if copied { icons::CHECK } else { icons::COPY },
+                13.,
+                if copied { palette.ok } else { palette.ink3 },
+            ))
+            .child(if copied { "Copied" } else { label }.to_owned())
+            .into_any_element()
+    };
+
+    div()
+        .p(px(16.))
         .bg(color(palette.subtle))
         .border_1()
         .border_color(color(palette.border))
         .rounded(px(8.))
         .flex()
         .flex_col()
-        .gap(px(12.))
+        .gap(px(10.))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .flex_wrap()
-                .gap(px(10.))
+                .gap(px(8.))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.))
-                        .child(div().size(px(9.)).rounded(px(5.)).bg(color(palette.ok)))
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(palette.ink))
-                                .child("Worker server running"),
-                        ),
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(palette.ink))
+                        .child("Pair a worker"),
                 )
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .py(px(3.))
-                        .bg(color(palette.bg))
-                        .border_1()
-                        .border_color(color(palette.border))
-                        .rounded(px(4.))
-                        .font_family(mono_font())
-                        .text_size(px(12.))
-                        .text_color(color(palette.ink2))
-                        .child(endpoint.clone())
-                        .child(copy_chip(
-                            "server-endpoint",
-                            &endpoint,
-                            if copied_endpoint { "Copied" } else { "Copy" },
-                            palette,
-                            cx,
-                        )),
+                        .text_size(px(13.))
+                        .text_color(color(palette.ink3))
+                        .child("Run a command on the other machine on this private network."),
                 )
                 .child(div().flex_1())
-                .child(secondary_button(
-                    "rotate-pairing-code",
-                    "Rotate code",
+                .child(compact_button(
+                    "rotate-pairing-code".to_owned(),
+                    "Rotate code".to_owned(),
                     Some(icons::REFRESH),
+                    false,
                     palette,
                     cx,
                     |app, cx| app.rotate_fleet_pairing_code(cx),
-                ))
-                .child(secondary_button(
-                    "stop-fleet-server",
-                    "Stop server",
-                    Some(icons::STOP),
-                    palette,
-                    cx,
-                    |app, cx| app.stop_fleet_server(cx),
                 )),
         )
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .p(px(14.))
+                .p(px(12.))
                 .bg(color(palette.bg))
                 .border_1()
                 .border_color(color(palette.border))
                 .rounded(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(palette.ink3))
                         .child("PAIRING CODE"),
@@ -309,7 +483,7 @@ fn render_fleet_server_card(
                         .child(
                             div()
                                 .font_family(mono_font())
-                                .text_size(px(22.))
+                                .text_size(px(20.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(color(palette.ink))
                                 .child(code.clone()),
@@ -326,7 +500,7 @@ fn render_fleet_server_card(
                     div()
                         .text_size(px(12.))
                         .text_color(color(palette.ink3))
-                        .child("Anyone with this code can connect a worker until you rotate it. Rotating keeps paired workers connected."),
+                        .child("Anyone with this code can connect a worker until you rotate it."),
                 ),
         )
         .child(
@@ -336,12 +510,47 @@ fn render_fleet_server_card(
                 .items_center()
                 .flex_wrap()
                 .gap(px(8.))
+                .child(copy_command(
+                    "copy-worker-command-compile",
+                    "worker-command-compile",
+                    compile_command,
+                    "Copy Compile command",
+                    copied_compile,
+                    palette,
+                    cx,
+                ))
+                .child(copy_command(
+                    "copy-worker-command-publish",
+                    "worker-command-publish",
+                    publish_command,
+                    "Copy Publish command",
+                    copied_publish,
+                    palette,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .text_size(px(12.))
+                        .text_color(color(palette.ink3))
+                        .child("Use Publish only on a release-trusted machine."),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.))
                 .text_size(px(12.))
                 .text_color(color(palette.ink3))
                 .child("Controller fingerprint")
                 .child(
                     div()
                         .font_family(mono_font())
+                        .text_size(px(11.))
                         .text_color(color(palette.ink2))
                         .child(fingerprint.clone()),
                 )
@@ -353,64 +562,7 @@ fn render_fleet_server_card(
                     cx,
                 )),
         )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color(palette.ink))
-                        .child("Pair a machine"),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(color(palette.ink2))
-                        .child("Build the dashboard on the other machine, then run one of these commands there. Use Compile for builds and Publish only on a release-trusted machine; a single worker can take --roles compile,publish."),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color(palette.ink3))
-                        .child("Compile worker"),
-                )
-                .child(code_with_copy(
-                    &compile_command,
-                    "worker-command-compile",
-                    palette,
-                    copied_compile,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color(palette.ink3))
-                        .child("Publish worker (release trust)"),
-                )
-                .child(code_with_copy(
-                    &publish_command,
-                    "worker-command-publish",
-                    palette,
-                    copied_publish,
-                    cx,
-                )),
-        );
-    if let Some(notice) = &fleet.notice {
-        card.child(
-            div()
-                .text_size(px(12.))
-                .text_color(color(palette.ink3))
-                .child(format!("Last event: {notice}")),
-        )
         .into_any_element()
-    } else {
-        card.into_any_element()
-    }
 }
 
 fn role_badge(role: WorkerRole, palette: Palette) -> AnyElement {
@@ -465,38 +617,55 @@ fn render_workers_section(
             .gap(px(8.))
             .child(
                 div()
-                    .text_size(px(18.))
+                    .text_size(px(17.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color(palette.ink))
                     .child("Workers"),
             )
             .child(
                 div()
-                    .text_size(px(14.))
+                    .text_size(px(13.))
                     .text_color(color(palette.ink3))
                     .child(format!("({})", fleet.workers.len())),
             )
             .into_any_element(),
     );
     if fleet.workers.is_empty() {
-        children.push(state_panel(
-            palette,
-            icons::USERS,
-            palette.ink3,
-            "No workers connected yet",
-            vec![
-                paragraph(
-                    "Copy a pairing command above and run it on another machine (for example a Mac or a second PC) on the same private network. The worker connects outbound; you do not need to open ports on it.",
-                    palette.ink2,
-                ),
-                div()
-                    .text_size(px(13.))
-                    .text_color(color(palette.ink3))
-                    .child("Tip: use one Compile worker for builds and a separate Publish worker for release commands.")
-                    .into_any_element(),
-            ],
-            Vec::new(),
-        ));
+        children.push(
+            div()
+                .p(px(16.))
+                .bg(color(palette.subtle))
+                .border_1()
+                .border_color(color(palette.border))
+                .rounded(px(8.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(icon(icons::USERS, 18., palette.ink3))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(palette.ink))
+                                .child("No workers connected"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(color(palette.ink2))
+                                .child(
+                                    "Copy a pairing command above and run it on the other machine.",
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        );
     } else {
         let mut workers: Vec<_> = fleet.workers.clone();
         workers.sort_by(|a, b| {
@@ -514,7 +683,7 @@ fn render_workers_section(
                 .flex()
                 .flex_row()
                 .flex_wrap()
-                .gap(px(12.))
+                .gap(px(10.))
                 .children(cards)
                 .into_any_element(),
         );
@@ -522,7 +691,7 @@ fn render_workers_section(
     div()
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(8.))
         .children(children)
         .into_any_element()
 }
@@ -535,8 +704,7 @@ fn render_worker_card(
     cx: &mut Context<DashboardApp>,
 ) -> AnyElement {
     let selected = app.fleet.selected_worker.as_deref() == Some(worker.id.as_str());
-    let last_seen_age = now_ms.saturating_sub(worker.last_seen_ms) / 1000;
-    let stale = last_seen_age > 10;
+    let stale = now_ms.saturating_sub(worker.last_seen_ms) > 10_000;
     let dot_color = if worker.busy {
         palette.field
     } else if stale {
@@ -544,35 +712,19 @@ fn render_worker_card(
     } else {
         palette.ok
     };
-    let status_line = if worker.busy {
-        format!("Busy · heartbeat {last_seen_age} s ago")
-    } else if stale {
-        format!("Heartbeat delayed · last seen {last_seen_age} s ago")
-    } else {
-        "Online · ready for jobs".to_owned()
-    };
-    let status_hex = if stale && !worker.busy {
-        palette.warn
-    } else {
-        palette.ink3
-    };
     let worker_id_for_click = worker.id.clone();
-    let id_short = short_id(&worker.id, 12);
-    let id_key = format!("worker-id-{}", worker.id);
-    let id_copied = app.copied.as_deref() == Some(id_key.as_str());
     let mut card = div()
         .id(format!("worker-card-{}", worker.id))
         .role(Role::Group)
         .aria_label(format!(
-            "Worker {}, {}, {}",
+            "Worker {}, {}",
             worker.name,
-            fleet::role_list(&worker.roles),
-            status_line
+            fleet::role_list(&worker.roles)
         ))
         .flex()
         .flex_1()
-        .min_w(px(350.))
-        .p(px(16.))
+        .min_w(px(310.))
+        .p(px(14.))
         .bg(color(palette.subtle))
         .border_1()
         .border_color(color(if selected {
@@ -583,7 +735,7 @@ fn render_worker_card(
         .rounded(px(8.))
         .flex()
         .flex_col()
-        .gap(px(10.))
+        .gap(px(7.))
         .cursor_pointer()
         .hover(move |style| style.bg(color(palette.bg)))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -600,42 +752,98 @@ fn render_worker_card(
                     div()
                         .flex_1()
                         .min_w(px(0.))
-                        .text_size(px(16.))
+                        .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(palette.ink))
                         .truncate()
                         .child(worker.name.clone()),
                 )
                 .children(worker.roles.iter().map(|role| role_badge(*role, palette))),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .text_color(color(status_hex))
-                        .child(status_line),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .text_size(px(12.))
-                        .text_color(color(palette.ink3))
-                        .child(format!(
-                            "Connected {}",
-                            format_age_ms(worker.connected_at_ms, now_ms)
-                        ))
-                        .child("·")
-                        .child(format!("from {}", worker.remote_addr)),
-                ),
         );
+
+    let status = if worker.busy {
+        let elapsed = worker
+            .current_job
+            .as_ref()
+            .map(|job| format_duration_ms(now_ms.saturating_sub(job.started_at_ms)))
+            .unwrap_or_else(|| "…".to_owned());
+        format!("Busy · {elapsed}")
+    } else if stale {
+        let seconds = now_ms.saturating_sub(worker.last_seen_ms) / 1000;
+        format!("Heartbeat delayed · {} s", seconds)
+    } else {
+        "Idle".to_owned()
+    };
+    let status_color = if stale && !worker.busy {
+        palette.warn
+    } else {
+        palette.ink3
+    };
+    card = card.child(
+        div()
+            .text_size(px(12.))
+            .text_color(color(status_color))
+            .child(status),
+    );
+
+    if let Some(current) = &worker.current_job {
+        let job_id = current.job_id.clone();
+        let job_id_for_click = job_id.clone();
+        let exists_in_list = app.fleet.jobs.iter().any(|job| job.id == job_id);
+        let mut active = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(5.))
+            .bg(color(palette.bg))
+            .border_1()
+            .border_color(color(palette.border))
+            .rounded(px(6.))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_color(color(palette.warn))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(icon(icons::ACTIVITY, 12., palette.warn))
+                    .child("Running"),
+            )
+            .child(role_badge(current.role, palette))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(80.))
+                    .font_family(mono_font())
+                    .text_color(color(palette.ink2))
+                    .truncate()
+                    .child(current.program.clone()),
+            );
+        if exists_in_list {
+            active = active.child(
+                div()
+                    .id(format!("worker-view-job-{}", worker.id))
+                    .role(Role::Button)
+                    .aria_label("View running job output")
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(palette.link))
+                    .hover(move |style| style.underline())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select_fleet_job(job_id_for_click.clone(), cx)
+                    }))
+                    .child("View output"),
+            );
+        }
+        card = card.child(active);
+    }
+
     if !worker.capabilities.is_empty() || !worker.labels.is_empty() {
         let mut chips: Vec<AnyElement> = Vec::new();
         for capability in &worker.capabilities {
@@ -675,109 +883,19 @@ fn render_worker_card(
                 .children(chips),
         );
     }
-    if let Some(current) = &worker.current_job {
-        let elapsed = format_duration_ms(now_ms.saturating_sub(current.started_at_ms));
-        let job_id = current.job_id.clone();
-        let job_id_for_click = job_id.clone();
-        let exists_in_list = app.fleet.jobs.iter().any(|job| job.id == job_id);
-        let mut active = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap(px(6.))
-            .px(px(8.))
-            .py(px(6.))
-            .bg(color(palette.bg))
-            .border_1()
-            .border_color(color(palette.border))
-            .rounded(px(6.))
-            .text_size(px(13.))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_color(color(palette.warn))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(icon(icons::ACTIVITY, 12., palette.warn))
-                    .child("Running"),
-            )
-            .child(role_badge(current.role, palette))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .font_family(mono_font())
-                    .text_size(px(12.))
-                    .text_color(color(palette.ink2))
-                    .truncate()
-                    .child(current.program.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(color(palette.ink3))
-                    .child(elapsed),
-            );
-        if exists_in_list {
-            active = active.child(
-                div()
-                    .id(format!("worker-view-job-{}", worker.id))
-                    .role(Role::Button)
-                    .aria_label("View running job output")
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color(palette.link))
-                    .hover(move |style| style.underline())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.select_fleet_job(job_id_for_click.clone(), cx)
-                    }))
-                    .child("View output"),
-            );
-        }
-        card = card.child(active);
-    } else {
+
+    if worker.jobs_succeeded + worker.jobs_failed + worker.jobs_timed_out > 0 {
         card = card.child(
             div()
-                .text_size(px(13.))
+                .text_size(px(11.))
                 .text_color(color(palette.ink3))
-                .child("Idle · waiting for jobs"),
+                .child(format!(
+                    "{} succeeded · {} failed · {} timed out",
+                    worker.jobs_succeeded, worker.jobs_failed, worker.jobs_timed_out
+                )),
         );
     }
-    card.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap(px(8.))
-            .text_size(px(12.))
-            .text_color(color(palette.ink3))
-            .child(format!(
-                "{} succeeded · {} failed · {} timed out",
-                worker.jobs_succeeded, worker.jobs_failed, worker.jobs_timed_out
-            ))
-            .child("·")
-            .child(div().font_family(mono_font()).child(id_short))
-            .child(copy_chip(
-                &id_key,
-                &worker.id,
-                if id_copied { "Copied" } else { "Copy ID" },
-                palette,
-                cx,
-            )),
-    )
-    .child(
-        div()
-            .text_size(px(11.))
-            .font_family(mono_font())
-            .text_color(color(palette.ink3))
-            .child(format!("key {}", worker.fingerprint)),
-    )
-    .into_any_element()
+    card.into_any_element()
 }
 
 fn render_dispatch_panel(
@@ -932,34 +1050,34 @@ fn render_dispatch_panel(
     }
 
     let mut panel = div()
-        .p(px(18.))
+        .p(px(16.))
         .bg(color(palette.subtle))
         .border_1()
         .border_color(color(palette.border))
         .rounded(px(8.))
         .flex()
         .flex_col()
-        .gap(px(12.))
+        .gap(px(10.))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.))
-                .child(icon(icons::TERMINAL, 16., palette.ink2))
+                .child(icon(icons::TERMINAL, 15., palette.ink2))
                 .child(
                     div()
-                        .text_size(px(16.))
+                        .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(palette.ink))
                         .child("Dispatch a job"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(color(palette.ink3))
+                        .child("Runs directly in a fresh directory — no shell."),
                 ),
-        )
-        .child(
-            div()
-                .text_size(px(13.))
-                .text_color(color(palette.ink3))
-                .child("The worker runs the program directly without a shell in a fresh scratch directory. Arguments are passed verbatim."),
         )
         .child(
             div()
@@ -968,7 +1086,7 @@ fn render_dispatch_panel(
                 .gap(px(6.))
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(palette.ink3))
                         .child("ROLE"),
@@ -992,7 +1110,7 @@ fn render_dispatch_panel(
                 .gap(px(6.))
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(palette.ink3))
                         .child("TARGET WORKER"),
@@ -1018,25 +1136,25 @@ fn render_dispatch_panel(
                     "Program",
                     program_input,
                     program_click,
-                    px(180.),
+                    px(160.),
                     palette,
                     cx,
                 ))
                 .child(fleet_input_field(
                     "fleet-args",
-                    "Arguments (passed verbatim, not through a shell)",
+                    "Arguments (passed verbatim)",
                     args_input,
                     args_click,
-                    px(240.),
+                    px(220.),
                     palette,
                     cx,
                 ))
                 .child(fleet_input_field(
                     "fleet-timeout",
-                    "Timeout (seconds)",
+                    "Timeout (s)",
                     timeout_input,
                     timeout_click,
-                    px(100.),
+                    px(90.),
                     palette,
                     cx,
                 )),
@@ -1059,11 +1177,11 @@ fn render_dispatch_panel(
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(200.))
+                        .min_w(px(180.))
                         .text_size(px(12.))
                         .text_color(color(palette.ink3))
                         .child(format!(
-                            "{} idle {} worker{} available · Ctrl+Enter to dispatch",
+                            "{} idle {} worker{} · Ctrl+Enter to dispatch",
                             idle_count,
                             fleet::role_label(fleet.dispatch_role).to_lowercase(),
                             if idle_count == 1 { "" } else { "s" }
@@ -1098,7 +1216,7 @@ fn fleet_input_field(
         .gap(px(4.))
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color(palette.ink3))
                 .child(label.to_owned()),
@@ -1109,7 +1227,7 @@ fn fleet_input_field(
                 .flex()
                 .flex_row()
                 .items_center()
-                .h(px(36.))
+                .h(px(34.))
                 .px(px(10.))
                 .bg(color(palette.bg))
                 .border_1()
@@ -1165,39 +1283,42 @@ fn render_jobs_section(
 ) -> AnyElement {
     let fleet = &app.fleet;
     let mut children: Vec<AnyElement> = Vec::new();
-    children.push(
-        div()
-            .flex()
-            .flex_row()
-            .items_baseline()
-            .gap(px(8.))
-            .child(
-                div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color(palette.ink))
-                    .child("Jobs"),
-            )
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(color(palette.ink3))
-                    .child(format!("({})", fleet.jobs.len())),
-            )
-            .into_any_element(),
-    );
     if fleet.jobs.is_empty() {
-        children.push(state_panel(
-            palette,
-            icons::TERMINAL,
-            palette.ink3,
-            "No jobs dispatched yet",
-            vec![paragraph(
-                "Dispatch a Compile or Publish command above and it will appear here with live output from the worker.",
-                palette.ink2,
-            )],
-            Vec::new(),
-        ));
+        children.push(
+            div()
+                .p(px(16.))
+                .bg(color(palette.subtle))
+                .border_1()
+                .border_color(color(palette.border))
+                .rounded(px(8.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(icon(icons::TERMINAL, 18., palette.ink3))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(palette.ink))
+                                .child("No jobs dispatched yet"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(color(palette.ink2))
+                                .child(
+                                    "Dispatch a Compile or Publish command from the Workers tab.",
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        );
         return div()
             .flex()
             .flex_col()
@@ -1478,7 +1599,7 @@ fn render_job_inspector(
             .gap(px(4.))
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color(palette.ink3))
                     .child("OUTPUT"),
@@ -1533,7 +1654,7 @@ fn render_fleet_activity(app: &DashboardApp, palette: Palette) -> AnyElement {
     }
     let security = [
         "Noise XXpsk3 handshake with X25519, ChaCha20-Poly1305 and BLAKE2s; the 128-bit pairing code is required to connect.",
-        "Workers can pin the controller fingerprint (--pin) so a different server on the LAN cannot impersonate it.",
+        "Workers pin the controller fingerprint (--pin) so a different server on the LAN cannot impersonate it.",
         "Pairing codes can be rotated at any time; already paired workers stay connected.",
         "Jobs run without a shell in a fresh scratch directory, with a sanitized environment, a timeout and an output size cap.",
     ];
@@ -1557,7 +1678,7 @@ fn render_fleet_activity(app: &DashboardApp, palette: Palette) -> AnyElement {
         );
     }
     div()
-        .p(px(18.))
+        .p(px(16.))
         .bg(color(palette.subtle))
         .border_1()
         .border_color(color(palette.border))
@@ -1567,10 +1688,10 @@ fn render_fleet_activity(app: &DashboardApp, palette: Palette) -> AnyElement {
         .gap(px(10.))
         .child(
             div()
-                .text_size(px(15.))
+                .text_size(px(14.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color(palette.ink))
-                .child("Server activity"),
+                .child("Activity"),
         )
         .child(div().flex().flex_col().gap(px(4.)).children(activity))
         .child(
