@@ -2805,9 +2805,9 @@ static bool walk_has_ancestor(const walk_dir_id_t *ancestors, uint32_t count,
     return false;
 }
 
+#if defined(FCI_OS_WINDOWS)
 static bool walk_get_dir_id(const char *path, walk_dir_id_t *out) {
     memset(out, 0, sizeof(*out));
-#if defined(FCI_OS_WINDOWS)
     HANDLE h = fci_win_open_file(path, 0,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
@@ -2825,18 +2825,8 @@ static bool walk_get_dir_id(const char *path, walk_dir_id_t *out) {
     out->ino_lo = (uint64_t)bhfi.nFileIndexLow;
     out->valid  = true;
     return true;
-#else
-    struct stat st;
-    if (stat(path, &st) != 0) {
-        return false;
-    }
-    out->dev    = (uint64_t)st.st_dev;
-    out->ino_hi = 0ULL;
-    out->ino_lo = (uint64_t)st.st_ino;
-    out->valid  = true;
-    return true;
-#endif
 }
+#endif
 
 /* Well-known build/cache directories never contain hand-written inputs. Walking
  * them is expensive, and Rust's target directory (especially its incremental
@@ -2865,25 +2855,39 @@ static bool walk_skip_build_dir(const char *name) {
     return false;
 }
 
+/* Per-depth path scratch kept on the heap so deeply nested trees do not
+ * exhaust small Windows/MinGW thread stacks (~1 MiB). */
+typedef struct {
+    char full[FCI_MAX_PATH];
+    char full_w[FCI_MAX_PATH + 8U];
+    char next_rel[FCI_MAX_PATH];
+    char next_full[FCI_MAX_PATH];
+} walk_frame_t;
+
 static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
-                             bool follow_links, uint32_t depth,
-                             walk_dir_id_t *ancestors,
+                             bool follow_links, bool strict, uint32_t depth,
+                             walk_dir_id_t *ancestors, walk_frame_t *frames,
                              fci_str_list_t *out, fci_err_t *err) {
     if (depth > 64U) {
         return fci_err_set(err, FCI_ERR_LIMIT, "directory nesting depth exceeded");
     }
-    char full[FCI_MAX_PATH];
+    walk_frame_t *fr = &frames[depth];
+    char         *full = fr->full;
     if (rel[0] == '\0') {
-        (void)snprintf(full, sizeof(full), "%s", root);
-    } else if (fci_path_join(full, sizeof(full), root, rel) != FCI_OK) {
+        (void)snprintf(full, FCI_MAX_PATH, "%s", root);
+    } else if (fci_path_join(full, FCI_MAX_PATH, root, rel) != FCI_OK) {
         return fci_err_set(err, FCI_ERR_LIMIT, "walk path too long");
     }
-    char full_w[FCI_MAX_PATH + 8U];
-    const char *full_use = fci_path_long(full, full_w, sizeof(full_w));
+    char       *full_w   = fr->full_w;
+    const char *full_use = fci_path_long(full, full_w, FCI_MAX_PATH + 8U);
 
 #if defined(FCI_OS_WINDOWS)
     fci_win_wstr_t wdir;
     if (!fci_win_wpath_from_utf8(full_use, &wdir)) {
+        if (strict) {
+            return fci_err_set(err, FCI_ERR_IO,
+                               "cannot convert walk path to UTF-16: %s", full);
+        }
         return FCI_OK;
     }
     fci_win_wstr_t wpat;
@@ -2894,9 +2898,26 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
     fci_win_wstr_free(&wdir);
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(wpat.ptr, &fd);
+    DWORD  first_err = (h == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
     fci_win_wstr_free(&wpat);
     if (h == INVALID_HANDLE_VALUE) {
-        return FCI_OK;
+        if (!strict) {
+            return FCI_OK;
+        }
+        bool vanished = (first_err == ERROR_FILE_NOT_FOUND ||
+                         first_err == ERROR_PATH_NOT_FOUND);
+#ifdef ERROR_DIRECTORY
+        vanished = vanished || first_err == ERROR_DIRECTORY;
+#endif
+        if (vanished) {
+            if (rel[0] == '\0') {
+                return fci_err_set(err, FCI_ERR_NOTFOUND, "path not found: %s", root);
+            }
+            return FCI_OK; /* raced disappearance */
+        }
+        return fci_err_set(err, FCI_ERR_IO,
+                           "cannot enumerate directory (error %lu): %s",
+                           (unsigned long)first_err, full);
     }
     do {
         char *name = fci_win_wide_to_utf8(fd.cFileName);
@@ -2918,8 +2939,8 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
             free(name);
             continue;
         }
-        char next_rel[FCI_MAX_PATH];
-        if (fci_path_join(next_rel, sizeof(next_rel), rel, name) != FCI_OK) {
+        char *next_rel = fr->next_rel;
+        if (fci_path_join(next_rel, FCI_MAX_PATH, rel, name) != FCI_OK) {
             free(name);
             FindClose(h);
             return fci_err_set(err, FCI_ERR_LIMIT, "walk rel path too long");
@@ -2929,8 +2950,8 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
         memset(&child_id, 0, sizeof(child_id));
 
         if (follow_links && (is_reparse || entry_is_dir)) {
-            char next_full[FCI_MAX_PATH];
-            if (fci_path_join(next_full, sizeof(next_full), full, name) != FCI_OK) {
+            char *next_full = fr->next_full;
+            if (fci_path_join(next_full, FCI_MAX_PATH, full, name) != FCI_OK) {
                 free(name);
                 FindClose(h);
                 return fci_err_set(err, FCI_ERR_LIMIT, "walk path too long");
@@ -2950,9 +2971,15 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                                        "symlink/junction cycle detected: %s", next_full);
                 }
 #  endif
-                (void)gle;
                 if (is_reparse) {
-                    continue; /* dangling symlink/junction */
+                    if (!strict ||
+                        gle == ERROR_FILE_NOT_FOUND || gle == ERROR_PATH_NOT_FOUND) {
+                        continue; /* dangling symlink/junction or raced vanish */
+                    }
+                    FindClose(h);
+                    return fci_err_set(err, FCI_ERR_IO,
+                                       "cannot resolve symlink/junction (error %lu): %s",
+                                       (unsigned long)gle, next_full);
                 }
             } else {
                 BY_HANDLE_FILE_INFORMATION bhfi;
@@ -2962,6 +2989,16 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                     child_id.ino_hi = (uint64_t)bhfi.nFileIndexHigh;
                     child_id.ino_lo = (uint64_t)bhfi.nFileIndexLow;
                     child_id.valid  = true;
+                } else if (strict) {
+                    DWORD gle = GetLastError();
+                    CloseHandle(th);
+                    if (gle == ERROR_FILE_NOT_FOUND || gle == ERROR_PATH_NOT_FOUND) {
+                        continue; /* raced disappearance */
+                    }
+                    FindClose(h);
+                    return fci_err_set(err, FCI_ERR_IO,
+                                       "cannot stat path (error %lu): %s",
+                                       (unsigned long)gle, next_full);
                 }
                 CloseHandle(th);
             }
@@ -2979,8 +3016,8 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                 }
                 ancestors[depth + 1U] = child_id;
             }
-            fci_status_t rc = walk_rec(root, next_rel, skip_vcs, follow_links,
-                                       depth + 1U, ancestors, out, err);
+            fci_status_t rc = walk_rec(root, next_rel, skip_vcs, follow_links, strict,
+                                       depth + 1U, ancestors, frames, out, err);
             if (rc != FCI_OK) {
                 FindClose(h);
                 return rc;
@@ -2993,14 +3030,46 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
             }
         }
     } while (FindNextFileW(h, &fd));
+    if (strict) {
+        DWORD next_err = GetLastError();
+        if (next_err != ERROR_NO_MORE_FILES) {
+            FindClose(h);
+            return fci_err_set(err, FCI_ERR_IO,
+                               "directory enumeration failed (error %lu): %s",
+                               (unsigned long)next_err, full);
+        }
+    }
     FindClose(h);
 #else
+    errno = 0;
     DIR *d = opendir(full_use);
     if (d == NULL) {
-        return FCI_OK;
+        int e = errno;
+        if (!strict) {
+            return FCI_OK;
+        }
+        if (e == ENOENT || e == ENOTDIR) {
+            if (rel[0] == '\0') {
+                return fci_err_set(err, FCI_ERR_NOTFOUND, "path not found: %s", root);
+            }
+            return FCI_OK; /* raced disappearance */
+        }
+        return fci_err_set(err, FCI_ERR_IO, "opendir failed: %s (%s)",
+                           full_use, strerror(e));
     }
     struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
+    for (;;) {
+        errno = 0;
+        de = readdir(d);
+        if (de == NULL) {
+            if (strict && errno != 0) {
+                int e = errno;
+                closedir(d);
+                return fci_err_set(err, FCI_ERR_IO, "readdir failed: %s (%s)",
+                                   full_use, strerror(e));
+            }
+            break;
+        }
         const char *name = de->d_name;
         if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
             continue;
@@ -3008,22 +3077,28 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
         if (skip_vcs && walk_skip_build_dir(name)) {
             continue;
         }
-        char next_rel[FCI_MAX_PATH];
-        char next_full[FCI_MAX_PATH];
-        if (fci_path_join(next_rel, sizeof(next_rel), rel, name) != FCI_OK ||
-            fci_path_join(next_full, sizeof(next_full), full, name) != FCI_OK) {
+        char *next_rel  = fr->next_rel;
+        char *next_full = fr->next_full;
+        if (fci_path_join(next_rel, FCI_MAX_PATH, rel, name) != FCI_OK ||
+            fci_path_join(next_full, FCI_MAX_PATH, full, name) != FCI_OK) {
             closedir(d);
             return fci_err_set(err, FCI_ERR_LIMIT, "walk path too long");
         }
         if (follow_links) {
             struct stat tst;
             if (stat(next_full, &tst) != 0) {
-                if (errno == ELOOP) {
+                int e = errno;
+                if (e == ELOOP) {
                     closedir(d);
                     return fci_err_set(err, FCI_ERR_LIMIT,
                                        "symlink cycle detected: %s", next_full);
                 }
-                continue; /* dangling symlink or vanished entry */
+                if (!strict || e == ENOENT || e == ENOTDIR) {
+                    continue; /* dangling symlink or vanished entry */
+                }
+                closedir(d);
+                return fci_err_set(err, FCI_ERR_IO, "stat failed: %s (%s)",
+                                   next_full, strerror(e));
             }
             if (S_ISDIR(tst.st_mode)) {
                 walk_dir_id_t child_id;
@@ -3037,8 +3112,8 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                                        "symlink directory cycle detected: %s", next_full);
                 }
                 ancestors[depth + 1U] = child_id;
-                fci_status_t rc = walk_rec(root, next_rel, skip_vcs, true,
-                                           depth + 1U, ancestors, out, err);
+                fci_status_t rc = walk_rec(root, next_rel, skip_vcs, true, strict,
+                                           depth + 1U, ancestors, frames, out, err);
                 if (rc != FCI_OK) {
                     closedir(d);
                     return rc;
@@ -3052,12 +3127,21 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
             }
         } else {
             struct stat lsb;
-            if (lstat(next_full, &lsb) != 0 || S_ISLNK(lsb.st_mode)) {
+            if (lstat(next_full, &lsb) != 0) {
+                int e = errno;
+                if (!strict || e == ENOENT || e == ENOTDIR) {
+                    continue;
+                }
+                closedir(d);
+                return fci_err_set(err, FCI_ERR_IO, "lstat failed: %s (%s)",
+                                   next_full, strerror(e));
+            }
+            if (S_ISLNK(lsb.st_mode)) {
                 continue;
             }
             if (S_ISDIR(lsb.st_mode)) {
-                fci_status_t rc = walk_rec(root, next_rel, skip_vcs, false,
-                                           depth + 1U, ancestors, out, err);
+                fci_status_t rc = walk_rec(root, next_rel, skip_vcs, false, strict,
+                                           depth + 1U, ancestors, frames, out, err);
                 if (rc != FCI_OK) {
                     closedir(d);
                     return rc;
@@ -3076,39 +3160,164 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
     return FCI_OK;
 }
 
-fci_status_t fci_walk_files_ex(const char *root, bool skip_vcs, bool follow_links,
-                               fci_str_list_t *out, fci_err_t *err) {
+#if defined(FCI_OS_WINDOWS)
+static fci_status_t walk_check_root(const char *root, bool strict, bool *is_dir_out,
+                                    fci_err_t *err) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!fci_win_file_attrs_ex(root, &fad)) {
+        DWORD gle = GetLastError();
+        bool vanished = (gle == ERROR_FILE_NOT_FOUND ||
+                         gle == ERROR_PATH_NOT_FOUND);
+#ifdef ERROR_DIRECTORY
+        vanished = vanished || gle == ERROR_DIRECTORY;
+#endif
+        if (strict && !vanished) {
+            return fci_err_set(err, FCI_ERR_IO,
+                               "cannot stat path (error %lu): %s",
+                               (unsigned long)gle, root);
+        }
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "path not found: %s", root);
+    }
+    bool is_dir     = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    bool is_reparse = (fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (is_reparse) {
+        HANDLE th = fci_win_open_file(root, 0,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                          FILE_SHARE_DELETE,
+                                      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+        if (th == INVALID_HANDLE_VALUE) {
+            DWORD gle = GetLastError();
+#  ifdef ERROR_CANT_RESOLVE_FILENAME
+            if (gle == ERROR_CANT_RESOLVE_FILENAME) {
+                if (strict) {
+                    return fci_err_set(err, FCI_ERR_LIMIT,
+                                       "symlink/junction cycle detected: %s", root);
+                }
+            } else
+#  endif
+            if (strict && gle != ERROR_FILE_NOT_FOUND && gle != ERROR_PATH_NOT_FOUND) {
+                return fci_err_set(err, FCI_ERR_IO,
+                                   "cannot resolve path (error %lu): %s",
+                                   (unsigned long)gle, root);
+            }
+        } else {
+            BY_HANDLE_FILE_INFORMATION bhfi;
+            BOOL ok  = GetFileInformationByHandle(th, &bhfi);
+            DWORD gle = ok ? 0UL : GetLastError();
+            CloseHandle(th);
+            if (ok) {
+                is_dir = (bhfi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            } else if (strict) {
+                if (gle == ERROR_FILE_NOT_FOUND || gle == ERROR_PATH_NOT_FOUND) {
+                    return fci_err_set(err, FCI_ERR_NOTFOUND, "path not found: %s", root);
+                }
+                return fci_err_set(err, FCI_ERR_IO,
+                                   "cannot stat path (error %lu): %s",
+                                   (unsigned long)gle, root);
+            }
+        }
+    }
+    *is_dir_out = is_dir;
+    return FCI_OK;
+}
+#else
+static fci_status_t walk_check_root(const char *root, bool strict, bool *is_dir_out,
+                                    struct stat *eff_out, fci_err_t *err) {
+    struct stat lst;
+    if (lstat(root, &lst) != 0) {
+        int e = errno;
+        if (strict && e != ENOENT && e != ENOTDIR) {
+            return fci_err_set(err, FCI_ERR_IO, "cannot stat path: %s (%s)",
+                               root, strerror(e));
+        }
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "path not found: %s", root);
+    }
+    struct stat eff = lst;
+    if (S_ISLNK(lst.st_mode)) {
+        struct stat target;
+        if (stat(root, &target) == 0) {
+            eff = target;
+        } else {
+            int e = errno;
+            if (strict) {
+                if (e == ELOOP) {
+                    return fci_err_set(err, FCI_ERR_LIMIT,
+                                       "symlink cycle detected: %s", root);
+                }
+                if (e != ENOENT && e != ENOTDIR) {
+                    return fci_err_set(err, FCI_ERR_IO, "cannot stat path: %s (%s)",
+                                       root, strerror(e));
+                }
+            }
+        }
+    }
+    if (eff_out != NULL) *eff_out = eff;
+    *is_dir_out = S_ISDIR(eff.st_mode);
+    return FCI_OK;
+}
+#endif
+
+static fci_status_t walk_files_impl(const char *root, bool skip_vcs, bool follow_links,
+                                    bool strict, fci_str_list_t *out, fci_err_t *err) {
     if (root == NULL || out == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid walk_files arguments");
     }
 #if defined(FCI_OS_WINDOWS)
     char wbuf[FCI_MAX_PATH + 8U];
     root = fci_path_long(root, wbuf, sizeof(wbuf));
+    bool is_dir = false;
+    fci_status_t rc = walk_check_root(root, strict, &is_dir, err);
+#else
+    bool         is_dir = false;
+    struct stat  root_eff;
+    memset(&root_eff, 0, sizeof(root_eff));
+    fci_status_t rc = walk_check_root(root, strict, &is_dir, &root_eff, err);
 #endif
-    fci_stat_t st;
-    memset(&st, 0, sizeof(st));
-    (void)fci_stat(root, &st);
-    if (!st.exists) {
-        return fci_err_set(err, FCI_ERR_NOTFOUND, "path not found: %s", root);
+    if (rc != FCI_OK) {
+        return rc;
     }
-    if (!st.is_dir) {
-        fci_status_t rc = fci_str_list_push(out, "");
+    if (!is_dir) {
+        rc = fci_str_list_push(out, "");
         return (rc == FCI_OK) ? FCI_OK : fci_err_set(err, rc, "out of memory");
     }
     walk_dir_id_t ancestors[66];
     memset(ancestors, 0, sizeof(ancestors));
     if (follow_links) {
+#if defined(FCI_OS_WINDOWS)
         (void)walk_get_dir_id(root, &ancestors[0]);
+#else
+        if (S_ISDIR(root_eff.st_mode)) {
+            ancestors[0].dev    = (uint64_t)root_eff.st_dev;
+            ancestors[0].ino_hi = 0ULL;
+            ancestors[0].ino_lo = (uint64_t)root_eff.st_ino;
+            ancestors[0].valid  = true;
+        }
+#endif
     }
-    fci_status_t rc = walk_rec(root, "", skip_vcs, follow_links, 0, ancestors, out, err);
+    walk_frame_t *frames = (walk_frame_t *)malloc(sizeof(*frames) * 66U);
+    if (frames == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "out of memory walking directory");
+    }
+    rc = walk_rec(root, "", skip_vcs, follow_links, strict, 0, ancestors, frames, out, err);
+    free(frames);
     if (rc == FCI_OK) {
         fci_str_list_sort(out);
     }
     return rc;
 }
 
+fci_status_t fci_walk_files_ex(const char *root, bool skip_vcs, bool follow_links,
+                               fci_str_list_t *out, fci_err_t *err) {
+    return walk_files_impl(root, skip_vcs, follow_links, false, out, err);
+}
+
+fci_status_t fci_walk_files_strict(const char *root, bool skip_vcs, bool follow_links,
+                                   fci_str_list_t *out, fci_err_t *err) {
+    return walk_files_impl(root, skip_vcs, follow_links, true, out, err);
+}
+
 fci_status_t fci_walk_files(const char *root, bool skip_vcs, fci_str_list_t *out, fci_err_t *err) {
-    return fci_walk_files_ex(root, skip_vcs, false, out, err);
+    return walk_files_impl(root, skip_vcs, false, false, out, err);
 }
 
 /* ============================================================================

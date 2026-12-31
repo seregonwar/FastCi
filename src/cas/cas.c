@@ -639,8 +639,9 @@ static fci_status_t copy_tree(const char *src, const char *dst, uint64_t *bytes_
 
     fci_str_list_t files;
     memset(&files, 0, sizeof(files));
-    fci_status_t rc = fci_walk_files(src, false, &files, err);
+    fci_status_t rc = fci_walk_files_strict(src, false, false, &files, err);
     if (rc != FCI_OK) {
+        fci_str_list_free(&files);
         return rc;
     }
     rc = fci_mkdir_p(dst, err);
@@ -1076,7 +1077,7 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
         {
             fci_str_list_t files;
             memset(&files, 0, sizeof(files));
-            st = fci_walk_files(payload_dir, false, &files, err);
+            st = fci_walk_files_strict(payload_dir, false, false, &files, err);
             if (st == FCI_OK) {
                 for (size_t i = 0; i < files.count; ++i) {
                     if (!fci_path_is_safe_rel(files.paths[i])) {
@@ -1364,16 +1365,20 @@ static fci_status_t scan_cas_entries(const fci_cas_t *cas,
     fci_str_list_t mfiles;
     memset(&mfiles, 0, sizeof(mfiles));
     if (fci_is_dir(meta_root)) {
-        st = fci_walk_files(meta_root, false, &mfiles, err);
-        if (st != FCI_OK) return st;
+        st = fci_walk_files_strict(meta_root, false, false, &mfiles, err);
+        if (st != FCI_OK) {
+            fci_str_list_free(&mfiles);
+            return st;
+        }
     }
 
     fci_str_list_t bfiles;
     memset(&bfiles, 0, sizeof(bfiles));
     if (fci_is_dir(blobs_root)) {
-        st = fci_walk_files(blobs_root, false, &bfiles, err);
+        st = fci_walk_files_strict(blobs_root, false, false, &bfiles, err);
         if (st != FCI_OK) {
             fci_str_list_free(&mfiles);
+            fci_str_list_free(&bfiles);
             return st;
         }
     }
@@ -1632,7 +1637,10 @@ static void cas_cleanup_stale_tmp_dirs(const char *tmp_root, fci_cas_stats_t *ou
         memset(&inner, 0, sizeof(inner));
         bool     all_stale = true;
         uint64_t bytes     = 0ULL;
-        if (fci_walk_files(dpath, true, &inner, NULL) == FCI_OK) {
+        /* Cleanup is intentionally tolerant of unreadable/vanished staging
+         * trees, but never treat a failed walk as an empty all-stale tree. */
+        bool walked = (fci_walk_files(dpath, true, &inner, NULL) == FCI_OK);
+        if (walked) {
             for (size_t k = 0U; k < inner.count; ++k) {
                 char fpath[FCI_MAX_PATH];
                 fci_stat_t fst;
@@ -1644,9 +1652,11 @@ static void cas_cleanup_stale_tmp_dirs(const char *tmp_root, fci_cas_stats_t *ou
                 }
                 bytes += fst.size;
             }
+        } else {
+            all_stale = false;
         }
         fci_str_list_free(&inner);
-        if (all_stale && fci_remove_tree(dpath, NULL) == FCI_OK) {
+        if (walked && all_stale && fci_remove_tree(dpath, NULL) == FCI_OK) {
             out->reclaimed_bytes += bytes;
         }
     }

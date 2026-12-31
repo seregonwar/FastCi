@@ -243,7 +243,7 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
         }
         fci_str_list_t files;
         memset(&files, 0, sizeof(files));
-        fci_status_t st = fci_walk_files_ex(walk_root, true, true, &files, err);
+        fci_status_t st = fci_walk_files_strict(walk_root, true, true, &files, err);
         if (st == FCI_ERR_LIMIT && out_uncacheable != NULL) {
             fci_str_list_free(&files);
             *out_uncacheable = true;
@@ -304,7 +304,7 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
     if (fst.is_dir) {
         fci_str_list_t files;
         memset(&files, 0, sizeof(files));
-        st = fci_walk_files_ex(full, true, true, &files, err);
+        st = fci_walk_files_strict(full, true, true, &files, err);
         if (st == FCI_ERR_LIMIT && out_uncacheable != NULL) {
             fci_str_list_free(&files);
             *out_uncacheable = true;

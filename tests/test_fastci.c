@@ -15024,6 +15024,480 @@ static void test_walk_skips_build_cache_dirs(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* ---- 28c. Directory walker strict error propagation and tolerant compatibility ---- */
+#if defined(FCI_OS_WINDOWS)
+static bool test_walk_make_junction(const char *link, const char *target) {
+    char l[FCI_MAX_PATH], t[FCI_MAX_PATH];
+    int  ln = snprintf(l, sizeof(l), "%s", link);
+    int  tn = snprintf(t, sizeof(t), "%s", target);
+    if (ln <= 0 || (size_t)ln >= sizeof(l) || tn <= 0 || (size_t)tn >= sizeof(t)) {
+        return false;
+    }
+    for (char *p = l; *p != '\0'; ++p) if (*p == '/') *p = '\\';
+    for (char *p = t; *p != '\0'; ++p) if (*p == '/') *p = '\\';
+    const char *a[6] = {"cmd", "/c", "mklink", "/J", l, t};
+    fci_proc_spec_t ps;
+    fci_proc_result_t pr;
+    memset(&ps, 0, sizeof(ps));
+    memset(&pr, 0, sizeof(pr));
+    ps.argv = a;
+    ps.argc = 6U;
+    ps.timeout_ms = 30000U;
+    bool ok = fci_proc_run(&ps, &pr, NULL) == FCI_OK && pr.exit_code == 0;
+    fci_proc_result_free(&pr);
+    return ok;
+}
+#endif
+
+#if defined(FCI_OS_WINDOWS)
+static bool test_walk_run_icacls(const char *dir, const char *mode, const char *spec) {
+    const char *a[5] = {"icacls", dir, mode, spec, NULL};
+    fci_proc_spec_t ps;
+    fci_proc_result_t pr;
+    memset(&ps, 0, sizeof(ps));
+    memset(&pr, 0, sizeof(pr));
+    ps.argv = a;
+    ps.argc = 4U;
+    ps.timeout_ms = 30000U;
+    ps.max_output_bytes = 4096U;
+    bool ok = fci_proc_run(&ps, &pr, NULL) == FCI_OK && pr.exit_code == 0;
+    fci_proc_result_free(&pr);
+    return ok;
+}
+
+static bool test_walk_win_dir_unreadable(const char *dir) {
+    char pattern[FCI_MAX_PATH + 8U];
+    int  pn = snprintf(pattern, sizeof(pattern), "%s/*", dir);
+    if (pn <= 0 || (size_t)pn >= sizeof(pattern)) {
+        return false;
+    }
+    for (char *p = pattern; *p != '\0'; ++p) {
+        if (*p == '/') *p = '\\';
+    }
+    wchar_t wpat[FCI_MAX_PATH + 8U];
+    if (MultiByteToWideChar(CP_UTF8, 0, pattern, -1, wpat,
+                            (int)(sizeof(wpat) / sizeof(wpat[0]))) <= 0) {
+        return false;
+    }
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(wpat, &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    FindClose(h);
+    return false;
+}
+#endif
+
+/* Make `dir` unenumerable when real permissions are available (POSIX non-root
+ * or Windows ACL deny); on POSIX root/DrvFs fall back to a nesting depth > 64
+ * so strict walks still fail. */
+static bool test_walk_lock_dir(const char *dir) {
+#if defined(FCI_OS_WINDOWS)
+    if (!test_walk_run_icacls(dir, "/deny", "*S-1-1-0:(OI)(CI)(RX)")) {
+        return false;
+    }
+    if (!test_walk_win_dir_unreadable(dir)) {
+        (void)test_walk_run_icacls(dir, "/remove:d", "*S-1-1-0");
+        return false;
+    }
+    return true;
+#else
+    if (geteuid() == 0) {
+        return false;
+    }
+    if (chmod(dir, 0000) != 0) {
+        return false;
+    }
+    if (access(dir, R_OK | X_OK) == 0) {
+        /* e.g. WSL DrvFs without metadata: chmod did not actually deny access. */
+        (void)chmod(dir, 0755);
+        return false;
+    }
+    return true;
+#endif
+}
+
+static void test_walk_restore_dir(const char *dir, bool locked) {
+#if defined(FCI_OS_WINDOWS)
+    if (locked) {
+        (void)test_walk_run_icacls(dir, "/remove:d", "*S-1-1-0");
+    }
+#else
+    if (locked) {
+        (void)chmod(dir, 0755);
+    }
+#endif
+}
+
+static bool test_walk_make_deep_tree(const char *dir) {
+    char path[FCI_MAX_PATH];
+    int  n = snprintf(path, sizeof(path), "%s", dir);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return false;
+    }
+    for (unsigned i = 0U; i < 70U; ++i) {
+        size_t len = strlen(path);
+        if (len + 3U >= sizeof(path)) {
+            return false;
+        }
+        path[len] = '/';
+        path[len + 1U] = 'd';
+        path[len + 2U] = '\0';
+    }
+    /* Create the whole chain in one pass: calling fci_mkdir_p per prefix is
+     * quadratic in filesystem round-trips and very slow on DrvFs/network FS. */
+    if (fci_mkdir_p(path, NULL) != FCI_OK) {
+        return false;
+    }
+    char leaf[FCI_MAX_PATH];
+    if (fci_path_join(leaf, sizeof(leaf), path, "leaf.txt") != FCI_OK) {
+        return false;
+    }
+    fci_err_t err;
+    fci_err_clear(&err);
+    return fci_write_file_atomic(leaf, "x", 1U, 0644U, &err) == FCI_OK;
+}
+
+static bool test_walk_make_unwalkable(const char *dir, bool *locked_out) {
+    *locked_out = test_walk_lock_dir(dir);
+    if (*locked_out) {
+        return true;
+    }
+    return test_walk_make_deep_tree(dir);
+}
+
+static void test_walk_files_strict_and_tolerant(void) {
+    char root[FCI_MAX_PATH], sub[FCI_MAX_PATH], sub_file[FCI_MAX_PATH];
+    char top_file[FCI_MAX_PATH], missing[FCI_MAX_PATH], cyc[FCI_MAX_PATH];
+    char cyc_file[FCI_MAX_PATH], cyc_link[FCI_MAX_PATH], locked[FCI_MAX_PATH];
+    char locked_file[FCI_MAX_PATH], dangling[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_walkerr_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(sub,      sizeof(sub),      root, "sub"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(sub_file, sizeof(sub_file), sub,  "ok.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(top_file, sizeof(top_file), root, "top.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing,  sizeof(missing),  root, "does_not_exist"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cyc,      sizeof(cyc),      root, "cyc"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cyc_file, sizeof(cyc_file), cyc,  "seed.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cyc_link, sizeof(cyc_link), cyc,  "loop"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(locked,   sizeof(locked),   root, "locked"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(locked_file, sizeof(locked_file), locked, "inside.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dangling, sizeof(dangling), root, "dangling"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(sub, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(cyc, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(locked, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_write_file_atomic(top_file, "top\n", 4U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(sub_file, "sub\n", 4U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(cyc_file, "seed\n", 5U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(locked_file, "hidden\n", 7U, 0644U, &err), FCI_OK);
+
+    fci_str_list_t list;
+    memset(&list, 0, sizeof(list));
+    EXPECT_EQ_U64(fci_walk_files_strict(missing, false, false, &list, &err),
+                  FCI_ERR_NOTFOUND);
+    EXPECT_EQ_U64((uint64_t)err.code, (uint64_t)FCI_ERR_NOTFOUND);
+    fci_str_list_free(&list);
+
+    /* Legacy tolerant API keeps its missing-root contract. */
+    memset(&list, 0, sizeof(list));
+    EXPECT_EQ_U64(fci_walk_files(missing, false, &list, &err), FCI_ERR_NOTFOUND);
+    fci_str_list_free(&list);
+
+    /* Non-directory root yields a single empty relative entry in both modes. */
+    memset(&list, 0, sizeof(list));
+    EXPECT_EQ_U64(fci_walk_files_strict(top_file, false, false, &list, &err), FCI_OK);
+    EXPECT_EQ_U64(list.count, 1U);
+    EXPECT_STREQ(list.paths[0], "");
+    fci_str_list_free(&list);
+
+    memset(&list, 0, sizeof(list));
+    EXPECT_EQ_U64(fci_walk_files_strict(top_file, false, true, &list, &err), FCI_OK);
+    EXPECT_EQ_U64(list.count, 1U);
+    EXPECT_STREQ(list.paths[0], "");
+    fci_str_list_free(&list);
+
+    /* Dangling links are skipped (raced/vanish semantics preserved). */
+#if defined(FCI_OS_WINDOWS)
+    char cwd[FCI_MAX_PATH], root_abs[FCI_MAX_PATH], cyc_abs[FCI_MAX_PATH];
+    char dangling_abs[FCI_MAX_PATH], cyc_link_abs[FCI_MAX_PATH], missing_abs[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(root_abs, sizeof(root_abs), cwd, root), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cyc_abs, sizeof(cyc_abs), root_abs, "cyc"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dangling_abs, sizeof(dangling_abs), root_abs, "dangling"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cyc_link_abs, sizeof(cyc_link_abs), cyc_abs, "loop"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(missing_abs, sizeof(missing_abs), root_abs, "missing_target"), FCI_OK);
+    EXPECT_TRUE(test_walk_make_junction(dangling_abs, missing_abs));
+#else
+    EXPECT_TRUE(symlink("missing_target", dangling) == 0);
+#endif
+
+    memset(&list, 0, sizeof(list));
+    EXPECT_EQ_U64(fci_walk_files_strict(root, true, true, &list, &err), FCI_OK);
+    EXPECT_EQ_U64(list.count, 4U);
+    fci_str_list_free(&list);
+
+    /* follow_links cycle detection still returns FCI_ERR_LIMIT in both walkers. */
+#if defined(FCI_OS_WINDOWS)
+    EXPECT_TRUE(test_walk_make_junction(cyc_link_abs, cyc_abs));
+#else
+    EXPECT_TRUE(symlink("..", cyc_link) == 0);
+#endif
+    memset(&list, 0, sizeof(list));
+    EXPECT_EQ_U64(fci_walk_files_strict(root, true, true, &list, &err), FCI_ERR_LIMIT);
+    fci_str_list_free(&list);
+
+    memset(&list, 0, sizeof(list));
+    EXPECT_EQ_U64(fci_walk_files_ex(root, true, true, &list, &err), FCI_ERR_LIMIT);
+    fci_str_list_free(&list);
+
+    /* Unreadable directory: strict propagates IO; tolerant returns partial list
+     * when real permission denial is available. As root / on DrvFs we fall back
+     * to a too-deep tree, which both walkers reject with FCI_ERR_LIMIT. */
+    bool locked_perm = false;
+    bool unwalkable = test_walk_make_unwalkable(locked, &locked_perm);
+    fci_str_list_t strict_list;
+    memset(&strict_list, 0, sizeof(strict_list));
+    fci_err_t serr;
+    fci_err_clear(&serr);
+    fci_status_t strict_status =
+        fci_walk_files_strict(root, false, false, &strict_list, &serr);
+    fci_str_list_free(&strict_list);
+    fci_str_list_t tol_list;
+    memset(&tol_list, 0, sizeof(tol_list));
+    fci_status_t tol_status = fci_walk_files(root, false, &tol_list, &err);
+    size_t tol_count = tol_list.count;
+    fci_str_list_free(&tol_list);
+    test_walk_restore_dir(locked, locked_perm);
+
+    EXPECT_TRUE(unwalkable);
+    EXPECT_TRUE(strict_status != FCI_OK);
+    if (locked_perm) {
+        EXPECT_EQ_U64((uint64_t)strict_status, (uint64_t)FCI_ERR_IO);
+        EXPECT_EQ_U64((uint64_t)serr.code, (uint64_t)FCI_ERR_IO);
+        EXPECT_EQ_U64((uint64_t)tol_status, FCI_OK);
+        EXPECT_EQ_U64(tol_count, 3U);
+    } else {
+        EXPECT_EQ_U64((uint64_t)strict_status, (uint64_t)FCI_ERR_LIMIT);
+        EXPECT_EQ_U64((uint64_t)tol_status, (uint64_t)FCI_ERR_LIMIT);
+    }
+
+#if !defined(FCI_OS_WINDOWS)
+    /* Isolate a stat failure (not an opendir failure): skip the locked tree via
+     * skip_vcs and follow a symlink whose target resolution is denied. */
+    if (locked_perm) {
+        char sroot[FCI_MAX_PATH], starget[FCI_MAX_PATH], sfile[FCI_MAX_PATH];
+        char slink[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(sroot, sizeof(sroot), root, "statroot"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(starget, sizeof(starget), sroot, "target"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(sfile, sizeof(sfile), starget, "inside.txt"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(slink, sizeof(slink), sroot, "link"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(sroot, NULL), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(starget, NULL), FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(sfile, "x", 1U, 0644U, &err), FCI_OK);
+        EXPECT_TRUE(symlink("target/inside.txt", slink) == 0);
+
+        test_env_slot_t envslot[1] = {{"FASTCI_WALK_CACHE_DIRS", false, NULL}};
+        test_env_save_all(envslot, 1U);
+        test_env_set_var("FASTCI_WALK_CACHE_DIRS", NULL);
+        bool stat_locked = test_walk_lock_dir(starget);
+        fci_str_list_t stat_list;
+        memset(&stat_list, 0, sizeof(stat_list));
+        fci_err_t serr2;
+        fci_err_clear(&serr2);
+        fci_status_t stat_st =
+            fci_walk_files_strict(sroot, true, true, &stat_list, &serr2);
+        fci_str_list_free(&stat_list);
+        test_walk_restore_dir(starget, stat_locked);
+        test_env_restore_all(envslot, 1U);
+
+        EXPECT_TRUE(stat_locked);
+        EXPECT_EQ_U64((uint64_t)stat_st, (uint64_t)FCI_ERR_IO);
+    }
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* Dependency scanning must not derive a partial digest when a workspace walk fails. */
+static void test_walk_files_strict_dep_scan_error(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH], gofile[FCI_MAX_PATH];
+    char locked[FCI_MAX_PATH], locked_file[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_walkdep_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(gofile, sizeof(gofile), ws, "main.go"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(locked, sizeof(locked), ws, "locked"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(locked_file, sizeof(locked_file), locked, "inside.go"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(ws, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(locked, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    static const char k_go[] = "package main\nfunc main() {}\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(gofile, k_go, sizeof(k_go) - 1U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(locked_file, k_go, sizeof(k_go) - 1U, 0644U, &err),
+                  FCI_OK);
+
+    bool locked_perm = false;
+    bool unwalkable = test_walk_make_unwalkable(locked, &locked_perm);
+    const char *entries[1] = {"main.go"};
+    fci_dep_scan_result_t res;
+    memset(&res, 0, sizeof(res));
+    fci_status_t st = fci_dep_scan(FCI_LANG_GO, ws, entries, 1U, NULL, 0U, NULL,
+                                   false, &res, &err);
+    bool opaque = res.has_opaque_dep;
+    test_walk_restore_dir(locked, locked_perm);
+
+    EXPECT_TRUE(unwalkable);
+    EXPECT_EQ_U64((uint64_t)st, (uint64_t)FCI_OK);
+    EXPECT_TRUE(opaque);
+    fci_dep_scan_result_free(&res);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* Archive packing and manifest input hashing fail on unwalkable trees; CAS
+ * stats/GC and report listing intentionally remain tolerant. */
+static void test_walk_files_strict_pack_manifest_and_gc(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    char outdir[FCI_MAX_PATH], outfile[FCI_MAX_PATH], locked[FCI_MAX_PATH];
+    char locked_file[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_walkpack_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(outdir, sizeof(outdir), ws, "out"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(outfile, sizeof(outfile), outdir, "ok.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(locked, sizeof(locked), outdir, "locked"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(locked_file, sizeof(locked_file), locked, "hidden.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(outdir, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(locked, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_write_file_atomic(outfile, "ok\n", 3U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(locked_file, "secret\n", 7U, 0644U, &err), FCI_OK);
+
+    bool pack_locked = false;
+    bool pack_made = test_walk_make_unwalkable(locked, &pack_locked);
+    fci_cas_t cas;
+    fci_status_t cas_open_st = fci_cas_open(&cas, cdir, 2U, &err);
+    fci_status_t put_st = FCI_ERR_IO;
+    if (cas_open_st == FCI_OK) {
+        fci_digest_t key;
+        static const char k_key[] = "walk-err-pack-key";
+        fci_blake3(k_key, sizeof(k_key) - 1U, &key);
+        const char *outs[1] = {"out"};
+        put_st = fci_cas_put(&cas, &key, "job", ws, outs, 1U, 0, 1ULL,
+                             "", 0U, "", 0U, NULL, &err);
+    }
+    test_walk_restore_dir(locked, pack_locked);
+    EXPECT_TRUE(pack_made);
+    EXPECT_EQ_U64((uint64_t)cas_open_st, (uint64_t)FCI_OK);
+    EXPECT_TRUE(put_st != FCI_OK);
+
+    /* Unwalkable objects subtree: strict CAS stats/GC still succeed because the
+     * LRU scan only needs meta/blobs, while report listing is explicitly tolerant. */
+    if (cas_open_st == FCI_OK) {
+        char obj_locked[FCI_MAX_PATH], obj_file[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(obj_locked, sizeof(obj_locked), cdir, "objects/locked"),
+                      FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(obj_file, sizeof(obj_file), obj_locked, "x.bin"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(obj_locked, NULL), FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(obj_file, "x", 1U, 0644U, &err), FCI_OK);
+        bool obj_locked_perm = false;
+        bool obj_made = test_walk_make_unwalkable(obj_locked, &obj_locked_perm);
+
+        fci_cas_stats_t stats;
+        memset(&stats, 0, sizeof(stats));
+        fci_status_t stats_st = fci_cas_stats(&cas, &stats, &err);
+        fci_cas_stats_t gcstats;
+        memset(&gcstats, 0, sizeof(gcstats));
+        fci_status_t gc_st = fci_cas_gc(&cas, ~0ULL, &gcstats, &err);
+        fci_report_snapshot_t snap;
+        memset(&snap, 0, sizeof(snap));
+        fci_status_t report_st = fci_report_collect(cdir, 5U, &snap, &err);
+        test_walk_restore_dir(obj_locked, obj_locked_perm);
+
+        EXPECT_TRUE(obj_made);
+        EXPECT_EQ_U64((uint64_t)stats_st, (uint64_t)FCI_OK);
+        EXPECT_EQ_U64((uint64_t)gc_st, (uint64_t)FCI_OK);
+        EXPECT_EQ_U64((uint64_t)report_st, (uint64_t)FCI_OK);
+        if (report_st == FCI_OK) {
+            fci_report_snapshot_free(&snap);
+        }
+    }
+
+    /* Manifest input discovery: unreadable directory fails the job instead of
+     * hashing a partial tree. Under root/DrvFs the depth fallback becomes
+     * uncacheable (FCI_ERR_LIMIT) and still never produces a cache hit. */
+    char manws[FCI_MAX_PATH], man_in[FCI_MAX_PATH], man_ok[FCI_MAX_PATH];
+    char man_locked[FCI_MAX_PATH], man_secret[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(manws, sizeof(manws), root, "man"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(man_in, sizeof(man_in), manws, "in"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(man_ok, sizeof(man_ok), man_in, "ok.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(man_locked, sizeof(man_locked), man_in, "locked"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(man_secret, sizeof(man_secret), man_locked, "x.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(man_in, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(man_locked, NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(man_ok, "ok\n", 3U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(man_secret, "secret\n", 7U, 0644U, &err), FCI_OK);
+
+    bool man_locked_perm = false;
+    bool man_made = test_walk_make_unwalkable(man_locked, &man_locked_perm);
+    static const char k_json[] =
+        "{"
+        "  \"name\": \"walk-err-manifest\","
+        "  \"cache_dir\": \".cache_walkerr\","
+        "  \"jobs\": [{"
+        "    \"id\": \"bundle\","
+        "    \"shell\": \"echo ok > out.txt\","
+        "    \"inputs\": [\"in\"],"
+        "    \"outputs\": [\"out.txt\"]"
+        "  }]"
+        "}";
+    fci_pipeline_t p;
+    fci_pipeline_t *pp = &p;
+    memset(&p, 0, sizeof(p));
+    fci_err_t perr;
+    fci_err_clear(&perr);
+    fci_status_t parse_st =
+        fci_manifest_parse_mem(k_json, sizeof(k_json) - 1U, manws, &p, &perr);
+    fci_run_summary_t summary;
+    memset(&summary, 0, sizeof(summary));
+    fci_status_t sched_st = FCI_ERR_IO;
+    if (parse_st == FCI_OK) {
+        fci_sched_opts_t sopts;
+        memset(&sopts, 0, sizeof(sopts));
+        sopts.max_workers = 1U;
+        sopts.use_cache   = true;
+        sopts.fail_fast   = true;
+        sched_st = fci_sched_run(pp, &sopts, &summary, &perr);
+    }
+    test_walk_restore_dir(man_locked, man_locked_perm);
+
+    EXPECT_TRUE(man_made);
+    EXPECT_EQ_U64((uint64_t)parse_st, (uint64_t)FCI_OK);
+    EXPECT_EQ_U64((uint64_t)sched_st, (uint64_t)FCI_OK);
+    if (man_locked_perm) {
+        EXPECT_TRUE(!summary.success);
+        EXPECT_EQ_U64(summary.jobs_failed, 1U);
+        EXPECT_EQ_U64(summary.jobs_cached, 0U);
+    } else {
+        EXPECT_TRUE(summary.success);
+        EXPECT_EQ_U64(summary.jobs_passed, 1U);
+        EXPECT_EQ_U64(summary.jobs_cached, 0U);
+    }
+    fci_run_summary_free(&summary);
+    if (parse_st == FCI_OK) {
+        fci_pipeline_destroy(&p);
+    }
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 29. Input directory/glob hashing follows symlinks & Windows junctions (#9) ---- */
 static void test_symlink_and_junction_input_hashing(void) {
     char root[FCI_MAX_PATH], src_dir[FCI_MAX_PATH], real_dir[FCI_MAX_PATH], real_item[FCI_MAX_PATH];
@@ -27063,6 +27537,9 @@ int main(int argc, char **argv) {
     RUN_TEST(test_dag_inherited_env_cache_invalidation);
     RUN_TEST(test_symlink_and_junction_input_hashing);
     RUN_TEST(test_walk_skips_build_cache_dirs);
+    RUN_TEST(test_walk_files_strict_and_tolerant);
+    RUN_TEST(test_walk_files_strict_dep_scan_error);
+    RUN_TEST(test_walk_files_strict_pack_manifest_and_gc);
     RUN_TEST(test_forced_includes_import_include_next_and_macro_include);
     RUN_TEST(test_statcache_hash_buffer_mt_and_flush_dirty);
 #if defined(FCI_OS_WINDOWS)

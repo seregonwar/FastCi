@@ -499,8 +499,9 @@ static int cmd_hash(int argc, char **argv) {
         if (st.is_dir) {
             fci_str_list_t files;
             memset(&files, 0, sizeof(files));
-            if (fci_walk_files(argv[i], true, &files, &err) != FCI_OK) {
+            if (fci_walk_files_strict(argv[i], true, false, &files, &err) != FCI_OK) {
                 fprintf(stderr, "fastci hash: %s\n", err.msg);
+                fci_str_list_free(&files);
                 return 1;
             }
             fci_blake3_t h;
