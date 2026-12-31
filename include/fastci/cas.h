@@ -41,7 +41,7 @@ typedef struct {
 } fci_cas_restore_t;
 
 /* Initialize CAS directory layout (<root>/objects, <root>/meta, <root>/blobs,
- * <root>/tmp; <root>/quarantine is created lazily on the first quarantine). */
+ * <root>/tmp, <root>/quarantine). */
 fci_status_t fci_cas_open(fci_cas_t *cas, const char *root_dir, uint32_t threads, fci_err_t *err);
 
 /* Store a job's output paths (relative to workspace_root) plus metadata into CAS under action_key.
