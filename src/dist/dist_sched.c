@@ -696,6 +696,14 @@ fci_dist_rc_t fci_dist_sched_next_job(fci_dist_sched_t *s, const char *worker_id
     j->worker_idx  = (uint32_t)widx;
     j->started_ms  = now_ms;
     j->has_started = true;
+    /* timeout_ms is the worker execution budget: queue wait must not consume it.
+     * Pending jobs keep their submission deadline for bounded queue retention;
+     * once dispatched they receive a fresh full execution budget. */
+    if (now_ms > INT64_MAX - (int64_t)j->timeout_ms) {
+        j->deadline_ms = INT64_MAX;
+    } else {
+        j->deadline_ms = now_ms + (int64_t)j->timeout_ms;
+    }
     w->used++;
     w->jobs_dispatched++;
     s->total_dispatched++;

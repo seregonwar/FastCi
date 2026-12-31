@@ -203,6 +203,120 @@ static void test_expiry(void) {
     fci_dist_sched_destroy(s);
 }
 
+/* Execution timeout_ms is a worker budget: time spent queued before dispatch
+ * must not shorten the running job's deadline. Pending jobs keep their original
+ * submission deadline as the queue-retention bound. */
+static void test_queue_wait_preserves_execution_budget(void) {
+    fci_dist_sched_t *s = make_sched(8U, 2U, 10000U, 5000U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t c;
+    make_caps(&c, "linux", "x86_64",
+              "1212121212121212121212121212121212121212121212121212121212121212");
+    char r1[FCI_DIST_KEY_CAP], r2[FCI_DIST_KEY_CAP], r3[FCI_DIST_KEY_CAP];
+    char r4[FCI_DIST_KEY_CAP], in[FCI_DIST_KEY_CAP], obj[FCI_DIST_KEY_CAP];
+    make_key(r1, 'a');
+    make_key(r2, 'b');
+    make_key(r3, 'c');
+    make_key(r4, 'd');
+    make_key(in, 'e');
+    make_key(obj, 'f');
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c, 1U, 0), FCI_DIST_OK);
+
+    uint64_t id1 = 0U, id2 = 0U;
+    EXPECT_RC(fci_dist_sched_submit(s, &c, r1, in, 1000U, 0, &id1), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_submit(s, &c, r2, in, 1000U, 0, &id2), FCI_DIST_OK);
+    fci_dist_job_view_t v;
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 1, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.id, id1);
+    EXPECT_EQ_U64(v.deadline_ms, 1001);
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 2, &v), FCI_DIST_NO_JOB);
+
+    /* Keep the first job busy almost until the queue deadline, then dispatch
+     * the second with a fresh 1000 ms execution budget. */
+    EXPECT_RC(fci_dist_sched_complete(s, "w1", id1, obj, 0, 950), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 951, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.id, id2);
+    EXPECT_EQ_U64(v.state, FCI_DIST_JOB_RUNNING);
+    EXPECT_EQ_U64(v.deadline_ms, 1951);
+
+    uint32_t je = 0U, we = 0U;
+    EXPECT_RC(fci_dist_sched_reap(s, 1001, &je, &we), FCI_DIST_OK);
+    EXPECT_EQ_U64(je, 0U);
+    EXPECT_RC(fci_dist_sched_get(s, id2, 1001, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.state, FCI_DIST_JOB_RUNNING);
+    EXPECT_RC(fci_dist_sched_complete(s, "w1", id2, obj, 0, 1950), FCI_DIST_OK);
+
+    /* A job that never gets dispatched still expires at its queue deadline. */
+    uint64_t id3 = 0U, id4 = 0U;
+    EXPECT_RC(fci_dist_sched_submit(s, &c, r3, in, 5000U, 2000, &id3), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_submit(s, &c, r4, in, 100U, 2000, &id4), FCI_DIST_OK);
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 2001, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.id, id3);
+    EXPECT_RC(fci_dist_sched_reap(s, 2101, &je, &we), FCI_DIST_OK);
+    EXPECT_EQ_U64(je, 1U);
+    EXPECT_RC(fci_dist_sched_get(s, id4, 2101, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.state, FCI_DIST_JOB_EXPIRED);
+    EXPECT_TRUE(strstr(v.error, "queue deadline elapsed") != NULL);
+    EXPECT_RC(fci_dist_sched_get(s, id3, 2101, &v), FCI_DIST_OK);
+    EXPECT_EQ_U64(v.state, FCI_DIST_JOB_RUNNING);
+    fci_dist_sched_destroy(s);
+}
+
+/* Deterministic two-wave queue stress: 8 jobs on 4 slots with a 1000 ms budget
+ * and 700 ms work each. The second wave waits ~700 ms and finishes at t=1402,
+ * beyond the original submission deadline of 1000 ms; it must still complete
+ * using its fresh execution budget. */
+static void test_queue_wait_stress(void) {
+    fci_dist_sched_t *s = make_sched(16U, 1U, 10000U, 5000U);
+    EXPECT_TRUE(s != NULL);
+    if (s == NULL) return;
+    fci_dist_caps_t c;
+    make_caps(&c, "linux", "x86_64",
+              "3434343434343434343434343434343434343434343434343434343434343434");
+    EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &c, 4U, 0), FCI_DIST_OK);
+
+    char in[FCI_DIST_KEY_CAP], obj[FCI_DIST_KEY_CAP];
+    make_key(in, 'e');
+    make_key(obj, 'f');
+    uint64_t ids[8];
+    for (unsigned i = 0U; i < 8U; ++i) {
+        char req[FCI_DIST_KEY_CAP];
+        make_key(req, (char)('1' + i));
+        EXPECT_RC(fci_dist_sched_submit(s, &c, req, in, 1000U, 0, &ids[i]),
+                  FCI_DIST_OK);
+    }
+
+    fci_dist_job_view_t v;
+    uint32_t je = 0U, we = 0U;
+    for (unsigned i = 0U; i < 4U; ++i) {
+        EXPECT_RC(fci_dist_sched_next_job(s, "w1", 1, &v), FCI_DIST_OK);
+        EXPECT_EQ_U64(v.id, ids[i]);
+        EXPECT_EQ_U64(v.deadline_ms, 1001);
+    }
+    EXPECT_RC(fci_dist_sched_next_job(s, "w1", 1, &v), FCI_DIST_NO_JOB);
+    for (unsigned i = 0U; i < 4U; ++i) {
+        EXPECT_RC(fci_dist_sched_complete(s, "w1", ids[i], obj, 0, 701), FCI_DIST_OK);
+    }
+    for (unsigned i = 4U; i < 8U; ++i) {
+        EXPECT_RC(fci_dist_sched_next_job(s, "w1", 702, &v), FCI_DIST_OK);
+        EXPECT_EQ_U64(v.id, ids[i]);
+        EXPECT_EQ_U64(v.deadline_ms, 1702);
+    }
+    EXPECT_RC(fci_dist_sched_reap(s, 1005, &je, &we), FCI_DIST_OK);
+    EXPECT_EQ_U64(je, 0U);
+    for (unsigned i = 4U; i < 8U; ++i) {
+        EXPECT_RC(fci_dist_sched_complete(s, "w1", ids[i], obj, 0, 1402), FCI_DIST_OK);
+        EXPECT_RC(fci_dist_sched_get(s, ids[i], 1402, &v), FCI_DIST_OK);
+        EXPECT_EQ_U64(v.state, FCI_DIST_JOB_DONE);
+    }
+    fci_dist_sched_stats_t st;
+    EXPECT_RC(fci_dist_sched_stats(s, &st), FCI_DIST_OK);
+    EXPECT_EQ_U64(st.total_expired, 0U);
+    EXPECT_EQ_U64(st.total_completed, 8U);
+    fci_dist_sched_destroy(s);
+}
+
 static void test_worker_loss(void) {
     fci_dist_sched_t *s = make_sched(4U, 2U, 10000U, 100U);
     EXPECT_TRUE(s != NULL);
@@ -1099,6 +1213,8 @@ int main(void) {
     test_idempotent_submit();
     test_queue_full_and_invalid();
     test_expiry();
+    test_queue_wait_preserves_execution_budget();
+    test_queue_wait_stress();
     test_worker_loss();
     test_concurrent_submit_and_workers();
     test_randomized_state_machine();

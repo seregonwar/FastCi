@@ -13,6 +13,7 @@
 #  define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "fastci/dist_sched.h"
 #include "fastci/err.h"
 #include "fastci/os.h"
 #include "fastci/types.h"
@@ -824,6 +825,57 @@ done:
     return res;
 }
 
+/* Scheduler queue-budget mutation: a job waiting almost its whole queue
+ * deadline must still receive a fresh full execution budget once dispatched. */
+static mut_result_t cat_dist_sched_budget(mut_ctx_t *c) {
+    unsigned base = mut_value(c);
+    uint32_t timeout_ms = 1000U + (uint32_t)base * 10U;
+    int64_t  queue_until = (int64_t)timeout_ms -
+                           (int64_t)(10U + (base % 40U));
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_dist_sched_t *s = NULL;
+    if (fci_dist_sched_create(8U, 1U, 10000U, 5000U, &s, &err) != FCI_OK) {
+        return MUT_FAIL;
+    }
+    mut_result_t res = MUT_FAIL;
+    fci_dist_caps_t caps;
+    memset(&caps, 0, sizeof(caps));
+    (void)snprintf(caps.os, sizeof(caps.os), "linux");
+    (void)snprintf(caps.arch, sizeof(caps.arch), "x86_64");
+    for (size_t i = 0U; i < 64U; ++i) caps.compiler_id[i] = 'a';
+    caps.compiler_id[64] = '\0';
+    char req1[FCI_DIST_KEY_CAP], req2[FCI_DIST_KEY_CAP];
+    char input[FCI_DIST_KEY_CAP], obj[FCI_DIST_KEY_CAP];
+    (void)snprintf(req1, sizeof(req1), "%064llx", 1ULL + base);
+    (void)snprintf(req2, sizeof(req2), "%064llx", 100000ULL + base);
+    (void)snprintf(input, sizeof(input), "%064llx", 200000ULL + base);
+    (void)snprintf(obj, sizeof(obj), "%064llx", 300000ULL + base);
+
+    uint64_t id1 = 0U, id2 = 0U;
+    fci_dist_job_view_t v;
+    uint32_t je = 0U, we = 0U;
+    if (fci_dist_sched_register_worker(s, "w1", &caps, 1U, 0) != FCI_DIST_OK ||
+        fci_dist_sched_submit(s, &caps, req1, input, timeout_ms, 0, &id1) != FCI_DIST_OK ||
+        fci_dist_sched_submit(s, &caps, req2, input, timeout_ms, 0, &id2) != FCI_DIST_OK ||
+        fci_dist_sched_next_job(s, "w1", 1, &v) != FCI_DIST_OK || v.id != id1 ||
+        fci_dist_sched_complete(s, "w1", id1, obj, 0, queue_until) != FCI_DIST_OK ||
+        fci_dist_sched_next_job(s, "w1", queue_until + 1, &v) != FCI_DIST_OK ||
+        v.id != id2 || v.deadline_ms != queue_until + 1 + (int64_t)timeout_ms ||
+        fci_dist_sched_reap(s, (int64_t)timeout_ms + 1, &je, &we) != FCI_DIST_OK ||
+        je != 0U ||
+        fci_dist_sched_get(s, id2, (int64_t)timeout_ms + 1, &v) != FCI_DIST_OK ||
+        v.state != FCI_DIST_JOB_RUNNING ||
+        fci_dist_sched_complete(s, "w1", id2, obj, 0,
+                                queue_until + 1 + (int64_t)(timeout_ms / 2U)) != FCI_DIST_OK) {
+        goto done;
+    }
+    res = MUT_PASS;
+done:
+    fci_dist_sched_destroy(s);
+    return res;
+}
+
 static mut_result_t cat_embed(mut_ctx_t *c) {
     if (!c->has_cc) return MUT_SKIP;
     char data[FCI_MAX_PATH], src[FCI_MAX_PATH];
@@ -1572,6 +1624,7 @@ static const mut_category_t k_categories[] = {
     {"link_startfile", cat_link_startfile},
     {"rust_cargo",    cat_rust_cargo},
     {"rust_option_env", cat_rust_option_env},
+    {"dist_sched_budget", cat_dist_sched_budget},
     {"embed",         cat_embed},
     {"wp_include",    cat_wp_include},
     {"listing",       cat_listing},
