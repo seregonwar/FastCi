@@ -767,12 +767,43 @@ static bool win_wpath_normalize(const wchar_t *src, bool is_unc,
     return true;
 }
 
+static wchar_t *win_join_abs_wide(const wchar_t *base, size_t blen,
+                                  const wchar_t *rel, size_t rlen, DWORD *len_out) {
+    if (base == NULL || rel == NULL || len_out == NULL) {
+        return NULL;
+    }
+    bool base_sep = (blen > 0U && (base[blen - 1U] == L'\\' || base[blen - 1U] == L'/'));
+    bool rel_sep  = (rlen > 0U && (rel[0] == L'\\' || rel[0] == L'/'));
+    size_t sep = (base_sep || rel_sep) ? 0U : 1U;
+    if (rlen > (size_t)0x7FFFFFFEU) {
+        return NULL;
+    }
+    if (blen > (size_t)0x7FFFFFFEU - rlen - sep - 1U) {
+        return NULL;
+    }
+    size_t total = blen + sep + rlen;
+    wchar_t *out = (wchar_t *)malloc((total + 1U) * sizeof(wchar_t));
+    if (out == NULL) {
+        return NULL;
+    }
+    memcpy(out, base, blen * sizeof(wchar_t));
+    size_t pos = blen;
+    if (sep != 0U) {
+        out[pos++] = L'\\';
+    }
+    memcpy(out + pos, rel, rlen * sizeof(wchar_t));
+    pos += rlen;
+    out[pos] = L'\0';
+    *len_out = (DWORD)pos;
+    return out;
+}
+
 /* Resolve a relative wide path to an absolute one. GetFullPathNameW is tried
  * first; if it rejects a relative path whose resolved length exceeds MAX_PATH
- * on a non-longPathAware host, join GetCurrentDirectoryW manually so the
- * subsequent extended-length normalization still succeeds. */
+ * on a non-longPathAware host, join the appropriate current drive/directory
+ * manually so the subsequent extended-length normalization still succeeds. */
 static wchar_t *win_resolve_relative_wide(const wchar_t *rp, DWORD *len_out) {
-    if (rp == NULL || len_out == NULL) {
+    if (rp == NULL || len_out == NULL || rp[0] == L'\0') {
         return NULL;
     }
     DWORD need = GetFullPathNameW(rp, 0U, NULL, NULL);
@@ -792,9 +823,33 @@ static wchar_t *win_resolve_relative_wide(const wchar_t *rp, DWORD *len_out) {
         }
     }
 
-    if (rp[0] == L'\0' || (win_is_ascii_drive(rp[0]) && rp[1] == L':')) {
-        return NULL;
+    /* Drive-relative "C:foo": resolve the per-drive current directory via the
+     * short "C:" form, then append the remainder. */
+    if (win_is_ascii_drive(rp[0]) && rp[1] == L':') {
+        wchar_t drive[3] = {rp[0], L':', L'\0'};
+        DWORD dneed = GetFullPathNameW(drive, 0U, NULL, NULL);
+        if (dneed == 0U) {
+            return NULL;
+        }
+        size_t dbytes = (size_t)dneed * sizeof(wchar_t);
+        if (dbytes / sizeof(wchar_t) != (size_t)dneed) {
+            return NULL;
+        }
+        wchar_t *base = (wchar_t *)malloc(dbytes);
+        if (base == NULL) {
+            return NULL;
+        }
+        DWORD dgot = GetFullPathNameW(drive, dneed, base, NULL);
+        if (dgot == 0U || dgot >= dneed) {
+            free(base);
+            return NULL;
+        }
+        wchar_t *joined = win_join_abs_wide(base, (size_t)dgot, rp + 2U,
+                                            wcslen(rp + 2U), len_out);
+        free(base);
+        return joined;
     }
+
     DWORD cneed = GetCurrentDirectoryW(0U, NULL);
     if (cneed == 0U) {
         return NULL;
@@ -812,51 +867,38 @@ static wchar_t *win_resolve_relative_wide(const wchar_t *rp, DWORD *len_out) {
         free(cwd);
         return NULL;
     }
-    size_t rlen = wcslen(rp);
-    if (rlen > (size_t)0x7FFFFFFEU) {
-        free(cwd);
-        return NULL;
-    }
-    bool rooted = (rp[0] == L'\\' || rp[0] == L'/');
-    size_t total;
-    if (rooted) {
-        if (clen < 2U || !win_is_ascii_drive(cwd[0]) || cwd[1] != L':') {
+    size_t blen = (size_t)clen;
+    if (rp[0] == L'\\' || rp[0] == L'/') {
+        if (clen >= 2U && cwd[0] == L'\\' && cwd[1] == L'\\') {
+            /* Rooted path on a UNC current directory keeps the share root. */
+            size_t i = 2U;
+            while (i < (size_t)clen && cwd[i] != L'\\' && cwd[i] != L'/') {
+                i++;
+            }
+            if (i <= 2U || i >= (size_t)clen) {
+                free(cwd);
+                return NULL;
+            }
+            i++;
+            size_t share_start = i;
+            while (i < (size_t)clen && cwd[i] != L'\\' && cwd[i] != L'/') {
+                i++;
+            }
+            if (i <= share_start) {
+                free(cwd);
+                return NULL;
+            }
+            blen = i; /* "\\server\share" */
+        } else if (win_is_ascii_drive(cwd[0]) && cwd[1] == L':') {
+            blen = 2U; /* "C:" */
+        } else {
             free(cwd);
             return NULL;
         }
-        total = 2U + rlen + 1U;
-    } else {
-        bool need_sep = (cwd[clen - 1U] != L'\\' && cwd[clen - 1U] != L'/');
-        total = (size_t)clen + (need_sep ? 1U : 0U) + rlen + 1U;
     }
-    if (total > (size_t)0x7FFFFFFFU) {
-        free(cwd);
-        return NULL;
-    }
-    wchar_t *abs = (wchar_t *)malloc(total * sizeof(wchar_t));
-    if (abs == NULL) {
-        free(cwd);
-        return NULL;
-    }
-    size_t pos = 0U;
-    if (rooted) {
-        abs[pos++] = cwd[0];
-        abs[pos++] = L':';
-        memcpy(abs + pos, rp, rlen * sizeof(wchar_t));
-        pos += rlen;
-    } else {
-        memcpy(abs, cwd, (size_t)clen * sizeof(wchar_t));
-        pos = (size_t)clen;
-        if (cwd[clen - 1U] != L'\\' && cwd[clen - 1U] != L'/') {
-            abs[pos++] = L'\\';
-        }
-        memcpy(abs + pos, rp, rlen * sizeof(wchar_t));
-        pos += rlen;
-    }
-    abs[pos] = L'\0';
+    wchar_t *joined = win_join_abs_wide(cwd, blen, rp, wcslen(rp), len_out);
     free(cwd);
-    *len_out = (DWORD)pos;
-    return abs;
+    return joined;
 }
 
 bool fci_win_wpath_from_utf8(const char *path, fci_win_wstr_t *out) {
@@ -2499,47 +2541,30 @@ fci_status_t fci_remove_file(const char *path) {
 #endif
 }
 
-fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
-    if (path == NULL || path[0] == '\0') {
-        return fci_err_set(err, FCI_ERR_INVAL, "invalid remove_tree path");
-    }
-
 #if defined(FCI_OS_WINDOWS)
-    /* Pin one normalized absolute path so recursive child paths never re-resolve
-     * a relative input against a concurrently changing process cwd. */
-    char wbuf[FCI_MAX_PATH + 8U];
-    const char *wpath8 = fci_path_long(path, wbuf, sizeof(wbuf));
-    fci_win_wstr_t wp;
-    if (!fci_win_wpath_from_utf8(wpath8, &wp)) {
-        return fci_err_set(err, FCI_ERR_IO, "remove invalid path failed: %s", path);
-    }
-    DWORD attrs = GetFileAttributesW(wp.ptr);
+static fci_status_t win_remove_tree_wide(const wchar_t *wpath, const char *display,
+                                         fci_err_t *err) {
+    DWORD attrs = GetFileAttributesW(wpath);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
-        fci_win_wstr_free(&wp);
         return FCI_OK;
     }
     if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         bool ok = ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
-                  ? win_remove_dir_retry_w(wp.ptr)
-                  : win_delete_file_retry_w(wp.ptr);
-        fci_win_wstr_free(&wp);
-        if (!ok) {
-            return fci_err_set(err, FCI_ERR_IO, "remove reparse point failed: %s", path);
-        }
-        return FCI_OK;
+                  ? win_remove_dir_retry_w(wpath)
+                  : win_delete_file_retry_w(wpath);
+        return ok ? FCI_OK
+                  : fci_err_set(err, FCI_ERR_IO,
+                                "remove reparse point failed: %s", display);
     }
     if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        bool ok = win_delete_file_retry_w(wp.ptr);
-        fci_win_wstr_free(&wp);
-        if (!ok) {
-            return fci_err_set(err, FCI_ERR_IO, "remove failed: %s", path);
-        }
-        return FCI_OK;
+        return win_delete_file_retry_w(wpath)
+                   ? FCI_OK
+                   : fci_err_set(err, FCI_ERR_IO, "remove failed: %s", display);
     }
 
+    size_t wlen = wcslen(wpath);
     fci_win_wstr_t wpat;
-    if (!win_wstr_dir_suffix(wp.ptr, L"\\*", &wpat)) {
-        fci_win_wstr_free(&wp);
+    if (!win_wstr_dir_suffix(wpath, L"\\*", &wpat)) {
         return fci_err_set(err, FCI_ERR_NOMEM, "out of memory removing tree");
     }
     WIN32_FIND_DATAW fd;
@@ -2550,31 +2575,53 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
             if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
                 continue;
             }
-            char *name8 = fci_win_wide_to_utf8(fd.cFileName);
-            if (name8 == NULL) {
+            size_t nlen = wcslen(fd.cFileName);
+            bool need_sep = (wlen > 0U && wpath[wlen - 1U] != L'\\');
+            if (wlen > SIZE_MAX - nlen - 2U) {
                 FindClose(h);
-                fci_win_wstr_free(&wp);
-                return fci_err_set(err, FCI_ERR_NOMEM, "out of memory converting path");
+                return fci_err_set(err, FCI_ERR_NOMEM, "remove path too long");
             }
-            char child[FCI_MAX_PATH];
-            bool have_child = fci_path_join(child, sizeof(child), wpath8, name8) == FCI_OK;
-            free(name8);
-            if (have_child) {
-                fci_status_t rc = fci_remove_tree(child, err);
-                if (rc != FCI_OK) {
-                    FindClose(h);
-                    fci_win_wstr_free(&wp);
-                    return rc;
-                }
+            fci_win_wstr_t child;
+            if (!fci_win_wstr_alloc(&child,
+                                    wlen + (need_sep ? 1U : 0U) + nlen + 1U)) {
+                FindClose(h);
+                return fci_err_set(err, FCI_ERR_NOMEM, "out of memory removing tree");
+            }
+            memcpy(child.ptr, wpath, wlen * sizeof(wchar_t));
+            size_t pos = wlen;
+            if (need_sep) {
+                child.ptr[pos++] = L'\\';
+            }
+            memcpy(child.ptr + pos, fd.cFileName, (nlen + 1U) * sizeof(wchar_t));
+            fci_status_t rc = win_remove_tree_wide(child.ptr, display, err);
+            fci_win_wstr_free(&child);
+            if (rc != FCI_OK) {
+                FindClose(h);
+                return rc;
             }
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
-    bool rd_ok = win_remove_dir_retry_w(wp.ptr);
-    fci_win_wstr_free(&wp);
-    if (!rd_ok) {
-        return fci_err_set(err, FCI_ERR_IO, "rmdir failed: %s", path);
+    if (!win_remove_dir_retry_w(wpath)) {
+        return fci_err_set(err, FCI_ERR_IO, "rmdir failed: %s", display);
     }
+    return FCI_OK;
+}
+#endif
+
+fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
+    if (path == NULL || path[0] == '\0') {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid remove_tree path");
+    }
+
+#if defined(FCI_OS_WINDOWS)
+    fci_win_wstr_t wp;
+    if (!fci_win_wpath_from_utf8(path, &wp)) {
+        return fci_err_set(err, FCI_ERR_IO, "remove invalid path failed: %s", path);
+    }
+    fci_status_t rc = win_remove_tree_wide(wp.ptr, path, err);
+    fci_win_wstr_free(&wp);
+    return rc;
 #else
     struct stat lst;
     if (lstat(path, &lst) != 0) {
@@ -2608,8 +2655,8 @@ fci_status_t fci_remove_tree(const char *path, fci_err_t *err) {
     if (rmdir(path) != 0) {
         return fci_err_set(err, FCI_ERR_IO, "rmdir failed: %s (%s)", path, strerror(errno));
     }
-#endif
     return FCI_OK;
+#endif
 }
 
 /* ============================================================================
