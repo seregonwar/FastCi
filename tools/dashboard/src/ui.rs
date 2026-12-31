@@ -15,6 +15,7 @@ use crate::format::{
     run_duration, status_info, StatusInfo, StatusKind,
 };
 use crate::icons;
+use crate::local_repo::LocalRepo;
 use crate::model::{CacheDelta, CacheWork, Job, Pipeline, RunInfo};
 use crate::state::Screen;
 use crate::text_input::FilterInput;
@@ -748,6 +749,14 @@ fn render_repos_pane(
         rows.push(muted_line("Projects could not be loaded.", palette));
     } else {
         let repos = state.filtered_repos(&app.filter_text);
+        if state.repos_refreshing {
+            rows.push(muted_line("Updating projects…", palette));
+        } else if let Some(error) = &state.repos_refresh_error {
+            rows.push(muted_line(
+                &format!("Showing saved projects; refresh failed. ({error})"),
+                palette,
+            ));
+        }
         if !app.filter_text.trim().is_empty() && !state.repos.is_empty() {
             rows.push(
                 div()
@@ -810,6 +819,15 @@ fn render_repos_pane(
                 } else {
                     palette.ink3
                 };
+                let local = app.local_repo(&repo.name);
+                let local_label = local.map(|local| local.branch_label());
+                let local_color = if selected {
+                    palette.hero_text
+                } else if local.is_some_and(|local| local.is_dirty()) {
+                    palette.warn
+                } else {
+                    meta_color
+                };
                 let row = div()
                     .id(format!("repo-{}", repo.name))
                     .role(Role::Button)
@@ -849,6 +867,14 @@ fn render_repos_pane(
                             .text_size(px(12.))
                             .text_color(color(meta_color))
                             .child(div().truncate().child(owner.to_owned()))
+                            .when_some(local_label, move |d, label| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .text_color(color(local_color))
+                                        .child(format!("· {label}")),
+                                )
+                            })
                             .when(repo.private, |d| {
                                 d.child(icon(icons::LOCK, 11., meta_color)).child("Private")
                             }),
@@ -1118,6 +1144,15 @@ fn render_main(app: &DashboardApp, palette: Palette, cx: &mut Context<DashboardA
     }
     };
 
+    let local_bar = if app.view == AppView::Ci {
+        state
+            .selected_repo
+            .as_deref()
+            .and_then(|repo| app.local_repo(repo))
+            .map(|local| render_local_repo_bar(local, palette, cx))
+    } else {
+        None
+    };
     let body = div()
         .id(match app.view {
             AppView::Ci => "main-scroll-ci",
@@ -1134,7 +1169,16 @@ fn render_main(app: &DashboardApp, palette: Palette, cx: &mut Context<DashboardA
             MouseButton::Left,
             cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_account_menu(cx)),
         )
-        .child(div().w_full().max_w(px(1100.)).child(content));
+        .child(
+            div()
+                .w_full()
+                .max_w(px(1100.))
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .when_some(local_bar, |d, bar| d.child(bar))
+                .child(content),
+        );
 
     let status_bar = render_status_bar(app, palette);
 
@@ -1255,6 +1299,158 @@ fn render_status_bar(app: &DashboardApp, palette: Palette) -> AnyElement {
             div()
                 .whitespace_nowrap()
                 .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+        )
+        .into_any_element()
+}
+
+fn format_commit_age(timestamp: i64) -> String {
+    let seconds = Utc::now().timestamp().saturating_sub(timestamp).max(0);
+    if seconds < 60 {
+        "just now".to_owned()
+    } else if seconds < 3600 {
+        format!("{} min ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{} h ago", seconds / 3600)
+    } else {
+        format!("{} d ago", seconds / 86_400)
+    }
+}
+
+fn render_local_repo_bar(
+    local: &LocalRepo,
+    palette: Palette,
+    cx: &mut Context<DashboardApp>,
+) -> AnyElement {
+    let branch = local
+        .branch
+        .clone()
+        .unwrap_or_else(|| "detached HEAD".to_owned());
+    let open_path = local.path.clone();
+    let mut info = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.))
+        .text_size(px(12.))
+        .child(icon(icons::FOLDER, 13., palette.ink3))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color(palette.ink2))
+                .child("Local clone"),
+        )
+        .child(
+            div()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .bg(color(palette.bg))
+                .border_1()
+                .border_color(color(palette.border))
+                .font_family(mono_font())
+                .text_color(color(palette.ink2))
+                .child(branch),
+        );
+    match local.dirty {
+        Some(0) => {
+            info = info.child(div().text_color(color(palette.ink3)).child("Clean"));
+        }
+        Some(1) => {
+            info = info.child(div().text_color(color(palette.warn)).child("1 change"));
+        }
+        Some(count) => {
+            info = info.child(
+                div()
+                    .text_color(color(palette.warn))
+                    .child(format!("{count} changes")),
+            );
+        }
+        None => {}
+    }
+    if local.ahead > 0 {
+        info = info.child(
+            div()
+                .text_color(color(palette.ink3))
+                .child(format!("↑{} ahead", local.ahead)),
+        );
+    }
+    if local.behind > 0 {
+        info = info.child(
+            div()
+                .text_color(color(palette.ink3))
+                .child(format!("↓{} behind", local.behind)),
+        );
+    }
+    if let Some(commit) = &local.last_commit {
+        info = info.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .min_w(px(0.))
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_color(color(palette.ink2))
+                        .child(commit.short_hash.clone()),
+                )
+                .child(
+                    div()
+                        .max_w(px(320.))
+                        .truncate()
+                        .text_color(color(palette.ink2))
+                        .child(commit.summary.clone()),
+                )
+                .child(
+                    div()
+                        .text_color(color(palette.ink3))
+                        .child(format!("· {}", format_commit_age(commit.timestamp))),
+                ),
+        );
+    }
+    if local.has_fastci_config {
+        info = info.child(
+            div()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .bg(color(palette.muted))
+                .text_color(color(palette.ink2))
+                .child("fastci.json"),
+        );
+    }
+    info = info.child(div().flex_1()).child(
+        div()
+            .id("open-local-folder")
+            .role(Role::Button)
+            .aria_label("Open local clone folder")
+            .cursor_pointer()
+            .text_color(color(palette.link))
+            .hover(move |style| style.underline())
+            .on_click(cx.listener(move |_this, _: &ClickEvent, _, _cx| {
+                let _ = open::that_detached(&open_path);
+            }))
+            .child("Open folder"),
+    );
+    div()
+        .p(px(11.))
+        .bg(color(palette.subtle))
+        .border_1()
+        .border_color(color(palette.border))
+        .rounded(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(info)
+        .child(
+            div()
+                .font_family(mono_font())
+                .text_size(px(11.))
+                .text_color(color(palette.ink3))
+                .truncate()
+                .child(local.path.display().to_string()),
         )
         .into_any_element()
 }
@@ -2530,19 +2726,10 @@ fn avatar(
 ) -> AnyElement {
     let radius = size / 2.;
     if let Some(image) = image {
-        return div()
+        return gpui::img(image)
             .size(px(size))
             .flex_shrink_0()
-            .rounded(px(radius))
-            .overflow_hidden()
-            .border_1()
-            .border_color(color(palette.border))
-            .child(
-                gpui::img(image)
-                    .size(px(size))
-                    .rounded(px(radius))
-                    .object_fit(ObjectFit::Cover),
-            )
+            .object_fit(ObjectFit::Cover)
             .into_any_element();
     }
     let initial = login

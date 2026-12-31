@@ -12,6 +12,7 @@
 #include "fastci/dist_worker.h"
 #include "fastci/err.h"
 #include "fastci/hash.h"
+#include "fastci/init_scan.h"
 #include "fastci/manifest.h"
 #include "fastci/os.h"
 #include "fastci/remote_cas.h"
@@ -90,7 +91,8 @@ static void print_usage(void) {
         "                      [--keep-going] [--dry-run] [--report FILE]\n"
         "                      [--trace FILE] [--summary FILE] [-v]\n"
         "                      (external scanners: top-level \"hooks\" + job \"dep_hook\", see fastci/hooks.h)\n"
-        "  fastci init         [--dir DIR] [-o fastci.json] [--force]\n"
+        "  fastci init         [--dir DIR] [-o fastci.json] [--force] [--json]\n"
+        "                      (--json: analysis only; never writes a manifest)\n"
         "  fastci validate     [-f fastci.json]\n"
         "  fastci plan         [-f fastci.json]\n"
         "  fastci wrap         [--cache-dir DIR] [--remote-cache URL] [--remote-read-only]\n"
@@ -1586,86 +1588,6 @@ static int cmd_bench(int argc, char **argv) {
     return 0;
 }
 
-static bool has_file_in(const char *dir, const char *name) {
-    char       p[FCI_MAX_PATH];
-    fci_stat_t st;
-    if (fci_path_join(p, sizeof(p), dir, name) != FCI_OK) return false;
-    return fci_stat(p, &st) == FCI_OK && st.exists && !st.is_dir;
-}
-
-static bool has_dir_in(const char *dir, const char *name) {
-    char p[FCI_MAX_PATH];
-    if (fci_path_join(p, sizeof(p), dir, name) != FCI_OK) return false;
-    return fci_is_dir(p);
-}
-
-static bool has_ext_in(const char *dir, const char *ext) {
-    fci_str_list_t list;
-    memset(&list, 0, sizeof(list));
-    if (fci_walk_files(dir, false, &list, NULL) != FCI_OK) return false;
-    size_t elen  = strlen(ext);
-    bool   found = false;
-    for (size_t i = 0; i < list.count; ++i) {
-        size_t flen = strlen(list.paths[i]);
-        if (flen >= elen && strcmp(list.paths[i] + flen - elen, ext) == 0) {
-            found = true;
-            break;
-        }
-    }
-    fci_str_list_free(&list);
-    return found;
-}
-
-static void init_add_job(JsonArena *ja, JsonValue *jobs,
-                         const char *id, const char *shell_cmd,
-                         const char *dep_id,
-                         const char *const *inputs, size_t n_in,
-                         const char *const *outputs, size_t n_out,
-                         const char *const *scan_deps, size_t n_scan,
-                         const char *lang,
-                         const char *const *search_dirs, size_t n_dirs) {
-    JsonValue *j = json_make_object(ja);
-    (void)json_obj_setz(j, ja, "id", json_make_stringz(ja, id));
-    (void)json_obj_setz(j, ja, "shell", json_make_stringz(ja, shell_cmd));
-    if (dep_id != NULL) {
-        JsonValue *deps = json_make_array(ja);
-        (void)json_arr_push(deps, ja, json_make_stringz(ja, dep_id));
-        (void)json_obj_setz(j, ja, "needs", deps);
-    }
-    if (inputs != NULL && n_in > 0) {
-        JsonValue *arr = json_make_array(ja);
-        for (size_t i = 0; i < n_in; ++i) {
-            (void)json_arr_push(arr, ja, json_make_stringz(ja, inputs[i]));
-        }
-        (void)json_obj_setz(j, ja, "inputs", arr);
-    }
-    if (outputs != NULL && n_out > 0) {
-        JsonValue *arr = json_make_array(ja);
-        for (size_t i = 0; i < n_out; ++i) {
-            (void)json_arr_push(arr, ja, json_make_stringz(ja, outputs[i]));
-        }
-        (void)json_obj_setz(j, ja, "outputs", arr);
-    }
-    if (scan_deps != NULL && n_scan > 0) {
-        JsonValue *arr = json_make_array(ja);
-        for (size_t i = 0; i < n_scan; ++i) {
-            (void)json_arr_push(arr, ja, json_make_stringz(ja, scan_deps[i]));
-        }
-        (void)json_obj_setz(j, ja, "scan_deps", arr);
-    }
-    if (lang != NULL) {
-        (void)json_obj_setz(j, ja, "lang", json_make_stringz(ja, lang));
-    }
-    if (search_dirs != NULL && n_dirs > 0) {
-        JsonValue *arr = json_make_array(ja);
-        for (size_t i = 0; i < n_dirs; ++i) {
-            (void)json_arr_push(arr, ja, json_make_stringz(ja, search_dirs[i]));
-        }
-        (void)json_obj_setz(j, ja, "search_dirs", arr);
-    }
-    (void)json_arr_push(jobs, ja, j);
-}
-
 static int cmd_deps(int argc, char **argv) {
     fci_lang_t  lang       = FCI_LANG_AUTO;
     const char *workspace  = ".";
@@ -1761,6 +1683,7 @@ static int cmd_init(int argc, char **argv) {
     const char *dir      = ".";
     const char *out_path = "fastci.json";
     bool        force    = false;
+    bool        json_out = false;
 
     for (int i = 2; i < argc; ++i) {
         if ((strcmp(argv[i], "--dir") == 0 || strcmp(argv[i], "-w") == 0) && i + 1 < argc) {
@@ -1770,6 +1693,8 @@ static int cmd_init(int argc, char **argv) {
             out_path = argv[++i];
         } else if (strcmp(argv[i], "--force") == 0 || strcmp(argv[i], "-f") == 0) {
             force = true;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            json_out = true;
         } else {
             fprintf(stderr, "fastci init: unknown option '%s'\n", argv[i]);
             return 2;
@@ -1777,183 +1702,64 @@ static int cmd_init(int argc, char **argv) {
     }
 
     fci_stat_t st;
-    if (!force && fci_stat(out_path, &st) == FCI_OK && st.exists) {
+    if (!json_out && !force && fci_stat(out_path, &st) == FCI_OK && st.exists) {
         fprintf(stderr, "fastci init: %s already exists (pass --force to overwrite)\n", out_path);
         return 1;
     }
 
-    JsonArena *ja = json_arena_create(NULL, 32U * 1024U);
-    if (ja == NULL) {
-        fprintf(stderr, "fastci init: out of memory\n");
-        return 1;
-    }
-
-    JsonValue *root = json_make_object(ja);
-    (void)json_obj_setz(root, ja, "version", json_make_stringz(ja, "1"));
-    (void)json_obj_setz(root, ja, "name", json_make_stringz(ja, "fastci-pipeline"));
-    (void)json_obj_setz(root, ja, "cache_dir", json_make_stringz(ja, ".fastci/cache"));
-
-    JsonValue *jobs = json_make_array(ja);
-    uint32_t   detected = 0;
-
-    if (has_file_in(dir, "CMakeLists.txt")) {
-        const char *in[3];
-        size_t      n_in = 0;
-        const char *sd[2];
-        size_t      n_sd = 0;
-        const char *out[] = {"build"};
-        in[n_in++] = "CMakeLists.txt";
-        if (has_dir_in(dir, "include")) {
-            in[n_in++] = "include";
-            sd[n_sd++] = "include";
-        }
-        if (has_dir_in(dir, "src")) {
-            in[n_in++] = "src";
-            sd[n_sd++] = "src";
-        }
-        init_add_job(ja, jobs, "c-build",
-                     "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel",
-                     NULL, in, n_in, out, 1U, NULL, 0U, "c", sd, n_sd);
-        init_add_job(ja, jobs, "c-test",
-                     "ctest --test-dir build --output-on-failure --parallel",
-                     "c-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
-        detected++;
-    }
-    if (has_file_in(dir, "Cargo.toml")) {
-        const char *in[2];
-        size_t      n_in = 0;
-        const char *sd[1];
-        size_t      n_sd = 0;
-        const char *out[] = {"target/release"};
-        in[n_in++] = "Cargo.toml";
-        if (has_dir_in(dir, "src")) {
-            in[n_in++] = "src";
-            sd[n_sd++] = "src";
-        }
-        init_add_job(ja, jobs, "rust-build",
-                     "cargo build --release",
-                     NULL, in, n_in, out, 1U, NULL, 0U, "rust", sd, n_sd);
-        init_add_job(ja, jobs, "rust-test",
-                     "cargo test --release",
-                     "rust-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
-        detected++;
-    }
-    if (has_file_in(dir, "go.mod")) {
-        const char *in[]  = {"go.mod"};
-        const char *sd[]  = {"."};
-        init_add_job(ja, jobs, "go-build", "go build ./...",
-                     NULL, in, 1U, NULL, 0U, NULL, 0U, "go", sd, 1U);
-        init_add_job(ja, jobs, "go-test", "go test ./...",
-                     "go-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
-        detected++;
-    }
-    if (has_file_in(dir, "build.zig")) {
-        const char *in[2];
-        size_t      n_in = 0;
-        const char *sd[1];
-        size_t      n_sd = 0;
-        const char *out[] = {"zig-out"};
-        in[n_in++] = "build.zig";
-        if (has_dir_in(dir, "src")) {
-            in[n_in++] = "src";
-            sd[n_sd++] = "src";
-        }
-        init_add_job(ja, jobs, "zig-build", "zig build -Doptimize=ReleaseFast",
-                     NULL, in, n_in, out, 1U, NULL, 0U, "zig", sd, n_sd);
-        init_add_job(ja, jobs, "zig-test", "zig build test",
-                     "zig-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
-        detected++;
-    }
-    if (has_file_in(dir, "pyproject.toml") || has_file_in(dir, "requirements.txt")) {
-        const char *in[] = {has_file_in(dir, "pyproject.toml") ? "pyproject.toml" : "requirements.txt"};
-        const char *sd[] = {"."};
-        init_add_job(ja, jobs, "python-test", "pytest -q",
-                     NULL, in, 1U, NULL, 0U, NULL, 0U, "python", sd, 1U);
-        detected++;
-    }
-    if (has_file_in(dir, "package.json")) {
-        const char *in[2];
-        size_t      n_in = 0;
-        const char *sd[1];
-        size_t      n_sd = 0;
-        in[n_in++] = "package.json";
-        if (has_dir_in(dir, "src")) {
-            in[n_in++] = "src";
-            sd[n_sd++] = "src";
-        }
-        init_add_job(ja, jobs, "js-build", "npm run build",
-                     NULL, in, n_in, NULL, 0U, NULL, 0U, "js", sd, n_sd);
-        init_add_job(ja, jobs, "js-test", "npm test",
-                     "js-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
-        detected++;
-    }
-    if (has_file_in(dir, "pom.xml")) {
-        const char *in[2];
-        size_t      n_in = 0;
-        in[n_in++] = "pom.xml";
-        if (has_dir_in(dir, "src")) in[n_in++] = "src";
-        init_add_job(ja, jobs, "java-build", "mvn -B -T 1C test-compile",
-                     NULL, in, n_in, NULL, 0U, NULL, 0U, "java", NULL, 0U);
-        init_add_job(ja, jobs, "java-test", "mvn -B -T 1C test",
-                     "java-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
-        detected++;
-    } else if (has_file_in(dir, "build.gradle") || has_file_in(dir, "build.gradle.kts")) {
-        const char *in[] = {has_file_in(dir, "build.gradle.kts") ? "build.gradle.kts" : "build.gradle"};
-        init_add_job(ja, jobs, "gradle-test", "gradle test --parallel",
-                     NULL, in, 1U, NULL, 0U, NULL, 0U, "java", NULL, 0U);
-        detected++;
-    }
-    if (has_ext_in(dir, ".sln") || has_ext_in(dir, ".csproj")) {
-        init_add_job(ja, jobs, "dotnet-build", "dotnet build -c Release --nologo",
-                     NULL, NULL, 0U, NULL, 0U, NULL, 0U, "csharp", NULL, 0U);
-        init_add_job(ja, jobs, "dotnet-test", "dotnet test -c Release --no-build --nologo",
-                     "dotnet-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
-        detected++;
-    }
-    if (has_file_in(dir, "Package.swift")) {
-        const char *in[2];
-        size_t      n_in = 0;
-        in[n_in++] = "Package.swift";
-        if (has_dir_in(dir, "Sources")) in[n_in++] = "Sources";
-        init_add_job(ja, jobs, "swift-build", "swift build -c release",
-                     NULL, in, n_in, NULL, 0U, NULL, 0U, "swift", NULL, 0U);
-        init_add_job(ja, jobs, "swift-test", "swift test",
-                     "swift-build", NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
-        detected++;
-    }
-    if (detected == 0) {
-        init_add_job(ja, jobs, "hello", "echo FastCi ready",
-                     NULL, NULL, 0U, NULL, 0U, NULL, 0U, NULL, NULL, 0U);
-    }
-
-    (void)json_obj_setz(root, ja, "jobs", jobs);
-
-    JsonWriteOpts wopts;
-    memset(&wopts, 0, sizeof(wopts));
-    wopts.pretty      = true;
-    wopts.indent      = 2U;
-    wopts.trailing_nl = true;
-
-    char  *json_text = NULL;
-    size_t json_len  = 0;
-    if (json_write_arena(root, ja, &json_text, &json_len, &wopts) != JSON_OK ||
-        json_text == NULL) {
-        json_arena_destroy(ja);
-        fprintf(stderr, "fastci init: failed to serialize manifest\n");
-        return 1;
-    }
-
-    fci_err_t err;
+    fci_init_report_t report;
+    fci_err_t         err;
     fci_err_clear(&err);
-    fci_status_t st_w = fci_write_file_atomic(out_path, json_text, json_len, 0644U, &err);
-    json_arena_destroy(ja);
-    if (st_w != FCI_OK) {
+    /* --json is read-only; plain init analyzes an existing workspace manifest
+     * instead of overwriting it unless --force explicitly requests regeneration. */
+    if (fci_init_scan(dir, NULL, json_out || !force, &report, &err) != FCI_OK) {
         fprintf(stderr, "fastci init: %s\n", err.msg);
         return 1;
     }
 
-    printf("Generated %s (detected %u ecosystem%s)\n",
-           out_path, detected, (detected == 1U) ? "" : "s");
+    if (json_out) {
+        char  *json_text = NULL;
+        size_t json_len  = 0U;
+        if (fci_init_report_to_json(&report, &json_text, &json_len, &err) != FCI_OK) {
+            fprintf(stderr, "fastci init: %s\n", err.msg);
+            fci_init_report_free(&report);
+            return 1;
+        }
+        (void)fwrite(json_text, 1U, json_len, stdout);
+        free(json_text);
+        fci_init_report_free(&report);
+        return 0;
+    }
+
+    if (report.manifest_present) {
+        printf("Analyzed existing manifest %s (%zu job%s; not modified)\n",
+               report.manifest_path != NULL ? report.manifest_path : "fastci.json",
+               report.step_count, report.step_count == 1U ? "" : "s");
+        fci_init_report_print_human(stdout, &report);
+        fci_init_report_free(&report);
+        return 0;
+    }
+
+    char  *json_text = NULL;
+    size_t json_len  = 0U;
+    if (fci_init_manifest_json(&report, &json_text, &json_len, &err) != FCI_OK) {
+        fprintf(stderr, "fastci init: %s\n", err.msg);
+        fci_init_report_free(&report);
+        return 1;
+    }
+    fci_status_t st_w = fci_write_file_atomic(out_path, json_text, json_len, 0644U, &err);
+    free(json_text);
+    if (st_w != FCI_OK) {
+        fprintf(stderr, "fastci init: %s\n", err.msg);
+        fci_init_report_free(&report);
+        return 1;
+    }
+
+    printf("Generated %s (detected %zu ecosystem%s)\n",
+           out_path, report.ecosystems.count,
+           report.ecosystems.count == 1U ? "" : "s");
+    fci_init_report_print_human(stdout, &report);
+    fci_init_report_free(&report);
     return 0;
 }
 
