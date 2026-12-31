@@ -4108,6 +4108,1437 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     return true;
 }
 
+/* ---- MSVC link cache (link.exe / lld-link / cl link mode) ----
+ * Conservative, fail-closed caching for Windows link steps. Every input object,
+ * resource and static/import library is hashed by content; .drectve sections
+ * (including nested /DEFAULTLIB directives from CRT/SDK libraries) are parsed
+ * so the effective CRT/SDK library closure is hashed too. Unsupported or
+ * ambiguous options fall back to direct execution. */
+
+enum {
+    MSVC_LINK_MAX_FILE_BYTES = 128 * 1024 * 1024,
+    MSVC_LINK_VEC_LIMIT      = 8192U,
+    MSVC_LINK_TOKEN_MAX      = 8192U
+};
+
+typedef struct {
+    char  **items;
+    size_t  count;
+    size_t  cap;
+} msvc_strvec_t;
+
+static void msvc_strvec_free(msvc_strvec_t *v) {
+    if (v == NULL) return;
+    for (size_t i = 0U; i < v->count; ++i) free(v->items[i]);
+    free(v->items);
+    memset(v, 0, sizeof(*v));
+}
+
+static bool msvc_strvec_contains(const msvc_strvec_t *v, const char *s) {
+    for (size_t i = 0U; i < v->count; ++i) {
+        if (strcmp(v->items[i], s) == 0) return true;
+    }
+    return false;
+}
+
+static bool msvc_strvec_push(msvc_strvec_t *v, const char *s) {
+    if (v->count >= MSVC_LINK_VEC_LIMIT) return false;
+    if (s == NULL) s = "";
+    size_t len = strlen(s);
+    if (len >= FCI_MAX_PATH) return false;
+    if (v->count == v->cap) {
+        size_t ncap = (v->cap == 0U) ? 16U : v->cap * 2U;
+        if (ncap > MSVC_LINK_VEC_LIMIT) ncap = MSVC_LINK_VEC_LIMIT;
+        char **grown = (char **)realloc(v->items, ncap * sizeof(char *));
+        if (grown == NULL) return false;
+        v->items = grown;
+        v->cap   = ncap;
+    }
+    char *copy = (char *)malloc(len + 1U);
+    if (copy == NULL) return false;
+    memcpy(copy, s, len + 1U);
+    v->items[v->count++] = copy;
+    return true;
+}
+
+static bool msvc_strvec_push_unique(msvc_strvec_t *v, const char *s) {
+    if (msvc_strvec_contains(v, s)) return true;
+    return msvc_strvec_push(v, s);
+}
+
+static bool msvc_ascii_lower_copy(const char *src, char *dst, size_t cap) {
+    if (src == NULL || dst == NULL || cap == 0U) return false;
+    size_t n = strlen(src);
+    if (n + 1U > cap) return false;
+    for (size_t i = 0U; i < n; ++i) {
+        dst[i] = (char)tolower((unsigned char)src[i]);
+    }
+    dst[n] = '\0';
+    return true;
+}
+
+static const char *msvc_path_leaf(const char *path) {
+    const char *leaf = path;
+    for (const char *p = path; p != NULL && *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') leaf = p + 1;
+    }
+    return leaf;
+}
+
+static bool msvc_has_path_sep(const char *s) {
+    if (s == NULL) return false;
+    if (strchr(s, '/') != NULL || strchr(s, '\\') != NULL) return true;
+    return isalpha((unsigned char)s[0]) != 0 && s[1] == ':';
+}
+
+/* Normalize a library name to lowercase. With strip_ext=false the result is a
+ * lookup key (adds .lib when no extension is present); with strip_ext=true the
+ * trailing .lib is removed so /NODEFAULTLIB:foo matches /DEFAULTLIB:foo.lib. */
+static bool msvc_norm_lib_name(const char *raw, bool strip_ext, char *out, size_t cap) {
+    if (raw == NULL || raw[0] == '\0') return false;
+    if (!msvc_ascii_lower_copy(raw, out, cap)) return false;
+    size_t n = strlen(out);
+    const char *leaf = msvc_path_leaf(out);
+    if (strip_ext) {
+        if (n >= 4U && strcmp(out + n - 4U, ".lib") == 0) {
+            out[n - 4U] = '\0';
+        }
+        return true;
+    }
+    if (strchr(leaf, '.') == NULL) {
+        if (n + 4U + 1U > cap) return false;
+        memcpy(out + n, ".lib", 5U);
+    }
+    return true;
+}
+
+static bool msvc_split_option(const char *tok, char *name, size_t name_cap,
+                              const char **val, bool *has_val) {
+    if (tok == NULL || (tok[0] != '/' && tok[0] != '-') || tok[1] == '\0') {
+        return false;
+    }
+    const char *s   = tok + 1;
+    const char *end = s;
+    while (*end != '\0' && *end != ':' && *end != '=') {
+        end++;
+    }
+    size_t n = (size_t)(end - s);
+    if (n == 0U || n >= name_cap) return false;
+    for (size_t i = 0U; i < n; ++i) {
+        name[i] = (char)tolower((unsigned char)s[i]);
+    }
+    name[n] = '\0';
+    if (*end == '\0') {
+        *val     = NULL;
+        *has_val = false;
+    } else {
+        *val     = end + 1;
+        *has_val = true;
+    }
+    return true;
+}
+
+typedef struct {
+    char  *raw;
+    int    kind;
+} msvc_link_input_t;
+
+typedef struct {
+    char  *text;
+    bool   is_input;
+    size_t input_idx;
+} msvc_link_event_t;
+
+typedef struct {
+    msvc_link_input_t *inputs;
+    size_t             input_count;
+    size_t             input_cap;
+    msvc_link_event_t *events;
+    size_t             event_count;
+    size_t             event_cap;
+} msvc_link_plan_t;
+
+typedef struct {
+    msvc_strvec_t  libdirs;
+    msvc_strvec_t  disabled_libs;
+    msvc_strvec_t  default_names;
+    msvc_strvec_t  whole_names;
+    msvc_strvec_t  explicit_lib_keys;
+    msvc_strvec_t  search_dirs;
+    msvc_link_plan_t plan;
+    const char    *out;
+    const char    *pdb_out;
+    const char    *implib_out;
+    const char    *manifest_out;
+    int            manifest_mode; /* 0 default, 1 side, 2 embed, 3 no */
+    bool           is_dll;
+    bool           no_implib;
+    bool           debug;
+    bool           no_default_all;
+    bool           has_exports;
+    bool           parsing_archive;
+    bool           cl_mode;
+} msvc_link_parse_t;
+
+enum {
+    MSVC_IN_OBJ = 0,
+    MSVC_IN_LIB,
+    MSVC_IN_RES,
+    MSVC_IN_EXP,
+    MSVC_IN_DEF,
+    MSVC_IN_MANIFESTIN,
+    MSVC_IN_MANIFEST
+};
+
+static void msvc_link_plan_free(msvc_link_plan_t *pl) {
+    for (size_t i = 0U; i < pl->input_count; ++i) free(pl->inputs[i].raw);
+    free(pl->inputs);
+    for (size_t i = 0U; i < pl->event_count; ++i) free(pl->events[i].text);
+    free(pl->events);
+    memset(pl, 0, sizeof(*pl));
+}
+
+static void msvc_link_parse_free(msvc_link_parse_t *p) {
+    msvc_strvec_free(&p->libdirs);
+    msvc_strvec_free(&p->disabled_libs);
+    msvc_strvec_free(&p->default_names);
+    msvc_strvec_free(&p->whole_names);
+    msvc_strvec_free(&p->explicit_lib_keys);
+    msvc_strvec_free(&p->search_dirs);
+    msvc_link_plan_free(&p->plan);
+}
+
+static bool msvc_plan_add_event_text(msvc_link_plan_t *pl, const char *text,
+                                     bool is_input, size_t input_idx) {
+    if (text != NULL && strlen(text) >= FCI_MAX_PATH * 2U) return false;
+    if (pl->event_count >= MSVC_LINK_VEC_LIMIT * 2U) return false;
+    if (pl->event_count == pl->event_cap) {
+        size_t ncap = (pl->event_cap == 0U) ? 32U : pl->event_cap * 2U;
+        if (ncap > MSVC_LINK_VEC_LIMIT * 2U) ncap = MSVC_LINK_VEC_LIMIT * 2U;
+        msvc_link_event_t *grown =
+            (msvc_link_event_t *)realloc(pl->events, ncap * sizeof(*grown));
+        if (grown == NULL) return false;
+        pl->events = grown;
+        pl->event_cap = ncap;
+    }
+    msvc_link_event_t *ev = &pl->events[pl->event_count];
+    memset(ev, 0, sizeof(*ev));
+    if (text != NULL) {
+        size_t n = strlen(text);
+        ev->text = (char *)malloc(n + 1U);
+        if (ev->text == NULL) return false;
+        memcpy(ev->text, text, n + 1U);
+    }
+    ev->is_input  = is_input;
+    ev->input_idx = input_idx;
+    pl->event_count++;
+    return true;
+}
+
+static bool msvc_plan_add_opt_key(msvc_link_parse_t *p, const char *key) {
+    return msvc_plan_add_event_text(&p->plan, key, false, 0U);
+}
+
+static bool msvc_plan_add_opt_kv(msvc_link_parse_t *p, const char *key, const char *val) {
+    char buf[FCI_MAX_PATH * 2U];
+    int  n = snprintf(buf, sizeof(buf), "%s:%s", key, val != NULL ? val : "");
+    if (n <= 0 || (size_t)n >= sizeof(buf)) return false;
+    return msvc_plan_add_event_text(&p->plan, buf, false, 0U);
+}
+
+static bool msvc_plan_add_input(msvc_link_parse_t *p, int kind, const char *raw) {
+    if (raw == NULL || raw[0] == '\0' || strlen(raw) >= FCI_MAX_PATH) return false;
+    if (p->plan.input_count >= MSVC_LINK_VEC_LIMIT) return false;
+    if (p->plan.input_count == p->plan.input_cap) {
+        size_t ncap = (p->plan.input_cap == 0U) ? 16U : p->plan.input_cap * 2U;
+        if (ncap > MSVC_LINK_VEC_LIMIT) ncap = MSVC_LINK_VEC_LIMIT;
+        msvc_link_input_t *grown =
+            (msvc_link_input_t *)realloc(p->plan.inputs, ncap * sizeof(*grown));
+        if (grown == NULL) return false;
+        p->plan.inputs = grown;
+        p->plan.input_cap = ncap;
+    }
+    size_t n = strlen(raw);
+    char *copy = (char *)malloc(n + 1U);
+    if (copy == NULL) return false;
+    memcpy(copy, raw, n + 1U);
+    size_t idx = p->plan.input_count;
+    p->plan.inputs[idx].raw  = copy;
+    p->plan.inputs[idx].kind = kind;
+    p->plan.input_count++;
+    if (!msvc_plan_add_event_text(&p->plan, NULL, true, idx)) {
+        return false;
+    }
+    return true;
+}
+
+static bool msvc_plan_add_input_token(msvc_link_parse_t *p, const char *raw) {
+    if (raw == NULL || raw[0] == '\0') return false;
+    int kind;
+    if (has_ext(raw, ".obj")) kind = MSVC_IN_OBJ;
+    else if (has_ext(raw, ".lib")) kind = MSVC_IN_LIB;
+    else if (has_ext(raw, ".res")) kind = MSVC_IN_RES;
+    else if (has_ext(raw, ".exp")) kind = MSVC_IN_EXP;
+    else if (has_ext(raw, ".def")) {
+        kind = MSVC_IN_DEF;
+        p->has_exports = true;
+    } else if (has_ext(raw, ".manifest")) kind = MSVC_IN_MANIFEST;
+    else return false;
+    return msvc_plan_add_input(p, kind, raw);
+}
+
+static bool msvc_opt_word_value_ok(const char *v) {
+    if (v == NULL || v[0] == '\0') return false;
+    for (const char *c = v; *c != '\0'; ++c) {
+        unsigned char u = (unsigned char)*c;
+        if (!(isalnum(u) != 0 || u == ',' || u == '=' || u == '_' ||
+              u == '-' || u == '.' || u == '+')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool msvc_parse_link_option(msvc_link_parse_t *p, const char *tok, bool from_env) {
+    char        name[64];
+    const char *val = NULL;
+    bool        has_val = false;
+    if (!msvc_split_option(tok, name, sizeof(name), &val, &has_val)) return false;
+
+    if (strcmp(name, "out") == 0) {
+        if (from_env || !has_val || val == NULL || val[0] == '\0') return false;
+        p->out = val;
+        return true;
+    }
+    if (strcmp(name, "pdb") == 0) {
+        if (from_env || !has_val || val == NULL || val[0] == '\0') return false;
+        p->pdb_out = val;
+        return true;
+    }
+    if (strcmp(name, "implib") == 0) {
+        if (from_env || !has_val || val == NULL || val[0] == '\0') return false;
+        p->implib_out = val;
+        return true;
+    }
+    if (strcmp(name, "manifestfile") == 0) {
+        if (from_env || !has_val || val == NULL || val[0] == '\0') return false;
+        p->manifest_out = val;
+        return true;
+    }
+    if (strcmp(name, "def") == 0) {
+        if (!has_val || val == NULL || val[0] == '\0') return false;
+        p->has_exports = true;
+        if (!msvc_plan_add_opt_key(p, "def")) return false;
+        return msvc_plan_add_input(p, MSVC_IN_DEF, val);
+    }
+    if (strcmp(name, "export") == 0) {
+        if (!has_val || val == NULL || val[0] == '\0') return false;
+        p->has_exports = true;
+        return msvc_plan_add_opt_kv(p, "export", val);
+    }
+    if (strcmp(name, "manifestinput") == 0) {
+        if (!has_val || val == NULL || val[0] == '\0') return false;
+        if (!msvc_plan_add_opt_key(p, "manifestinput")) return false;
+        return msvc_plan_add_input(p, MSVC_IN_MANIFESTIN, val);
+    }
+    if (strcmp(name, "dll") == 0) {
+        if (has_val) return false;
+        p->is_dll = true;
+        return msvc_plan_add_opt_key(p, "dll");
+    }
+    if (strcmp(name, "nologo") == 0) {
+        if (has_val) return false;
+        return msvc_plan_add_opt_key(p, "nologo");
+    }
+    if (strcmp(name, "incremental") == 0) {
+        if (!has_val || !cc_ascii_ieq(val, "NO")) return false;
+        return msvc_plan_add_opt_kv(p, "incremental", "no");
+    }
+    if (strcmp(name, "debug") == 0) {
+        if (!has_val) {
+            p->debug = true;
+            return msvc_plan_add_opt_key(p, "debug");
+        }
+        if (cc_ascii_ieq(val, "FULL")) {
+            p->debug = true;
+            return msvc_plan_add_opt_kv(p, "debug", "full");
+        }
+        if (cc_ascii_ieq(val, "NONE")) {
+            p->debug = false;
+            return msvc_plan_add_opt_kv(p, "debug", "none");
+        }
+        return false; /* FASTLINK and unknown debug modes are not modeled */
+    }
+    if (strcmp(name, "manifest") == 0) {
+        if (!has_val) {
+            p->manifest_mode = 1;
+            return msvc_plan_add_opt_key(p, "manifest");
+        }
+        if (cc_ascii_ieq(val, "NO")) {
+            p->manifest_mode = 3;
+            return msvc_plan_add_opt_kv(p, "manifest", "no");
+        }
+        if (cc_ascii_istarts(val, "EMBED")) {
+            const char *rest = val + 5;
+            if (*rest != '\0' && *rest != ',') return false;
+            p->manifest_mode = 2;
+            return msvc_plan_add_opt_kv(p, "manifest", val);
+        }
+        return false;
+    }
+    if (strcmp(name, "manifestdependency") == 0 ||
+        strcmp(name, "manifestuac") == 0 ||
+        strcmp(name, "pdbaltpath") == 0) {
+        if (!has_val || val == NULL || val[0] == '\0') return false;
+        return msvc_plan_add_opt_kv(p, name, val);
+    }
+    if (strcmp(name, "libpath") == 0) {
+        if (!has_val || val == NULL || val[0] == '\0') return false;
+        if (!msvc_strvec_push(&p->libdirs, val)) return false;
+        return msvc_plan_add_opt_kv(p, "libpath", val);
+    }
+    if (strcmp(name, "defaultlib") == 0) {
+        char norm[FCI_MAX_PATH];
+        if (!has_val || val == NULL || val[0] == '\0' ||
+            !msvc_norm_lib_name(val, false, norm, sizeof(norm))) {
+            return false;
+        }
+        if (!msvc_strvec_push_unique(&p->default_names, norm)) return false;
+        return msvc_plan_add_opt_kv(p, "defaultlib", norm);
+    }
+    if (strcmp(name, "nodefaultlib") == 0) {
+        if (!has_val) {
+            p->no_default_all = true;
+            return msvc_plan_add_opt_key(p, "nodefaultlib");
+        }
+        char norm[FCI_MAX_PATH];
+        if (val == NULL || val[0] == '\0' ||
+            !msvc_norm_lib_name(val, true, norm, sizeof(norm))) {
+            return false;
+        }
+        if (!msvc_strvec_push_unique(&p->disabled_libs, norm)) return false;
+        return msvc_plan_add_opt_kv(p, "nodefaultlib", norm);
+    }
+    if (strcmp(name, "wholearchive") == 0) {
+        if (!has_val) return msvc_plan_add_opt_key(p, "wholearchive");
+        char norm[FCI_MAX_PATH];
+        if (val == NULL || val[0] == '\0' ||
+            !msvc_norm_lib_name(val, false, norm, sizeof(norm))) {
+            return false;
+        }
+        if (!msvc_strvec_push_unique(&p->whole_names, norm)) return false;
+        return msvc_plan_add_opt_kv(p, "wholearchive", norm);
+    }
+    if (strcmp(name, "noimplib") == 0) {
+        if (has_val) return false;
+        p->no_implib = true;
+        return msvc_plan_add_opt_key(p, "noimplib");
+    }
+
+    static const char *const k_val_opts[] = {
+        "machine", "subsystem", "opt", "version", "entry", "stack", "heap",
+        "section", "merge", "align", "include", "alternatename",
+        "failifmismatch", "ignore", "comment", "cgthreads", "guard",
+        "dependentloadflag", "swaprun"
+    };
+    for (size_t i = 0U; i < sizeof(k_val_opts) / sizeof(k_val_opts[0]); ++i) {
+        if (strcmp(name, k_val_opts[i]) == 0) {
+            if (!has_val || val == NULL || val[0] == '\0') return false;
+            return msvc_plan_add_opt_kv(p, name, val);
+        }
+    }
+
+    static const char *const k_flag_opts[] = {
+        "noexp", "noentry", "largeaddressaware", "dynamicbase", "nxcompat",
+        "highentropyva", "safeseh", "cetcompat", "fixed", "free", "release",
+        "integritycheck", "allowisolation", "novcfeature", "brepro", "wx",
+        "verbose", "headers", "toc", "ltcg", "profile", "appcontainer"
+    };
+    for (size_t i = 0U; i < sizeof(k_flag_opts) / sizeof(k_flag_opts[0]); ++i) {
+        if (strcmp(name, k_flag_opts[i]) == 0) {
+            if (has_val) {
+                if (!msvc_opt_word_value_ok(val)) return false;
+                if (strcmp(name, "ltcg") == 0 && cc_ascii_icontains(val, "incremental")) {
+                    return false;
+                }
+                return msvc_plan_add_opt_kv(p, name, val);
+            }
+            return msvc_plan_add_opt_key(p, name);
+        }
+    }
+    return false;
+}
+
+static bool msvc_env_tokenize(const char *text, msvc_strvec_t *out) {
+    if (text == NULL) return true;
+    size_t i = 0U;
+    size_t n = strlen(text);
+    char   tok[FCI_MAX_PATH * 2U];
+    while (i < n) {
+        while (i < n && isspace((unsigned char)text[i])) i++;
+        if (i >= n) break;
+        size_t tlen = 0U;
+        bool   quote = false;
+        while (i < n) {
+            char c = text[i];
+            if (quote) {
+                if (c == '"') {
+                    quote = false;
+                    i++;
+                } else if (c == '\\' && i + 1U < n && text[i + 1U] == '"') {
+                    if (tlen + 1U >= sizeof(tok)) return false;
+                    tok[tlen++] = '"';
+                    i += 2U;
+                } else {
+                    if (tlen + 1U >= sizeof(tok)) return false;
+                    tok[tlen++] = c;
+                    i++;
+                }
+            } else {
+                if (isspace((unsigned char)c)) break;
+                if (c == '"') {
+                    quote = true;
+                    i++;
+                } else if (c == '\\' && i + 1U < n && text[i + 1U] == '"') {
+                    if (tlen + 1U >= sizeof(tok)) return false;
+                    tok[tlen++] = '"';
+                    i += 2U;
+                } else {
+                    if (tlen + 1U >= sizeof(tok)) return false;
+                    tok[tlen++] = c;
+                    i++;
+                }
+            }
+        }
+        if (quote) return false;
+        tok[tlen] = '\0';
+        if (tlen > 0U && !msvc_strvec_push(out, tok)) return false;
+    }
+    return true;
+}
+
+static bool msvc_parse_link_env(msvc_link_parse_t *p) {
+    static const char *const k_envs[] = {"LINK", "_LINK_"};
+    for (size_t e = 0U; e < sizeof(k_envs) / sizeof(k_envs[0]); ++e) {
+        const char *ev = fci_getenv(k_envs[e]);
+        if (ev == NULL || ev[0] == '\0') continue;
+        msvc_strvec_t toks;
+        memset(&toks, 0, sizeof(toks));
+        bool ok = msvc_env_tokenize(ev, &toks);
+        for (size_t i = 0U; ok && i < toks.count; ++i) {
+            const char *tok = toks.items[i];
+            if (tok[0] == '@') {
+                ok = false;
+                break;
+            }
+            if (tok[0] == '/' || tok[0] == '-') {
+                if (!msvc_parse_link_option(p, tok, true)) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                if (!msvc_plan_add_input_token(p, tok)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        msvc_strvec_free(&toks);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool msvc_link_parse_all(msvc_link_parse_t *p, const char *const *argv,
+                                size_t argc, bool cl_mode) {
+    p->cl_mode = cl_mode;
+    if (!msvc_parse_link_env(p)) return false;
+    if (!cl_mode) {
+        for (size_t i = 1U; i < argc; ++i) {
+            const char *a = argv[i];
+            if (a == NULL) continue;
+            if (a[0] == '/' || a[0] == '-') {
+                if (!msvc_parse_link_option(p, a, false)) return false;
+            } else {
+                if (!msvc_plan_add_input_token(p, a)) return false;
+            }
+        }
+        return true;
+    }
+
+    bool        saw_link_sep = false;
+    const char *cl_out = NULL;
+    for (size_t i = 1U; i < argc; ++i) {
+        const char *a = argv[i];
+        if (a == NULL) continue;
+        if (!saw_link_sep && (cc_ascii_ieq(a, "/link") || cc_ascii_ieq(a, "-link"))) {
+            saw_link_sep = true;
+            if (cl_out != NULL) {
+                p->out = cl_out;
+                cl_out = NULL;
+            }
+            continue;
+        }
+        if (!saw_link_sep) {
+            if (cc_ascii_ieq(a, "/nologo") || cc_ascii_ieq(a, "-nologo")) {
+                if (!msvc_plan_add_opt_key(p, "nologo")) return false;
+                continue;
+            }
+            if (cc_ascii_ieq(a, "/c") || cc_ascii_ieq(a, "-c")) return false;
+            if (cc_ascii_ieq(a, "/LD") || cc_ascii_ieq(a, "-LD")) {
+                p->is_dll = true;
+                if (!msvc_plan_add_opt_key(p, "dll")) return false;
+                continue;
+            }
+            if (cc_ascii_istarts(a, "/Fe") || cc_ascii_istarts(a, "-Fe")) {
+                const char *v = NULL;
+                if (a[3] == ':') {
+                    v = a + 4;
+                } else if (a[3] != '\0') {
+                    v = a + 3;
+                } else if (i + 1U < argc) {
+                    v = argv[++i];
+                }
+                if (v == NULL || v[0] == '\0') return false;
+                cl_out = v;
+                continue;
+            }
+            if (a[0] == '/' || a[0] == '-') return false;
+            if (!msvc_plan_add_input_token(p, a)) return false;
+            continue;
+        }
+        if (a[0] == '/' || a[0] == '-') {
+            if (!msvc_parse_link_option(p, a, false)) return false;
+        } else {
+            if (!msvc_plan_add_input_token(p, a)) return false;
+        }
+    }
+    if (!saw_link_sep && cl_out != NULL) p->out = cl_out;
+    return true;
+}
+
+static bool msvc_directive_name_safe(const char *name) {
+    static const char *const k_safe[] = {
+        "alternatename", "assemblydebug", "comment", "delayload",
+        "dependentloadflag", "export", "failifmismatch", "guardsym", "ignore",
+        "include", "manifestdependency", "merge", "section", "throwingnew",
+        "subsystem", "version", "entry", "align", "stack", "heap", "opt",
+        "noentry", "fixed", "largeaddressaware", "dynamicbase", "nxcompat",
+        "highentropyva", "safeseh", "cetcompat", "guard", "appcontainer",
+        "allowisolation", "ltcg", "release", "integritycheck", "noimplib",
+        "noexp", "verbose", "wx", "machine", "manifestuac", "pdbaltpath"
+    };
+    for (size_t i = 0U; i < sizeof(k_safe) / sizeof(k_safe[0]); ++i) {
+        if (strcmp(name, k_safe[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool msvc_handle_directive_token(msvc_link_parse_t *p, const char *tok) {
+    char        name[64];
+    const char *val = NULL;
+    bool        has_val = false;
+    if (!msvc_split_option(tok, name, sizeof(name), &val, &has_val)) return false;
+    if (strcmp(name, "defaultlib") == 0) {
+        char norm[FCI_MAX_PATH];
+        if (!has_val || val == NULL || val[0] == '\0' ||
+            !msvc_norm_lib_name(val, false, norm, sizeof(norm))) {
+            return false;
+        }
+        return msvc_strvec_push_unique(&p->default_names, norm);
+    }
+    if (strcmp(name, "wholearchive") == 0) {
+        if (!has_val) return true;
+        char norm[FCI_MAX_PATH];
+        if (val == NULL || val[0] == '\0' ||
+            !msvc_norm_lib_name(val, false, norm, sizeof(norm))) {
+            return false;
+        }
+        return msvc_strvec_push_unique(&p->whole_names, norm);
+    }
+    if (strcmp(name, "disallowlib") == 0 || strcmp(name, "nodefaultlib") == 0) {
+        /* Command-line /NODEFAULTLIB controls suppression. Treating a directive's
+         * disallow list as extra hashed inputs is conservative and avoids stale
+         * hits if order semantics differ. */
+        if (has_val && (val == NULL || val[0] == '\0')) return false;
+        return true;
+    }
+    if (strcmp(name, "export") == 0) {
+        if (!has_val || val == NULL || val[0] == '\0') return false;
+        if (!p->parsing_archive) p->has_exports = true;
+        return true;
+    }
+    static const char *const k_reject[] = {
+        "assemblymodule", "assemblyresource", "order", "stub", "keyfile",
+        "certificate", "map", "mapinfo", "pdb", "pdbstripped", "ilk",
+        "pdbinject", "manifestfile", "manifestinput", "def", "natvis",
+        "sourcelink", "linkrepro", "linkreprotarget", "winmd", "winmdfile",
+        "winmdkeyfile", "base"
+    };
+    for (size_t i = 0U; i < sizeof(k_reject) / sizeof(k_reject[0]); ++i) {
+        if (strcmp(name, k_reject[i]) == 0) return false;
+    }
+    if (!msvc_directive_name_safe(name)) return false;
+    return true;
+}
+
+static bool msvc_parse_directive_text(msvc_link_parse_t *p, const uint8_t *d, size_t len) {
+    size_t pos = 0U;
+    char   tok[MSVC_LINK_TOKEN_MAX];
+    while (pos < len) {
+        while (pos < len && (d[pos] == '\0' || isspace((int)d[pos]) != 0)) pos++;
+        if (pos >= len) break;
+        size_t tlen = 0U;
+        bool   quote = false;
+        while (pos < len) {
+            uint8_t c = d[pos];
+            if (quote) {
+                if (c == '"') {
+                    quote = false;
+                    pos++;
+                } else {
+                    if (tlen + 1U >= sizeof(tok)) return false;
+                    tok[tlen++] = (char)c;
+                    pos++;
+                }
+            } else {
+                if (c == '\0' || isspace((int)c) != 0) break;
+                if (c == '"') {
+                    quote = true;
+                    pos++;
+                } else {
+                    if (tlen + 1U >= sizeof(tok)) return false;
+                    tok[tlen++] = (char)c;
+                    pos++;
+                }
+            }
+        }
+        if (quote) return false;
+        tok[tlen] = '\0';
+        if (tlen == 0U) continue;
+        if (!msvc_handle_directive_token(p, tok)) return false;
+    }
+    return true;
+}
+
+static uint16_t msvc_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8));
+}
+
+static uint32_t msvc_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool msvc_parse_coff_directives(msvc_link_parse_t *p, const uint8_t *d, size_t len) {
+    if (d == NULL || len < 20U) return false;
+    uint64_t nsec = 0U;
+    uint64_t sec_off = 0U;
+    uint16_t sig1 = msvc_le16(d);
+    uint16_t sig2 = msvc_le16(d + 2U);
+    if (sig1 == 0U && sig2 == 0xFFFFU) {
+        if (len < 56U) return false;
+        uint16_t ver = msvc_le16(d + 4U);
+        if (ver < 2U) return false; /* import header or ANON(/GL) object */
+        nsec    = (uint64_t)msvc_le32(d + 44U);
+        sec_off = 56U;
+    } else {
+        nsec    = (uint64_t)msvc_le16(d + 2U);
+        uint16_t opt_hdr = msvc_le16(d + 16U);
+        sec_off = 20U + (uint64_t)opt_hdr;
+    }
+    if (sec_off > (uint64_t)len) return false;
+    uint64_t avail = (uint64_t)len - sec_off;
+    if (nsec > avail / 40U) return false;
+
+    for (uint64_t si = 0U; si < nsec; ++si) {
+        const uint8_t *sec = d + sec_off + si * 40U;
+        if (memcmp(sec, ".drectve", 8U) != 0) continue;
+        uint32_t raw_size = msvc_le32(sec + 16U);
+        uint32_t raw_ptr  = msvc_le32(sec + 20U);
+        if ((uint64_t)raw_ptr > (uint64_t)len ||
+            (uint64_t)raw_size > (uint64_t)len - (uint64_t)raw_ptr) {
+            return false;
+        }
+        if (!msvc_parse_directive_text(p, d + raw_ptr, (size_t)raw_size)) return false;
+    }
+    return true;
+}
+
+static bool msvc_parse_archive_directives(msvc_link_parse_t *p, const uint8_t *d, size_t len) {
+    if (d == NULL || len < 8U || memcmp(d, "!<arch>\n", 8U) != 0) return false;
+    bool prev_archive = p->parsing_archive;
+    p->parsing_archive = true;
+    bool ok = true;
+    size_t pos = 8U;
+    while (ok && pos < len) {
+        if (len - pos < 60U) { ok = false; break; }
+        const uint8_t *hdr = d + pos;
+        if (hdr[58] != '`' || hdr[59] != '\n') { ok = false; break; }
+        char namebuf[17];
+        memcpy(namebuf, hdr, 16U);
+        namebuf[16] = '\0';
+        size_t nlen = 16U;
+        while (nlen > 0U && (namebuf[nlen - 1U] == ' ' || namebuf[nlen - 1U] == '\0')) {
+            nlen--;
+        }
+        namebuf[nlen] = '\0';
+
+        char sizebuf[11];
+        memcpy(sizebuf, hdr + 48U, 10U);
+        sizebuf[10] = '\0';
+        size_t sp = 0U;
+        while (sp < 10U && (sizebuf[sp] == ' ' || sizebuf[sp] == '\t')) sp++;
+        if (sp == 10U) { ok = false; break; }
+        uint64_t msize = 0U;
+        bool any_digit = false;
+        for (; sp < 10U; ++sp) {
+            char c = sizebuf[sp];
+            if (c == ' ' || c == '\t' || c == '\0') break;
+            if (c < '0' || c > '9') { ok = false; break; }
+            any_digit = true;
+            msize = msize * 10U + (uint64_t)(c - '0');
+            if (msize > (uint64_t)(len - pos - 60U)) { ok = false; break; }
+        }
+        if (!ok || !any_digit) { ok = false; break; }
+        size_t data_pos = pos + 60U;
+        if (msize > (uint64_t)(len - data_pos)) { ok = false; break; }
+        size_t next = data_pos + (size_t)msize + ((msize & 1U) != 0U ? 1U : 0U);
+        if (next > len) { ok = false; break; }
+
+        if (strcmp(namebuf, "/") == 0 || strcmp(namebuf, "//") == 0) {
+            pos = next;
+            continue;
+        }
+        const uint8_t *m = d + data_pos;
+        size_t         mlen = (size_t)msize;
+        if (mlen < 4U) { ok = false; break; }
+        uint16_t msig1 = msvc_le16(m);
+        uint16_t msig2 = msvc_le16(m + 2U);
+        if (msig1 == 0U && msig2 == 0xFFFFU) {
+            if (mlen < 6U) { ok = false; break; }
+            uint16_t mver = msvc_le16(m + 4U);
+            if (mver == 0U) {
+                pos = next; /* short import member: no linker directives */
+                continue;
+            }
+            if (mver < 2U) { ok = false; break; } /* unsupported ANON/LTCG member */
+        }
+        if (!msvc_parse_coff_directives(p, m, mlen)) { ok = false; break; }
+        pos = next;
+    }
+    p->parsing_archive = prev_archive;
+    return ok && pos == len;
+}
+
+static bool msvc_link_read_bytes(const char *path, uint8_t **data_out, size_t *len_out,
+                                 fci_stat_t *meta_out) {
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    fci_stat_t meta;
+    memset(&meta, 0, sizeof(meta));
+    if (fci_read_file_meta(path, (size_t)MSVC_LINK_MAX_FILE_BYTES, &data, &len, &meta, NULL) !=
+            FCI_OK || data == NULL) {
+        free(data);
+        return false;
+    }
+    if (!meta.exists || meta.is_dir) {
+        free(data);
+        return false;
+    }
+    *data_out = data;
+    *len_out  = len;
+    if (meta_out != NULL) *meta_out = meta;
+    return true;
+}
+
+static bool msvc_build_search_dirs(msvc_link_parse_t *p) {
+    if (!msvc_strvec_push_unique(&p->search_dirs, ".")) return false;
+    for (size_t i = 0U; i < p->libdirs.count; ++i) {
+        if (!msvc_strvec_push_unique(&p->search_dirs, p->libdirs.items[i])) return false;
+    }
+    const char *lib = fci_getenv("LIB");
+    while (lib != NULL && *lib != '\0') {
+        const char *semi = strchr(lib, ';');
+        const char *seg  = lib;
+        size_t      slen = semi != NULL ? (size_t)(semi - lib) : strlen(lib);
+        while (slen > 0U && (seg[0] == ' ' || seg[0] == '\t')) { seg++; slen--; }
+        while (slen > 0U && (seg[slen - 1U] == ' ' || seg[slen - 1U] == '\t')) slen--;
+        if (slen >= 2U && seg[0] == '"' && seg[slen - 1U] == '"') { seg++; slen -= 2U; }
+        if (slen > 0U && slen < FCI_MAX_PATH) {
+            char dir[FCI_MAX_PATH];
+            memcpy(dir, seg, slen);
+            dir[slen] = '\0';
+            if (!msvc_strvec_push_unique(&p->search_dirs, dir)) return false;
+        }
+        if (semi == NULL) break;
+        lib = semi + 1;
+    }
+    return true;
+}
+
+static void msvc_hash_link_env(fci_blake3_t *h) {
+    static const char *const k_env[] = {
+        "LIB", "LIBPATH", "INCLUDE", "LINK", "_LINK_",
+        "VCToolsVersion", "VCToolsInstallDir", "WindowsSdkDir",
+        "WindowsSDKVersion", "UniversalCRTSdkDir", "UCRTVersion",
+        "VCINSTALLDIR", "VSINSTALLDIR", "Platform"
+    };
+    for (size_t i = 0U; i < sizeof(k_env) / sizeof(k_env[0]); ++i) {
+        const char *ev = fci_getenv(k_env[i]);
+        uint8_t present = (ev != NULL) ? 1U : 0U;
+        hash_str(h, k_env[i]);
+        fci_blake3_update(h, &present, 1U);
+        if (ev != NULL) hash_str(h, ev);
+    }
+}
+
+static bool msvc_hash_link_tool_identity(fci_blake3_t *h, const char *cmd, bool lld_link) {
+    char       resolved[FCI_MAX_PATH];
+    fci_stat_t st;
+    if (!resolve_compiler_path(cmd, resolved, sizeof(resolved))) return false;
+    if (fci_stat(resolved, &st) != FCI_OK || !st.exists || st.is_dir) return false;
+    hash_str(h, "msvc-link-tool");
+    hash_str(h, lld_link ? "lld-link" : "link");
+    hash_str(h, cmd);
+    hash_str(h, resolved);
+    uint8_t meta[16];
+    fci_store_le64(meta, st.size);
+    fci_store_le64(meta + 8U, (uint64_t)st.mtime_ns);
+    fci_blake3_update(h, meta, 16U);
+
+    const char *pargs[3];
+    size_t      pn = 0U;
+    pargs[pn++] = resolved;
+    if (lld_link) pargs[pn++] = "--version";
+    pargs[pn] = NULL;
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = pargs;
+    spec.argc             = pn;
+    spec.timeout_ms       = 10000U;
+    spec.max_output_bytes = 65536U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    fci_status_t ps = fci_proc_run(&spec, &res, NULL);
+    bool ok = (ps == FCI_OK && !res.timed_out &&
+               (res.stdout_len > 0U || res.stderr_len > 0U) &&
+               (!lld_link || res.exit_code == 0));
+    if (ok) {
+        hash_str(h, "version");
+        if (res.stdout_buf != NULL && res.stdout_len > 0U) {
+            fci_blake3_update(h, res.stdout_buf, res.stdout_len);
+        }
+        if (res.stderr_buf != NULL && res.stderr_len > 0U) {
+            fci_blake3_update(h, res.stderr_buf, res.stderr_len);
+        }
+    }
+    fci_proc_result_free(&res);
+    return ok;
+}
+
+static bool msvc_find_cl_linker(const char *cl_path, char *out, size_t cap) {
+    const char *base = cl_path;
+    for (const char *s = cl_path; s != NULL && *s != '\0'; ++s) {
+        if (*s == '/' || *s == '\\') base = s;
+    }
+    if (base != cl_path) {
+        size_t dlen = (size_t)(base - cl_path);
+        if (dlen + 9U < cap) {
+            char dir[FCI_MAX_PATH];
+            if (dlen < sizeof(dir)) {
+                memcpy(dir, cl_path, dlen);
+                dir[dlen] = '\0';
+                if (fci_path_join(out, cap, dir, "link.exe") == FCI_OK &&
+                    fci_is_regular_file(out)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return resolve_compiler_path("link", out, cap);
+}
+
+static bool msvc_path_join_checked(char *out, size_t cap, const char *dir, const char *leaf) {
+    return fci_path_join(out, cap, dir, leaf) == FCI_OK;
+}
+
+static bool msvc_resolve_lib_candidates(const msvc_link_parse_t *p, const char *name,
+                                        bool has_path, msvc_strvec_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (has_path) {
+        fci_stat_t st;
+        if (fci_stat(name, &st) == FCI_OK && st.exists && !st.is_dir) {
+            return msvc_strvec_push(out, name);
+        }
+        return false;
+    }
+    for (size_t i = 0U; i < p->search_dirs.count; ++i) {
+        char cand[FCI_MAX_PATH];
+        if (!msvc_path_join_checked(cand, sizeof(cand), p->search_dirs.items[i], name)) {
+            continue;
+        }
+        fci_stat_t st;
+        if (fci_stat(cand, &st) == FCI_OK && st.exists && !st.is_dir) {
+            if (!msvc_strvec_push_unique(out, cand)) return false;
+        }
+    }
+    return out->count > 0U;
+}
+
+static bool msvc_lib_is_disabled(const msvc_link_parse_t *p, const char *lib_key) {
+    char stripped[FCI_MAX_PATH];
+    if (!msvc_norm_lib_name(lib_key, true, stripped, sizeof(stripped))) return false;
+    return msvc_strvec_contains(&p->disabled_libs, stripped);
+}
+
+static bool msvc_hash_lib_file(fci_blake3_t *h, const char *path,
+                               msvc_link_parse_t *p, fci_statcache_t *sc, bool debug) {
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    fci_stat_t meta;
+    if (!msvc_link_read_bytes(path, &data, &len, &meta)) return false;
+    fci_digest_t dig;
+    fci_statcache_hash_buffer_ex(sc, path, data, len, &meta, &dig, NULL);
+    bool ok = msvc_parse_archive_directives(p, data, len);
+    free(data);
+    if (!ok) return false;
+    hash_str(h, "msvc-lib-candidate");
+    if (debug) hash_str(h, path);
+    fci_blake3_update(h, dig.bytes, 32U);
+    return true;
+}
+
+static bool msvc_hash_lib_request(fci_blake3_t *h, const char *marker,
+                                  const char *key, const char *lookup, bool has_path,
+                                  msvc_link_parse_t *p, fci_statcache_t *sc, bool debug) {
+    msvc_strvec_t cands;
+    memset(&cands, 0, sizeof(cands));
+    if (!msvc_resolve_lib_candidates(p, lookup, has_path, &cands) || cands.count == 0U) {
+        msvc_strvec_free(&cands);
+        return false;
+    }
+    hash_str(h, marker);
+    hash_str(h, key);
+    bool ok = true;
+    for (size_t i = 0U; ok && i < cands.count; ++i) {
+        ok = msvc_hash_lib_file(h, cands.items[i], p, sc, debug);
+    }
+    msvc_strvec_free(&cands);
+    return ok;
+}
+
+static bool msvc_hash_input_event(fci_blake3_t *h, const msvc_link_input_t *in,
+                                  msvc_link_parse_t *p, fci_statcache_t *sc, bool debug) {
+    if (in->kind == MSVC_IN_LIB) {
+        bool has_path = msvc_has_path_sep(in->raw);
+        char key[FCI_MAX_PATH];
+        if (!msvc_norm_lib_name(in->raw, false, key, sizeof(key))) return false;
+        const char *lookup = has_path ? in->raw : msvc_path_leaf(in->raw);
+        if (!has_path && !msvc_strvec_push_unique(&p->explicit_lib_keys, key)) {
+            return false;
+        }
+        return msvc_hash_lib_request(h, "msvc-input-lib", key, lookup, has_path, p, sc,
+                                     debug);
+    }
+    if (in->kind == MSVC_IN_OBJ) {
+        fci_stat_t st;
+        if (fci_stat(in->raw, &st) != FCI_OK || !st.exists || st.is_dir) return false;
+        uint8_t *data = NULL;
+        size_t   len  = 0U;
+        fci_stat_t meta;
+        if (!msvc_link_read_bytes(in->raw, &data, &len, &meta)) return false;
+        fci_digest_t dig;
+        fci_statcache_hash_buffer_ex(sc, in->raw, data, len, &meta, &dig, NULL);
+        bool ok = msvc_parse_coff_directives(p, data, len);
+        free(data);
+        if (!ok) return false;
+        hash_str(h, "msvc-input");
+        hash_str(h, "obj");
+        if (debug) hash_str(h, in->raw);
+        fci_blake3_update(h, dig.bytes, 32U);
+        return true;
+    }
+    const char *kinds = NULL;
+    switch (in->kind) {
+        case MSVC_IN_RES: kinds = "res"; break;
+        case MSVC_IN_EXP: kinds = "exp"; break;
+        case MSVC_IN_DEF: kinds = "def"; break;
+        case MSVC_IN_MANIFESTIN: kinds = "manifestinput"; break;
+        case MSVC_IN_MANIFEST: kinds = "manifest"; break;
+        default: return false;
+    }
+    fci_stat_t st;
+    if (fci_stat(in->raw, &st) != FCI_OK || !st.exists || st.is_dir) return false;
+    fci_digest_t dig;
+    if (fci_statcache_hash_file(sc, in->raw, &dig, NULL, NULL, NULL) != FCI_OK) {
+        return false;
+    }
+    hash_str(h, "msvc-input");
+    hash_str(h, kinds);
+    if (debug) hash_str(h, in->raw);
+    fci_blake3_update(h, dig.bytes, 32U);
+    return true;
+}
+
+static bool msvc_hash_lib_closure(fci_blake3_t *h, msvc_link_parse_t *p,
+                                  fci_statcache_t *sc, bool debug) {
+    msvc_strvec_t seen;
+    msvc_strvec_t queue;
+    memset(&seen, 0, sizeof(seen));
+    memset(&queue, 0, sizeof(queue));
+    bool ok = true;
+    for (size_t i = 0U; ok && i < p->explicit_lib_keys.count; ++i) {
+        ok = msvc_strvec_push_unique(&seen, p->explicit_lib_keys.items[i]);
+    }
+    size_t def_cur = 0U;
+    size_t whole_cur = 0U;
+    size_t qi = 0U;
+    while (ok) {
+        while (ok && def_cur < p->default_names.count) {
+            const char *nm = p->default_names.items[def_cur++];
+            if (p->no_default_all || msvc_lib_is_disabled(p, nm)) continue;
+            if (!msvc_strvec_contains(&seen, nm)) {
+                if (!msvc_strvec_push(&seen, nm) || !msvc_strvec_push(&queue, nm)) {
+                    ok = false;
+                }
+            }
+        }
+        while (ok && whole_cur < p->whole_names.count) {
+            const char *nm = p->whole_names.items[whole_cur++];
+            if (!msvc_strvec_contains(&seen, nm)) {
+                if (!msvc_strvec_push(&seen, nm) || !msvc_strvec_push(&queue, nm)) {
+                    ok = false;
+                }
+            }
+        }
+        if (!ok || qi >= queue.count) break;
+        const char *nm = queue.items[qi++];
+        bool has_path = msvc_has_path_sep(nm);
+        const char *lookup = has_path ? nm : msvc_path_leaf(nm);
+        if (!msvc_hash_lib_request(h, "msvc-link-lib", nm, lookup, has_path, p, sc,
+                                   debug)) {
+            ok = false;
+        }
+    }
+    msvc_strvec_free(&seen);
+    msvc_strvec_free(&queue);
+    return ok;
+}
+
+static bool msvc_replace_ext(const char *path, const char *ext, char *out, size_t cap) {
+    size_t plen = strlen(path);
+    const char *leaf = msvc_path_leaf(path);
+    const char *dot = strrchr(leaf, '.');
+    size_t keep = dot != NULL ? (size_t)(dot - path) : plen;
+    size_t elen = strlen(ext);
+    if (keep + elen + 1U > cap) return false;
+    memcpy(out, path, keep);
+    memcpy(out + keep, ext, elen + 1U);
+    return true;
+}
+
+static bool msvc_append_suffix(const char *path, const char *suffix, char *out, size_t cap) {
+    size_t plen = strlen(path);
+    size_t slen = strlen(suffix);
+    if (plen + slen + 1U > cap) return false;
+    memcpy(out, path, plen);
+    memcpy(out + plen, suffix, slen + 1U);
+    return true;
+}
+
+static bool msvc_out_dup(const char *const *outs, size_t count, const char *candidate) {
+    for (size_t i = 0U; i < count; ++i) {
+        if (cc_ascii_ieq(outs[i], candidate)) return true;
+    }
+    return false;
+}
+
+static bool msvc_cl_args_look_like_link(const char *const *argv, size_t argc) {
+    bool has_input = false;
+    bool after_link = false;
+    for (size_t i = 1U; i < argc; ++i) {
+        const char *a = argv[i];
+        if (a == NULL) continue;
+        if (!after_link && (cc_ascii_ieq(a, "/link") || cc_ascii_ieq(a, "-link"))) {
+            after_link = true;
+            continue;
+        }
+        if (!after_link && (cc_ascii_ieq(a, "/c") || cc_ascii_ieq(a, "-c"))) return false;
+        if (has_c_source_ext(a)) return false;
+        if (a[0] == '/' || a[0] == '-') continue;
+        if (has_ext(a, ".obj") || has_ext(a, ".lib") || has_ext(a, ".res") ||
+            has_ext(a, ".exp") || has_ext(a, ".def") || has_ext(a, ".manifest")) {
+            has_input = true;
+        } else {
+            return false;
+        }
+    }
+    return has_input;
+}
+
+static bool try_exec_msvc_link_core(const fci_ccache_opts_t *opts,
+                                    const char *const *argv, size_t argc,
+                                    const char *const *parse_argv, size_t parse_argc,
+                                    const char *tname, bool cl_mode,
+                                    uint64_t t_total,
+                                    fci_ccache_stats_t *st_local,
+                                    fci_status_t *rc_out,
+                                    fci_err_t *err) {
+    msvc_link_parse_t p;
+    memset(&p, 0, sizeof(p));
+    const char *cdir = resolve_cache_dir(opts);
+    const char *stage = "parse";
+    bool ok = false;
+    fci_cas_t cas;
+    memset(&cas, 0, sizeof(cas));
+    fci_statcache_t *sc = NULL;
+
+    if (!msvc_link_parse_all(&p, parse_argv, parse_argc, cl_mode)) goto fail;
+
+    stage = "validate";
+    if (p.out == NULL || p.out[0] == '\0') goto fail;
+    if (cc_ascii_ieq(p.out, "/dev/null") || cc_ascii_ieq(p.out, "NUL")) goto fail;
+    {
+        size_t olen = strlen(p.out);
+        if (olen == 0U || p.out[olen - 1U] == '/' || p.out[olen - 1U] == '\\') goto fail;
+    }
+    if (cl_mode && cc_msvc_cl_env()) goto fail;
+
+    if (p.no_implib && p.implib_out != NULL) goto fail;
+    bool manifest_side = false;
+    if (p.manifest_mode == 2) {
+        if (p.manifest_out != NULL) goto fail;
+    } else if (p.manifest_mode == 3) {
+        if (p.manifest_out != NULL) goto fail;
+    } else if (p.manifest_mode == 1) {
+        manifest_side = true;
+    } else if (p.manifest_out != NULL) {
+        /* /MANIFESTFILE without /MANIFEST produces no file; stay conservative. */
+        goto fail;
+    }
+
+    size_t n_obj = 0U, n_lib = 0U, n_res = 0U;
+    for (size_t i = 0U; i < p.plan.input_count; ++i) {
+        if (p.plan.inputs[i].kind == MSVC_IN_OBJ) n_obj++;
+        else if (p.plan.inputs[i].kind == MSVC_IN_LIB) n_lib++;
+        else if (p.plan.inputs[i].kind == MSVC_IN_RES) n_res++;
+    }
+    if (n_obj + n_lib + n_res == 0U) goto fail;
+    if (!msvc_build_search_dirs(&p)) goto fail;
+
+    stage = "cache-open";
+    {
+        fci_err_t cerr;
+        fci_err_clear(&cerr);
+        if (fci_cas_open(&cas, cdir, 1U, &cerr) != FCI_OK) goto fail;
+        char scpath[FCI_MAX_PATH];
+        if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
+            sc = fci_statcache_open(scpath);
+            if (sc != NULL) fci_statcache_set_verify(sc, resolve_verify_mode(opts));
+        }
+    }
+
+    uint64_t     t_scan = fci_now_ns();
+    fci_blake3_t lh;
+    fci_blake3_init(&lh);
+    hash_str(&lh, "fastci-link-msvc-v1");
+    hash_str(&lh, fci_os_host_name());
+    hash_str(&lh, FCI_ARCH_NAME);
+    hash_str(&lh, fci_os_arch_name());
+
+    stage = "identity";
+    if (cl_mode) {
+        char       cl_path[FCI_MAX_PATH];
+        fci_stat_t cl_st;
+        if (!resolve_compiler_path(parse_argv[0], cl_path, sizeof(cl_path)) ||
+            fci_stat(cl_path, &cl_st) != FCI_OK || !cl_st.exists || cl_st.is_dir) {
+            goto fail;
+        }
+        hash_compiler_identity(&lh, parse_argv[0], cdir, "cl");
+        char link_path[FCI_MAX_PATH];
+        if (!msvc_find_cl_linker(cl_path, link_path, sizeof(link_path))) goto fail;
+        if (!msvc_hash_link_tool_identity(&lh, link_path, false)) goto fail;
+    } else {
+        bool is_lld = strcmp(tname, "lld-link") == 0;
+        if (!msvc_hash_link_tool_identity(&lh, parse_argv[0], is_lld)) goto fail;
+    }
+
+    msvc_hash_link_env(&lh);
+    cc_hash_diag_and_codegen_env(&lh);
+
+    char cwd[FCI_MAX_PATH];
+    bool have_cwd = (fci_getcwd(cwd, sizeof(cwd), NULL) == FCI_OK);
+
+    const char *out_paths[4];
+    bool        optional[4] = {false, false, false, false};
+    size_t      out_count = 0U;
+    char        derived[4][FCI_MAX_PATH];
+    size_t      derived_count = 0U;
+
+    out_paths[out_count++] = p.out;
+    {
+        char out_leaf[512];
+        const char *leaf = msvc_path_leaf(p.out);
+        if (leaf == NULL || leaf[0] == '\0' || strlen(leaf) >= sizeof(out_leaf)) goto fail;
+        memcpy(out_leaf, leaf, strlen(leaf) + 1U);
+        hash_str(&lh, "output");
+        hash_str(&lh, out_leaf);
+    }
+    if (p.debug) {
+        if (!have_cwd) goto fail;
+        hash_str(&lh, "debug-cwd");
+        hash_str(&lh, cwd);
+        hash_str(&lh, "debug-out");
+        hash_str(&lh, p.out);
+    }
+    if (p.debug) {
+        const char *pdbout = NULL;
+        if (p.pdb_out != NULL) {
+            pdbout = p.pdb_out;
+        } else {
+            if (derived_count >= 4U ||
+                !msvc_replace_ext(p.out, ".pdb", derived[derived_count],
+                                  sizeof(derived[0]))) {
+                goto fail;
+            }
+            pdbout = derived[derived_count++];
+        }
+        if (msvc_out_dup(out_paths, out_count, pdbout) || out_count >= 4U) goto fail;
+        out_paths[out_count] = pdbout;
+        optional[out_count]  = false;
+        out_count++;
+        hash_str(&lh, "debug-pdb");
+        hash_str(&lh, pdbout);
+    }
+    if (manifest_side) {
+        const char *manout = NULL;
+        if (p.manifest_out != NULL) {
+            manout = p.manifest_out;
+        } else {
+            if (derived_count >= 4U ||
+                !msvc_append_suffix(p.out, ".manifest", derived[derived_count],
+                                    sizeof(derived[0]))) {
+                goto fail;
+            }
+            manout = derived[derived_count++];
+        }
+        if (msvc_out_dup(out_paths, out_count, manout) || out_count >= 4U) goto fail;
+        out_paths[out_count] = manout;
+        optional[out_count]  = false;
+        out_count++;
+    }
+
+    stage = "inputs";
+    size_t input_count = 0U;
+    for (size_t ev_i = 0U; ev_i < p.plan.event_count; ++ev_i) {
+        const msvc_link_event_t *ev = &p.plan.events[ev_i];
+        if (!ev->is_input) {
+            hash_str(&lh, "opt");
+            hash_str(&lh, ev->text != NULL ? ev->text : "");
+        } else {
+            if (ev->input_idx >= p.plan.input_count) goto fail;
+            const msvc_link_input_t *in = &p.plan.inputs[ev->input_idx];
+            if (!msvc_hash_input_event(&lh, in, &p, sc, p.debug)) goto fail;
+            input_count++;
+        }
+    }
+
+    stage = "default-libs";
+    if (!msvc_hash_lib_closure(&lh, &p, sc, p.debug)) goto fail;
+    input_count += p.default_names.count + p.whole_names.count;
+
+    /* Import library and export object are produced for DLLs and whenever any
+     * export is requested (command-line or .drectve). They are optional because
+     * links without exports create neither file. */
+    if (p.is_dll || p.has_exports) {
+        if (!p.no_implib) {
+            const char *libout = NULL;
+            if (p.implib_out != NULL) {
+                libout = p.implib_out;
+            } else {
+                if (derived_count >= 4U ||
+                    !msvc_replace_ext(p.out, ".lib", derived[derived_count],
+                                      sizeof(derived[0]))) {
+                    goto fail;
+                }
+                libout = derived[derived_count++];
+            }
+            if (msvc_out_dup(out_paths, out_count, libout) || out_count >= 4U) goto fail;
+            out_paths[out_count] = libout;
+            optional[out_count]  = true;
+            out_count++;
+        }
+        {
+            const char *expout = NULL;
+            if (derived_count >= 4U) goto fail;
+            if (p.implib_out != NULL) {
+                if (!msvc_replace_ext(p.implib_out, ".exp", derived[derived_count],
+                                      sizeof(derived[0]))) {
+                    goto fail;
+                }
+            } else {
+                if (!msvc_replace_ext(p.out, ".exp", derived[derived_count],
+                                      sizeof(derived[0]))) {
+                    goto fail;
+                }
+            }
+            expout = derived[derived_count++];
+            if (msvc_out_dup(out_paths, out_count, expout) || out_count >= 4U) goto fail;
+            out_paths[out_count] = expout;
+            optional[out_count]  = true;
+            out_count++;
+        }
+    }
+
+    if (sc != NULL) {
+        (void)fci_statcache_flush(sc, NULL);
+        fci_statcache_close(sc);
+        sc = NULL;
+    }
+
+    fci_digest_t lkey;
+    fci_blake3_final(&lh, &lkey);
+
+    st_local->cacheable      = true;
+    st_local->scan_ns        = fci_now_ns() - t_scan;
+    st_local->headers_hashed = input_count;
+
+    *rc_out = exec_with_blob_cache(opts, argv, argc, "link", p.out,
+                                   out_paths, out_count, optional,
+                                   true, true, &lkey, &cas, t_total,
+                                   st_local, err);
+    ok = true;
+
+fail:
+    if (!ok && opts != NULL && opts->verbose) {
+        fprintf(stderr, "[fastci link] fallback (%s)\n", stage);
+    }
+    if (sc != NULL) fci_statcache_close(sc);
+    msvc_link_parse_free(&p);
+    return ok;
+}
+
+static bool try_exec_msvc_link(const fci_ccache_opts_t *opts,
+                               const char *const *argv, size_t argc,
+                               const char *const *parse_argv, size_t parse_argc,
+                               const char *tname, uint64_t t_total,
+                               fci_ccache_stats_t *st_local,
+                               fci_status_t *rc_out, fci_err_t *err) {
+    return try_exec_msvc_link_core(opts, argv, argc, parse_argv, parse_argc,
+                                   tname, false, t_total, st_local, rc_out, err);
+}
+
+static bool try_exec_msvc_cl_link(const fci_ccache_opts_t *opts,
+                                  const char *const *argv, size_t argc,
+                                  const char *const *parse_argv, size_t parse_argc,
+                                  uint64_t t_total,
+                                  fci_ccache_stats_t *st_local,
+                                  fci_status_t *rc_out, fci_err_t *err) {
+    return try_exec_msvc_link_core(opts, argv, argc, parse_argv, parse_argc,
+                                   "cl", true, t_total, st_local, rc_out, err);
+}
+
 static void cc_hash_diag_and_codegen_env(fci_blake3_t *h) {
     /* Diagnostics language/colours are replayed from the cache, and MSVC's
      * /showIncludes prefix follows VSLANG. ccache treats these as inputs. */
@@ -8405,6 +9836,48 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     char tname[64];
     tool_basename(parse_argv[0], tname, sizeof(tname));
 
+    /* MSVC linkers invoked directly (`fastci link.exe ...` / CMAKE_LINKER_LAUNCHER)
+     * and cl.exe link mode are cached fail-closed; anything unmodeled runs direct. */
+    if (strcmp(tname, "link") == 0 || strcmp(tname, "lld-link") == 0) {
+        fci_status_t link_rc = FCI_OK;
+        if (try_exec_msvc_link(opts, argv, argc, parse_argv, parse_argc, tname,
+                               t_total, &st_local, &link_rc, err)) {
+            rsp_vec_free(&rsp_expanded);
+            if (stats_out != NULL) *stats_out = st_local;
+            return link_rc;
+        }
+        if (st_local.reason[0] == '\0') {
+            (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                           "MSVC link not cacheable");
+        }
+        rsp_vec_free(&rsp_expanded);
+        fci_status_t st = run_direct(argv, argc, &st_local.exit_code,
+                                     &st_local.exec_ns, err);
+        st_local.total_ns = fci_now_ns() - t_total;
+        if (stats_out != NULL) *stats_out = st_local;
+        return st;
+    }
+    if (strcmp(tname, "cl") == 0 &&
+        msvc_cl_args_look_like_link(parse_argv, parse_argc)) {
+        fci_status_t link_rc = FCI_OK;
+        if (try_exec_msvc_cl_link(opts, argv, argc, parse_argv, parse_argc,
+                                  t_total, &st_local, &link_rc, err)) {
+            rsp_vec_free(&rsp_expanded);
+            if (stats_out != NULL) *stats_out = st_local;
+            return link_rc;
+        }
+        if (st_local.reason[0] == '\0') {
+            (void)snprintf(st_local.reason, sizeof(st_local.reason),
+                           "MSVC link not cacheable");
+        }
+        rsp_vec_free(&rsp_expanded);
+        fci_status_t st = run_direct(argv, argc, &st_local.exit_code,
+                                     &st_local.exec_ns, err);
+        st_local.total_ns = fci_now_ns() - t_total;
+        if (stats_out != NULL) *stats_out = st_local;
+        return st;
+    }
+
     fci_status_t lang_rc = FCI_OK;
     if (strcmp(tname, "rustc") == 0) {
         if (try_exec_rustc(opts, parse_argv, parse_argc, argv, argc, t_total,
@@ -9898,6 +11371,31 @@ static void summary_count_reason(const char *r, size_t len,
     }
 }
 
+static fci_ccache_tool_stats_t *summary_tool_entry(fci_ccache_summary_t *out,
+                                                   const char *tool, size_t len) {
+    if (tool == NULL || len == 0U) {
+        tool = "direct";
+        len  = 6U;
+    }
+    if (len >= sizeof(out->tools[0].tool)) {
+        len = sizeof(out->tools[0].tool) - 1U;
+    }
+    for (size_t i = 0U; i < out->tool_count; ++i) {
+        if (strlen(out->tools[i].tool) == len &&
+            memcmp(out->tools[i].tool, tool, len) == 0) {
+            return &out->tools[i];
+        }
+    }
+    if (out->tool_count >= FCI_CCACHE_MAX_TOOLS) {
+        return NULL;
+    }
+    fci_ccache_tool_stats_t *ts = &out->tools[out->tool_count++];
+    memset(ts, 0, sizeof(*ts));
+    memcpy(ts->tool, tool, len);
+    ts->tool[len] = '\0';
+    return ts;
+}
+
 fci_status_t fci_ccache_summary(const char *cache_dir, fci_ccache_summary_t *out, fci_err_t *err) {
     if (out == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid stats arguments");
@@ -9948,24 +11446,48 @@ fci_status_t fci_ccache_summary(const char *cache_dir, fci_ccache_summary_t *out
             uint64_t    exec  = parse_u64(f[3], fe[3]);
             uint64_t    total = parse_u64(f[4], fe[4]);
             out->calls++;
+            fci_ccache_tool_stats_t *ts =
+                summary_tool_entry(out, f[2], (size_t)(fe[2] - f[2]));
+            if (ts != NULL) {
+                ts->calls++;
+            }
             if (rl == 3U && memcmp(f[1], "hit", 3U) == 0) {
                 out->hits++;
                 out->hit_total_ns += total;
+                if (ts != NULL) {
+                    ts->hits++;
+                    ts->hit_total_ns += total;
+                }
             } else if (rl == 4U && memcmp(f[1], "rhit", 4U) == 0) {
                 out->remote_hits++;
                 out->hit_total_ns += total;
+                if (ts != NULL) {
+                    ts->remote_hits++;
+                    ts->hit_total_ns += total;
+                }
             } else if (rl == 4U && memcmp(f[1], "miss", 4U) == 0) {
                 out->misses++;
                 out->miss_exec_ns += exec;
+                if (ts != NULL) {
+                    ts->misses++;
+                    ts->miss_exec_ns += exec;
+                }
             } else if (rl == 6U && memcmp(f[1], "direct", 6U) == 0) {
                 out->uncacheable++;
                 out->direct_exec_ns += exec;
+                if (ts != NULL) {
+                    ts->uncacheable++;
+                    ts->direct_exec_ns += exec;
+                }
                 if (nf >= 6U) {
                     summary_count_reason(f[5], (size_t)(fe[5] - f[5]), names, counts,
                                          &used, REASON_CAP);
                 }
             } else if (rl == 4U && memcmp(f[1], "fail", 4U) == 0) {
                 out->failed++;
+                if (ts != NULL) {
+                    ts->failed++;
+                }
             }
         }
         p = eol + 1;
@@ -9991,6 +11513,20 @@ fci_status_t fci_ccache_summary(const char *cache_dir, fci_ccache_summary_t *out
         memcpy(out->top_reasons[k], names[k], sizeof(out->top_reasons[k]));
         out->top_reason_counts[k] = counts[k];
         out->top_reason_count     = k + 1U;
+    }
+
+    /* Deterministic per-tool order: calls descending, then tool name ascending. */
+    for (size_t i = 1U; i < out->tool_count; ++i) {
+        fci_ccache_tool_stats_t key = out->tools[i];
+        size_t j = i;
+        while (j > 0U &&
+               (out->tools[j - 1U].calls < key.calls ||
+                (out->tools[j - 1U].calls == key.calls &&
+                 strcmp(out->tools[j - 1U].tool, key.tool) > 0))) {
+            out->tools[j] = out->tools[j - 1U];
+            --j;
+        }
+        out->tools[j] = key;
     }
     return FCI_OK;
 }
