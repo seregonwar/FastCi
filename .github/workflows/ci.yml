@@ -169,6 +169,10 @@ jobs:
           ctest --test-dir build-native --timeout 300 --output-on-failure
           ./build-native/fastci bench --size-mb 8
 
+      - name: Dashboard tests
+        if: matrix.cc == 'gcc' && matrix.arch == 'x86_64' && matrix.sanitize == 'OFF'
+        run: python3 -m unittest discover -s tools/dashboard -v
+
       - name: Python FFI binding tests
         if: matrix.cc == 'gcc' && matrix.arch == 'x86_64' && matrix.sanitize == 'OFF'
         env:

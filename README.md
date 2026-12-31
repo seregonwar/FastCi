@@ -401,6 +401,7 @@ Security hardening includes Fil-C `FUGC_VERIFY=1` validation, ASan/UBSan builds 
 | --- | --- |
 | [FastCi Web Docs & Playbook](https://fastci.dev/docs/performance-playbook.html) | High-performance CI playbook, DAG design, Windows 2&times;/macOS 10&times; cost reduction, and AI authoring guide |
 | [`docs/github-actions.md`](docs/github-actions.md) | `seregonwar/FastCi@v0.5.0` Action inputs/outputs and CMake, Cargo, Gradle & DAG recipes |
+| [`docs/dashboard.md`](docs/dashboard.md) | Local dashboard: GitHub accounts, projects, CI runs and the time saved in each (`python tools/dashboard/dashboard.py`) |
 | [`docs/ffi.md`](docs/ffi.md) | C ABI reference, Python (`ctypes`) and Rust bindings, ownership/truncation/thread-safety guarantees |
 | [`docs/remote-cache.md`](docs/remote-cache.md) | `fastci remote-serve`, Keep-Alive HTTP/1.1, Caddy/Nginx TLS setup, metrics & PR isolation |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Continuous benchmark methodology, comparative build results & local reproduction |

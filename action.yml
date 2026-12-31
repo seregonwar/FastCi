@@ -351,3 +351,9 @@ runs:
       if: inputs.run-doctor == 'true'
       shell: bash
       run: fastci doctor
+
+    # stats.log comes back with the restored cache, so its totals span many runs. This first
+    # reading lets tools/dashboard tell what the current job adds.
+    - name: Record FastCi cache statistics before the build
+      shell: bash
+      run: fastci stats --json || true

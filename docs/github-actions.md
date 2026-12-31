@@ -15,7 +15,8 @@ By default, the Action:
 1. Downloads the matching prebuilt FastCi release binary (or builds from source when `version: source`) and verifies its SHA-256 digest against `SHA256SUMS.txt`.
 2. Prepends `fastci` to `GITHUB_PATH` and exports `FASTCI_CACHE_DIR`.
 3. Restores and saves the local CAS + Statcache v5 (`FCS2`) directory via `actions/cache@v4`.
-4. Optionally configures `CMAKE_C_COMPILER_LAUNCHER`, `CMAKE_CXX_COMPILER_LAUNCHER`, the CMake linker launchers, `RUSTC_WRAPPER`, and Remote CAS environment variables (MSVC link steps remain transparent pass-throughs).
+4. Prints `fastci stats --json` once before the build. Add `- run: fastci stats --json` with `if: always()` as the last step to see the time saved in the [dashboard](dashboard.md).
+5. Optionally configures `CMAKE_C_COMPILER_LAUNCHER`, `CMAKE_CXX_COMPILER_LAUNCHER`, the CMake linker launchers, `RUSTC_WRAPPER`, and Remote CAS environment variables (MSVC link steps remain transparent pass-throughs).
 
 ---
 
