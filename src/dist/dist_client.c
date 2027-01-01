@@ -720,6 +720,91 @@ static bool dc_prefix_eq(const char *a, const char *b, size_t n) {
 #endif
 }
 
+/* Resolve `path` against `base_dir` (or cwd when NULL) and lexically collapse
+ * '.', '..' and duplicate separators. Output uses forward slashes. */
+static bool dc_abs_norm(const char *base_dir, const char *path,
+                        char *out, size_t out_cap) {
+    if (path == NULL || path[0] == '\0' || out == NULL || out_cap < 2U) return false;
+    char pnorm[FCI_MAX_PATH];
+    if (!dc_norm_slashes(path, pnorm, sizeof(pnorm))) return false;
+    char full[FCI_MAX_PATH + 8U];
+    if (dc_is_abs_norm(pnorm)) {
+        int n = snprintf(full, sizeof(full), "%s", pnorm);
+        if (n <= 0 || (size_t)n >= sizeof(full)) return false;
+    } else {
+        char base[FCI_MAX_PATH];
+        if (base_dir != NULL && base_dir[0] != '\0') {
+            if (!dc_norm_slashes(base_dir, base, sizeof(base))) return false;
+        } else if (fci_getcwd(base, sizeof(base), NULL) != FCI_OK) {
+            return false;
+        } else {
+            for (char *q = base; *q != '\0'; ++q) {
+                if (*q == '\\') *q = '/';
+            }
+        }
+        size_t blen = strlen(base);
+        while (blen > 1U && base[blen - 1U] == '/') blen--;
+        base[blen] = '\0';
+        int n = snprintf(full, sizeof(full), "%s/%s", base, pnorm);
+        if (n <= 0 || (size_t)n >= sizeof(full)) return false;
+    }
+    char   prefix[8];
+    size_t prefix_len = 0U;
+    if (full[0] == '/') {
+        prefix[0] = '/';
+        prefix[1] = '\0';
+        prefix_len = 1U;
+    } else if (((full[0] >= 'A' && full[0] <= 'Z') ||
+                (full[0] >= 'a' && full[0] <= 'z')) &&
+               full[1] == ':' && (full[2] == '/' || full[2] == '\0')) {
+        prefix[0] = full[0];
+        prefix[1] = ':';
+        prefix[2] = '/';
+        prefix[3] = '\0';
+        prefix_len = 3U;
+    } else {
+        return false;
+    }
+    char   segs[192][128];
+    size_t seglens[192];
+    size_t nseg = 0U;
+    const char *p = full + (prefix_len == 1U ? 1U : 3U);
+    while (*p != '\0') {
+        while (*p == '/') p++;
+        const char *start = p;
+        while (*p != '\0' && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 0U || (len == 1U && start[0] == '.')) continue;
+        if (len == 2U && start[0] == '.' && start[1] == '.') {
+            if (nseg == 0U) return false;
+            nseg--;
+            continue;
+        }
+        if (nseg >= sizeof(seglens) / sizeof(seglens[0]) ||
+            len >= sizeof(segs[0])) {
+            return false;
+        }
+        memcpy(segs[nseg], start, len);
+        segs[nseg][len] = '\0';
+        seglens[nseg] = len;
+        nseg++;
+    }
+    size_t out_len = 0U;
+    if (out_len + prefix_len + 1U > out_cap) return false;
+    memcpy(out, prefix, prefix_len);
+    out_len = prefix_len;
+    for (size_t i = 0U; i < nseg; ++i) {
+        if (out_len + seglens[i] + 2U > out_cap) return false;
+        memcpy(out + out_len, segs[i], seglens[i]);
+        out_len += seglens[i];
+        if (i + 1U < nseg) {
+            out[out_len++] = '/';
+        }
+    }
+    out[out_len] = '\0';
+    return true;
+}
+
 static bool dc_rel_path(const char *root_dir, const char *path,
                         char *out, size_t out_cap) {
     char rnorm[FCI_MAX_PATH];
@@ -746,22 +831,59 @@ static bool dc_rel_path(const char *root_dir, const char *path,
 }
 
 static fci_status_t dc_pack_archive(const char *lang, const char *root_dir,
-                                    const char *src_file,
+                                    const char *cwd, const char *src_file,
                                     const char *const *forward, size_t forward_count,
                                     char entry_rel[FCI_DIST_ENTRY_CAP],
                                     uint8_t **data_out, size_t *len_out,
                                     fci_err_t *err) {
-    if (!dc_rel_path(root_dir, src_file, entry_rel, FCI_DIST_ENTRY_CAP)) {
+    char abs_src[FCI_MAX_PATH];
+    if (!dc_abs_norm(cwd, src_file, abs_src, sizeof(abs_src))) {
         return fci_err_set(err, FCI_ERR_UNSUP,
-                           "dist client: source outside archive root");
+                           "dist client: invalid source path");
+    }
+    if (!dc_rel_path(root_dir, abs_src, entry_rel, FCI_DIST_ENTRY_CAP)) {
+        /* Existing archive contract also accepts source names relative to the
+         * archive root; use that only when the compiler-cwd file does not exist. */
+        if (fci_is_regular_file(abs_src) ||
+            !dc_rel_path(root_dir, src_file, entry_rel, FCI_DIST_ENTRY_CAP)) {
+            return fci_err_set(err, FCI_ERR_UNSUP,
+                               "dist client: source outside archive root");
+        }
     }
     const char *search_dirs[64];
+    char        search_store[64][FCI_MAX_PATH];
     size_t      search_count = 0U;
     for (size_t i = 0U; i < forward_count && search_count < 64U; ++i) {
         const char *a = forward[i];
         if (a == NULL) continue;
         if ((dc_starts(a, "-I") || dc_starts(a, "/I")) && a[2] != '\0') {
-            search_dirs[search_count++] = a + 2;
+            /* Prefer the compiler-cwd resolution (what a local compile uses).
+             * Fall back to archive-root-relative paths for project-relative
+             * command lines when the cwd directory does not exist. */
+            char abs_dir[FCI_MAX_PATH];
+            char root_dir_abs[FCI_MAX_PATH];
+            const char *chosen = NULL;
+            if (dc_abs_norm(cwd, a + 2, abs_dir, sizeof(abs_dir)) &&
+                fci_is_dir(abs_dir)) {
+                chosen = abs_dir;
+            } else if (dc_abs_norm(root_dir, a + 2, root_dir_abs,
+                                   sizeof(root_dir_abs)) &&
+                       fci_is_dir(root_dir_abs)) {
+                chosen = root_dir_abs;
+            } else if (dc_abs_norm(cwd, a + 2, abs_dir, sizeof(abs_dir))) {
+                chosen = abs_dir; /* nonexistent: let dep scan fail closed */
+            } else {
+                return fci_err_set(err, FCI_ERR_UNSUP,
+                                   "dist client: invalid include directory");
+            }
+            int sn = snprintf(search_store[search_count], sizeof(search_store[0]),
+                              "%s", chosen);
+            if (sn <= 0 || (size_t)sn >= sizeof(search_store[0])) {
+                return fci_err_set(err, FCI_ERR_UNSUP,
+                                   "dist client: include directory too long");
+            }
+            search_dirs[search_count] = search_store[search_count];
+            search_count++;
         }
     }
 
@@ -771,6 +893,7 @@ static fci_status_t dc_pack_archive(const char *lang, const char *root_dir,
     c_opts.no_std_inc_pp    = true;
     c_opts.use_env_includes = false;
     c_opts.use_msvc_env     = false;
+    c_opts.msvc_includer_dirs = dc_lang_is_msvc(lang);
     c_opts.relative_base    = root_dir;
     c_opts.force_cpp        = (strcmp(lang, "c++") == 0 ||
                                strcmp(lang, "msvc-c++") == 0);
@@ -966,15 +1089,22 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
 
     if (archive_mode) {
         char cwd_buf[FCI_MAX_PATH];
+        char root_buf[FCI_MAX_PATH];
+        if (fci_getcwd(cwd_buf, sizeof(cwd_buf), err) != FCI_OK) {
+            free(fwd_storage);
+            return fci_err_set(err, FCI_ERR_IO, "dist client: getcwd failed");
+        }
         const char *root_dir = req->archive_root;
         if (root_dir == NULL || root_dir[0] == '\0') {
-            if (fci_getcwd(cwd_buf, sizeof(cwd_buf), err) != FCI_OK) {
-                free(fwd_storage);
-                return fci_err_set(err, FCI_ERR_IO, "dist client: getcwd failed");
-            }
             root_dir = cwd_buf;
+        } else if (!dc_abs_norm(cwd_buf, root_dir, root_buf, sizeof(root_buf))) {
+            free(fwd_storage);
+            return fci_err_set(err, FCI_ERR_UNSUP,
+                               "dist client: invalid archive root");
+        } else {
+            root_dir = root_buf;
         }
-        fci_status_t ast = dc_pack_archive(lang, root_dir, req->src_file,
+        fci_status_t ast = dc_pack_archive(lang, root_dir, cwd_buf, req->src_file,
                                            forward, forward_count, entry_path,
                                            &input_data, &input_len, err);
         if (ast != FCI_OK) {

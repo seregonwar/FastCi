@@ -1504,6 +1504,14 @@ static void cas_cleanup_tree(const char *root, bool stage_only, fci_cas_stats_t 
         if (stage_only && !cas_is_stale_stage_name(files.paths[i])) {
             continue;
         }
+        /* Cross-process quarantine locks live under tmp/ and may be held by a
+         * running process for longer than the stale-file grace period; never
+         * unlink them (a fresh process would recreate a different inode and
+         * acquire an independent lock). */
+        size_t rlen = strlen(files.paths[i]);
+        if (rlen >= 5U && strcmp(files.paths[i] + rlen - 5U, ".lock") == 0) {
+            continue;
+        }
         char full[FCI_MAX_PATH];
         if (fci_path_join(full, sizeof(full), root, files.paths[i]) != FCI_OK) {
             continue;
