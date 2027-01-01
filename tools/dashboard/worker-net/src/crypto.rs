@@ -179,9 +179,7 @@ impl StaticKey {
                 }
                 Err(err) => return Err(Error::Io(err)),
             };
-            let write_result = file
-                .write_all(contents)
-                .and_then(|()| file.sync_all());
+            let write_result = file.write_all(contents).and_then(|()| file.sync_all());
             drop(file);
             if let Err(err) = write_result {
                 let _ = fs::remove_file(&tmp);

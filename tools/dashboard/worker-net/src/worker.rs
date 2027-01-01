@@ -536,9 +536,8 @@ where
                     };
                 }
                 if heartbeat_interval_ms > 0 {
-                    server_heartbeat = Some(
-                        Duration::from_millis(heartbeat_interval_ms).min(MAX_CONFIG_DURATION),
-                    );
+                    server_heartbeat =
+                        Some(Duration::from_millis(heartbeat_interval_ms).min(MAX_CONFIG_DURATION));
                 }
                 break;
             }

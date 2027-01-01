@@ -522,11 +522,7 @@ impl Server {
             self.inner.emit(ServerEvent::WorkerUpdated {
                 worker: entry.snapshot.clone(),
             });
-            (
-                worker_id,
-                entry.registration_id,
-                Arc::clone(&entry.channel),
-            )
+            (worker_id, entry.registration_id, Arc::clone(&entry.channel))
         };
 
         if let Err(err) = channel.send(&message) {
@@ -881,9 +877,7 @@ fn handle_connection(inner: Arc<ServerInner>, mut stream: TcpStream, peer: Socke
         jobs_timed_out: 0,
         jobs_rejected: 0,
     };
-    let registration_id = inner
-        .next_registration_id
-        .fetch_add(1, Ordering::Relaxed);
+    let registration_id = inner.next_registration_id.fetch_add(1, Ordering::Relaxed);
     let entry = WorkerEntry {
         registration_id,
         snapshot: snapshot.clone(),
@@ -1172,14 +1166,8 @@ mod tests {
         let identity = ServerIdentity::generate().unwrap();
         let mut stream = TcpStream::connect(server.local_addr()).unwrap();
         stream.set_nodelay(true).unwrap();
-        let hs = client_handshake(
-            &mut stream,
-            &identity,
-            &psk,
-            None,
-            Duration::from_secs(2),
-        )
-        .unwrap();
+        let hs =
+            client_handshake(&mut stream, &identity, &psk, None, Duration::from_secs(2)).unwrap();
         let channel = SecureChannel::new(&stream, hs.transport, MAX_FRAME_LEN).unwrap();
         channel
             .set_read_timeout(Some(Duration::from_secs(2)))
@@ -1205,7 +1193,10 @@ mod tests {
         while Instant::now() < deadline && server.worker(worker_id).is_none() {
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(server.worker(worker_id).is_some(), "worker did not register");
+        assert!(
+            server.worker(worker_id).is_some(),
+            "worker did not register"
+        );
         channel
     }
 
