@@ -15,12 +15,15 @@ use crate::fleet::{FleetState, DEFAULT_FLEET_PORT};
 use crate::gh::GithubClient;
 use crate::local_repo::{self, LocalRepo};
 use crate::model::Repo;
+use crate::pipeline::{self, PipelineGraph};
 use crate::state::{DashboardState, Screen};
 use crate::text_input::{FilterInput, InputChanged};
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppView {
     Ci,
+    Graph,
     Fleet,
 }
 
@@ -30,9 +33,48 @@ pub enum FleetTab {
     Jobs,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PipelineView {
+    pub repo: String,
+    pub state: PipelineLoad,
+    pub selected_node: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PipelineLoad {
+    Loading,
+    MissingClone,
+    MissingManifest,
+    Error(String),
+    Ready(PipelineGraph),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FastCiInitStatus {
+    Running,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PipelineNotice {
+    pub repo: String,
+    pub message: String,
+}
+
+pub(crate) type FastCiInitRunner = Arc<dyn Fn(&Path) -> Result<String, String> + Send + Sync>;
+
 type AvatarLoader = Arc<dyn Fn(&str) -> Result<Image, String> + Send + Sync>;
 
 const LIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(12);
+
+fn clamp_report(text: &str) -> String {
+    let trimmed = text.trim();
+    let mut clamped: String = trimmed.chars().take(1200).collect();
+    if trimmed.chars().count() > 1200 {
+        clamped.push('…');
+    }
+    clamped
+}
 
 pub struct DashboardApp {
     pub(crate) state: DashboardState,
@@ -61,6 +103,11 @@ pub struct DashboardApp {
     pub(crate) fleet_tab: FleetTab,
     pub(crate) fleet_pairing_open: bool,
     pub(crate) fleet_activity_open: bool,
+    pub(crate) pipeline: Option<PipelineView>,
+    pipeline_generation: u64,
+    pub(crate) fastci_init: HashMap<String, FastCiInitStatus>,
+    pub(crate) pipeline_notice: Option<PipelineNotice>,
+    fastci_init_runner: FastCiInitRunner,
     pub(crate) fleet_program_input: Entity<FilterInput>,
     pub(crate) fleet_args_input: Entity<FilterInput>,
     pub(crate) fleet_timeout_input: Entity<FilterInput>,
@@ -144,6 +191,11 @@ impl DashboardApp {
             fleet_tab: FleetTab::Workers,
             fleet_pairing_open: false,
             fleet_activity_open: false,
+            pipeline: None,
+            pipeline_generation: 0,
+            fastci_init: HashMap::new(),
+            pipeline_notice: None,
+            fastci_init_runner: Arc::new(crate::fastci_cli::run_init),
             fleet_program_input,
             fleet_args_input,
             fleet_timeout_input,
@@ -262,6 +314,7 @@ impl DashboardApp {
                 .update(cx, |app, cx| {
                     app.set_local_repos(phase_one);
                     app.prime_repos_from_local(cx);
+                    app.ensure_pipeline_loaded(cx);
                     cx.notify();
                     true
                 })
@@ -281,6 +334,194 @@ impl DashboardApp {
                 app.local_scan_pending = false;
                 app.set_local_repos(enriched);
                 app.prime_repos_from_local(cx);
+                app.ensure_pipeline_loaded(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn pipeline(&self) -> Option<&PipelineView> {
+        self.pipeline.as_ref()
+    }
+
+    pub(crate) fn local_scan_pending(&self) -> bool {
+        self.local_scan_pending
+    }
+
+    pub(crate) fn toggle_pipeline_node(&mut self, node_id: String, cx: &mut Context<Self>) {
+        let Some(pipeline) = &mut self.pipeline else {
+            return;
+        };
+        if pipeline.selected_node.as_deref() == Some(node_id.as_str()) {
+            pipeline.selected_node = None;
+        } else {
+            pipeline.selected_node = Some(node_id);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_pipeline_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(pipeline) = &mut self.pipeline {
+            if pipeline.selected_node.is_some() {
+                pipeline.selected_node = None;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn dismiss_pipeline_notice(&mut self, cx: &mut Context<Self>) {
+        if self.pipeline_notice.is_some() {
+            self.pipeline_notice = None;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn fastci_init_status(&self, repo: &str) -> Option<&FastCiInitStatus> {
+        self.fastci_init.get(&repo.to_lowercase())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fastci_init_runner(&mut self, runner: FastCiInitRunner) {
+        self.fastci_init_runner = runner;
+    }
+
+    /// Runs the existing FastCi CLI (`fastci init`) in the selected local
+    /// clone and reloads the generated manifest graph.
+    pub(crate) fn initialize_fastci_project(&mut self, cx: &mut Context<Self>) {
+        let Some((_login, repo)) = self.state.current_scope() else {
+            return;
+        };
+        let Some(local) = self.local_repo(&repo).cloned() else {
+            return;
+        };
+        if local.path.join("fastci.json").exists() {
+            self.reload_pipeline(cx);
+            return;
+        }
+        let key = repo.to_lowercase();
+        if matches!(self.fastci_init.get(&key), Some(FastCiInitStatus::Running)) {
+            return;
+        }
+        if self
+            .pipeline_notice
+            .as_ref()
+            .is_some_and(|notice| notice.repo == repo)
+        {
+            self.pipeline_notice = None;
+        }
+        self.fastci_init
+            .insert(key.clone(), FastCiInitStatus::Running);
+        cx.notify();
+        let runner = self.fastci_init_runner.clone();
+        let project = local.path.clone();
+        cx.spawn(async move |this, cx| {
+            let project_for_task = project.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { runner(&project_for_task) })
+                .await;
+            this.update(cx, |app, cx| {
+                match result {
+                    Ok(report) => {
+                        app.fastci_init.remove(&key);
+                        if let Some(local) = app.local_repos.get_mut(&key) {
+                            local.has_fastci_config = true;
+                        }
+                        app.pipeline_notice = Some(PipelineNotice {
+                            repo: repo.clone(),
+                            message: clamp_report(&report),
+                        });
+                        if app.view == AppView::Graph
+                            && app.state.current_scope().map(|(_, current)| current)
+                                == Some(repo.clone())
+                        {
+                            app.pipeline = None;
+                            app.ensure_pipeline_loaded(cx);
+                        }
+                    }
+                    Err(error) => {
+                        app.fastci_init
+                            .insert(key.clone(), FastCiInitStatus::Failed(clamp_report(&error)));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn reload_pipeline(&mut self, cx: &mut Context<Self>) {
+        self.pipeline_notice = None;
+        self.pipeline = None;
+        self.ensure_pipeline_loaded(cx);
+        cx.notify();
+    }
+
+    fn ensure_pipeline_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.view != AppView::Graph {
+            return;
+        }
+        let Some((_login, repo)) = self.state.current_scope() else {
+            if self.pipeline.is_some() {
+                self.pipeline = None;
+                cx.notify();
+            }
+            return;
+        };
+        let Some(local) = self.local_repo(&repo).cloned() else {
+            let already_missing = self.pipeline.as_ref().is_some_and(|pipeline| {
+                pipeline.repo == repo && matches!(pipeline.state, PipelineLoad::MissingClone)
+            });
+            if !already_missing {
+                self.pipeline = Some(PipelineView {
+                    repo,
+                    state: PipelineLoad::MissingClone,
+                    selected_node: None,
+                });
+                cx.notify();
+            }
+            return;
+        };
+        if let Some(existing) = &self.pipeline {
+            if existing.repo == repo && !matches!(existing.state, PipelineLoad::MissingClone) {
+                return;
+            }
+        }
+        self.pipeline_generation = self.pipeline_generation.wrapping_add(1);
+        let generation = self.pipeline_generation;
+        self.pipeline = Some(PipelineView {
+            repo: repo.clone(),
+            state: PipelineLoad::Loading,
+            selected_node: None,
+        });
+        cx.notify();
+        let path = local.path.clone();
+        cx.spawn(async move |this, cx| {
+            let path_for_task = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { pipeline::load_graph(&path_for_task) })
+                .await;
+            this.update(cx, |app, cx| {
+                if app.pipeline_generation != generation || app.view != AppView::Graph {
+                    return;
+                }
+                if app.state.current_scope().map(|(_, current)| current) != Some(repo.clone()) {
+                    return;
+                }
+                let state = match result {
+                    Ok(Some(graph)) => PipelineLoad::Ready(graph),
+                    Ok(None) => PipelineLoad::MissingManifest,
+                    Err(error) => PipelineLoad::Error(error),
+                };
+                app.pipeline = Some(PipelineView {
+                    repo,
+                    state,
+                    selected_node: None,
+                });
                 cx.notify();
             })
             .ok();
@@ -319,6 +560,9 @@ impl DashboardApp {
         self.copied = None;
         if self.view == AppView::Fleet {
             self.ensure_ticker(cx);
+        }
+        if self.view == AppView::Graph {
+            self.ensure_pipeline_loaded(cx);
         }
         cx.notify();
     }
@@ -395,9 +639,16 @@ impl DashboardApp {
         self.reset_detail_view_state();
         self.client.clear_ci_cache();
         self.last_live_refresh = Instant::now();
+        self.pipeline = None;
+        self.pipeline_generation = self.pipeline_generation.wrapping_add(1);
+        self.fastci_init.clear();
+        self.pipeline_notice = None;
         let epoch = self.state.begin_refresh();
         self.start_local_repo_scan(cx);
         self.fetch_accounts(cx, epoch);
+        if self.view == AppView::Graph {
+            self.ensure_pipeline_loaded(cx);
+        }
         cx.notify();
     }
 
@@ -432,13 +683,15 @@ impl DashboardApp {
     }
 
     pub fn refresh_current(&mut self, cx: &mut Context<Self>) {
-        if self.view == AppView::Fleet {
-            if self.fleet.drain_events() {
-                self.ensure_ticker(cx);
+        match self.view {
+            AppView::Fleet => {
+                if self.fleet.drain_events() {
+                    self.ensure_ticker(cx);
+                }
+                cx.notify();
             }
-            cx.notify();
-        } else {
-            self.refresh(cx);
+            AppView::Graph => self.reload_pipeline(cx),
+            AppView::Ci => self.refresh(cx),
         }
     }
 
@@ -929,8 +1182,15 @@ impl DashboardApp {
             return;
         };
         self.reset_detail_view_state();
+        self.pipeline = None;
+        self.pipeline_generation = self.pipeline_generation.wrapping_add(1);
+        self.fastci_init.clear();
+        self.pipeline_notice = None;
         if let Some(current) = self.state.current_login() {
             self.start_repos_load(cx, epoch, current);
+        }
+        if self.view == AppView::Graph {
+            self.ensure_pipeline_loaded(cx);
         }
         cx.notify();
     }
@@ -943,6 +1203,11 @@ impl DashboardApp {
         self.reset_detail_view_state();
         if let Some((login, repo)) = self.state.current_scope() {
             self.start_runs_load(cx, epoch, login, repo);
+        }
+        self.pipeline = None;
+        self.pipeline_generation = self.pipeline_generation.wrapping_add(1);
+        if self.view == AppView::Graph {
+            self.ensure_pipeline_loaded(cx);
         }
         cx.notify();
     }
@@ -1062,6 +1327,13 @@ impl DashboardApp {
             if self.account_menu_open {
                 self.account_menu_open = false;
                 cx.notify();
+            } else if self.view == AppView::Graph
+                && self
+                    .pipeline
+                    .as_ref()
+                    .is_some_and(|pipeline| pipeline.selected_node.is_some())
+            {
+                self.clear_pipeline_selection(cx);
             } else if self.filter_input.read(cx).focus_handle().is_focused(window) {
                 self.filter_input
                     .update(cx, |input, cx| input.clear(window, cx));
@@ -1091,6 +1363,11 @@ impl DashboardApp {
                 return;
             }
             if key == "2" {
+                self.set_view(AppView::Graph, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "3" {
                 self.set_view(AppView::Fleet, cx);
                 cx.stop_propagation();
                 return;
@@ -1369,6 +1646,22 @@ mod tests {
             AppView::Fleet
         );
 
+        // Graph view without a fastci.json on disk renders the missing-manifest state.
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_view(AppView::Graph, cx)
+        });
+        visual_cx.run_until_parked();
+        assert_eq!(
+            app.read_with(&visual_cx, |app, _| app.view()),
+            AppView::Graph
+        );
+        assert!(app.read_with(&visual_cx, |app, _| {
+            matches!(
+                app.pipeline().map(|pipeline| &pipeline.state),
+                Some(PipelineLoad::MissingManifest)
+            )
+        }));
+
         // Switching back preserves the CI detail selection.
         app.update_in(&mut visual_cx, |app, _window, cx| {
             app.set_view(AppView::Ci, cx)
@@ -1484,6 +1777,211 @@ mod tests {
         app.update(cx, |app, cx| app.open_run(42, cx));
         cx.run_until_parked();
         assert_eq!(count(run_path), 3);
+    }
+
+    #[gpui::test]
+    async fn renders_pipeline_graph_for_real_manifest(cx: &mut TestAppContext) {
+        use gpui::VisualTestContext;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fastci-dashboard-graph-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.c"), "int main(void){return 0;}").unwrap();
+        std::fs::write(
+            dir.join("fastci.json"),
+            r#"{
+                "name": "demo",
+                "cache_dir": ".fastci/cache",
+                "jobs": [
+                    {"id":"build","cmd":["cc","-c","main.c"],"inputs":["main.c"],"outputs":["main.o"]},
+                    {"id":"link","needs":["build"],"cmd":["cc","main.o","-o","app"],"inputs":["main.o"],"outputs":["app"]},
+                    {"id":"test","needs":["link"],"cmd":["./app"],"cache":false}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let (client, _runner) = mock_client(false);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| DashboardApp::new(cx, client, Some(false)))
+                })
+            })
+            .await
+            .unwrap();
+        let mut visual_cx = VisualTestContext::from_window(window.into(), cx);
+        let app = window.root(&mut visual_cx).unwrap();
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_local_repos(vec![LocalRepo {
+                full_name: "octo/demo".into(),
+                path: dir.clone(),
+                branch: Some("main".into()),
+                dirty: Some(0),
+                ahead: 0,
+                behind: 0,
+                last_commit: None,
+                has_fastci_config: true,
+            }]);
+            app.refresh(cx);
+        });
+        visual_cx.run_until_parked();
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.select_repo("octo/demo".into(), cx)
+        });
+        visual_cx.run_until_parked();
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_view(AppView::Graph, cx)
+        });
+        visual_cx.run_until_parked();
+        let job_id = app.read_with(&visual_cx, |app, _| {
+            let pipeline = app.pipeline().expect("pipeline loaded");
+            let PipelineLoad::Ready(graph) = &pipeline.state else {
+                panic!("expected ready graph, got {:?}", pipeline.state);
+            };
+            assert_eq!(graph.total_jobs, 3);
+            assert_eq!(graph.uncached_jobs, 1);
+            assert!(graph.nodes.len() >= 4);
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.label == "build")
+                .unwrap()
+                .id
+                .clone()
+        });
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.toggle_pipeline_node(job_id.clone(), cx)
+        });
+        visual_cx.run_until_parked();
+        assert_eq!(
+            app.read_with(&visual_cx, |app, _| app
+                .pipeline()
+                .and_then(|pipeline| pipeline.selected_node.clone())),
+            Some(job_id.clone())
+        );
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.clear_pipeline_selection(cx)
+        });
+        visual_cx.run_until_parked();
+        app.update_in(&mut visual_cx, |app, _window, cx| app.refresh_current(cx));
+        visual_cx.run_until_parked();
+        assert!(app.read_with(&visual_cx, |app, _| matches!(
+            app.pipeline().map(|pipeline| &pipeline.state),
+            Some(PipelineLoad::Ready(_))
+        )));
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_view(AppView::Ci, cx)
+        });
+        visual_cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn initializes_missing_manifest_via_fastci_cli_and_reloads_graph(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fastci-dashboard-init-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.c"), "int main(void){return 0;}").unwrap();
+        let (client, _runner) = mock_client(false);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| DashboardApp::new(cx, client, Some(false)))
+                })
+            })
+            .await
+            .unwrap();
+        let mut visual_cx = VisualTestContext::from_window(window.into(), cx);
+        let app = window.root(&mut visual_cx).unwrap();
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_local_repos(vec![LocalRepo {
+                full_name: "octo/demo".into(),
+                path: dir.clone(),
+                branch: Some("main".into()),
+                dirty: Some(0),
+                ahead: 0,
+                behind: 0,
+                last_commit: None,
+                has_fastci_config: false,
+            }]);
+            app.refresh(cx);
+        });
+        visual_cx.run_until_parked();
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.select_repo("octo/demo".into(), cx);
+            app.set_view(AppView::Graph, cx);
+        });
+        visual_cx.run_until_parked();
+        assert!(app.read_with(&visual_cx, |app, _| matches!(
+            app.pipeline().map(|pipeline| &pipeline.state),
+            Some(PipelineLoad::MissingManifest)
+        )));
+
+        // A CLI failure is shown inline and can be retried.
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_fastci_init_runner(Arc::new(|_| Err("FastCi CLI not found".to_owned())));
+            app.initialize_fastci_project(cx);
+        });
+        visual_cx.run_until_parked();
+        assert!(app.read_with(&visual_cx, |app, _| matches!(
+            app.fastci_init_status("octo/demo"),
+            Some(FastCiInitStatus::Failed(message)) if message.contains("not found")
+        )));
+        visual_cx.run_until_parked();
+
+        // Retrying with a working CLI creates fastci.json, sets the notice and
+        // reloads the graph in place.
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_fastci_init_runner(Arc::new(|path: &Path| {
+                std::fs::write(
+                    path.join("fastci.json"),
+                    r#"{"name":"generated","jobs":[{"id":"build","cmd":["cc","-c","main.c"],"inputs":["main.c"],"outputs":["main.o"]}]}"#,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok("Generated fastci.json (detected 1 ecosystem)".to_owned())
+            }));
+            app.initialize_fastci_project(cx);
+        });
+        visual_cx.run_until_parked();
+        app.update_in(&mut visual_cx, |app, _window, _cx| {
+            assert!(app.fastci_init_status("octo/demo").is_none());
+            assert!(app
+                .pipeline_notice
+                .as_ref()
+                .is_some_and(|notice| notice.repo == "octo/demo"
+                    && notice.message.contains("Generated fastci.json")));
+            assert!(app
+                .local_repo("octo/demo")
+                .is_some_and(|local| local.has_fastci_config));
+            match app.pipeline().map(|pipeline| &pipeline.state) {
+                Some(PipelineLoad::Ready(graph)) => {
+                    assert_eq!(graph.name.as_deref(), Some("generated"));
+                    assert_eq!(graph.total_jobs, 1);
+                }
+                other => panic!("expected generated graph, got {other:?}"),
+            }
+        });
+        visual_cx.run_until_parked();
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.dismiss_pipeline_notice(cx);
+        });
+        visual_cx.run_until_parked();
+        assert!(app.read_with(&visual_cx, |app, _| app.pipeline_notice.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]

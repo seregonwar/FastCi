@@ -4,6 +4,21 @@ A native desktop application (Rust + GPUI) that shows your GitHub projects, thei
 Actions runs, the time FastCi saved in each run, and a secure Fleet view for
 pairing remote build workers on a private network.
 
+## Download
+
+Prebuilt `fastci-dashboard` archives are attached to
+[GitHub releases](https://github.com/seregonwar/FastCi/releases/latest):
+
+- Windows x64: `fastci-dashboard-windows-x86_64.zip`
+- macOS Apple Silicon: `fastci-dashboard-macos-arm64.tar.gz`
+- Linux x86_64: `fastci-dashboard-linux-x86_64.tar.gz`
+
+Checksums are in `fastci-dashboard-SHA256SUMS.txt` and each archive has a
+GitHub build-provenance attestation (`gh attestation verify <asset> --repo
+seregonwar/FastCi`). You still need the GitHub CLI (`gh` 2.81+) signed in with
+`gh auth login`. See also the download page on
+[fastci.dev/download.html](https://fastci.dev/download.html).
+
 ## Build and run
 
 You need [Rust](https://rustup.rs) (stable) and [GitHub CLI](https://cli.github.com)
@@ -28,7 +43,8 @@ sudo apt-get install build-essential pkg-config libfontconfig-dev \
   `gh auth login` again and refresh. Switching in the dashboard does not change
   the account your terminal uses.
 - **CI runs** come from GitHub Actions. Select one to see what FastCi saved.
-  Press `Ctrl+1` for CI and `Ctrl+2` for Fleet.
+  Press `Ctrl+1` for Runs, `Ctrl+2` for the pipeline Graph and `Ctrl+3` for
+  Workers.
 
 ### Local clones
 
@@ -52,6 +68,42 @@ Already-fetched repository lists are cached in memory for the session so
 switching back to an account is instant; nothing is duplicated on disk. The
 local `git` command is used only to read status/log data and failures fall back
 to the filesystem data (branch, remote, config).
+
+## Pipeline graph
+
+The **Graph** tab renders the selected local clone's `fastci.json` as an
+interactive build DAG, similar to the FastCi website demo but using real
+project data:
+
+- Jobs expand matrix definitions and appear as nodes coloured by cache policy
+  (teal: cacheable, orange: runs every time, red: missing source input).
+- Source files and artifacts are file nodes with edges from inputs to jobs,
+  jobs to outputs and `needs` dependencies. Implicit producer/consumer links
+  through matching output/input paths are drawn without duplicating an explicit
+  `needs` edge.
+- Local file presence is checked on disk: missing source inputs are warnings,
+  while unbuilt artifacts are shown as `not built`.
+- Click a node to highlight its direct dependencies/dependents (others dim)
+  and open the inspector with command, cache setting, inputs, outputs, matrix
+  values, resources, timeout, retries and connected nodes. `Esc` clears the
+  selection.
+- Shows project summary chips (jobs, cacheable/always-run counts, files,
+  missing inputs, cache dir, verify mode), the local path/branch and buttons to
+  reload the manifest or open the clone folder.
+- Large manifests are bounded to the first 160 jobs and 256 files with a
+  visible notice. Projects without a local clone or without `fastci.json` get
+  a short guide instead of an empty canvas.
+
+When a local clone has no `fastci.json`, the Graph view offers **Add FastCi**.
+It runs the existing FastCi CLI (`fastci init`) in the clone root, shows
+progress/errors inline (with retry), validates that the generated manifest
+parses, reloads the graph and displays the CLI report as a dismissible notice
+keyed to that project. The CLI is resolved from `FASTCI_BIN`, next to the
+dashboard executable, `%LOCALAPPDATA%\FastCi\bin`, `~/.local/bin`,
+`build-native/` or `PATH`. The subprocess has a 300-second default timeout
+(configurable with `FASTCI_INIT_TIMEOUT_SECS`, clamped to 5–3600), kills the
+whole process tree on timeout, caps captured stdout/stderr at 256 KiB, and
+never overwrites an existing manifest.
 
 ## CI runs cache and live updates
 

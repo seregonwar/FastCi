@@ -62,9 +62,10 @@ ARM64 and Windows x64 for each published release.
 ### Desktop dashboard and Fleet
 
 The Rust/GPUI desktop dashboard (`tools/dashboard`, including `worker-net`) is
-built and tested on Linux in CI. Windows and macOS desktop builds are
-**best-effort source builds**, not release-gated binaries for v1.0; the worker
-network protocol and tests are platform-independent Rust and run in CI.
+built and tested on Linux in CI. Prebuilt dashboard archives are published for
+Windows x86_64, macOS ARM64 and Linux x86_64 by the dashboard release workflow;
+the worker network protocol and tests are platform-independent Rust and run in
+CI. Other platforms build the dashboard from source (best-effort).
 
 ## Best-effort / not release-gated
 

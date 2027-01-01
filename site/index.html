@@ -23,7 +23,7 @@
 <header class="site-nav"><div class="nav-inner"><div class="nav-left">
 <button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">&#9776;</button>
 <a class="brand" href="./index.html"><img src="./assets/logo.svg" alt="" width="24" height="24" /><span>FastCi</span></a>
-<nav class="nav-links" aria-label="Primary"><a href="#how-it-works">How it works</a><a href="#correctness">Correctness</a><a href="#benchmarks">Benchmarks</a><a href="#security">Security</a><a href="#ai-toolkit">AI toolkit</a><a href="./docs/index.html">Docs</a><a href="./docs/cli-reference.html">CLI</a></nav></div>
+<nav class="nav-links" aria-label="Primary"><a href="#how-it-works">How it works</a><a href="#correctness">Correctness</a><a href="#benchmarks">Benchmarks</a><a href="#security">Security</a><a href="#ai-toolkit">AI toolkit</a><a href="./docs/index.html">Docs</a><a href="./docs/cli-reference.html">CLI</a><a href="./download.html">Desktop app</a></nav></div>
 <div class="nav-actions">
         <a class="nav-pill-btn" href="./llms.txt" title="Machine-readable index for LLMs">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
@@ -43,7 +43,7 @@
   <div>
     <h1>Stop compiling the same code twice</h1>
     <p class="lead">FastCi is one small native binary that remembers every compile and link your CI has done, on Linux, macOS and Windows. Keep your build system. Add two lines.</p>
-    <div class="acts"><a class="btn btn-dark" href="./docs/index.html">Get started</a><a class="btn" href="https://github.com/seregonwar/FastCi">View on GitHub</a></div>
+    <div class="acts"><a class="btn btn-dark" href="./download.html">Download desktop app</a><a class="btn" href="./docs/index.html">Get started</a><a class="btn" href="https://github.com/seregonwar/FastCi">View on GitHub</a></div>
     <div class="tabs" data-tabs="install"><div class="tool-tabs" role="tablist" aria-label="Install"><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="gha" aria-selected="true">GitHub Actions</button><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="unix" aria-selected="false">Linux and macOS</button><button type="button" class="tool-tab" role="tab" data-tab-group="install" data-tab="win" aria-selected="false">Windows</button></div><div class="tab-pane active" data-pane-group="install" data-pane="gha"><pre data-label=".github/workflows/ci.yml"><code>- uses: seregonwar/FastCi@v0.6.0
   with:
     enable-cmake-launcher: 'true'</code></pre></div><div class="tab-pane" data-pane-group="install" data-pane="unix"><pre data-label="Shell, checks SHA-256"><code>curl -fsSL https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.sh | sh</code></pre></div><div class="tab-pane" data-pane-group="install" data-pane="win"><pre data-label="PowerShell, checks SHA-256"><code>irm https://raw.githubusercontent.com/seregonwar/FastCi/main/scripts/install.ps1 | iex</code></pre></div></div>
