@@ -7,6 +7,7 @@
 
 #include "fastci/cas.h"
 #include "fastci/ccache.h"
+#include "fastci/dep_scan.h"
 #include "fastci/hash.h"
 #include "fastci/os.h"
 #include "fastci/remote_cas.h"
@@ -38,6 +39,13 @@ bool has_rsp_arg(const char *const *argv, size_t argc);
 bool expand_rsp_argv(const char *const *in_argv, size_t in_argc, rsp_vec_t *out);
 
 /* Shared compile-cache helpers and types (ccache.c). */
+typedef enum {
+    CC_DIALECT_C = 0,
+    CC_DIALECT_CPP,
+    CC_DIALECT_OBJC,
+    CC_DIALECT_OBJCPP
+} cc_dialect_t;
+
 typedef struct {
     bool       valid;
     bool       has_stat;
@@ -74,6 +82,7 @@ bool has_ext(const char *arg, const char *ext);
 void tool_basename(const char *cmd, char *out, size_t out_cap);
 bool resolve_compiler_path(const char *cmd, char *out, size_t out_cap);
 bool cc_is_clang_driver_name(const char *tname);
+bool cc_mem_contains(const uint8_t *p, size_t n, const char *needle);
 void hash_str(fci_blake3_t *h, const char *s);
 void hash_compiler_identity(fci_blake3_t *h, const char *cmd,
                             const char *cdir, const char *tname);
@@ -92,6 +101,10 @@ fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
                                   fci_ccache_stats_t *st_local,
                                   fci_err_t *err);
 void hash_toolchain_overrides(fci_blake3_t *h, const char *const *argv, size_t argc);
+void cc_compiler_info_resolve(const char *cmd, cc_compiler_info_t *out);
+bool cc_implicit_incdirs(const char *const *parse_argv, size_t parse_argc,
+                         cc_dialect_t dialect, const char *cdir,
+                         const cc_compiler_info_t *cinfo, cc_pathvec_t *out);
 bool cc_toolset_get(const char *const *parse_argv, size_t parse_argc,
                     const char *cdir, const cc_compiler_info_t *cinfo,
                     cc_toolset_t *out);
@@ -129,6 +142,15 @@ bool try_exec_msvc_cl_link(const fci_ccache_opts_t *opts,
                            fci_ccache_stats_t *st_local,
                            fci_status_t *rc_out, fci_err_t *err);
 void cc_hash_diag_and_codegen_env(fci_blake3_t *h);
+
+/* Zig / Swift / esbuild entry point (ccache_lang.c). */
+bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
+                          const char *const *argv, size_t argc,
+                          const char *const *exec_argv, size_t exec_argc,
+                          fci_lang_t lang, const char *tool_kind,
+                          const char *src_ext, uint64_t t_total,
+                          fci_ccache_stats_t *st_local,
+                          fci_status_t *rc_out, fci_err_t *err);
 
 
 /* Rust cache entry point (ccache_rust.c). */

@@ -446,19 +446,6 @@ bool cc_is_abs_path(const char *p) {
 }
 
 
-static bool cc_contains_bytes(const uint8_t *hay, size_t hay_len, const char *needle) {
-    size_t nlen = strlen(needle);
-    if (nlen == 0U || hay_len < nlen) {
-        return false;
-    }
-    for (size_t i = 0U; i + nlen <= hay_len; ++i) {
-        if (memcmp(hay + i, needle, nlen) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 typedef struct {
     const char *const *parse_argv;
     size_t             parse_argc;
@@ -758,16 +745,16 @@ static bool link_hash_ld_script(const char *path, const uint8_t *data, size_t le
         (data[0] == '!' && len >= 8U && memcmp(data, "!<thin>\n", 8U) == 0)) {
         return true;
     }
-    if (!cc_contains_bytes(data, len, "GROUP") &&
-        !cc_contains_bytes(data, len, "INPUT") &&
-        !cc_contains_bytes(data, len, "AS_NEEDED") &&
-        !cc_contains_bytes(data, len, "STARTUP") &&
-        !cc_contains_bytes(data, len, "INCLUDE") &&
-        !cc_contains_bytes(data, len, "SECTIONS") &&
-        !cc_contains_bytes(data, len, "MEMORY") &&
-        !cc_contains_bytes(data, len, "OUTPUT_FORMAT") &&
-        !cc_contains_bytes(data, len, "SEARCH_DIR") &&
-        !cc_contains_bytes(data, len, "GNU ld script")) {
+    if (!cc_mem_contains(data, len, "GROUP") &&
+        !cc_mem_contains(data, len, "INPUT") &&
+        !cc_mem_contains(data, len, "AS_NEEDED") &&
+        !cc_mem_contains(data, len, "STARTUP") &&
+        !cc_mem_contains(data, len, "INCLUDE") &&
+        !cc_mem_contains(data, len, "SECTIONS") &&
+        !cc_mem_contains(data, len, "MEMORY") &&
+        !cc_mem_contains(data, len, "OUTPUT_FORMAT") &&
+        !cc_mem_contains(data, len, "SEARCH_DIR") &&
+        !cc_mem_contains(data, len, "GNU ld script")) {
         return true;
     }
     if (depth >= 6U) {
