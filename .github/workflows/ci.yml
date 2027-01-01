@@ -557,13 +557,11 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Run composite action (version=source)
+      - name: Run composite action (version=source; default hybrid launchers)
         uses: ./
         with:
           version: source
           cache-enable: 'false'
-          enable-cmake-launcher: 'true'
-          enable-rustc-wrapper: 'true'
           run-doctor: 'true'
 
       - name: Verify action outputs & env vars
