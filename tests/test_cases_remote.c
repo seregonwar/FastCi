@@ -3561,7 +3561,7 @@ static void test_ac_hdr_srv_thread(void *arg) {
     fci_sock_close(c);
 }
 
-static void test_remote_cas_ac_meta_cap_and_gc_budget(void) {
+void test_remote_cas_ac_meta_cap_and_gc_budget(void) {
     fci_err_t err;
     fci_err_clear(&err);
 
