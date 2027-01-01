@@ -287,7 +287,7 @@ pub(crate) fn render_graph(
             if let Some(notice) = app
                 .pipeline_notice
                 .as_ref()
-                .filter(|notice| notice.repo == repo)
+                .filter(|notice| notice.repo.eq_ignore_ascii_case(&repo))
             {
                 children.push(render_pipeline_notice(&notice.message, palette, cx));
             }
