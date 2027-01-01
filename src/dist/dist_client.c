@@ -837,10 +837,18 @@ static fci_status_t dc_pack_archive(const char *lang, const char *root_dir,
                                     uint8_t **data_out, size_t *len_out,
                                     fci_err_t *err) {
     char abs_src[FCI_MAX_PATH];
-    if (!dc_abs_norm(cwd, src_file, abs_src, sizeof(abs_src)) ||
-        !dc_rel_path(root_dir, abs_src, entry_rel, FCI_DIST_ENTRY_CAP)) {
+    if (!dc_abs_norm(cwd, src_file, abs_src, sizeof(abs_src))) {
         return fci_err_set(err, FCI_ERR_UNSUP,
-                           "dist client: source outside archive root");
+                           "dist client: invalid source path");
+    }
+    if (!dc_rel_path(root_dir, abs_src, entry_rel, FCI_DIST_ENTRY_CAP)) {
+        /* Existing archive contract also accepts source names relative to the
+         * archive root; use that only when the compiler-cwd file does not exist. */
+        if (fci_is_regular_file(abs_src) ||
+            !dc_rel_path(root_dir, src_file, entry_rel, FCI_DIST_ENTRY_CAP)) {
+            return fci_err_set(err, FCI_ERR_UNSUP,
+                               "dist client: source outside archive root");
+        }
     }
     const char *search_dirs[64];
     char        search_store[64][FCI_MAX_PATH];
@@ -849,15 +857,27 @@ static fci_status_t dc_pack_archive(const char *lang, const char *root_dir,
         const char *a = forward[i];
         if (a == NULL) continue;
         if ((dc_starts(a, "-I") || dc_starts(a, "/I")) && a[2] != '\0') {
-            /* Compiler resolves relative -I paths against its cwd; match that
-             * instead of interpreting them relative to archive root. */
+            /* Prefer the compiler-cwd resolution (what a local compile uses).
+             * Fall back to archive-root-relative paths for project-relative
+             * command lines when the cwd directory does not exist. */
             char abs_dir[FCI_MAX_PATH];
-            if (!dc_abs_norm(cwd, a + 2, abs_dir, sizeof(abs_dir))) {
+            char root_dir_abs[FCI_MAX_PATH];
+            const char *chosen = NULL;
+            if (dc_abs_norm(cwd, a + 2, abs_dir, sizeof(abs_dir)) &&
+                fci_is_dir(abs_dir)) {
+                chosen = abs_dir;
+            } else if (dc_abs_norm(root_dir, a + 2, root_dir_abs,
+                                   sizeof(root_dir_abs)) &&
+                       fci_is_dir(root_dir_abs)) {
+                chosen = root_dir_abs;
+            } else if (dc_abs_norm(cwd, a + 2, abs_dir, sizeof(abs_dir))) {
+                chosen = abs_dir; /* nonexistent: let dep scan fail closed */
+            } else {
                 return fci_err_set(err, FCI_ERR_UNSUP,
                                    "dist client: invalid include directory");
             }
             int sn = snprintf(search_store[search_count], sizeof(search_store[0]),
-                              "%s", abs_dir);
+                              "%s", chosen);
             if (sn <= 0 || (size_t)sn >= sizeof(search_store[0])) {
                 return fci_err_set(err, FCI_ERR_UNSUP,
                                    "dist client: include directory too long");
