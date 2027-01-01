@@ -24440,6 +24440,126 @@ static void test_remote_backend_s3_mock(void) {
     test_env_restore_all(envs, 2U);
 }
 
+/* S3 HTTPS transport shells out to curl. curl can emit an HTTP 200 status code
+ * from -w and still exit non-zero when the transfer fails or is truncated
+ * (CURLE_PARTIAL_FILE, --max-filesize, --max-time); such a partial body must
+ * never be reported as a successful download. Use a fake curl on PATH (POSIX). */
+static void test_remote_backend_s3_https_curl_failure(void) {
+#if !defined(FCI_OS_WINDOWS)
+    test_env_slot_t envs[2];
+    envs[0].name = "PATH";
+    envs[1].name = "FASTCI_REMOTE_TOKEN";
+    test_env_save_all(envs, 2U);
+    test_env_set_var("FASTCI_REMOTE_TOKEN", NULL);
+
+    char root[FCI_MAX_PATH], fake[FCI_MAX_PATH], dst[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rbhttps_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fake, sizeof(fake), root, "curl"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dst, sizeof(dst), root, "download.bin"), FCI_OK);
+
+    const char *old_path = fci_getenv("PATH");
+    size_t      rlen     = strlen(root);
+    size_t      olen     = (old_path != NULL) ? strlen(old_path) : 0U;
+    char       *new_path = (char *)malloc(rlen + (olen > 0U ? 1U + olen : 0U) + 1U);
+    EXPECT_TRUE(new_path != NULL);
+    if (new_path != NULL) {
+        memcpy(new_path, root, rlen);
+        if (olen > 0U) {
+            new_path[rlen] = ':';
+            memcpy(new_path + rlen + 1U, old_path, olen + 1U);
+        } else {
+            new_path[rlen] = '\0';
+        }
+        test_env_set_var("PATH", new_path);
+        free(new_path);
+    }
+
+    static const char k_fake_curl_fail[] =
+        "#!/bin/sh\n"
+        "out=\n"
+        "hdr=\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    -o) out=\"$2\"; shift 2 ;;\n"
+        "    -D) hdr=\"$2\"; shift 2 ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "if [ -n \"$out\" ]; then printf 'PARTIAL' > \"$out\"; fi\n"
+        "if [ -n \"$hdr\" ]; then printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 7\\r\\n\\r\\n' > \"$hdr\"; fi\n"
+        "printf 'FASTCI_HTTP_CODE:200'\n"
+        "exit 18\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(fake, k_fake_curl_fail,
+                                        sizeof(k_fake_curl_fail) - 1U, 0755U, &err),
+                  FCI_OK);
+
+    fci_remote_backend_opts_t bo;
+    memset(&bo, 0, sizeof(bo));
+    bo.timeout_ms = 2000U;
+    fci_remote_backend_t *be = NULL;
+    EXPECT_EQ_U64(fci_remote_backend_open("s3://bucket?endpoint=https://127.0.0.1:1",
+                                          &bo, &be, &err),
+                  FCI_OK);
+    EXPECT_TRUE(be != NULL);
+
+    char hex[65];
+    memset(hex, 'd', 64U);
+    hex[64] = '\0';
+    fci_remote_object_t o;
+    memset(&o, 0, sizeof(o));
+    o.kind      = "blobs";
+    o.hex       = hex;
+    o.ext       = ".blob";
+    o.dest_path = dst;
+    o.tmp_dir   = root;
+    o.max_bytes = 1024U;
+
+    fci_remote_object_result_t ores;
+    bool werr = false;
+    EXPECT_TRUE(!fci_remote_backend_get(be, &o, &ores, &werr));
+    EXPECT_TRUE(werr);
+    EXPECT_TRUE(!fci_file_exists(dst));
+
+    /* Positive control: a complete curl transfer still succeeds. */
+    static const char k_fake_curl_ok[] =
+        "#!/bin/sh\n"
+        "out=\n"
+        "hdr=\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    -o) out=\"$2\"; shift 2 ;;\n"
+        "    -D) hdr=\"$2\"; shift 2 ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "if [ -n \"$out\" ]; then printf 'PAYLOAD' > \"$out\"; fi\n"
+        "if [ -n \"$hdr\" ]; then printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 7\\r\\n\\r\\n' > \"$hdr\"; fi\n"
+        "printf 'FASTCI_HTTP_CODE:200'\n"
+        "exit 0\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(fake, k_fake_curl_ok,
+                                        sizeof(k_fake_curl_ok) - 1U, 0755U, &err),
+                  FCI_OK);
+    werr = true;
+    EXPECT_TRUE(fci_remote_backend_get(be, &o, &ores, &werr));
+    EXPECT_TRUE(!werr);
+    EXPECT_EQ_U64(ores.bytes, 7U);
+    uint8_t *got = NULL;
+    size_t   glen = 0U;
+    EXPECT_EQ_U64(fci_read_file(dst, 64U, &got, &glen, &err), FCI_OK);
+    EXPECT_EQ_U64(glen, 7U);
+    EXPECT_TRUE(got != NULL && glen == 7U && memcmp(got, "PAYLOAD", 7U) == 0);
+    free(got);
+
+    fci_remote_backend_close(be);
+    (void)fci_remove_tree(root, NULL);
+    test_env_restore_all(envs, 2U);
+#endif
+}
+
 /* ---- Registry dispatch and URL/config validation ---- */
 static bool test_rb_cas_open_fails(const char *url, const char *needle) {
     fci_err_t err;
@@ -27581,6 +27701,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_compiler_exact_deps_kbuild_and_cow);
     RUN_TEST(test_remote_backend_redis_mock);
     RUN_TEST(test_remote_backend_s3_mock);
+    RUN_TEST(test_remote_backend_s3_https_curl_failure);
     RUN_TEST(test_remote_backend_registry_and_url_validation);
     RUN_TEST(test_init_scan_empty_and_errors);
     RUN_TEST(test_init_scan_cmake_and_manifest_builder);
