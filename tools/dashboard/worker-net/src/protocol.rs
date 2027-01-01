@@ -493,16 +493,39 @@ pub(crate) fn client_handshake(
     })
 }
 
+fn apply_read_deadline(stream: &TcpStream, deadline: Option<Instant>) -> Result<()> {
+    if let Some(deadline) = deadline {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or(Error::Timeout)?;
+        stream.set_read_timeout(Some(remaining))?;
+    }
+    Ok(())
+}
+
 /// Reads one length-prefixed frame from an established connection.
 ///
 /// A timeout before the first byte is reported as [`Error::Timeout`] so the
 /// worker can poll its stop flag. A timeout or EOF in the middle of a frame is
 /// fatal: the stream is left at an unknown position and must be closed.
 fn read_frame(stream: &TcpStream, max_len: usize) -> Result<Vec<u8>> {
+    read_frame_inner(stream, max_len, None)
+}
+
+/// Reads one frame while enforcing an absolute deadline across all partial
+/// reads, recomputing the socket timeout before each read so a slow trickle
+/// cannot extend the total wait.
+fn read_frame_inner(
+    stream: &TcpStream,
+    max_len: usize,
+    deadline: Option<Instant>,
+) -> Result<Vec<u8>> {
     let mut reader = stream;
     let mut header = [0u8; 4];
 
     loop {
+        apply_read_deadline(stream, deadline)?;
         match reader.read(&mut header[..1]) {
             Ok(0) => return Err(Error::ConnectionClosed),
             Ok(_) => break,
@@ -513,6 +536,7 @@ fn read_frame(stream: &TcpStream, max_len: usize) -> Result<Vec<u8>> {
     }
     let mut got = 1;
     while got < header.len() {
+        apply_read_deadline(stream, deadline)?;
         match reader.read(&mut header[got..]) {
             Ok(0) => {
                 return Err(Error::InvalidFrame(
@@ -521,6 +545,9 @@ fn read_frame(stream: &TcpStream, max_len: usize) -> Result<Vec<u8>> {
             }
             Ok(n) => got += n,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if is_io_timeout(&err) && deadline.is_some() => {
+                return Err(Error::Timeout);
+            }
             Err(err) => return Err(Error::Io(err)),
         }
     }
@@ -534,6 +561,7 @@ fn read_frame(stream: &TcpStream, max_len: usize) -> Result<Vec<u8>> {
     let mut payload = vec![0u8; len];
     let mut got = 0;
     while got < len {
+        apply_read_deadline(stream, deadline)?;
         match reader.read(&mut payload[got..]) {
             Ok(0) => {
                 return Err(Error::InvalidFrame(
@@ -542,6 +570,9 @@ fn read_frame(stream: &TcpStream, max_len: usize) -> Result<Vec<u8>> {
             }
             Ok(n) => got += n,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if is_io_timeout(&err) && deadline.is_some() => {
+                return Err(Error::Timeout);
+            }
             Err(err) => return Err(Error::Io(err)),
         }
     }
@@ -635,6 +666,17 @@ impl SecureChannel {
     /// Reads, authenticates, decrypts and deserializes one message.
     pub(crate) fn recv<T: DeserializeOwned>(&self) -> Result<T> {
         let frame = read_frame(&self.read_stream, self.max_frame_len)?;
+        self.decode_frame(frame)
+    }
+
+    /// Like [`Self::recv`], but enforces an absolute deadline across all
+    /// partial socket reads of the frame.
+    pub(crate) fn recv_deadline<T: DeserializeOwned>(&self, deadline: Instant) -> Result<T> {
+        let frame = read_frame_inner(&self.read_stream, self.max_frame_len, Some(deadline))?;
+        self.decode_frame(frame)
+    }
+
+    fn decode_frame<T: DeserializeOwned>(&self, frame: Vec<u8>) -> Result<T> {
         let kind = frame[0];
         if kind != self.recv_kind {
             return Err(Error::Protocol(format!(
@@ -1009,6 +1051,38 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(stream);
         server_thread.join().unwrap();
+    }
+
+    #[test]
+    fn deadline_read_rejects_slow_trickled_frame_at_absolute_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let writer = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for byte in [0u8, 0, 0, 4] {
+                if stream.write_all(&[byte]).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let started = Instant::now();
+        let result = read_frame_inner(&stream, 1024, Some(deadline));
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(Error::Timeout)),
+            "expected deadline timeout, got {:?}",
+            result.err()
+        );
+        assert!(
+            elapsed >= Duration::from_millis(70) && elapsed < Duration::from_millis(300),
+            "deadline read took {elapsed:?}"
+        );
+        drop(stream);
+        let _ = writer.join();
     }
 
     #[test]

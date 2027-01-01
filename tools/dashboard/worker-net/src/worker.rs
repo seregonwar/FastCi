@@ -517,6 +517,7 @@ where
     let welcome_deadline = Instant::now()
         .checked_add(config.handshake_timeout)
         .unwrap_or_else(|| Instant::now() + MAX_CONFIG_DURATION);
+    let mut server_heartbeat: Option<Duration> = None;
     loop {
         if stop.load(Ordering::SeqCst) {
             return SessionOutcome::Stopped;
@@ -524,7 +525,7 @@ where
         match channel.recv::<ServerMessage>() {
             Ok(ServerMessage::Welcome {
                 worker_id,
-                heartbeat_interval_ms: _,
+                heartbeat_interval_ms,
             }) => {
                 if worker_id != config.worker_id {
                     return SessionOutcome::Failed {
@@ -533,6 +534,11 @@ where
                         )),
                         registered: false,
                     };
+                }
+                if heartbeat_interval_ms > 0 {
+                    server_heartbeat = Some(
+                        Duration::from_millis(heartbeat_interval_ms).min(MAX_CONFIG_DURATION),
+                    );
                 }
                 break;
             }
@@ -578,6 +584,13 @@ where
     let (done_tx, done_rx) = mpsc::channel::<JobResult>();
     let mut active_job: Option<ActiveJob> = None;
     let mut last_server_seen = Instant::now();
+    // Respect the heartbeat interval advertised by the controller: if it
+    // sends pings further apart than our configured timeout, wait at least
+    // two intervals instead of dropping an otherwise healthy connection.
+    let effective_server_timeout = match server_heartbeat {
+        Some(interval) => config.server_timeout.max(interval.saturating_mul(2)),
+        None => config.server_timeout,
+    };
 
     let outcome = 'session: loop {
         // Forward any finished job to the controller. Job threads only send
@@ -605,7 +618,7 @@ where
         if stop.load(Ordering::SeqCst) {
             break 'session SessionOutcome::Stopped;
         }
-        if last_server_seen.elapsed() > config.server_timeout {
+        if last_server_seen.elapsed() > effective_server_timeout {
             break 'session SessionOutcome::Failed {
                 error: Error::Timeout,
                 registered: true,
@@ -1321,6 +1334,79 @@ mod tests {
         assert!(budget.is_truncated());
         assert_eq!(budget.take(8), 0);
         assert!(budget.is_truncated());
+    }
+
+    #[test]
+    fn worker_honors_negotiated_heartbeat_interval_for_liveness() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let code = crate::crypto::try_generate_pairing_code().unwrap();
+        let psk = derive_psk(&crate::crypto::normalize_pairing_code(&code));
+        let server_identity = StaticKey::generate().unwrap();
+        let (pong_tx, pong_rx) = std::sync::mpsc::channel::<u64>();
+        let fake_server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            let hs = protocol::server_handshake(
+                &mut stream,
+                &server_identity,
+                &psk,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            let channel = SecureChannel::new(&stream, hs.transport, MAX_FRAME_LEN).unwrap();
+            let _ = channel.set_read_timeout(Some(Duration::from_secs(2)));
+            let register = channel.recv::<ClientMessage>().unwrap();
+            let ClientMessage::Register(reg) = register else {
+                panic!("expected register");
+            };
+            channel
+                .send(&ServerMessage::Welcome {
+                    worker_id: reg.worker_id.clone(),
+                    heartbeat_interval_ms: 200,
+                })
+                .unwrap();
+            // Longer than the worker's configured server_timeout (40 ms), but
+            // well within two negotiated heartbeat intervals (400 ms).
+            thread::sleep(Duration::from_millis(120));
+            let _ = channel.send(&ServerMessage::Ping { nonce: 7 });
+            let nonce = match channel.recv::<ClientMessage>() {
+                Ok(ClientMessage::Pong { nonce }) => nonce,
+                _ => 0,
+            };
+            let _ = pong_tx.send(nonce);
+        });
+
+        let work_dir = std::env::temp_dir()
+            .join("fastci-worker-net-unit-tests")
+            .join(format!("heartbeat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        let mut config = WorkerConfig::new(
+            addr,
+            code,
+            "heartbeat-worker",
+            vec![WorkerRole::Compile],
+            &work_dir,
+        )
+        .unwrap();
+        config.poll_interval = Duration::from_millis(5);
+        config.io_timeout = Duration::from_secs(2);
+        config.handshake_timeout = Duration::from_secs(2);
+        config.server_timeout = Duration::from_millis(40);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let config_clone = config.clone();
+        let worker = thread::spawn(move || {
+            let _ = run_worker_session(&config_clone, thread_stop);
+        });
+        let nonce = pong_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker did not answer ping after negotiated heartbeat interval");
+        stop.store(true, Ordering::SeqCst);
+        let _ = worker.join();
+        let _ = fake_server.join();
+        let _ = std::fs::remove_dir_all(&work_dir);
+        assert_eq!(nonce, 7);
     }
 
     #[test]
