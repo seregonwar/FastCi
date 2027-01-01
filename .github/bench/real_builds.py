@@ -254,6 +254,12 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
                     sys.stderr.write(f"[DEBUG] {tag} link stats: " + " | ".join(ll[-8:]) + "\n")
                 ld = os.path.join(cdir, "linkdirs")
                 sys.stderr.write(f"[DEBUG] {tag} linkdirs: {sorted(os.listdir(ld)) if os.path.isdir(ld) else None}\n")
+                import hashlib
+                for rel in ("libfci_core.a", os.path.join("CMakeFiles", "fci_app.dir", "src", "main.c.o")):
+                    p = os.path.join(bdir, rel)
+                    if os.path.isfile(p):
+                        with open(p, "rb") as f:
+                            sys.stderr.write(f"[DEBUG] {tag} sha256 {rel}: {hashlib.sha256(f.read()).hexdigest()[:16]}\n")
             except Exception as exc:
                 sys.stderr.write(f"[DEBUG] {tag} err: {exc}\n")
 
