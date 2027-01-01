@@ -1320,7 +1320,9 @@ mod tests {
         assert!(state.begin_repos_load(epoch, "two"));
         // Local clone scan primes lower-case names before the API responds.
         assert!(state.apply_repos(epoch, "two", Ok(vec![repo("two/alpha")])));
-        let epoch = state.select_repo("TWO/ALPHA").expect("case-insensitive select");
+        let epoch = state
+            .select_repo("TWO/ALPHA")
+            .expect("case-insensitive select");
         assert_eq!(state.selected_repo.as_deref(), Some("two/alpha"));
         assert!(state.begin_runs_load(epoch, "two", "two/alpha"));
         assert!(state.apply_runs(
@@ -1333,7 +1335,9 @@ mod tests {
             })
         ));
         assert_eq!(state.screen(), Screen::Runs);
-        let epoch = state.open_run(7).expect("run visible under mixed-case scope");
+        let epoch = state
+            .open_run(7)
+            .expect("run visible under mixed-case scope");
         assert!(state.begin_detail_load(epoch).is_some());
         assert_eq!(state.selected_run, Some(7));
 
@@ -1342,12 +1346,7 @@ mod tests {
         assert!(state.apply_accounts(refresh, Ok(accounts())));
         assert!(state.begin_repos_load(refresh, "two"));
         let generation = state.repos_generation;
-        assert!(state.apply_repos_first_page(
-            refresh,
-            "two",
-            true,
-            Ok(vec![repo("Two/Alpha")])
-        ));
+        assert!(state.apply_repos_first_page(refresh, "two", true, Ok(vec![repo("Two/Alpha")])));
         assert_eq!(state.selected_repo.as_deref(), Some("two/alpha"));
         assert_eq!(state.selected_run, Some(7));
         // Later pages dedupe case-insensitively and preserve selection.

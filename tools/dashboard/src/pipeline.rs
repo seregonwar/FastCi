@@ -1333,13 +1333,12 @@ mod tests {
         );
         assert_eq!(
             manifest.jobs[0].command,
-            JobCommand::Direct(vec![
-                "cc".into(),
-                "-DLEVEL=1".into(),
-                "x86.c".into()
-            ])
+            JobCommand::Direct(vec!["cc".into(), "-DLEVEL=1".into(), "x86.c".into()])
         );
-        assert_eq!(manifest.jobs[0].matrix.get("level").map(String::as_str), Some("1"));
+        assert_eq!(
+            manifest.jobs[0].matrix.get("level").map(String::as_str),
+            Some("1")
+        );
         assert_eq!(manifest.jobs[4].needs.len(), 4);
 
         // An explicit matrix variable in the id is not auto-suffixed.

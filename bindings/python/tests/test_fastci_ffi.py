@@ -112,7 +112,7 @@ class FastCiFFITests(unittest.TestCase):
         if not os.path.isabs(library) or not os.path.isfile(library):
             self.skipTest("library was found via system loader, no path to relativize")
         source = Path(library)
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=os.getcwd()) as tmp:
             copied = Path(tmp) / source.name
             shutil.copy2(source, copied)
             resolved = _native._resolve_explicit_library(os.path.relpath(tmp))

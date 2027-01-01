@@ -436,13 +436,13 @@ impl DashboardApp {
                         // Invalidate any cached graph for this repository even
                         // when another view is active; otherwise returning to
                         // the Graph tab later keeps showing MissingManifest.
-                        let same_scope = app.state.current_scope().is_some_and(
-                            |(_, current)| current.eq_ignore_ascii_case(&repo),
-                        );
+                        let same_scope = app
+                            .state
+                            .current_scope()
+                            .is_some_and(|(_, current)| current.eq_ignore_ascii_case(&repo));
                         if same_scope {
                             app.pipeline = None;
-                            app.pipeline_generation =
-                                app.pipeline_generation.wrapping_add(1);
+                            app.pipeline_generation = app.pipeline_generation.wrapping_add(1);
                             if app.view == AppView::Graph {
                                 app.ensure_pipeline_loaded(cx);
                             }
@@ -519,9 +519,11 @@ impl DashboardApp {
                 if app.pipeline_generation != generation || app.view != AppView::Graph {
                     return;
                 }
-                if !app.state.current_scope().is_some_and(|(_, current)| {
-                    current.eq_ignore_ascii_case(&repo)
-                }) {
+                if !app
+                    .state
+                    .current_scope()
+                    .is_some_and(|(_, current)| current.eq_ignore_ascii_case(&repo))
+                {
                     return;
                 }
                 let state = match result {
@@ -1179,7 +1181,10 @@ impl DashboardApp {
         {
             return;
         }
-        if self.runs_refreshing.contains(&(login.clone(), repo.clone())) {
+        if self
+            .runs_refreshing
+            .contains(&(login.clone(), repo.clone()))
+        {
             return;
         }
         self.last_live_refresh = Instant::now();
