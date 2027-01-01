@@ -1633,7 +1633,9 @@ static fci_status_t hook_hash_dep_path(fci_blake3_t *h, fci_statcache_t *sc,
     if (stinfo.is_dir) {
         fci_str_list_t files;
         memset(&files, 0, sizeof(files));
-        fci_status_t st = fci_walk_files_strict(full, true, true, &files, err);
+        /* Explicitly declared dependency directories must hash everything
+         * underneath them, including nested cache/build-looking names. */
+        fci_status_t st = fci_walk_files_strict(full, false, true, &files, err);
         if (st != FCI_OK) {
             fci_str_list_free(&files);
             return st;
