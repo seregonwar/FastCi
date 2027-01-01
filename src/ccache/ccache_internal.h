@@ -124,4 +124,14 @@ bool try_exec_msvc_cl_link(const fci_ccache_opts_t *opts,
                            fci_status_t *rc_out, fci_err_t *err);
 void cc_hash_diag_and_codegen_env(fci_blake3_t *h);
 
+
+/* Rust cache entry point (ccache_rust.c). */
+bool try_exec_rustc(const fci_ccache_opts_t *opts,
+                    const char *const *argv, size_t argc,
+                    const char *const *exec_argv, size_t exec_argc,
+                    uint64_t t_total,
+                    fci_ccache_stats_t *st_local,
+                    fci_status_t *rc_out,
+                    fci_err_t *err);
+
 #endif /* FCI_CCACHE_INTERNAL_H */
