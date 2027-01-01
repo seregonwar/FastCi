@@ -124,12 +124,21 @@ fn terminate_process_tree(child: &mut Child) {
     }
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
-            .args(["-KILL", &format!("-{}", child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        /* Signal the whole process group created by `process_group(0)`.
+         * Spawning `kill -KILL -<pid>` relied on option parsing treating the
+         * negative pid as an operand; without `--` some kill utilities parsed
+         * it as an option and fell back to `kill(0, SIGKILL)`, killing the
+         * caller's own process group. Use the POSIX kill(2) call directly. */
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            unsafe {
+                let _ = kill(-(pid as i32), SIGKILL);
+            }
+        }
     }
     let _ = child.kill();
     let _ = child.wait();
