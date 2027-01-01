@@ -37,8 +37,8 @@
 #  endif
 #  include <windows.h>
 #  include "../core/win_wide.h"
-static bool cc_win_find_pattern(const char *dir, const wchar_t *suffix,
-                                fci_win_wstr_t *out) {
+bool cc_win_find_pattern(const char *dir, const wchar_t *suffix,
+                         fci_win_wstr_t *out) {
     fci_win_wstr_t wd;
     if (!fci_win_wpath_from_utf8(dir, &wd)) {
         return false;
