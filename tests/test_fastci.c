@@ -22551,6 +22551,14 @@ static int init_test_find_step_index(const fci_init_report_t *r, const char *id)
     return -1;
 }
 
+static bool init_test_job_has_item(const char *const *items, size_t count,
+                                   const char *needle) {
+    for (size_t i = 0U; i < count; ++i) {
+        if (items[i] != NULL && strcmp(items[i], needle) == 0) return true;
+    }
+    return false;
+}
+
 static bool init_test_json_bool(JsonValue *obj, const char *key, bool *out) {
     JsonValue *v = NULL;
     if (obj == NULL || json_obj_get(obj, key, &v) != JSON_OK) return false;
@@ -22780,7 +22788,7 @@ static void test_init_scan_cmake_and_manifest_builder(void) {
     EXPECT_TRUE(bstep->cacheable);
     EXPECT_TRUE(!tstep->cacheable);
     EXPECT_STREQ(bstep->source, "suggested");
-    EXPECT_EQ_U64(bstep->inputs_count, 3U);
+    EXPECT_EQ_U64(bstep->inputs_count, 6U);
     EXPECT_EQ_U64(bstep->outputs_count, 1U);
     EXPECT_TRUE(strstr(bstep->reason, "inputs") != NULL);
     EXPECT_TRUE(strstr(bstep->reason, "outputs") != NULL);
@@ -22883,7 +22891,7 @@ static void test_init_scan_cmake_and_manifest_builder(void) {
     EXPECT_EQ_U64(pipe.job_count, 2U);
     EXPECT_STREQ(pipe.jobs[0].id, "c-build");
     EXPECT_TRUE(pipe.jobs[0].cacheable);
-    EXPECT_EQ_U64(pipe.jobs[0].inputs_count, 3U);
+    EXPECT_EQ_U64(pipe.jobs[0].inputs_count, 6U);
     EXPECT_EQ_U64(pipe.jobs[0].outputs_count, 1U);
     EXPECT_EQ_U64((uint64_t)pipe.jobs[0].scan_deps_lang, (uint64_t)FCI_LANG_C);
     EXPECT_EQ_U64(pipe.jobs[0].include_dirs_count, 2U);
@@ -22977,6 +22985,52 @@ static void test_init_scan_make_meson_ninja_xcode(void) {
     EXPECT_TRUE(strstr(r.steps[(size_t)xb].reason, "xcodebuild") != NULL);
     fci_init_report_free(&r);
     (void)fci_remove_tree(root, NULL);
+
+    /* Linux kernel Makefile gets a refined out-of-tree build manifest. */
+    init_test_root(root, sizeof(root), "linuxkernel");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/Makefile",
+                    "VERSION = 6\nPATCHLEVEL = 12\nSUBLEVEL = 0\n"
+                    "all:\n\techo build\ntest:\n\techo test\n");
+    init_test_write(root, "ws/Kconfig", "mainmenu \"Kernel\"\n");
+    init_test_write(root, "ws/arch/x86/Kconfig", "config X86\n\tbool\n");
+    init_test_write(root, "ws/kernel/fork.c", "int fork(void) { return 0; }\n");
+    init_test_write(root, "ws/scripts/Makefile.build", "all:\n");
+    init_test_write(root, "ws/include/linux/init.h", "#define INIT 1\n");
+    init_test_write(root, "ws/init/main.c", "int main(void) { return 0; }\n");
+    init_test_write(root, "ws/drivers/base/driver.c", "int d(void) { return 1; }\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(r.manifest_present, 0U);
+    EXPECT_EQ_U64(r.ecosystems.count, 2U);
+    EXPECT_STREQ(r.ecosystems.paths[0], "make");
+    EXPECT_STREQ(r.ecosystems.paths[1], "linux-kernel");
+    EXPECT_EQ_U64(r.step_count, 1U);
+    int kb = init_test_find_step_index(&r, "linux-kernel-build");
+    EXPECT_TRUE(kb == 0);
+    EXPECT_TRUE(r.steps[0].cacheable);
+    EXPECT_TRUE(r.steps[0].outputs_count == 1U);
+    EXPECT_TRUE(r.steps[0].inputs_count >= 6U);
+    EXPECT_TRUE(strstr(r.steps[0].command, ".fastci-kernel-build") != NULL);
+    EXPECT_TRUE(strstr(r.steps[0].command, "defconfig") != NULL);
+    EXPECT_TRUE(strstr(r.steps[0].reason, "Linux kernel") != NULL);
+    EXPECT_TRUE(strstr(r.steps[0].reason, "outputs") != NULL);
+    char  *kmj = NULL;
+    size_t kmjl = 0U;
+    EXPECT_EQ_U64(fci_init_manifest_json(&r, &kmj, &kmjl, &err), FCI_OK);
+    fci_pipeline_t kpipe;
+    memset(&kpipe, 0, sizeof(kpipe));
+    EXPECT_EQ_U64(fci_manifest_parse_mem(kmj, kmjl, ws, &kpipe, &err), FCI_OK);
+    EXPECT_EQ_U64(kpipe.job_count, 1U);
+    EXPECT_STREQ(kpipe.jobs[0].id, "linux-kernel-build");
+    EXPECT_TRUE(kpipe.jobs[0].cacheable);
+    EXPECT_EQ_U64(kpipe.jobs[0].outputs_count, 1U);
+    EXPECT_STREQ(kpipe.jobs[0].outputs[0], ".fastci-kernel-build");
+    EXPECT_TRUE(kpipe.jobs[0].inputs_count >= 6U);
+    fci_pipeline_destroy(&kpipe);
+    free(kmj);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
 }
 
 static void test_init_scan_other_ecosystems(void) {
@@ -22995,8 +23049,12 @@ static void test_init_scan_other_ecosystems(void) {
     init_test_write(root, "ws/settings.gradle.kts", "rootProject.name = \"demo\"\n");
     init_test_write(root, "ws/App.csproj", "<Project></Project>\n");
     init_test_write(root, "ws/Demo.sln", "Microsoft Visual Studio Solution File\n");
+    init_test_write(root, "ws/Program.cs", "class P {}\n");
     init_test_write(root, "ws/Package.swift", "// swift-tools-version: 5.9\n");
     init_test_write(root, "ws/Sources/demo/main.swift", "print(1)\n");
+    init_test_write(root, "ws/script.py", "print(1)\n");
+    init_test_write(root, "ws/cmd/main.go", "package main\n");
+    init_test_write(root, "ws/zigsrc/main.zig", "pub fn main() void {}\n");
 
     fci_err_clear(&err);
     EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
@@ -23037,18 +23095,37 @@ static void test_init_scan_other_ecosystems(void) {
     EXPECT_TRUE(r.steps[(size_t)jb].cacheable);
     EXPECT_TRUE(!r.steps[(size_t)jt].cacheable);
     EXPECT_TRUE(r.steps[(size_t)gr].cacheable);
-    EXPECT_TRUE(!r.steps[(size_t)db].cacheable);
+    EXPECT_TRUE(r.steps[(size_t)db].cacheable);
     EXPECT_TRUE(!r.steps[(size_t)dt].cacheable);
     EXPECT_TRUE(strstr(r.steps[(size_t)db].reason, "project/solution") != NULL);
     EXPECT_TRUE(r.steps[(size_t)sb].cacheable);
     EXPECT_TRUE(!r.steps[(size_t)stt].cacheable);
-    EXPECT_TRUE(r.cacheable_steps == 7U);
-    EXPECT_TRUE(r.uncacheable_steps == 7U);
+    EXPECT_TRUE(r.cacheable_steps == 8U);
+    EXPECT_TRUE(r.uncacheable_steps == 6U);
     /* files are sorted and include nested project files */
     for (size_t i = 1U; i < r.files.count; ++i) {
         EXPECT_TRUE(strcmp(r.files.paths[i - 1U], r.files.paths[i]) < 0);
     }
     EXPECT_TRUE(strstr(r.basis, "not a benchmark") != NULL);
+    char *emj = NULL;
+    size_t emjl = 0U;
+    EXPECT_EQ_U64(fci_init_manifest_json(&r, &emj, &emjl, &err), FCI_OK);
+    EXPECT_TRUE(emj != NULL);
+    EXPECT_TRUE(strstr(emj, "**/*.rs") != NULL);
+    EXPECT_TRUE(strstr(emj, "**/*.go") != NULL);
+    EXPECT_TRUE(strstr(emj, "**/*.zig") != NULL);
+    EXPECT_TRUE(strstr(emj, "**/*.py") != NULL);
+    EXPECT_TRUE(strstr(emj, "**/*.cs") != NULL);
+    EXPECT_TRUE(strstr(emj, "\"target/release\"") != NULL);
+    EXPECT_TRUE(strstr(emj, "\"bin\"") != NULL);
+    EXPECT_TRUE(strstr(emj, "\"obj\"") != NULL);
+    EXPECT_TRUE(strstr(emj, "\".build\"") != NULL);
+    fci_pipeline_t epipe;
+    memset(&epipe, 0, sizeof(epipe));
+    EXPECT_EQ_U64(fci_manifest_parse_mem(emj, emjl, ws, &epipe, &err), FCI_OK);
+    EXPECT_TRUE(epipe.job_count >= 10U);
+    fci_pipeline_destroy(&epipe);
+    free(emj);
     fci_init_report_free(&r);
 
     /* setup.py-only Python workspace and gradle settings-only workspace */
@@ -23071,6 +23148,220 @@ static void test_init_scan_other_ecosystems(void) {
     EXPECT_EQ_U64(fci_init_manifest_json(&r, &mj, &mjl, &err), FCI_OK);
     EXPECT_TRUE(mj != NULL && strstr(mj, "setup.py") != NULL);
     EXPECT_TRUE(strstr(mj, "settings.gradle") != NULL);
+    free(mj);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_init_scan_refined_manifest_details(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_init_report_t r;
+    char *mj = NULL;
+    size_t mjl = 0U;
+    fci_pipeline_t p;
+
+    /* Workspace A: source globs, lock/manifest inputs, exclusions and outputs. */
+    init_test_root(root, sizeof(root), "refineda");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n");
+    init_test_write(root, "ws/Cargo.lock", "# lock\n");
+    init_test_write(root, "ws/rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\n");
+    init_test_write(root, "ws/.cargo/config.toml", "[build]\n");
+    init_test_write(root, "ws/crates/a/Cargo.toml", "[package]\nname = \"a\"\n");
+    init_test_write(root, "ws/crates/a/src/lib.rs", "pub fn f() {}\n");
+    init_test_write(root, "ws/target/generated.rs", "// generated\n");
+    init_test_write(root, "ws/go.mod", "module example.com/demo\n");
+    init_test_write(root, "ws/go.sum", "example.com/x v1.0.0 h1:abc\n");
+    init_test_write(root, "ws/go.work", "go 1.22\nuse .\n");
+    init_test_write(root, "ws/cmd/main.go", "package main\n");
+    init_test_write(root, "ws/build.zig", "pub fn build(b: *Build) void {}\n");
+    init_test_write(root, "ws/build.zig.zon", ".{ .name = \"demo\" }\n");
+    init_test_write(root, "ws/zigsrc/main.zig", "pub fn main() void {}\n");
+    init_test_write(root, "ws/pyproject.toml", "[project]\nname = \"demo\"\n");
+    init_test_write(root, "ws/pytest.ini", "[pytest]\n");
+    init_test_write(root, "ws/tox.ini", "[tox]\n");
+    init_test_write(root, "ws/pkg/a.py", "print(1)\n");
+    init_test_write(root, "ws/pkg/b.pyi", "x: int\n");
+    init_test_write(root, "ws/.venv/lib/x.py", "print(2)\n");
+    init_test_write(root, "ws/pkg/__pycache__/a.pyc", "bytecode\n");
+    init_test_write(root, "ws/CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n");
+    init_test_write(root, "ws/nested/CMakeLists.txt", "add_library(extra extra.cpp)\n");
+    init_test_write(root, "ws/cmake/rules.cmake", "set(FOO 1)\n");
+    init_test_write(root, "ws/src/main.c", "int main(void) { return 0; }\n");
+    init_test_write(root, "ws/include/main.h", "#define FOO 1\n");
+    init_test_write(root, "ws/nested/extra.cpp", "int extra() { return 1; }\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_init_manifest_json(&r, &mj, &mjl, &err), FCI_OK);
+    memset(&p, 0, sizeof(p));
+    EXPECT_EQ_U64(fci_manifest_parse_mem(mj, mjl, ws, &p, &err), FCI_OK);
+
+    int32_t ci = fci_pipeline_find_job(&p, "rust-build");
+    EXPECT_TRUE(ci >= 0);
+    if (ci >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)ci];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/Cargo.toml"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "Cargo.lock"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "rust-toolchain.toml"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          ".cargo/config.toml"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.rs"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "!**/target/**"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "target/release"));
+    }
+    int32_t gi = fci_pipeline_find_job(&p, "go-build");
+    EXPECT_TRUE(gi >= 0);
+    if (gi >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)gi];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "go.mod"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "go.sum"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "go.work"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.go"));
+        EXPECT_EQ_U64(j->outputs_count, 0U);
+    }
+    int32_t zi = fci_pipeline_find_job(&p, "zig-build");
+    EXPECT_TRUE(zi >= 0);
+    if (zi >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)zi];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "build.zig"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "build.zig.zon"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.zig"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "!zig-out"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "!.zig-cache"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "zig-out"));
+    }
+    int32_t pi = fci_pipeline_find_job(&p, "python-test");
+    EXPECT_TRUE(pi >= 0);
+    if (pi >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)pi];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "pyproject.toml"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "pytest.ini"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "tox.ini"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.py"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.pyi"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "!**/__pycache__/**"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "!**/.venv/**"));
+        EXPECT_TRUE(j->cacheable);
+    }
+    int32_t cmi = fci_pipeline_find_job(&p, "c-build");
+    EXPECT_TRUE(cmi >= 0);
+    if (cmi >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)cmi];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "**/CMakeLists.txt"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "cmake"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.cmake"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.c"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.cpp"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.h"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "!**/build/**"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "build"));
+    }
+    fci_pipeline_destroy(&p);
+    free(mj);
+    mj = NULL;
+    mjl = 0U;
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+
+    /* Workspace B: multi-module Maven/Gradle and nested .NET outputs. */
+    init_test_root(root, sizeof(root), "refinedb");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/pom.xml", "<project></project>\n");
+    init_test_write(root, "ws/module/pom.xml", "<project></project>\n");
+    init_test_write(root, "ws/module/src/Main.java", "class Main {}\n");
+    init_test_write(root, "ws/build.gradle.kts", "plugins {}\n");
+    init_test_write(root, "ws/settings.gradle.kts", "rootProject.name = \"demo\"\n");
+    init_test_write(root, "ws/gradle.properties", "org.gradle.caching=true\n");
+    init_test_write(root, "ws/app/build.gradle.kts", "plugins {}\n");
+    init_test_write(root, "ws/app/src/Main.kt", "fun main() {}\n");
+    init_test_write(root, "ws/lib/build.gradle", "plugins {}\n");
+    init_test_write(root, "ws/lib/src/Lib.java", "class Lib {}\n");
+    init_test_write(root, "ws/Demo.sln", "Microsoft Visual Studio Solution File\n");
+    init_test_write(root, "ws/NetApp/NetApp.csproj", "<Project></Project>\n");
+    init_test_write(root, "ws/NetApp/Program.cs", "class Program {}\n");
+    init_test_write(root, "ws/NetLib/NetLib.csproj", "<Project></Project>\n");
+    init_test_write(root, "ws/NetLib/Lib.cs", "class Lib {}\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_init_manifest_json(&r, &mj, &mjl, &err), FCI_OK);
+    memset(&p, 0, sizeof(p));
+    EXPECT_EQ_U64(fci_manifest_parse_mem(mj, mjl, ws, &p, &err), FCI_OK);
+
+    int32_t ji = fci_pipeline_find_job(&p, "java-build");
+    EXPECT_TRUE(ji >= 0);
+    if (ji >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)ji];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "pom.xml"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "module/pom.xml"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "module/src"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.java"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "!**/target/**"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "target"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "module/target"));
+    }
+    int32_t gri = fci_pipeline_find_job(&p, "gradle-test");
+    EXPECT_TRUE(gri >= 0);
+    if (gri >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)gri];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "settings.gradle.kts"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "gradle.properties"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "app/build.gradle.kts"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "app/src"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "lib/build.gradle"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "lib/src"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.java"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.kt"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "!**/build/**"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "!**/.gradle/**"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "build"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "app/build"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "lib/build"));
+    }
+    int32_t di = fci_pipeline_find_job(&p, "dotnet-build");
+    EXPECT_TRUE(di >= 0);
+    if (di >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)di];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "NetApp/NetApp.csproj"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "NetLib/NetLib.csproj"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "Demo.sln"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.cs"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "!**/bin/**"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "!**/obj/**"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "NetApp/bin"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "NetApp/obj"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "NetLib/bin"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                          j->outputs_count, "NetLib/obj"));
+    }
+    fci_pipeline_destroy(&p);
     free(mj);
     fci_init_report_free(&r);
     (void)fci_remove_tree(root, NULL);
@@ -23120,8 +23411,8 @@ static void test_init_scan_package_scripts(void) {
     EXPECT_TRUE(r.steps[(size_t)ib].cacheable);
     EXPECT_TRUE(r.steps[(size_t)it].cacheable);
     EXPECT_TRUE(r.steps[(size_t)il].cacheable);
-    EXPECT_EQ_U64(r.steps[(size_t)ib].inputs_count, 3U);
-    EXPECT_EQ_U64(r.steps[(size_t)it].inputs_count, 3U);
+    EXPECT_EQ_U64(r.steps[(size_t)ib].inputs_count, 8U);
+    EXPECT_EQ_U64(r.steps[(size_t)it].inputs_count, 8U);
     EXPECT_TRUE(strstr(r.steps[(size_t)ib].reason, "opaque") != NULL);
     EXPECT_TRUE(!r.steps[(size_t)ii].cacheable);
     EXPECT_TRUE(strstr(r.steps[(size_t)ii].reason, "network") != NULL);
@@ -28481,6 +28772,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_init_scan_cmake_and_manifest_builder);
     RUN_TEST(test_init_scan_make_meson_ninja_xcode);
     RUN_TEST(test_init_scan_other_ecosystems);
+    RUN_TEST(test_init_scan_refined_manifest_details);
     RUN_TEST(test_init_scan_package_scripts);
     RUN_TEST(test_init_scan_package_script_order);
     RUN_TEST(test_init_scan_existing_manifest);

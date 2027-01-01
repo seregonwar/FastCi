@@ -298,7 +298,7 @@ Reports (`--report`, `--summary`) track runner-weighted billed milliseconds save
 | **C# / .NET** | `using` + project sibling sources | DAG + CAS + statcache | `*.sln` / `*.csproj` |
 | **Swift** | `import` + module sibling sources | `swiftc` | `Package.swift` |
 
-`fastci init` auto-discovers build systems beyond the original set (CMake, Make, Meson, Ninja, Cargo, Go, Zig, Python, `package.json` scripts, Maven, Gradle, .NET, Swift and Xcode), classifies steps as cacheable/uncacheable with reasons, and emits a deterministic heuristic impact estimate. `fastci init --json` is read-only analysis that never writes `fastci.json`; without `--force`, an existing manifest is analyzed in place instead of overwritten. External dependency scanner hooks extend pipeline and compiler caching to other languages (see [`docs/hooks.md`](docs/hooks.md)).
+`fastci init` auto-discovers build systems beyond the original set (CMake, Make including Linux kernel trees, Meson, Ninja, Cargo, Go, Zig, Python, `package.json` scripts, Maven, Gradle, .NET, Swift and Xcode), generates refined manifests with source-glob/config inputs and per-module outputs or a Linux kernel out-of-tree `linux-kernel-build` job, classifies steps as cacheable/uncacheable with reasons, and emits a deterministic heuristic impact estimate. `fastci init --json` is read-only analysis that never writes `fastci.json`; without `--force`, an existing manifest is analyzed in place instead of overwritten. External dependency scanner hooks extend pipeline and compiler caching to other languages (see [`docs/hooks.md`](docs/hooks.md)).
 
 ---
 

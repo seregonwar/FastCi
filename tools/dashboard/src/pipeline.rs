@@ -1131,6 +1131,92 @@ mod tests {
     }
 
     #[test]
+    fn parses_refined_init_manifests_with_globs_and_kernel_build() {
+        let root = temp_workspace("refined");
+        for dir in ["arch", "kernel", "scripts", "include"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("Makefile"), "VERSION = 6\n").unwrap();
+        fs::write(root.join("Kconfig"), "").unwrap();
+
+        let kernel = parse_manifest(
+            r#"{
+                "version": "1",
+                "name": "fastci-pipeline",
+                "cache_dir": ".fastci/cache",
+                "jobs": [{
+                    "id": "linux-kernel-build",
+                    "shell": "make O=.fastci-kernel-build defconfig && make O=.fastci-kernel-build -j$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)",
+                    "inputs": [
+                        "Makefile", "Kconfig", "arch", "kernel", "scripts", "include"
+                    ],
+                    "outputs": [".fastci-kernel-build"],
+                    "lang": "c"
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(kernel.jobs.len(), 1);
+        assert!(kernel.jobs[0].cacheable);
+        assert_eq!(kernel.jobs[0].outputs, vec![".fastci-kernel-build"]);
+        let kernel_graph = build_graph(&kernel, &root);
+        assert_eq!(kernel_graph.total_jobs, 1);
+        assert_eq!(kernel_graph.cacheable_jobs, 1);
+        assert_eq!(kernel_graph.missing_inputs, 0);
+        assert!(kernel_graph
+            .nodes
+            .iter()
+            .any(|node| node.label == ".fastci-kernel-build" && !node.is_job()));
+
+        let refined = parse_manifest(
+            r#"{
+                "version": "1",
+                "jobs": [
+                    {
+                        "id": "rust-build",
+                        "shell": "cargo build --release",
+                        "inputs": [
+                            "**/Cargo.toml", "Cargo.lock", "**/*.rs", "!**/target/**"
+                        ],
+                        "outputs": ["target/release"],
+                        "lang": "rust"
+                    },
+                    {
+                        "id": "python-test",
+                        "shell": "pytest -q",
+                        "inputs": [
+                            "pyproject.toml", "**/*.py", "!**/__pycache__/**", "!**/.venv/**"
+                        ],
+                        "lang": "python"
+                    },
+                    {
+                        "id": "java-build",
+                        "shell": "mvn -B -T 1C test-compile",
+                        "inputs": ["pom.xml", "**/*.java", "!**/target/**"],
+                        "outputs": ["target"],
+                        "lang": "java"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(refined.jobs.len(), 3);
+        assert!(refined.jobs.iter().all(|job| job.cacheable));
+        assert_eq!(refined.jobs[2].outputs, vec!["target"]);
+        let refined_graph = build_graph(&refined, &root);
+        assert_eq!(refined_graph.total_jobs, 3);
+        assert_eq!(refined_graph.cacheable_jobs, 3);
+        // Literal ``Cargo.lock``, ``pyproject.toml`` and ``pom.xml`` are absent;
+        // glob and negation patterns do not count as missing literal inputs.
+        assert_eq!(refined_graph.missing_inputs, 3);
+        assert!(refined_graph
+            .nodes
+            .iter()
+            .any(|node| node.label == "*.rs" && !node.is_job() && node.exists.is_none()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn graph_is_bounded_for_large_manifests() {
         let mut jobs = Vec::new();
         for index in 0..(MAX_GRAPH_JOBS + 5) {

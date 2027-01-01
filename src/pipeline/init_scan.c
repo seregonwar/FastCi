@@ -385,6 +385,104 @@ typedef struct {
     size_t   job_reason_cap;
 } iscan_ctx_t;
 
+static bool iscan_job_has_input(const fci_init_job_t *j, const char *s) {
+    for (size_t i = 0U; i < j->input_count; ++i) {
+        if (j->inputs[i] != NULL && strcmp(j->inputs[i], s) == 0) return true;
+    }
+    return false;
+}
+
+static bool iscan_job_add_input_unique(fci_init_job_t *j, const char *s) {
+    if (iscan_job_has_input(j, s)) return true;
+    return iscan_job_add_input(j, s);
+}
+
+static bool iscan_files_have_ext(const iscan_ctx_t *ctx, const char *ext) {
+    if (ctx == NULL || ctx->files == NULL) return false;
+    for (size_t i = 0U; i < ctx->files->count; ++i) {
+        if (iscan_ends_with_ci(ctx->files->paths[i], ext)) return true;
+    }
+    return false;
+}
+
+static bool iscan_files_have_nested_name(const iscan_ctx_t *ctx, const char *name) {
+    if (ctx == NULL || ctx->files == NULL || name == NULL) return false;
+    size_t n = strlen(name);
+    for (size_t i = 0U; i < ctx->files->count; ++i) {
+        const char *path = ctx->files->paths[i];
+        size_t len = strlen(path);
+        if (len > n && (path[len - n - 1U] == '/' || path[len - n - 1U] == '\\') &&
+            iscan_ends_with_ci(path, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool iscan_str_array_contains(const char *const *items, size_t count, const char *s) {
+    for (size_t i = 0U; i < count; ++i) {
+        if (items[i] != NULL && strcmp(items[i], s) == 0) return true;
+    }
+    return false;
+}
+
+static bool iscan_basename_is(const char *path, const char *name) {
+    if (path == NULL || name == NULL) return false;
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    return iscan_ends_with_ci(base, name) && strlen(base) == strlen(name);
+}
+
+static bool iscan_files_have_exact_ext(const iscan_ctx_t *ctx, const char *ext) {
+    if (ctx == NULL || ctx->files == NULL || ext == NULL) return false;
+    size_t n = strlen(ext);
+    for (size_t i = 0U; i < ctx->files->count; ++i) {
+        const char *p = ctx->files->paths[i];
+        size_t len = strlen(p);
+        if (len >= n && memcmp(p + len - n, ext, n) == 0) return true;
+    }
+    return false;
+}
+
+static bool iscan_input_list_add(const char **in, size_t *n_in, size_t cap,
+                                 const char *s) {
+    if (iscan_str_array_contains(in, *n_in, s)) return true;
+    if (*n_in >= cap) return false;
+    in[(*n_in)++] = s;
+    return true;
+}
+
+static bool iscan_add_c_cpp_inputs(const iscan_ctx_t *ctx,
+                                   const char **in, size_t *n_in, size_t cap,
+                                   bool *has_glob) {
+    static const struct {
+        const char *ext;
+        const char *glob;
+    } k_sources[] = {
+        {".c", "**/*.c"},     {".cc", "**/*.cc"},   {".cpp", "**/*.cpp"},
+        {".cxx", "**/*.cxx"}, {".h", "**/*.h"},     {".hh", "**/*.hh"},
+        {".hpp", "**/*.hpp"}, {".hxx", "**/*.hxx"}, {".asm", "**/*.asm"},
+        {".m", "**/*.m"},     {".mm", "**/*.mm"},   {".cu", "**/*.cu"}
+    };
+    for (size_t i = 0U; i < sizeof(k_sources) / sizeof(k_sources[0]); ++i) {
+        if (!iscan_files_have_ext(ctx, k_sources[i].ext)) continue;
+        if (!iscan_input_list_add(in, n_in, cap, k_sources[i].glob)) return false;
+        *has_glob = true;
+    }
+    /* Assembly extensions are case-sensitive on Linux (.s vs .S). */
+    if (iscan_files_have_exact_ext(ctx, ".s")) {
+        if (!iscan_input_list_add(in, n_in, cap, "**/*.s")) return false;
+        *has_glob = true;
+    }
+    if (iscan_files_have_exact_ext(ctx, ".S")) {
+        if (!iscan_input_list_add(in, n_in, cap, "**/*.S")) return false;
+        *has_glob = true;
+    }
+    return true;
+}
+
 static bool iscan_ctx_push_reason(iscan_ctx_t *ctx, const char *reason) {
     if (ctx->job_reason_count == ctx->job_reason_cap) {
         size_t ncap = (ctx->job_reason_cap == 0U) ? 16U : (ctx->job_reason_cap * 2U);
@@ -401,6 +499,39 @@ static bool iscan_ctx_push_reason(iscan_ctx_t *ctx, const char *reason) {
 
 /* Add a suggested job and its matching reason. Empty inputs/outputs are used
  * for uncacheable jobs so the generated manifest agrees with the classification. */
+static bool iscan_rel_path_prefix(const char *prefix, const char *path) {
+    size_t n = strlen(prefix);
+    if (n == 0U) return true;
+    for (size_t i = 0U; i < n; ++i) {
+        if (path[i] == '\0') return false;
+        unsigned char a = (unsigned char)prefix[i];
+        unsigned char b = (unsigned char)path[i];
+        if (a == '\\') a = '/';
+        if (b == '\\') b = '/';
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+        if (a != b) return false;
+    }
+    return path[n] == '\0' || path[n] == '/' || path[n] == '\\';
+}
+
+static bool iscan_output_paths_overlap(const char *a, const char *b) {
+    return iscan_rel_path_prefix(a, b) || iscan_rel_path_prefix(b, a);
+}
+
+static bool iscan_task_output_conflicts(const fci_init_report_t *r, const char *output) {
+    for (size_t j = 0U; j < r->manifest_job_count; ++j) {
+        const fci_init_job_t *job = &r->manifest_jobs[j];
+        for (size_t o = 0U; o < job->output_count; ++o) {
+            if (job->outputs[o] != NULL &&
+                iscan_output_paths_overlap(output, job->outputs[o])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool iscan_add_suggested_job(iscan_ctx_t *ctx,
                                     const char *id, const char *shell,
                                     const char *needs,
@@ -419,6 +550,12 @@ static bool iscan_add_suggested_job(iscan_ctx_t *ctx,
         if (!iscan_job_add_input(j, inputs[i])) return false;
     }
     for (size_t i = 0U; i < n_out; ++i) {
+        /* Never emit overlapping outputs for unordered jobs: FastCi's
+         * manifest parser rejects concurrent jobs whose output trees overlap
+         * (for example Cargo target/release and Maven target in the same
+         * workspace). Keep the earlier job's output and let this job fall
+         * back to log-only caching instead of generating an invalid manifest. */
+        if (iscan_task_output_conflicts(r, outputs[i])) continue;
         if (!iscan_job_add_output(j, outputs[i])) return false;
     }
     for (size_t i = 0U; i < n_scan; ++i) {
@@ -927,17 +1064,41 @@ static char *iscan_script_job_id(const fci_init_report_t *r, const char *name) {
 }
 
 static bool iscan_add_package_inputs(iscan_ctx_t *ctx, fci_init_job_t *j) {
-    if (!iscan_job_add_input(j, "package.json")) return false;
+    if (!iscan_job_add_input_unique(j, "package.json")) return false;
     static const char *const k_locks[] = {
         "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb"
     };
     for (size_t i = 0U; i < sizeof(k_locks) / sizeof(k_locks[0]); ++i) {
         if (iscan_file_exists_in(ctx->root, k_locks[i])) {
-            if (!iscan_job_add_input(j, k_locks[i])) return false;
+            if (!iscan_job_add_input_unique(j, k_locks[i])) return false;
         }
     }
-    if (iscan_dir_in(ctx->root, "src")) {
-        if (!iscan_job_add_input(j, "src")) return false;
+    if (iscan_file_exists_in(ctx->root, "tsconfig.json")) {
+        if (!iscan_job_add_input_unique(j, "tsconfig.json")) return false;
+    }
+    static const char *const k_globs[][2] = {
+        {".ts", "**/*.ts"}, {".tsx", "**/*.tsx"}, {".js", "**/*.js"},
+        {".jsx", "**/*.jsx"}, {".mjs", "**/*.mjs"}, {".cjs", "**/*.cjs"},
+        {".vue", "**/*.vue"}, {".svelte", "**/*.svelte"}, {".css", "**/*.css"},
+        {".scss", "**/*.scss"}, {".less", "**/*.less"}, {".html", "**/*.html"}
+    };
+    bool has_glob = false;
+    for (size_t i = 0U; i < sizeof(k_globs) / sizeof(k_globs[0]); ++i) {
+        if (iscan_files_have_ext(ctx, k_globs[i][0])) {
+            if (!iscan_job_add_input_unique(j, k_globs[i][1])) return false;
+            has_glob = true;
+        }
+    }
+    if (has_glob) {
+        static const char *const k_excludes[] = {
+            "!**/node_modules/**", "!**/dist/**", "!**/build/**",
+            "!**/.next/**", "!**/coverage/**"
+        };
+        for (size_t i = 0U; i < sizeof(k_excludes) / sizeof(k_excludes[0]); ++i) {
+            if (!iscan_job_add_input_unique(j, k_excludes[i])) return false;
+        }
+    } else if (iscan_dir_in(ctx->root, "src")) {
+        if (!iscan_job_add_input_unique(j, "src")) return false;
     }
     if (iscan_dir_in(ctx->root, "src")) {
         if (!iscan_job_add_search_dir(j, "src")) return false;
@@ -1094,15 +1255,6 @@ static bool iscan_detect_package_scripts(iscan_ctx_t *ctx) {
 
     if (!parsed || !added_script) {
         /* Backward-compatible fallback: legacy js-build/js-test pair. */
-        const char *in[2];
-        size_t n_in = 0U;
-        const char *sd[1];
-        size_t n_sd = 0U;
-        in[n_in++] = "package.json";
-        if (iscan_dir_in(ctx->root, "src")) {
-            in[n_in++] = "src";
-            sd[n_sd++] = "src";
-        }
         const char *fallback_reason =
             "package.json has no parsable scripts object; generated default npm step "
             "declares no outputs (hits replay logs only); add scripts/outputs to enable "
@@ -1112,8 +1264,12 @@ static bool iscan_detect_package_scripts(iscan_ctx_t *ctx) {
             "no inputs/outputs so FastCi marks it uncacheable; add inputs/outputs or a "
             "scripts entry to enable caching";
         if (!iscan_add_suggested_job(ctx, "js-build", "npm run build", NULL,
-                                     in, n_in, NULL, 0U, NULL, 0U, "js", sd, n_sd,
-                                     NULL, fallback_reason)) {
+                                     NULL, 0U, NULL, 0U, NULL, 0U, "js", NULL, 0U,
+                                     fallback_reason, NULL)) {
+            return false;
+        }
+        if (!iscan_add_package_inputs(
+                ctx, &ctx->r->manifest_jobs[ctx->r->manifest_job_count - 1U])) {
             return false;
         }
         if (!iscan_add_suggested_job(ctx, "js-test", "npm test", "js-build",
@@ -1153,12 +1309,18 @@ static bool iscan_detect_cmake(iscan_ctx_t *ctx) {
     ctx->have_cmake = true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "cmake") || !iscan_add_file(r, "CMakeLists.txt")) return false;
-    const char *in[3];
+    const char *in[32];
     size_t n_in = 0U;
+    size_t in_cap = sizeof(in) / sizeof(in[0]);
     const char *sd[2];
     size_t n_sd = 0U;
     const char *out[] = {"build"};
-    in[n_in++] = "CMakeLists.txt";
+    bool nested_cmake = iscan_files_have_nested_name(ctx, "CMakeLists.txt");
+    bool has_glob = nested_cmake;
+    in[n_in++] = nested_cmake ? "**/CMakeLists.txt" : "CMakeLists.txt";
+    if (iscan_dir_in(ctx->root, "cmake")) {
+        in[n_in++] = "cmake";
+    }
     if (iscan_dir_in(ctx->root, "include")) {
         in[n_in++] = "include";
         sd[n_sd++] = "include";
@@ -1167,12 +1329,21 @@ static bool iscan_detect_cmake(iscan_ctx_t *ctx) {
         in[n_in++] = "src";
         sd[n_sd++] = "src";
     }
+    if (iscan_files_have_ext(ctx, ".cmake")) {
+        if (!iscan_input_list_add(in, &n_in, in_cap, "**/*.cmake")) return false;
+        has_glob = true;
+    }
+    if (!iscan_add_c_cpp_inputs(ctx, in, &n_in, in_cap, &has_glob)) return false;
+    if (has_glob && !iscan_input_list_add(in, &n_in, in_cap, "!**/build/**")) {
+        return false;
+    }
     return iscan_add_build_test_pair(
         ctx, "c-build",
         "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel",
         "c-test", "ctest --test-dir build --output-on-failure --parallel",
         in, n_in, out, 1U, "c", sd, n_sd,
-        "CMake project detected; configure/wrap compilers with fastci "
+        "CMake project detected; CMakeLists files, cmake modules and C/C++ source "
+        "globs are hashed (build directories excluded); configure/wrap compilers with fastci "
         "(CMAKE_C_COMPILER_LAUNCHER / CMAKE_CXX_COMPILER_LAUNCHER) for per-TU compiler caching",
         "no inputs, outputs, or scan_deps declared for the test step; FastCi manifest "
         "parser marks it uncacheable, so ctest reruns every build");
@@ -1208,6 +1379,39 @@ static bool iscan_makefile_target(const char *text, const char *target) {
     return false;
 }
 
+static bool iscan_makefile_var(const char *text, const char *name) {
+    if (text == NULL || name == NULL) return false;
+    size_t n = strlen(name);
+    const char *p = text;
+    while (*p != '\0') {
+        const char *eol = strchr(p, '\n');
+        const char *end = (eol != NULL) ? eol : p + strlen(p);
+        if ((size_t)(end - p) > n && memcmp(p, name, n) == 0) {
+            const char *q = p + n;
+            while (q < end && (*q == ' ' || *q == '\t')) q++;
+            if (q < end && *q == '=') return true;
+        }
+        if (eol == NULL) break;
+        p = eol + 1;
+    }
+    return false;
+}
+
+static bool iscan_is_linux_kernel(const iscan_ctx_t *ctx, const char *marker) {
+    if (!iscan_file_exists_in(ctx->root, "Kconfig")) return false;
+    if (!iscan_dir_in(ctx->root, "arch") || !iscan_dir_in(ctx->root, "kernel") ||
+        !iscan_dir_in(ctx->root, "scripts") || !iscan_dir_in(ctx->root, "include")) {
+        return false;
+    }
+    char *text = iscan_read_text(ctx->root, marker, 512U * 1024U);
+    if (text == NULL) return false;
+    bool kernel = iscan_makefile_var(text, "VERSION") &&
+                  iscan_makefile_var(text, "PATCHLEVEL") &&
+                  iscan_makefile_var(text, "SUBLEVEL");
+    free(text);
+    return kernel;
+}
+
 static bool iscan_detect_make(iscan_ctx_t *ctx) {
     static const char *const k_markers[] = {"GNUmakefile", "makefile", "Makefile"};
     const char *marker = NULL;
@@ -1220,10 +1424,43 @@ static bool iscan_detect_make(iscan_ctx_t *ctx) {
     if (marker == NULL) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "make")) return false;
-    const char *in[3];
+    if (iscan_is_linux_kernel(ctx, marker)) {
+        if (!iscan_add_ecosystem(r, "linux-kernel")) return false;
+        if (!iscan_add_file(r, "Kconfig")) return false;
+        const char *in[40];
+        size_t n_in = 0U;
+        in[n_in++] = marker;
+        in[n_in++] = "Kconfig";
+        static const char *const k_kernel_dirs[] = {
+            "arch", "block", "certs", "crypto", "drivers", "fs", "include",
+            "init", "io_uring", "ipc", "kernel", "lib", "mm", "net", "rust",
+            "samples", "scripts", "security", "sound", "tools", "usr", "virt"
+        };
+        for (size_t i = 0U;
+             i < sizeof(k_kernel_dirs) / sizeof(k_kernel_dirs[0]) && n_in < 40U;
+             ++i) {
+            if (iscan_dir_in(ctx->root, k_kernel_dirs[i])) {
+                in[n_in++] = k_kernel_dirs[i];
+            }
+        }
+        const char *out[] = {".fastci-kernel-build"};
+        return iscan_add_suggested_job(
+            ctx, "linux-kernel-build",
+            "make O=.fastci-kernel-build defconfig && "
+            "make O=.fastci-kernel-build -j$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)",
+            NULL, in, n_in, out, 1U, NULL, 0U, "c", NULL, 0U, NULL,
+            "Linux kernel detected (Makefile VERSION/PATCHLEVEL/SUBLEVEL); "
+            "out-of-tree build in .fastci-kernel-build with generated defconfig; "
+            "kernel source directories are hashed and the whole out-of-tree build "
+            "directory is restored on cache hits; adjust defconfig/O= for other "
+            "architectures and consider fastci compiler wrappers for per-TU caching");
+    }
+    const char *in[32];
     size_t n_in = 0U;
+    size_t in_cap = sizeof(in) / sizeof(in[0]);
     const char *sd[2];
     size_t n_sd = 0U;
+    bool has_glob = false;
     in[n_in++] = marker;
     if (iscan_dir_in(ctx->root, "include")) {
         in[n_in++] = "include";
@@ -1233,12 +1470,22 @@ static bool iscan_detect_make(iscan_ctx_t *ctx) {
         in[n_in++] = "src";
         sd[n_sd++] = "src";
     }
+    if (iscan_files_have_ext(ctx, ".mk")) {
+        if (!iscan_input_list_add(in, &n_in, in_cap, "**/*.mk")) return false;
+        has_glob = true;
+    }
+    if (!iscan_add_c_cpp_inputs(ctx, in, &n_in, in_cap, &has_glob)) return false;
+    if (has_glob && !iscan_input_list_add(in, &n_in, in_cap, "!**/build/**")) {
+        return false;
+    }
     if (!iscan_add_suggested_job(ctx, "make-build", "make", NULL,
                                  in, n_in, NULL, 0U, NULL, 0U, "c", sd, n_sd,
                                  NULL,
-                                 "Makefile default target; no outputs are declared, so "
-                                 "hits replay logs only; add outputs to restore artifacts "
-                                 "and wrap CC/CXX with fastci for per-TU compiler caching")) {
+                                 "Makefile default target; Makefile, make includes and "
+                                 "C/C++ source globs are hashed (build directories excluded); "
+                                 "no outputs are declared, so hits replay logs only; add "
+                                 "outputs to restore artifacts and wrap CC/CXX with fastci "
+                                 "for per-TU compiler caching")) {
         return false;
     }
     char *text = iscan_read_text(ctx->root, marker, 2U * 1024U * 1024U);
@@ -1274,12 +1521,18 @@ static bool iscan_detect_meson(iscan_ctx_t *ctx) {
     ctx->have_meson = true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "meson") || !iscan_add_file(r, "meson.build")) return false;
-    const char *in[3];
+    const char *in[32];
     size_t n_in = 0U;
+    size_t in_cap = sizeof(in) / sizeof(in[0]);
     const char *sd[2];
     size_t n_sd = 0U;
     const char *out[] = {"build"};
-    in[n_in++] = "meson.build";
+    bool nested_meson = iscan_files_have_nested_name(ctx, "meson.build");
+    bool has_glob = nested_meson;
+    in[n_in++] = nested_meson ? "**/meson.build" : "meson.build";
+    if (iscan_file_exists_in(ctx->root, "meson_options.txt")) {
+        in[n_in++] = "meson_options.txt";
+    }
     if (iscan_dir_in(ctx->root, "include")) {
         in[n_in++] = "include";
         sd[n_sd++] = "include";
@@ -1288,11 +1541,16 @@ static bool iscan_detect_meson(iscan_ctx_t *ctx) {
         in[n_in++] = "src";
         sd[n_sd++] = "src";
     }
+    if (!iscan_add_c_cpp_inputs(ctx, in, &n_in, in_cap, &has_glob)) return false;
+    if (has_glob && !iscan_input_list_add(in, &n_in, in_cap, "!**/build/**")) {
+        return false;
+    }
     return iscan_add_build_test_pair(
         ctx, "meson-build", "meson setup build && meson compile -C build",
         "meson-test", "meson test -C build --print-errorlogs",
         in, n_in, out, 1U, "c", sd, n_sd,
-        "Meson project detected; configure/wrap compilers with fastci for per-TU "
+        "Meson project detected; Meson build files and C/C++ source globs are hashed "
+        "(build directories excluded); configure/wrap compilers with fastci for per-TU "
         "compiler caching",
         "no inputs, outputs, or scan_deps declared for the Meson test step; FastCi marks "
         "it uncacheable, so meson test reruns every time");
@@ -1309,10 +1567,12 @@ static bool iscan_detect_ninja(iscan_ctx_t *ctx) {
          * suggesting a duplicate build step when the generator is present. */
         return true;
     }
-    const char *in[3];
+    const char *in[32];
     size_t n_in = 0U;
+    size_t in_cap = sizeof(in) / sizeof(in[0]);
     const char *sd[2];
     size_t n_sd = 0U;
+    bool has_glob = false;
     in[n_in++] = "build.ninja";
     if (iscan_dir_in(ctx->root, "include")) {
         in[n_in++] = "include";
@@ -1322,12 +1582,17 @@ static bool iscan_detect_ninja(iscan_ctx_t *ctx) {
         in[n_in++] = "src";
         sd[n_sd++] = "src";
     }
+    if (!iscan_add_c_cpp_inputs(ctx, in, &n_in, in_cap, &has_glob)) return false;
+    if (has_glob && !iscan_input_list_add(in, &n_in, in_cap, "!**/build/**")) {
+        return false;
+    }
     return iscan_add_suggested_job(ctx, "ninja-build", "ninja", NULL,
                                    in, n_in, NULL, 0U, NULL, 0U, "c", sd, n_sd,
                                    NULL,
-                                   "build.ninja detected; no outputs are declared so "
-                                   "cache hits replay logs only; add outputs to restore "
-                                   "artifacts and wrap compilers with fastci");
+                                   "build.ninja detected; build.ninja and C/C++ source "
+                                   "globs are hashed (build directories excluded); no outputs "
+                                   "are declared so cache hits replay logs only; add outputs "
+                                   "to restore artifacts and wrap compilers with fastci");
 }
 
 static bool iscan_detect_cargo(iscan_ctx_t *ctx) {
@@ -1351,25 +1616,42 @@ static bool iscan_detect_cargo(iscan_ctx_t *ctx) {
         }
         free(text);
     }
-    const char *in[2];
+    const char *in[8];
     size_t n_in = 0U;
     const char *sd[1];
     size_t n_sd = 0U;
     const char *out[] = {"target/release"};
-    in[n_in++] = "Cargo.toml";
+    in[n_in++] = "**/Cargo.toml";
+    if (iscan_file_exists_in(ctx->root, "Cargo.lock")) {
+        in[n_in++] = "Cargo.lock";
+    }
+    if (iscan_file_exists_in(ctx->root, "rust-toolchain.toml") ||
+        iscan_file_exists_in(ctx->root, "rust-toolchain")) {
+        in[n_in++] = iscan_file_exists_in(ctx->root, "rust-toolchain.toml")
+                         ? "rust-toolchain.toml"
+                         : "rust-toolchain";
+    }
+    if (iscan_file_exists_in(ctx->root, ".cargo/config.toml")) {
+        in[n_in++] = ".cargo/config.toml";
+    }
+    if (iscan_files_have_ext(ctx, ".rs")) {
+        in[n_in++] = "**/*.rs";
+        in[n_in++] = "!**/target/**";
+    }
     if (iscan_dir_in(ctx->root, "src")) {
-        in[n_in++] = "src";
         sd[n_sd++] = "src";
     }
-    char note[256];
+    char note[320];
     if (ctx->cargo_workspace) {
         (void)snprintf(note, sizeof(note),
-                       "Cargo workspace detected ([workspace] in Cargo.toml); "
-                       "configure RUSTC_WRAPPER=fastci for per-crate compiler caching");
+                       "Cargo workspace detected ([workspace] in Cargo.toml); all Rust "
+                       "sources and nested Cargo.toml files are hashed; configure "
+                       "RUSTC_WRAPPER=fastci for per-crate compiler caching");
     } else {
         (void)snprintf(note, sizeof(note),
-                       "Cargo project detected; configure RUSTC_WRAPPER=fastci for "
-                       "per-crate compiler caching");
+                       "Cargo project detected; all Rust sources and nested Cargo.toml "
+                       "files are hashed; configure RUSTC_WRAPPER=fastci for per-crate "
+                       "compiler caching");
     }
     return iscan_add_build_test_pair(
         ctx, "rust-build", "cargo build --release", "rust-test", "cargo test --release",
@@ -1382,14 +1664,20 @@ static bool iscan_detect_go(iscan_ctx_t *ctx) {
     if (!iscan_root_file(ctx->files, "go.mod")) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "go") || !iscan_add_file(r, "go.mod")) return false;
-    const char *in[] = {"go.mod"};
+    const char *in[6];
+    size_t n_in = 0U;
+    in[n_in++] = "go.mod";
+    if (iscan_file_exists_in(ctx->root, "go.sum")) in[n_in++] = "go.sum";
+    if (iscan_file_exists_in(ctx->root, "go.work")) in[n_in++] = "go.work";
+    if (iscan_files_have_ext(ctx, ".go")) in[n_in++] = "**/*.go";
     const char *sd[] = {"."};
     if (!iscan_add_suggested_job(ctx, "go-build", "go build ./...", NULL,
-                                 in, 1U, NULL, 0U, NULL, 0U, "go", sd, 1U,
+                                 in, n_in, NULL, 0U, NULL, 0U, "go", sd, 1U,
                                  NULL,
-                                 "go.mod detected; no outputs are declared so cache hits "
-                                 "replay logs only; add output paths to restore binaries "
-                                 "and consider scan_deps for Go package dependencies")) {
+                                 "go.mod detected; all Go sources are hashed; "
+                                 "`go build ./...` writes compiled packages into "
+                                 "GOCACHE rather than the workspace, so add explicit "
+                                 "binary outputs only if you need artifact restore")) {
         return false;
     }
     return iscan_add_suggested_job(ctx, "go-test", "go test ./...", "go-build",
@@ -1403,22 +1691,29 @@ static bool iscan_detect_zig(iscan_ctx_t *ctx) {
     if (!iscan_root_file(ctx->files, "build.zig")) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "zig") || !iscan_add_file(r, "build.zig")) return false;
-    const char *in[2];
+    const char *in[6];
     size_t n_in = 0U;
     const char *sd[1];
     size_t n_sd = 0U;
     const char *out[] = {"zig-out"};
     in[n_in++] = "build.zig";
+    if (iscan_file_exists_in(ctx->root, "build.zig.zon")) {
+        in[n_in++] = "build.zig.zon";
+    }
+    if (iscan_files_have_ext(ctx, ".zig")) {
+        in[n_in++] = "**/*.zig";
+        in[n_in++] = "!zig-out";
+        in[n_in++] = "!.zig-cache";
+    }
     if (iscan_dir_in(ctx->root, "src")) {
-        in[n_in++] = "src";
         sd[n_sd++] = "src";
     }
     return iscan_add_build_test_pair(
         ctx, "zig-build", "zig build -Doptimize=ReleaseFast",
         "zig-test", "zig build test",
         in, n_in, out, 1U, "zig", sd, n_sd,
-        "build.zig detected; wrap Zig compiler invocations with fastci for per-TU "
-        "compiler caching where supported",
+        "build.zig detected; all Zig sources are hashed and zig-out is cached; "
+        "wrap Zig compiler invocations with fastci for per-TU compiler caching where supported",
         "no inputs, outputs, or scan_deps declared for the test step; FastCi manifest "
         "parser marks it uncacheable, so zig build test reruns every time");
 }
@@ -1427,43 +1722,131 @@ static bool iscan_detect_python(iscan_ctx_t *ctx) {
     static const char *const k_markers[] = {
         "pyproject.toml", "setup.py", "requirements.txt"
     };
-    const char *chosen = NULL;
+    const char *in[24];
+    size_t n_in = 0U;
+    size_t in_cap = sizeof(in) / sizeof(in[0]);
+    bool detected = false;
     for (size_t i = 0U; i < sizeof(k_markers) / sizeof(k_markers[0]); ++i) {
         if (iscan_root_file(ctx->files, k_markers[i])) {
             if (!iscan_add_file(ctx->r, k_markers[i])) return false;
-            if (chosen == NULL) chosen = k_markers[i];
+            detected = true;
+            in[n_in++] = k_markers[i];
         }
     }
-    if (chosen == NULL) return true;
+    if (!detected) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "python")) return false;
-    const char *in[] = {chosen};
+    static const char *const k_configs[] = {"pytest.ini", "setup.cfg", "tox.ini"};
+    for (size_t i = 0U; i < sizeof(k_configs) / sizeof(k_configs[0]); ++i) {
+        if (iscan_file_exists_in(ctx->root, k_configs[i]) &&
+            !iscan_input_list_add(in, &n_in, in_cap, k_configs[i])) {
+            return false;
+        }
+    }
+    bool has_globs = false;
+    if (iscan_files_have_ext(ctx, ".py")) {
+        if (!iscan_input_list_add(in, &n_in, in_cap, "**/*.py")) return false;
+        has_globs = true;
+    }
+    if (iscan_files_have_ext(ctx, ".pyi")) {
+        if (!iscan_input_list_add(in, &n_in, in_cap, "**/*.pyi")) return false;
+        has_globs = true;
+    }
+    if (has_globs) {
+        static const char *const k_excludes[] = {
+            "!**/__pycache__/**", "!**/.venv/**", "!**/venv/**",
+            "!**/.tox/**", "!**/.pytest_cache/**", "!**/.mypy_cache/**",
+            "!**/.ruff_cache/**"
+        };
+        for (size_t i = 0U; i < sizeof(k_excludes) / sizeof(k_excludes[0]); ++i) {
+            if (!iscan_input_list_add(in, &n_in, in_cap, k_excludes[i])) return false;
+        }
+    }
     const char *sd[] = {"."};
-    char note[256];
-    (void)snprintf(note, sizeof(note),
-                   "Python project marker '%s' detected; pytest runs opaque Python code, "
-                   "so add outputs/scan_deps if you need artifact restoration or import "
-                   "dependency tracking", chosen);
     return iscan_add_suggested_job(ctx, "python-test", "pytest -q", NULL,
-                                   in, 1U, NULL, 0U, NULL, 0U, "python", sd, 1U,
-                                   NULL, note);
+                                   in, n_in, NULL, 0U, NULL, 0U, "python", sd, 1U,
+                                   NULL,
+                                   "Python project detected; all Python sources and pytest "
+                                   "config are hashed with virtualenvs and caches excluded; "
+                                   "pytest runs opaque Python code, so add scan_deps for import "
+                                   "dependency tracking");
 }
 
 static bool iscan_detect_maven(iscan_ctx_t *ctx) {
     if (!iscan_root_file(ctx->files, "pom.xml")) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "maven") || !iscan_add_file(r, "pom.xml")) return false;
-    const char *in[2];
+    const char *in[96];
     size_t n_in = 0U;
-    in[n_in++] = "pom.xml";
-    if (iscan_dir_in(ctx->root, "src")) in[n_in++] = "src";
+    const char *out[64];
+    size_t n_out = 0U;
+    char dir_buf[32][FCI_MAX_PATH - 16];
+    char src_buf[32][FCI_MAX_PATH];
+    char out_buf[32][FCI_MAX_PATH];
+    size_t modules = 0U;
+    for (size_t i = 0U; i < ctx->files->count && modules < 32U; ++i) {
+        const char *path = ctx->files->paths[i];
+        if (!iscan_basename_is(path, "pom.xml")) continue;
+        if (n_in < 96U && !iscan_str_array_contains(in, n_in, path)) {
+            in[n_in++] = path;
+        }
+        const char *slash = NULL;
+        for (const char *p = path; *p != '\0'; ++p) {
+            if (*p == '/' || *p == '\\') slash = p;
+        }
+        size_t dlen = 0U;
+        if (slash != NULL) {
+            dlen = (size_t)(slash - path);
+            if (dlen >= sizeof(dir_buf[modules])) continue;
+            memcpy(dir_buf[modules], path, dlen);
+        }
+        dir_buf[modules][dlen] = '\0';
+        const char *dir = dir_buf[modules];
+        if (n_in < 96U) {
+            if (dir[0] == '\0') {
+                if (iscan_dir_in(ctx->root, "src")) {
+                    (void)snprintf(src_buf[modules], sizeof(src_buf[modules]), "src");
+                    in[n_in++] = src_buf[modules];
+                }
+            } else if (snprintf(src_buf[modules], sizeof(src_buf[modules]), "%s/src", dir) > 0 &&
+                       iscan_dir_in(ctx->root, src_buf[modules])) {
+                in[n_in++] = src_buf[modules];
+            }
+        }
+        if (n_out < 64U) {
+            if (dir[0] == '\0') {
+                (void)snprintf(out_buf[modules], sizeof(out_buf[modules]), "target");
+            } else {
+                (void)snprintf(out_buf[modules], sizeof(out_buf[modules]), "%s/target", dir);
+            }
+            bool dup = false;
+            for (size_t k = 0U; k < n_out; ++k) {
+                if (strcmp(out[k], out_buf[modules]) == 0) dup = true;
+            }
+            if (!dup) out[n_out++] = out_buf[modules];
+        }
+        modules++;
+    }
+    if (n_in == 0U) in[n_in++] = "pom.xml";
+    bool has_glob = false;
+    if (n_in + 4U < 96U && iscan_files_have_ext(ctx, ".java")) {
+        in[n_in++] = "**/*.java";
+        has_glob = true;
+    }
+    if (n_in + 4U < 96U && iscan_files_have_ext(ctx, ".kt")) {
+        in[n_in++] = "**/*.kt";
+        has_glob = true;
+    }
+    if (has_glob && n_in + 2U < 96U) {
+        in[n_in++] = "!**/target/**";
+    }
     if (!iscan_add_suggested_job(ctx, "java-build", "mvn -B -T 1C test-compile", NULL,
-                                 in, n_in, NULL, 0U, NULL, 0U, "java", NULL, 0U,
+                                 in, n_in, out, n_out, NULL, 0U, "java", NULL, 0U,
                                  NULL,
-                                 "pom.xml detected; Maven downloads plugins/dependencies "
-                                 "from external repositories and no outputs are declared, "
-                                 "so cache hits replay logs only; add outputs to restore "
-                                 "build artifacts")) {
+                                 "pom.xml detected; all Maven module descriptors and source "
+                                 "trees are hashed and each module target directory is "
+                                 "cached; Maven downloads plugins/dependencies from external "
+                                 "repositories, so pin plugin versions for reproducibility")) {
         return false;
     }
     return iscan_add_suggested_job(ctx, "java-test", "mvn -B -T 1C test", "java-build",
@@ -1477,48 +1860,167 @@ static bool iscan_detect_gradle(iscan_ctx_t *ctx) {
     static const char *const k_markers[] = {
         "build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle"
     };
-    const char *chosen = NULL;
+    bool detected = false;
     for (size_t i = 0U; i < sizeof(k_markers) / sizeof(k_markers[0]); ++i) {
         if (iscan_root_file(ctx->files, k_markers[i])) {
             if (!iscan_add_file(ctx->r, k_markers[i])) return false;
-            if (chosen == NULL) chosen = k_markers[i];
+            detected = true;
         }
     }
-    if (chosen == NULL) return true;
+    if (!detected) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "gradle")) return false;
-    const char *in[] = {chosen};
-    char note[256];
-    (void)snprintf(note, sizeof(note),
-                   "Gradle build file '%s' detected; Gradle may access external "
-                   "repositories and no outputs are declared so cache hits replay logs "
-                   "only; add outputs to restore artifacts", chosen);
+    const char *in[96];
+    size_t n_in = 0U;
+    const char *out[64];
+    size_t n_out = 0U;
+    char dir_buf[32][FCI_MAX_PATH - 16];
+    char src_buf[32][FCI_MAX_PATH];
+    char out_buf[32][FCI_MAX_PATH];
+    size_t modules = 0U;
+    for (size_t i = 0U; i < ctx->files->count && modules < 32U; ++i) {
+        const char *path = ctx->files->paths[i];
+        bool is_build = iscan_basename_is(path, "build.gradle") ||
+                        iscan_basename_is(path, "build.gradle.kts");
+        bool is_settings = iscan_basename_is(path, "settings.gradle") ||
+                           iscan_basename_is(path, "settings.gradle.kts");
+        if (!is_build && !is_settings) continue;
+        if (n_in < 96U && !iscan_str_array_contains(in, n_in, path)) {
+            in[n_in++] = path;
+        }
+        if (!is_build) continue;
+        const char *slash = NULL;
+        for (const char *p = path; *p != '\0'; ++p) {
+            if (*p == '/' || *p == '\\') slash = p;
+        }
+        size_t dlen = 0U;
+        if (slash != NULL) {
+            dlen = (size_t)(slash - path);
+            if (dlen >= sizeof(dir_buf[modules])) continue;
+            memcpy(dir_buf[modules], path, dlen);
+        }
+        dir_buf[modules][dlen] = '\0';
+        const char *dir = dir_buf[modules];
+        if (dir[0] == '\0') {
+            if (iscan_dir_in(ctx->root, "src") && n_in < 96U) {
+                (void)snprintf(src_buf[modules], sizeof(src_buf[modules]), "src");
+                if (!iscan_str_array_contains(in, n_in, src_buf[modules])) {
+                    in[n_in++] = src_buf[modules];
+                }
+            }
+            (void)snprintf(out_buf[modules], sizeof(out_buf[modules]), "build");
+        } else {
+            if (n_in < 96U &&
+                snprintf(src_buf[modules], sizeof(src_buf[modules]), "%s/src", dir) > 0 &&
+                iscan_dir_in(ctx->root, src_buf[modules]) &&
+                !iscan_str_array_contains(in, n_in, src_buf[modules])) {
+                in[n_in++] = src_buf[modules];
+            }
+            (void)snprintf(out_buf[modules], sizeof(out_buf[modules]), "%s/build", dir);
+        }
+        if (n_out < 64U && !iscan_str_array_contains(out, n_out, out_buf[modules])) {
+            out[n_out++] = out_buf[modules];
+        }
+        modules++;
+    }
+    if (iscan_file_exists_in(ctx->root, "gradle.properties") && n_in < 96U) {
+        if (!iscan_str_array_contains(in, n_in, "gradle.properties")) {
+            in[n_in++] = "gradle.properties";
+        }
+    }
+    bool has_glob = false;
+    if (n_in + 4U < 96U && iscan_files_have_ext(ctx, ".java")) {
+        in[n_in++] = "**/*.java";
+        has_glob = true;
+    }
+    if (n_in + 4U < 96U && iscan_files_have_ext(ctx, ".kt")) {
+        in[n_in++] = "**/*.kt";
+        has_glob = true;
+    }
+    if (has_glob && n_in + 2U < 96U) {
+        in[n_in++] = "!**/build/**";
+        in[n_in++] = "!**/.gradle/**";
+    }
+    if (n_out == 0U) out[n_out++] = "build";
     return iscan_add_suggested_job(ctx, "gradle-test", "gradle test --parallel", NULL,
-                                   in, 1U, NULL, 0U, NULL, 0U, "java", NULL, 0U,
-                                   NULL, note);
+                                   in, n_in, out, n_out, NULL, 0U, "java", NULL, 0U,
+                                   NULL,
+                                   "Gradle build files detected; project source trees and "
+                                   "markers are hashed and build directories are cached; "
+                                   "Gradle may access external repositories, so pin plugin "
+                                   "and dependency versions for reproducible test reports");
 }
 
 static bool iscan_detect_dotnet(iscan_ctx_t *ctx) {
+    const char *in[96];
+    size_t n_in = 0U;
+    const char *out[64];
+    size_t n_out = 0U;
+    char out_buf[64][FCI_MAX_PATH];
     size_t found = 0U;
     for (size_t i = 0U; i < ctx->files->count; ++i) {
         const char *p = ctx->files->paths[i];
-        if (iscan_ends_with_ci(p, ".sln") || iscan_ends_with_ci(p, ".csproj")) {
-            if (!iscan_add_file(ctx->r, p)) return false;
-            found++;
+        bool is_sln = iscan_ends_with_ci(p, ".sln");
+        bool is_proj = iscan_ends_with_ci(p, ".csproj");
+        if (!is_sln && !is_proj) continue;
+        if (!iscan_add_file(ctx->r, p)) return false;
+        found++;
+        if (n_in < 64U && !iscan_str_array_contains(in, n_in, p)) {
+            in[n_in++] = p;
+        }
+        if (!is_proj) continue;
+        const char *slash = NULL;
+        for (const char *q = p; *q != '\0'; ++q) {
+            if (*q == '/' || *q == '\\') slash = q;
+        }
+        char dir[FCI_MAX_PATH - 16];
+        size_t dlen = 0U;
+        if (slash != NULL) {
+            dlen = (size_t)(slash - p);
+            if (dlen >= sizeof(dir)) continue;
+            memcpy(dir, p, dlen);
+        }
+        dir[dlen] = '\0';
+        for (size_t kind = 0U; kind < 2U && n_out < 64U; ++kind) {
+            char candidate[FCI_MAX_PATH];
+            if (dir[0] == '\0') {
+                (void)snprintf(candidate, sizeof(candidate), "%s",
+                               kind == 0U ? "bin" : "obj");
+            } else {
+                (void)snprintf(candidate, sizeof(candidate), "%s/%s", dir,
+                               kind == 0U ? "bin" : "obj");
+            }
+            if (!iscan_str_array_contains(out, n_out, candidate)) {
+                (void)snprintf(out_buf[n_out], sizeof(out_buf[n_out]), "%s", candidate);
+                out[n_out] = out_buf[n_out];
+                n_out++;
+            }
         }
     }
     if (found == 0U) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "dotnet")) return false;
-    char name_reason[320];
-    (void)snprintf(name_reason, sizeof(name_reason),
-                   "no inputs, outputs, or scan_deps declared; FastCi manifest parser "
-                   "treats this .NET step as uncacheable (%zu project/solution file(s) "
-                   "detected); add project files as inputs and bin/obj outputs to enable "
-                   "caching", found);
+    bool has_glob = false;
+    static const char *const k_globs[][2] = {
+        {".cs", "**/*.cs"}, {".fs", "**/*.fs"}, {".vb", "**/*.vb"},
+        {".razor", "**/*.razor"}, {".xaml", "**/*.xaml"}
+    };
+    for (size_t i = 0U; i < sizeof(k_globs) / sizeof(k_globs[0]) && n_in + 4U < 96U; ++i) {
+        if (iscan_files_have_ext(ctx, k_globs[i][0])) {
+            in[n_in++] = k_globs[i][1];
+            has_glob = true;
+        }
+    }
+    if (has_glob && n_in + 2U < 96U) {
+        in[n_in++] = "!**/bin/**";
+        in[n_in++] = "!**/obj/**";
+    }
     if (!iscan_add_suggested_job(ctx, "dotnet-build", "dotnet build -c Release --nologo",
-                                 NULL, NULL, 0U, NULL, 0U, NULL, 0U, "csharp", NULL, 0U,
-                                 name_reason, NULL)) {
+                                 NULL, in, n_in, out, n_out, NULL, 0U, "csharp", NULL, 0U,
+                                 NULL,
+                                 ".NET project/solution files detected; project files and "
+                                 "source globs are hashed (bin/obj excluded) and every "
+                                 "project bin/obj directory is cached")) {
         return false;
     }
     return iscan_add_suggested_job(ctx, "dotnet-test",
@@ -1534,16 +2036,22 @@ static bool iscan_detect_swift(iscan_ctx_t *ctx) {
     if (!iscan_root_file(ctx->files, "Package.swift")) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "swift") || !iscan_add_file(r, "Package.swift")) return false;
-    const char *in[2];
+    const char *in[4];
     size_t n_in = 0U;
     in[n_in++] = "Package.swift";
+    if (iscan_file_exists_in(ctx->root, "Package.resolved")) {
+        in[n_in++] = "Package.resolved";
+    }
     if (iscan_dir_in(ctx->root, "Sources")) in[n_in++] = "Sources";
+    if (iscan_dir_in(ctx->root, "Tests")) in[n_in++] = "Tests";
+    const char *out[] = {".build"};
     if (!iscan_add_suggested_job(ctx, "swift-build", "swift build -c release", NULL,
-                                 in, n_in, NULL, 0U, NULL, 0U, "swift", NULL, 0U,
+                                 in, n_in, out, 1U, NULL, 0U, "swift", NULL, 0U,
                                  NULL,
-                                 "Package.swift detected; no outputs are declared so "
-                                 "cache hits replay logs only; add build output paths to "
-                                 "restore artifacts and wrap swiftc/swift build with fastci")) {
+                                 "Package.swift detected; Package.swift, Package.resolved, "
+                                 "Sources and Tests are hashed and the .build output directory "
+                                 "is cached; wrap swiftc/swift build with fastci for per-TU "
+                                 "compiler caching")) {
         return false;
     }
     return iscan_add_suggested_job(ctx, "swift-test", "swift test", "swift-build",

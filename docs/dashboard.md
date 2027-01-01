@@ -103,7 +103,12 @@ dashboard executable, `%LOCALAPPDATA%\FastCi\bin`, `~/.local/bin`,
 `build-native/` or `PATH`. The subprocess has a 300-second default timeout
 (configurable with `FASTCI_INIT_TIMEOUT_SECS`, clamped to 5–3600), kills the
 whole process tree on timeout, caps captured stdout/stderr at 256 KiB, and
-never overwrites an existing manifest.
+never overwrites an existing manifest. Generated manifests declare refined
+inputs and outputs: Linux kernel trees get an out-of-tree
+`linux-kernel-build` job, C/C++ and multi-language projects hash source globs
+plus lock/toolchain/config files with build directories excluded, and
+Maven/Gradle/.NET/Swift declare artifact directories; steps without safe
+output declarations remain log-only or uncacheable.
 
 ## CI runs cache and live updates
 

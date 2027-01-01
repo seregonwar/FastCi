@@ -99,10 +99,36 @@ fastci init [--dir DIR] [-o fastci.json] [--force] [--json]
 ```
 
 `fastci init` discovers build systems and project markers in the workspace:
-CMake, Make, Meson, Ninja, Cargo, Go, Zig, Python (`pyproject.toml` /
-`requirements.txt`), `package.json` scripts, Maven, Gradle, .NET
-(`.sln`/`.csproj`), Swift and Xcode.
+CMake, Make (including Linux kernel trees), Meson, Ninja, Cargo, Go, Zig,
+Python (`pyproject.toml` / `requirements.txt`), `package.json` scripts, Maven,
+Gradle, .NET (`.sln`/`.csproj`), Swift and Xcode.
 
+Generated manifests are refined per ecosystem:
+
+- Linux kernel trees (root `Makefile` with `VERSION`/`PATCHLEVEL`/`SUBLEVEL`,
+  `Kconfig`, `arch`, `kernel`, `scripts` and `include`) get a single
+  `linux-kernel-build` job that runs an out-of-tree
+  `make O=.fastci-kernel-build defconfig` build; kernel source directories are
+  inputs and `.fastci-kernel-build` is the cached output.
+- CMake, Make, Meson and Ninja jobs hash their build descriptors and C/C++
+  source/header/assembly globs with generated build directories excluded.
+  CMake also tracks nested `CMakeLists.txt` and `cmake` modules; Make tracks
+  `*.mk` includes.
+- Cargo, Go, Zig, Python and JavaScript steps hash lockfiles/toolchain/config
+  markers and source globs, excluding generated or environment trees such as
+  `target`, `zig-out`/`.zig-cache`, `__pycache__`, virtualenvs, `node_modules`,
+  `dist` and `build`. Cargo also hashes nested `Cargo.toml` files.
+- Maven, Gradle, .NET and Swift jobs declare per-module output directories
+  (`target`, `build`, `bin`/`obj`, `.build`) and hash the matching module
+  descriptors, source trees and Java/Kotlin/C# source globs.
+- If unordered suggested jobs would claim overlapping outputs (for example
+  Cargo `target/release` and Maven `target` in the same workspace), the later
+  overlapping outputs are dropped so the manifest remains valid and that step
+  falls back to log-only caching.
+- Suggested test steps without declared inputs/outputs (for example `ctest`,
+  `cargo test`, `go test`, `mvn test`, `dotnet test`, `swift test`,
+  `make test` and `meson test`) stay uncacheable rather than guessing unsafe
+  cache keys; opaque builds such as Xcode stay uncacheable.
 - Without `--force`, an existing `fastci.json` is loaded and analyzed in
   place and reported as `"Analyzed existing manifest ... (not modified)"`;
   it is never overwritten. Use `--force` to regenerate the manifest from
