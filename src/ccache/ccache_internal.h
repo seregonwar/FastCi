@@ -12,6 +12,12 @@
 #include "fastci/remote_cas.h"
 #include "fastci/statcache.h"
 
+#if defined(FCI_OS_WINDOWS)
+#  include "../core/win_wide.h"
+bool cc_win_find_pattern(const char *dir, const wchar_t *suffix,
+                         fci_win_wstr_t *out);
+#endif
+
 /* Cache/config resolution (ccache_config.c). */
 const char *ccache_resolve_cache_dir(const fci_ccache_opts_t *opts);
 fci_statcache_verify_t ccache_resolve_verify_mode(const fci_ccache_opts_t *opts);
