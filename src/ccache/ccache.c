@@ -3409,6 +3409,7 @@ static bool link_libdirs_probe(const char *const *parse_argv, size_t parse_argc,
             }
             bool   ok = true;
             size_t pos = 0U;
+            size_t before = d->count;
             while (pos < len) {
                 const uint8_t *nul = (const uint8_t *)memchr(data + pos, 0, len - pos);
                 if (nul == NULL || nul == data + pos) {
@@ -3423,10 +3424,16 @@ static bool link_libdirs_probe(const char *const *parse_argv, size_t parse_argc,
                 pos += dlen + 1U;
             }
             free(data);
-            if (ok && d->count > 0U) {
+            if (ok) {
                 return true;
             }
-            cc_pathvec_free(d);
+            /* Keep directories collected before this probe (for example
+             * -syslibroot entries); only roll back the cached additions. */
+            for (size_t ri = before; ri < d->count; ++ri) {
+                free(d->items[ri]);
+                d->items[ri] = NULL;
+            }
+            d->count = before;
             (void)fci_remove_file(cache_path);
         }
     }
@@ -4126,6 +4133,19 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
     bool   trunc = false;
     bool   found = false;
     bool   herr  = false;
+    /* Drivers often repeat the same -l tokens (e.g. GCC emit -lgcc/-lgcc_s
+     * twice around --as-needed). Resolve/hash each distinct library name once
+     * per link scan and feed the same digest into the key at every occurrence. */
+    enum { LINK_LIB_CACHE_MAX = 16U };
+    char         lib_cache_names[LINK_LIB_CACHE_MAX][200];
+    fci_digest_t lib_cache_digests[LINK_LIB_CACHE_MAX];
+    bool         lib_cache_ok[LINK_LIB_CACHE_MAX];
+    bool         lib_cache_err[LINK_LIB_CACHE_MAX];
+    size_t       lib_cache_count = 0U;
+    memset(lib_cache_names, 0, sizeof(lib_cache_names));
+    memset(lib_cache_digests, 0, sizeof(lib_cache_digests));
+    memset(lib_cache_ok, 0, sizeof(lib_cache_ok));
+    memset(lib_cache_err, 0, sizeof(lib_cache_err));
     while (link_implicit_token(text, len, &pos, tok, sizeof(tok), &trunc)) {
         if (trunc) {
             continue;
@@ -4197,8 +4217,32 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
             hash_str(h, libname);
             fci_digest_t ld;
             bool         lherr = false;
-            if (link_library_digest(synth, sn, libname, sc, defdirs, &ld, &lherr,
-                                    0U)) {
+            bool         lresolved = false;
+            bool         cached = false;
+            for (size_t ci = 0U; ci < lib_cache_count; ++ci) {
+                if (strcmp(lib_cache_names[ci], libname) == 0) {
+                    ld         = lib_cache_digests[ci];
+                    lherr      = lib_cache_err[ci];
+                    lresolved  = lib_cache_ok[ci];
+                    cached     = true;
+                    break;
+                }
+            }
+            if (!cached) {
+                memset(&ld, 0, sizeof(ld));
+                lresolved = link_library_digest(synth, sn, libname, sc, defdirs,
+                                                &ld, &lherr, 0U);
+                if (lib_cache_count < (size_t)LINK_LIB_CACHE_MAX &&
+                    strlen(libname) < sizeof(lib_cache_names[0])) {
+                    (void)snprintf(lib_cache_names[lib_cache_count],
+                                   sizeof(lib_cache_names[0]), "%s", libname);
+                    lib_cache_digests[lib_cache_count] = ld;
+                    lib_cache_ok[lib_cache_count]      = lresolved;
+                    lib_cache_err[lib_cache_count]     = lherr;
+                    lib_cache_count++;
+                }
+            }
+            if (lresolved) {
                 hash_str(h, "resolved");
                 fci_blake3_update(h, ld.bytes, 32U);
             } else if (libname[0] != ':' && !herr) {
