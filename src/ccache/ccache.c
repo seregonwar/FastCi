@@ -26,6 +26,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2744,6 +2745,99 @@ static bool link_hash_thin_archive(const char *path, const uint8_t *data, size_t
     return true;
 }
 
+/* Deterministic digest of a regular (non-thin) ar archive. Member header
+ * timestamps/uid/gid differ between otherwise identical builds (notably
+ * Apple ar), which broke link-cache hits; the linker does not use those fields.
+ * Everything else, including member names, modes, contents, order and padding,
+ * is hashed. Returns false for non-ar or malformed input so callers fall back
+ * to the raw content digest. */
+static bool link_hash_ar_semantic(const char *path, fci_digest_t *out) {
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return false;
+    }
+    uint8_t magic[8];
+    if (fread(magic, 1U, 8U, fp) != 8U || memcmp(magic, "!<arch>\n", 8U) != 0) {
+        fclose(fp);
+        return false;
+    }
+    fci_blake3_t h;
+    fci_blake3_init(&h);
+    hash_str(&h, "fastci-ar-semantic-v1");
+    fci_blake3_update(&h, magic, 8U);
+    bool     ok = true;
+    uint8_t  hdr[60];
+    uint8_t  buf[65536];
+    for (;;) {
+        size_t got = fread(hdr, 1U, sizeof(hdr), fp);
+        if (got == 0U) {
+            if (feof(fp)) {
+                break;
+            }
+            ok = false;
+            break;
+        }
+        if (got != sizeof(hdr) || hdr[58] != (uint8_t)'`' || hdr[59] != (uint8_t)'\n') {
+            ok = false;
+            break;
+        }
+        uint64_t msize = 0U;
+        bool     any   = false;
+        for (size_t i = 48U; i < 58U; ++i) {
+            uint8_t c = hdr[i];
+            if (c == (uint8_t)' ') {
+                if (any) {
+                    break;
+                }
+                continue;
+            }
+            if (c < (uint8_t)'0' || c > (uint8_t)'9') {
+                ok = false;
+                break;
+            }
+            if (msize > (UINT64_MAX - 9U) / 10U) {
+                ok = false;
+                break;
+            }
+            msize = msize * 10U + (uint64_t)(c - (uint8_t)'0');
+            any = true;
+        }
+        if (!ok || !any) {
+            ok = false;
+            break;
+        }
+        memset(hdr + 16U, 0, 24U); /* date, uid, gid are not linked */
+        fci_blake3_update(&h, hdr, sizeof(hdr));
+        uint64_t rem = msize;
+        while (rem > 0U) {
+            size_t want = rem > (uint64_t)sizeof(buf) ? sizeof(buf) : (size_t)rem;
+            if (fread(buf, 1U, want, fp) != want) {
+                ok = false;
+                break;
+            }
+            fci_blake3_update(&h, buf, want);
+            rem -= (uint64_t)want;
+        }
+        if (!ok) {
+            break;
+        }
+        if ((msize & 1U) != 0U) {
+            uint8_t pad = 0U;
+            if (fread(&pad, 1U, 1U, fp) != 1U) {
+                ok = false;
+                break;
+            }
+            fci_blake3_update(&h, &pad, 1U);
+        }
+    }
+    fclose(fp);
+    if (!ok) {
+        return false;
+    }
+    fci_blake3_final(&h, out);
+    return true;
+}
+
 /* Hash the transitive contents of a linker script or thin archive input.
  * Returns false only when an input cannot be safely modeled; ordinary binary
  * inputs return true. */
@@ -2988,8 +3082,164 @@ static bool link_trace_on(void) {
     return ev != NULL && ev[0] != '\0' && ev[0] != '0';
 }
 
+static char g_link_trace_dir[FCI_MAX_PATH];
+
+static void link_trace_printf(const char *fmt, ...) {
+    if (!link_trace_on() || g_link_trace_dir[0] == '\0') {
+        return;
+    }
+    char path[FCI_MAX_PATH + 32U];
+    int  n = snprintf(path, sizeof(path), "%s/linktrace.log", g_link_trace_dir);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return;
+    }
+    FILE *fp = fopen(path, "ab");
+    if (fp == NULL) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(fp, fmt, ap);
+    va_end(ap);
+    fclose(fp);
+}
+
+/* Context for the per-command small side caches (driver library resolution and
+ * default library search directories). Set only while computing one link key
+ * inside link_implicit_hash; cleared before returning. */
+static const char        *g_link_probe_cdir = NULL;
+static const fci_digest_t *g_link_probe_key = NULL;
+
+enum {
+    LINK_PROBE_CACHE_MAGIC  = 0x31424C46U, /* "FLB1" */
+    LINK_PROBE_CACHE_HEADER = 12U,
+    LINK_PROBE_CACHE_MAX    = 512U * 1024U
+};
+
+static bool link_probe_cache_path(const char *cdir, const fci_digest_t *base,
+                                  const char *label, const char *name,
+                                  const char *ext, char *out, size_t cap) {
+    if (cdir == NULL || cdir[0] == '\0' || base == NULL) {
+        return false;
+    }
+    fci_blake3_t kh;
+    fci_blake3_init(&kh);
+    fci_blake3_update(&kh, base->bytes, 32U);
+    hash_str(&kh, "link-probe-v1");
+    hash_str(&kh, label != NULL ? label : "");
+    hash_str(&kh, name != NULL ? name : "");
+    hash_str(&kh, ext != NULL ? ext : "");
+    fci_digest_t dig;
+    fci_blake3_final(&kh, &dig);
+    char hex[65];
+    fci_digest_to_hex(&dig, hex);
+    int n = snprintf(out, cap, "%s/linkprobe/%s.dat", cdir, hex);
+    if (n <= 0 || (size_t)n >= cap || fci_path_has_parent_ref(out)) {
+        return false;
+    }
+    return true;
+}
+
+static bool link_probe_cache_load(const char *path, uint8_t **data_out,
+                                  size_t *len_out) {
+    uint8_t *raw = NULL;
+    size_t   raw_len = 0U;
+    if (fci_read_file(path, (size_t)LINK_PROBE_CACHE_HEADER + (size_t)LINK_PROBE_CACHE_MAX,
+                      &raw, &raw_len, NULL) != FCI_OK ||
+        raw == NULL || raw_len < (size_t)LINK_PROBE_CACHE_HEADER) {
+        free(raw);
+        return false;
+    }
+    uint32_t magic = fci_load_le32(raw + 0U);
+    uint32_t crc   = fci_load_le32(raw + 4U);
+    uint32_t glen  = fci_load_le32(raw + 8U);
+    if (magic != (uint32_t)LINK_PROBE_CACHE_MAGIC ||
+        (size_t)glen != raw_len - (size_t)LINK_PROBE_CACHE_HEADER ||
+        glen > (uint32_t)LINK_PROBE_CACHE_MAX ||
+        fci_crc32c(raw + (size_t)LINK_PROBE_CACHE_HEADER, (size_t)glen) != crc) {
+        free(raw);
+        return false;
+    }
+    if (glen == 0U) {
+        free(raw);
+        *data_out = NULL;
+        *len_out  = 0U;
+        return true;
+    }
+    uint8_t *out = (uint8_t *)malloc((size_t)glen);
+    if (out == NULL) {
+        free(raw);
+        return false;
+    }
+    memcpy(out, raw + (size_t)LINK_PROBE_CACHE_HEADER, (size_t)glen);
+    free(raw);
+    *data_out = out;
+    *len_out  = (size_t)glen;
+    return true;
+}
+
+static void link_probe_cache_store(const char *path, const void *data, size_t len) {
+    if (path == NULL || len > (size_t)LINK_PROBE_CACHE_MAX) {
+        return;
+    }
+    char dir[FCI_MAX_PATH];
+    link_path_dirname(path, dir, sizeof(dir));
+    if (fci_mkdir_p(dir, NULL) != FCI_OK) {
+        return;
+    }
+    size_t   total = (size_t)LINK_PROBE_CACHE_HEADER + len;
+    uint8_t *raw   = (uint8_t *)malloc(total);
+    if (raw == NULL) {
+        return;
+    }
+    fci_store_le32(raw + 0U, (uint32_t)LINK_PROBE_CACHE_MAGIC);
+    fci_store_le32(raw + 8U, (uint32_t)len);
+    if (len > 0U) {
+        memcpy(raw + (size_t)LINK_PROBE_CACHE_HEADER, data, len);
+    }
+    fci_store_le32(raw + 4U, fci_crc32c(raw + (size_t)LINK_PROBE_CACHE_HEADER, len));
+    (void)fci_write_file_atomic(path, raw, total, 0644U, NULL);
+    free(raw);
+}
+
 static bool link_libdirs_probe(const char *const *parse_argv, size_t parse_argc,
                                cc_pathvec_t *d) {
+    char cache_path[FCI_MAX_PATH + 64U];
+    bool use_cache = (g_link_probe_cdir != NULL && g_link_probe_key != NULL &&
+                      link_probe_cache_path(g_link_probe_cdir, g_link_probe_key,
+                                            "libdirs", NULL, NULL, cache_path,
+                                            sizeof(cache_path)));
+    if (use_cache) {
+        uint8_t *data = NULL;
+        size_t   len  = 0U;
+        if (link_probe_cache_load(cache_path, &data, &len)) {
+            if (len == 0U) {
+                free(data);
+                return false;
+            }
+            bool   ok = true;
+            size_t pos = 0U;
+            while (pos < len) {
+                const uint8_t *nul = (const uint8_t *)memchr(data + pos, 0, len - pos);
+                if (nul == NULL || nul == data + pos) {
+                    ok = false;
+                    break;
+                }
+                size_t dlen = (size_t)(nul - (data + pos));
+                if (!cc_pathvec_push(d, (const char *)data + pos, dlen)) {
+                    ok = false;
+                    break;
+                }
+                pos += dlen + 1U;
+            }
+            free(data);
+            if (ok && d->count > 0U) {
+                return true;
+            }
+            cc_pathvec_free(d);
+            (void)fci_remove_file(cache_path);
+        }
+    }
     char resolved[FCI_MAX_PATH];
     if (!resolve_compiler_path(parse_argv[0], resolved, sizeof(resolved))) {
         return false;
@@ -3037,13 +3287,34 @@ static bool link_libdirs_probe(const char *const *parse_argv, size_t parse_argc,
     bool ok = false;
     uint64_t probe_t0 = fci_now_ns();
     fci_status_t probe_st = fci_proc_run(&spec, &res, NULL);
-    if (link_trace_on()) {
-        fprintf(stderr, "[link-trace] libdirs probe=%.2fms st=%d\n",
-                (double)(fci_now_ns() - probe_t0) / 1e6, (int)probe_st);
-    }
+    link_trace_printf("libdirs probe=%.2fms st=%d\n",
+                      (double)(fci_now_ns() - probe_t0) / 1e6, (int)probe_st);
     if (probe_st == FCI_OK && !res.timed_out &&
         res.exit_code == 0 && res.stdout_buf != NULL && res.stdout_len > 0U) {
         ok = link_libdirs_parse((const char *)res.stdout_buf, res.stdout_len, d);
+    }
+    if (use_cache && probe_st == FCI_OK && !res.timed_out) {
+        if (ok && d->count > 0U) {
+            size_t total = 0U;
+            for (size_t i = 0U; i < d->count; ++i) {
+                total += strlen(d->items[i]) + 1U;
+            }
+            if (total > 0U && total <= (size_t)LINK_PROBE_CACHE_MAX) {
+                uint8_t *buf = (uint8_t *)malloc(total);
+                if (buf != NULL) {
+                    size_t off = 0U;
+                    for (size_t i = 0U; i < d->count; ++i) {
+                        size_t l = strlen(d->items[i]) + 1U;
+                        memcpy(buf + off, d->items[i], l);
+                        off += l;
+                    }
+                    link_probe_cache_store(cache_path, buf, total);
+                    free(buf);
+                }
+            }
+        } else {
+            link_probe_cache_store(cache_path, NULL, 0U);
+        }
     }
     fci_proc_result_free(&res);
     free(args);
@@ -3233,39 +3504,76 @@ static bool link_implicit_driver_lib(const char *const *base_args, size_t base_a
         if (on <= 0 || (size_t)on >= sizeof(opt)) {
             continue;
         }
-        args[n]     = opt;
-        args[n + 1U] = NULL;
-        fci_proc_spec_t spec;
-        memset(&spec, 0, sizeof(spec));
-        spec.argv             = args;
-        spec.argc             = n + 1U;
-        spec.timeout_ms       = 5000U;
-        spec.max_output_bytes = 8192U;
-        fci_proc_result_t res;
-        memset(&res, 0, sizeof(res));
-        uint64_t probe_t0 = fci_now_ns();
-        fci_status_t probe_st = fci_proc_run(&spec, &res, NULL);
-        if (link_trace_on()) {
-            fprintf(stderr, "[link-trace] driver-lib %s%s probe=%.2fms st=%d\n",
-                    name, k_ext[e], (double)(fci_now_ns() - probe_t0) / 1e6,
-                    (int)probe_st);
-        }
-        if (probe_st != FCI_OK || res.timed_out ||
-            res.exit_code != 0 || res.stdout_buf == NULL || res.stdout_len == 0U) {
-            fci_proc_result_free(&res);
-            continue;
-        }
+        char cache_path[FCI_MAX_PATH + 64U];
+        bool use_cache = (g_link_probe_cdir != NULL && g_link_probe_key != NULL &&
+                          link_probe_cache_path(g_link_probe_cdir, g_link_probe_key,
+                                                "lib", name, k_ext[e], cache_path,
+                                                sizeof(cache_path)));
         char   line[FCI_MAX_PATH];
-        size_t llen = 0U;
-        while (llen < res.stdout_len && llen + 1U < sizeof(line) &&
-               res.stdout_buf[llen] != '\n' && res.stdout_buf[llen] != '\r') {
-            line[llen] = res.stdout_buf[llen];
-            llen++;
+        bool   have_line = false;
+        if (use_cache) {
+            uint8_t *data = NULL;
+            size_t   len  = 0U;
+            if (link_probe_cache_load(cache_path, &data, &len)) {
+                if (len == 0U) {
+                    free(data);
+                    continue; /* cached negative probe */
+                }
+                if (len < sizeof(line) && memchr(data, 0, len) == NULL) {
+                    memcpy(line, data, len);
+                    line[len] = '\0';
+                    have_line = true;
+                }
+                free(data);
+            }
         }
-        line[llen] = '\0';
-        fci_proc_result_free(&res);
-        if (llen == 0U || strcmp(line, opt) == 0) {
-            continue;
+        if (have_line) {
+            fci_stat_t st;
+            if (fci_stat(line, &st) != FCI_OK || !st.exists || st.is_dir) {
+                (void)fci_remove_file(cache_path);
+                have_line = false;
+            }
+        }
+        if (!have_line) {
+            args[n]      = opt;
+            args[n + 1U] = NULL;
+            fci_proc_spec_t spec;
+            memset(&spec, 0, sizeof(spec));
+            spec.argv             = args;
+            spec.argc             = n + 1U;
+            spec.timeout_ms       = 5000U;
+            spec.max_output_bytes = 8192U;
+            fci_proc_result_t res;
+            memset(&res, 0, sizeof(res));
+            uint64_t probe_t0 = fci_now_ns();
+            fci_status_t probe_st = fci_proc_run(&spec, &res, NULL);
+            link_trace_printf("driver-lib %s%s probe=%.2fms st=%d\n",
+                              name, k_ext[e],
+                              (double)(fci_now_ns() - probe_t0) / 1e6,
+                              (int)probe_st);
+            if (probe_st != FCI_OK || res.timed_out ||
+                res.exit_code != 0 || res.stdout_buf == NULL ||
+                res.stdout_len == 0U) {
+                fci_proc_result_free(&res);
+                continue;
+            }
+            size_t llen = 0U;
+            while (llen < res.stdout_len && llen + 1U < sizeof(line) &&
+                   res.stdout_buf[llen] != '\n' && res.stdout_buf[llen] != '\r') {
+                line[llen] = res.stdout_buf[llen];
+                llen++;
+            }
+            line[llen] = '\0';
+            fci_proc_result_free(&res);
+            if (llen == 0U || strcmp(line, opt) == 0) {
+                if (use_cache) {
+                    link_probe_cache_store(cache_path, NULL, 0U);
+                }
+                continue;
+            }
+            if (use_cache) {
+                link_probe_cache_store(cache_path, line, llen);
+            }
         }
         fci_stat_t st;
         if (fci_stat(line, &st) != FCI_OK || !st.exists || st.is_dir) {
@@ -3507,6 +3815,10 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
             /* cache hit */
         }
     }
+    if (have_cmd_key) {
+        g_link_probe_cdir = cdir;
+        g_link_probe_key  = &cmd_key;
+    }
     uint64_t t_ih_key = fci_now_ns() - t_ih0;
 
     const char *text = cached_text;
@@ -3524,10 +3836,8 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
         uint64_t sp0 = fci_now_ns();
         fci_status_t spst = fci_proc_run(&spec, &res, NULL);
         t_ih_spawn = fci_now_ns() - sp0;
-        if (link_trace_on()) {
-            fprintf(stderr, "[link-trace] dashhash spawn=%.2fms st=%d\n",
-                    (double)t_ih_spawn / 1e6, (int)spst);
-        }
+        link_trace_printf("dashhash spawn=%.2fms st=%d\n",
+                          (double)t_ih_spawn / 1e6, (int)spst);
         if (spst != FCI_OK || res.timed_out ||
             res.output_truncated || res.exit_code != 0 ||
             res.stderr_buf == NULL || res.stderr_len == 0U ||
@@ -3535,6 +3845,8 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
             fci_proc_result_free(&res);
             free(cached_text);
             free(args);
+            g_link_probe_cdir = NULL;
+            g_link_probe_key  = NULL;
             *ok = false;
             return;
         }
@@ -3593,6 +3905,8 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
         fci_proc_result_free(&res);
         free(cached_text);
         free(args);
+        g_link_probe_cdir = NULL;
+        g_link_probe_key  = NULL;
         *ok = false;
         return;
     }
@@ -3659,9 +3973,9 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
                 fci_blake3_update(h, ld.bytes, 32U);
             } else if (libname[0] != ':' && !herr) {
                 bool fherr = false;
-                (void)link_implicit_driver_lib(args, n + 1U, libname, sc, h, &fherr,
-                                               &resolve);
-                if (fherr) {
+                bool lfound = link_implicit_driver_lib(args, n + 1U, libname, sc, h,
+                                                       &fherr, &resolve);
+                if (fherr || !lfound) {
                     herr = true;
                 }
             }
@@ -3704,18 +4018,18 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
     }
 
     uint64_t t_ih_total = fci_now_ns() - t_ih0;
-    if (link_trace_on()) {
-        fprintf(stderr, "[link-trace] implicit total=%.2fms keyload=%.2f spawn=%.2f rest=%.2f cached=%d textlen=%zu\n",
-                (double)t_ih_total / 1e6, (double)t_ih_key / 1e6,
-                (double)t_ih_spawn / 1e6,
-                (double)(t_ih_total - t_ih_key - t_ih_spawn) / 1e6,
-                cached_text != NULL ? 1 : 0, len);
-    }
+    link_trace_printf("implicit total=%.2fms keyload=%.2f spawn=%.2f rest=%.2f cached=%d textlen=%zu\n",
+                      (double)t_ih_total / 1e6, (double)t_ih_key / 1e6,
+                      (double)t_ih_spawn / 1e6,
+                      (double)(t_ih_total - t_ih_key - t_ih_spawn) / 1e6,
+                      cached_text != NULL ? 1 : 0, len);
     cc_pathvec_free(&ldirs);
     free(synth);
     fci_proc_result_free(&res);
     free(cached_text);
     free(args);
+    g_link_probe_cdir = NULL;
+    g_link_probe_key  = NULL;
     if (!found || herr) {
         *ok = false;
     }
@@ -4143,6 +4457,9 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     resolve.defaults   = &defdirs;
 
     const char *cdir = resolve_cache_dir(opts);
+    if (link_trace_on() && cdir != NULL && strlen(cdir) < sizeof(g_link_trace_dir)) {
+        memcpy(g_link_trace_dir, cdir, strlen(cdir) + 1U);
+    }
     fci_cas_t   cas;
     fci_err_t   cerr;
     fci_err_clear(&cerr);
@@ -4354,19 +4671,27 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
         fci_stat_t fst;
         if (fci_stat(a, &fst) == FCI_OK && fst.exists && !fst.is_dir) {
             fci_digest_t fd;
-            fci_err_t    herr;
-            fci_err_clear(&herr);
-            if (fci_statcache_hash_file(sc, a, &fd, NULL, NULL, &herr) != FCI_OK) {
-                ok = false;
-                break;
+            bool         have_fd = false;
+            if (has_ext(a, ".a") && link_hash_ar_semantic(a, &fd)) {
+                have_fd = true;
+            }
+            if (!have_fd) {
+                fci_err_t herr;
+                fci_err_clear(&herr);
+                if (fci_statcache_hash_file(sc, a, &fd, NULL, NULL, &herr) != FCI_OK) {
+                    ok = false;
+                    break;
+                }
             }
             hash_str(&lh, "input");
             fci_blake3_update(&lh, fd.bytes, 32U);
-            bool refs_herr = false;
-            if (!link_hash_file_refs(a, sc, &lh, &refs_herr, 0U, &resolve) ||
-                refs_herr) {
-                ok = false;
-                break;
+            if (!have_fd) {
+                bool refs_herr = false;
+                if (!link_hash_file_refs(a, sc, &lh, &refs_herr, 0U, &resolve) ||
+                    refs_herr) {
+                    ok = false;
+                    break;
+                }
             }
         } else {
             hash_str(&lh, a);
@@ -4389,12 +4714,10 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
 
     st_local->cacheable     = true;
     st_local->scan_ns       = fci_now_ns() - t_scan;
-    if (link_trace_on()) {
-        fprintf(stderr, "[link-trace] scan total=%.2fms ident=%.2f toolset=%.2f implicit=%.2f argv=%.2f flush=%.2f\n",
-                (double)st_local->scan_ns / 1e6, (double)t_phase_ident / 1e6,
-                (double)t_phase_toolset / 1e6, (double)t_phase_implicit / 1e6,
-                (double)t_phase_argv / 1e6, (double)t_flush / 1e6);
-    }
+    link_trace_printf("scan total=%.2fms ident=%.2f toolset=%.2f implicit=%.2f argv=%.2f flush=%.2f\n",
+                      (double)st_local->scan_ns / 1e6, (double)t_phase_ident / 1e6,
+                      (double)t_phase_toolset / 1e6, (double)t_phase_implicit / 1e6,
+                      (double)t_phase_argv / 1e6, (double)t_flush / 1e6);
     st_local->headers_hashed = input_count;
 
     *rc_out = exec_with_blob_cache(opts, argv, argc, "link", link_out,

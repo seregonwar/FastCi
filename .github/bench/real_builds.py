@@ -254,6 +254,32 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
                     sys.stderr.write(f"[DEBUG] {tag} link stats: " + " | ".join(ll[-8:]) + "\n")
                 ld = os.path.join(cdir, "linkdirs")
                 sys.stderr.write(f"[DEBUG] {tag} linkdirs: {sorted(os.listdir(ld)) if os.path.isdir(ld) else None}\n")
+                tr = os.path.join(cdir, "linktrace.log")
+                if os.path.isfile(tr):
+                    with open(tr, "r", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            sys.stderr.write(f"[LTRACE {tag}] {line.rstrip()}\n")
+                if os.path.isfile(sl):
+                    agg = {}
+                    with open(sl, "r", encoding="utf-8", errors="replace") as f:
+                        for line in f:
+                            parts = line.rstrip("\n").split("\t")
+                            if len(parts) < 5:
+                                continue
+                            try:
+                                ex, tot = int(parts[3]), int(parts[4])
+                            except ValueError:
+                                continue
+                            a = agg.setdefault((parts[1], parts[2]), [0, 0, 0, 0])
+                            a[0] += 1
+                            a[1] += ex
+                            a[2] += tot
+                            a[3] = max(a[3], tot)
+                    txt = "; ".join(
+                        f"{k[0]}/{k[1]} n={v[0]} exec={v[1]/1e6:.1f} total={v[2]/1e6:.1f} max={v[3]/1e6:.1f}"
+                        for k, v in sorted(agg.items())
+                    )
+                    sys.stderr.write(f"[DEBUG] {tag} stats: {txt}\n")
                 import hashlib
                 for rel in ("libfci_core.a", os.path.join("CMakeFiles", "fci_app.dir", "src", "main.c.o")):
                     p = os.path.join(bdir, rel)
