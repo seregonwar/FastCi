@@ -72,8 +72,8 @@ byte-identical result.
 | 4.12 `-march=native` | objects shared across CPUs | **Gestito (bail)** | `test_arch_identity_and_native_cpu_guard` | `bd2a956` |
 | 4.10 false direct-mode headers | header found in wrong dir | **Gestito**: compiler-exact deps + hot-directory name hashes | `test_has_include_not_stale`, `test_framework_include_cache` | `bd2a956` |
 | 4.10 `-fprofile-arcs` object path | `.gcno` path not in key | **Gestito (bail)**: coverage/profile flags | `test_profile_use_flag_not_cached` | `bd2a956` |
-| 4.8.3 hard-link bookkeeping | wrong size/count stats | **Non applicabile**: statistics-only bug, not returned bytes | — | — |
-| 4.7 debug filename timestamps | overwritten debug files | **Non applicabile**: FastCi has no ccache `debug` file layout | — | — |
+| 4.8.3 hard-link bookkeeping | wrong size/count stats | **Non applicable**: statistics-only bug, not returned bytes | — | — |
+| 4.7 debug filename timestamps | overwritten debug files | **Non applicable**: FastCi has no ccache `debug` file layout | — | — |
 | 4.6.2 inline `__asm__(".incbin" "file")` | file not in key | **Gestito (bail)** | `test_inline_asm_file_directive_not_cached` | `bd2a956` |
 | 4.6 `.incbin` false positives | over-invalidation only | **Gestito**: safety scan recognizes directives, no false hits | `test_dep_scan_incbin_variants` | `bd2a956` |
 | 4.4 `-fprofile-generate` relative paths | stale profile paths | **Gestito (bail)** | `test_profile_use_flag_not_cached` | `bd2a956` |
@@ -84,15 +84,15 @@ byte-identical result.
 | 3.7.7 `-MD`/`-MMD` object location | wrong target in depfile | **Gestito**: depfile path/key derived from object; restored with object | `test_implicit_depfile_cached`, `test_compiler_parity` | `bd2a956` |
 | 3.7.6 file-macro sloppiness | identical sources in different dirs collide | **Gestito**: source path spelling always hashed | `test_source_path_spelling_not_stale` | `bd2a956` |
 | 3.7 `-gsplit-dwarf`/`-fdebug-prefix-map` | `.dwo` link or prefix map stale | **Gestito**: `-gsplit-dwarf` bails; prefix-map flags and cwd hashed | `test_asm_listing_not_cached`, `test_debug_info_cwd_not_stale` | `bd2a956` |
-| 3.7 manifest LRU marking | manifests evicted early | **Non applicabile**: cleanup performance only | — | — |
+| 3.7 manifest LRU marking | manifests evicted early | **Non applicable**: cleanup performance only | — | — |
 | 3.6 `LANG`/locale in hash | localized diagnostics replayed wrong | **Gestito**: locale/diagnostic env hashed | `test_locale_env_cache_key` | `bd2a956` |
 | 3.6 `__DATE__` substring | false positive only | **Gestito**: token-aware safety scan (over-approximates) | `test_time_macro_header_not_cached`, `test_time_macro_from_define_not_cached` | `bd2a956` |
 | 3.5 sanitizer blacklist content | ignore-list change ignored | **Gestito (bail)**: sanitizer blacklists/ignorelists | `test_ccache_unmodeled_file_flags_not_cached` | `ca47c28`, `6aa8908` |
 | 3.4.2 `.gch` directory | PCH directory not hashed | **Gestito**: file form hashed; multi-variant `.gch/` directory bails | `test_implicit_gch_not_stale` | `0c04c48` |
 | 3.2.7 missing option argument | option/value shift false hit | **Gestito**: recognized value-taking flags bail when the value is missing; unknown failures are never stored | `test_ccache_unmodeled_file_flags_not_cached` | `bd2a956`, `6aa8908` |
-| 3.2.6 / 3.1.12 `CCACHE_BASEDIR` symlink | rewritten path picks wrong header | **Non applicabile**: FastCi does not rewrite paths into a base dir | — | — |
+| 3.2.6 / 3.1.12 `CCACHE_BASEDIR` symlink | rewritten path picks wrong header | **Non applicable**: FastCi does not rewrite paths into a base dir | — | — |
 | 3.2.5 stale NFS handles | stale metadata | **Gestito**: `sample`/`strict` verification; local compiler-wrapper default `fast` uses exact ctime/inode metadata + recent-file MAC and Windows upgrades to `sample` | `test_statcache_and_fast_io` | `49fa2c0` |
-| 3.1.11 `'"' /*` source scanning | comment/string confuses include scanner | **Non applicabile**: cold paths use compiler output, not source include parsing | — | — |
+| 3.1.11 `'"' /*` source scanning | comment/string confuses include scanner | **Non applicable**: cold paths use compiler output, not source include parsing | — | — |
 | 3.1.8 Clang plugins | plugin update not hashed | **Gestito (bail)**: `-fplugin`/`-fpass-plugin`/`-Xclang` plugin flags | `test_ccache_unmodeled_file_flags_not_cached`, `test_xclang_file_flag_not_cached` | `ca47c28`, `6aa8908` |
 | 3.1.7 `CPATH` / `C_INCLUDE_PATH` | env include change ignored | **Gestito**: env paths hashed and scanned | `test_env_include_paths_depscan_and_ccache` | `bd2a956` |
 | GitHub #184 | PCH causes wrong rebuilds | **Gestito**: same PCH fix as 4.14.3/4.2 | `test_implicit_gch_not_stale` | `0c04c48` |
