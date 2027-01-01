@@ -225,6 +225,12 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
     if (rel_path == NULL || rel_path[0] == '!') {
         return FCI_OK;
     }
+    /* Skip excluded explicit files/directories before stat/hash so an excluded
+     * missing path is not a job failure and its path never enters the key. */
+    if (!has_glob_chars(rel_path) &&
+        is_excluded_by(all_patterns, all_count, rel_path)) {
+        return FCI_OK;
+    }
 
     if (has_glob_chars(rel_path)) {
         char prefix[FCI_MAX_PATH];
@@ -364,9 +370,6 @@ static fci_status_t hash_path_entry(fci_blake3_t *h, fci_statcache_t *sc,
         }
         fci_str_list_free(&files);
     } else {
-        if (is_excluded_by(all_patterns, all_count, rel_path)) {
-            return FCI_OK;
-        }
         fci_statcache_verify_t vmode = (force_strict || is_critical_input(job, rel_path))
                                        ? FCI_STATCACHE_STRICT
                                        : verify;

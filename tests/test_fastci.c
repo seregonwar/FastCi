@@ -28753,6 +28753,237 @@ static void test_dist_safety_audit(void) {
     }
 }
 
+#if defined(FCI_OS_WINDOWS)
+/* Windows fci_getenv caches UTF-8 copies per thread; the old 64-slot ring
+ * freed the oldest buffer, invalidating pointers callers still held. */
+static void test_win_getenv_cache_stability(void) {
+    enum { PROBE_N = 160 };
+    static test_env_slot_t slots[PROBE_N];
+    static char names[PROBE_N][40];
+    static char vals[PROBE_N][40];
+    for (size_t i = 0; i < PROBE_N; ++i) {
+        (void)snprintf(names[i], sizeof(names[i]), "FASTCI_ENV_CACHE_PROBE_%zu", i);
+        slots[i].name = names[i];
+    }
+    test_env_save_all(slots, PROBE_N);
+    for (size_t i = 0; i < PROBE_N; ++i) {
+        (void)snprintf(vals[i], sizeof(vals[i]), "probe-value-%03zu", i);
+        test_env_set_var(names[i], vals[i]);
+    }
+    const char *first = fci_getenv(names[0]);
+    EXPECT_TRUE(first != NULL && strcmp(first, vals[0]) == 0);
+    for (size_t i = 1; i < PROBE_N; ++i) {
+        const char *v = fci_getenv(names[i]);
+        EXPECT_TRUE(v != NULL && strcmp(v, vals[i]) == 0);
+    }
+    EXPECT_TRUE(strcmp(first, vals[0]) == 0);
+    EXPECT_TRUE(fci_getenv(names[0]) == first);
+    test_env_restore_all(slots, PROBE_N);
+}
+#endif
+
+#if !defined(FCI_OS_WINDOWS)
+/* Captured POSIX children must get /dev/null stdin instead of inheriting the
+ * parent's stdin (or blocking on an interactive terminal). */
+static void test_posix_child_stdin_devnull(void) {
+    int p[2];
+    if (pipe(p) != 0) return;
+    const char *junk = "PARENT-STDIN-DATA\n";
+    ssize_t wn = write(p[1], junk, strlen(junk));
+    (void)close(p[1]);
+    if (wn != (ssize_t)strlen(junk)) {
+        (void)close(p[0]);
+        return;
+    }
+    int saved = dup(STDIN_FILENO);
+    if (saved < 0) {
+        (void)close(p[0]);
+        return;
+    }
+    if (dup2(p[0], STDIN_FILENO) < 0) {
+        (void)close(p[0]);
+        (void)close(saved);
+        return;
+    }
+    (void)close(p[0]);
+    const char *argv[3] = {"sh", "-c", "cat; echo CHILD-STDIN-EOF"};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 3U;
+    spec.timeout_ms       = 4000U;
+    spec.max_output_bytes = 64U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_status_t st = fci_proc_run(&spec, &res, &err);
+    bool ok = (st == FCI_OK && !res.timed_out && res.exit_code == 0);
+    bool saw_eof = (res.stdout_buf != NULL &&
+                    strstr(res.stdout_buf, "CHILD-STDIN-EOF") != NULL);
+    bool saw_parent = (res.stdout_buf != NULL &&
+                       strstr(res.stdout_buf, "PARENT-STDIN-DATA") != NULL);
+    fci_proc_result_free(&res);
+    (void)dup2(saved, STDIN_FILENO);
+    (void)close(saved);
+    EXPECT_TRUE(ok);
+    EXPECT_TRUE(saw_eof);
+    EXPECT_TRUE(!saw_parent);
+}
+#endif
+
+/* Excluded explicit inputs must be skipped before stat/hash so an excluded
+ * missing path does not fail the job and its path never enters the key. */
+static void test_sched_excluded_missing_input(void) {
+    char root[FCI_MAX_PATH], src_dir[FCI_MAX_PATH], src_file[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_excl_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_path_join(src_dir, sizeof(src_dir), root, "src"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src_file, sizeof(src_file), src_dir, "optional.c"), FCI_OK);
+    static const char k_json[] =
+        "{"
+        "  \"name\": \"excluded-input-test\","
+        "  \"cache_dir\": \".cache\","
+        "  \"jobs\": [{"
+        "    \"id\": \"probe\","
+        "    \"shell\": \"whoami\","
+        "    \"inputs\": [\"src/optional.c\", \"!src/optional.c\"]"
+        "  }]"
+        "}";
+    fci_pipeline_t p;
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_json, sizeof(k_json) - 1U, root, &p, &err),
+                  FCI_OK);
+    fci_sched_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.max_workers = 1U;
+    sopts.use_cache   = true;
+    sopts.fail_fast   = true;
+    fci_run_summary_t s1, s2;
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s1, &err), FCI_OK);
+    EXPECT_TRUE(s1.success);
+    EXPECT_EQ_U64(s1.jobs_passed, 1U);
+    fci_run_summary_free(&s1);
+    /* Creating the excluded file afterwards must not change the key. */
+    EXPECT_EQ_U64(fci_mkdir_p(src_dir, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src_file, "int x;\n", 7U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s2, &err), FCI_OK);
+    EXPECT_TRUE(s2.success);
+    EXPECT_EQ_U64(s2.jobs_cached, 1U);
+    fci_run_summary_free(&s2);
+    fci_pipeline_destroy(&p);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* `fastci cache` must reject invalid/missing option values instead of silently
+ * running GC with 0 MiB or clearing the default cache directory. */
+static void test_cache_cli_option_validation(void) {
+#if defined(FASTCI_TEST_BIN)
+    char root[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_cachecli_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cache, 1U, &err), FCI_OK);
+    fci_digest_t key;
+    fci_blake3("cache-cli-keep-key", 19U, &key);
+    EXPECT_EQ_U64(fci_cas_put_blob_mem(&cas, &key, "keep", 4U, &err), FCI_OK);
+    EXPECT_TRUE(fci_cas_has_blob(&cas, &key));
+
+    char *out_buf = NULL, *err_buf = NULL;
+    size_t out_len = 0U, err_len = 0U;
+    const char *argv_bad[7] = {FASTCI_TEST_BIN, "cache", "gc", "--cache-dir", cache,
+                               "--max-mb", "abc"};
+    int rc = init_test_cli(argv_bad, 7U, &out_buf, &out_len, &err_buf, &err_len);
+    free(out_buf); free(err_buf);
+    out_buf = NULL; err_buf = NULL;
+    EXPECT_EQ_U64((uint64_t)(int64_t)rc, 2U);
+    EXPECT_TRUE(fci_cas_has_blob(&cas, &key));
+
+    const char *argv_missing[4] = {FASTCI_TEST_BIN, "cache", "clear", "--cache-dir"};
+    rc = init_test_cli(argv_missing, 4U, &out_buf, &out_len, &err_buf, &err_len);
+    free(out_buf); free(err_buf);
+    out_buf = NULL; err_buf = NULL;
+    EXPECT_EQ_U64((uint64_t)(int64_t)rc, 2U);
+    EXPECT_TRUE(fci_cas_has_blob(&cas, &key));
+
+    const char *argv_unknown[4] = {FASTCI_TEST_BIN, "cache", "stats", "--bogus"};
+    rc = init_test_cli(argv_unknown, 4U, &out_buf, &out_len, &err_buf, &err_len);
+    free(out_buf); free(err_buf);
+    out_buf = NULL; err_buf = NULL;
+    EXPECT_EQ_U64((uint64_t)(int64_t)rc, 2U);
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+#if !defined(FCI_OS_WINDOWS)
+/* fci_sock_send_all_deadline must not block in send() past its absolute
+ * deadline when the peer stops reading and the socket buffer fills. */
+static void test_net_send_deadline_nonblocking(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return;
+    int small = 4096;
+    (void)setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, (const char *)&small, sizeof(small));
+    (void)setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, (const char *)&small, sizeof(small));
+    fci_sock_set_timeouts(sv[0], 5000U);
+    (void)fci_sock_set_nonblock(sv[0], false);
+    size_t   len = 8U * 1024U * 1024U;
+    uint8_t *buf = (uint8_t *)malloc(len);
+    if (buf == NULL) {
+        (void)close(sv[0]); (void)close(sv[1]);
+        return;
+    }
+    memset(buf, 0x5A, len);
+    uint64_t deadline = fci_now_ns() + 150ULL * 1000000ULL;
+    uint64_t t0 = fci_now_ns();
+    fci_net_io_result_t rc = fci_sock_send_all_deadline(sv[0], buf, len, deadline);
+    uint64_t elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+    (void)close(sv[0]);
+    (void)close(sv[1]);
+    free(buf);
+    EXPECT_EQ_U64((uint64_t)rc, (uint64_t)FCI_NET_IO_TIMEOUT);
+    EXPECT_TRUE(elapsed_ms < 2500ULL);
+}
+#endif
+
+#if defined(FCI_OS_WINDOWS)
+/* Windows must resolve a relative executable containing a separator against
+ * the child cwd (CreateProcess resolves it against the parent cwd otherwise). */
+static void test_win_relative_exe_resolved_against_cwd(void) {
+    char cwd[FCI_MAX_PATH], root[FCI_MAX_PATH], work[FCI_MAX_PATH], tool[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), &err), FCI_OK);
+    char rel[64];
+    (void)snprintf(rel, sizeof(rel), ".fastci_t_relexe_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(root, sizeof(root), cwd, rel), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(work, sizeof(work), root, "work"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(tool, sizeof(tool), work, "tool.exe"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(work, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_copy_file(FASTCI_TEST_BIN, tool, &err), FCI_OK);
+    const char *argv[3] = {"./tool.exe", "version"};
+    fci_proc_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.argv             = argv;
+    spec.argc             = 2U;
+    spec.cwd              = work;
+    spec.timeout_ms       = 30000U;
+    spec.max_output_bytes = 64U * 1024U;
+    fci_proc_result_t res;
+    memset(&res, 0, sizeof(res));
+    fci_status_t st = fci_proc_run(&spec, &res, &err);
+    bool ok = (st == FCI_OK && res.exit_code == 0 && res.stdout_buf != NULL &&
+               strstr(res.stdout_buf, "FastCi") != NULL);
+    fci_proc_result_free(&res);
+    (void)fci_remove_tree(root, NULL);
+    EXPECT_TRUE(ok);
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -29037,6 +29268,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_direct_spawn_and_statcache_sched);
     RUN_TEST(test_sched_rust_opaque_scan_deps_uncacheable);
 #if defined(FCI_OS_WINDOWS)
+    RUN_TEST(test_win_getenv_cache_stability);
+    RUN_TEST(test_win_relative_exe_resolved_against_cwd);
     RUN_TEST(test_windows_child_path_resolution);
     RUN_TEST(test_windows_remove_tree_retries_transient_locks);
     RUN_TEST(test_windows_utf8_paths);
@@ -29052,6 +29285,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_posix_file_lock_serializes_threads);
     RUN_TEST(test_posix_fopen_exclusive_fdopen_failure_cleanup);
     RUN_TEST(test_posix_remove_tree_symlink_safety);
+    RUN_TEST(test_posix_child_stdin_devnull);
+    RUN_TEST(test_net_send_deadline_nonblocking);
 #endif
     RUN_TEST(test_multilang_wrap_cache);
     RUN_TEST(test_statcache_v2_tamper_and_critical_inputs);
@@ -29154,6 +29389,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_perf_bottlenecks_dag_cond_and_remote_pool);
     RUN_TEST(test_arch_security_hardening_all_five);
     RUN_TEST(test_dotdot_path_false_positives_and_parent_refs);
+    RUN_TEST(test_sched_excluded_missing_input);
+    RUN_TEST(test_cache_cli_option_validation);
     RUN_TEST(test_compiler_exact_deps_kbuild_and_cow);
     RUN_TEST(test_remote_backend_redis_mock);
     RUN_TEST(test_remote_backend_s3_mock);
