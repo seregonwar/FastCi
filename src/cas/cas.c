@@ -629,6 +629,20 @@ static fci_status_t copy_tree(const char *src, const char *dst, uint64_t *bytes_
     if (fci_stat(src, &st) != FCI_OK || !st.exists) {
         return fci_err_set(err, FCI_ERR_NOTFOUND, "output path missing: %s", src);
     }
+    /* The archive format stores regular files only and the tree walker skips
+     * links. Silently dropping symlinks (for example versioned shared-library
+     * links in build trees) would restore an incomplete output tree on cache
+     * hits, so fail closed and leave the job uncached instead. */
+    bool         has_link = false;
+    fci_status_t link_st  = fci_path_tree_has_link(src, &has_link, err);
+    if (link_st != FCI_OK) {
+        return link_st;
+    }
+    if (has_link) {
+        return fci_err_set(err, FCI_ERR_UNSUP,
+                           "output contains a symlink or junction; refusing to "
+                           "archive incomplete output: %s", src);
+    }
     if (!st.is_dir) {
         fci_status_t rc = fci_link_or_copy_file(src, dst, err);
         if (rc == FCI_OK && bytes_copied != NULL) {

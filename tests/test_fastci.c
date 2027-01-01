@@ -8853,6 +8853,72 @@ static void test_direct_spawn_and_statcache_sched(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Regression: computed Rust include!/env! operands (rust_env_opaque) must make
+ * pipeline actions uncacheable instead of hashing a partial dependency graph
+ * (a computed include! file was never scanned, so edits could serve stale
+ * outputs). */
+static void test_sched_rust_opaque_scan_deps_uncacheable(void) {
+    char root[FCI_MAX_PATH], src_dir[FCI_MAX_PATH], main_rs[FCI_MAX_PATH], gen_rs[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_rustopq_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_path_join(src_dir, sizeof(src_dir), root, "src"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_rs, sizeof(main_rs), src_dir, "main.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(gen_rs,  sizeof(gen_rs),  src_dir, "generated.rs"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(src_dir, &err), FCI_OK);
+    static const char k_main[] =
+        "include!(concat!(\"src/\", \"generated.rs\"));\n"
+        "fn main() {}\n";
+    static const char k_gen[] = "pub fn gen() -> u32 { 1 }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(main_rs, k_main, sizeof(k_main) - 1U, 0644U, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(gen_rs, k_gen, sizeof(k_gen) - 1U, 0644U, &err),
+                  FCI_OK);
+
+    static const char k_json[] =
+        "{"
+        "  \"name\": \"rust-opaque-test\","
+        "  \"cache_dir\": \".cache\","
+        "  \"jobs\": [{"
+        "    \"id\": \"rust-opaque\","
+        "    \"shell\": \"whoami\","
+        "    \"inputs\": [\"src/main.rs\"],"
+        "    \"scan_deps\": [\"src/main.rs\"],"
+        "    \"lang\": \"rust\","
+        "    \"search_dirs\": [\"src\"]"
+        "  }]"
+        "}";
+    fci_pipeline_t p;
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_json, sizeof(k_json) - 1U, root, &p, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(p.jobs[0].scan_deps_lang, FCI_LANG_RUST);
+
+    fci_sched_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.max_workers = 1U;
+    sopts.use_cache   = true;
+    sopts.fail_fast   = true;
+
+    fci_run_summary_t s1;
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s1, &err), FCI_OK);
+    EXPECT_TRUE(s1.success);
+    EXPECT_EQ_U64(s1.jobs_passed, 1U);
+    EXPECT_EQ_U64(s1.jobs_cached, 0U);
+    fci_run_summary_free(&s1);
+
+    /* Opaque computed include! must stay uncached on every run. */
+    fci_run_summary_t s2;
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s2, &err), FCI_OK);
+    EXPECT_TRUE(s2.success);
+    EXPECT_EQ_U64(s2.jobs_passed, 1U);
+    EXPECT_EQ_U64(s2.jobs_cached, 0U);
+    fci_run_summary_free(&s2);
+
+    fci_pipeline_destroy(&p);
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* ---- 12. Multi-language compiler wrapper (simulated rustc / RUSTC_WRAPPER & esbuild) ---- */
 static void test_multilang_wrap_cache(void) {
 #if !defined(FCI_OS_WINDOWS)
@@ -17689,6 +17755,93 @@ static void test_cas_gc_preserves_quarantine(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Regression: CAS archives store regular files only. An output tree containing
+ * a symlink/junction must fail closed instead of silently omitting the link and
+ * restoring an incomplete tree on a cache hit. */
+static void test_cas_put_rejects_symlink_outputs(void) {
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], ws[FCI_MAX_PATH], out_dir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_symcas_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(out_dir, sizeof(out_dir), ws, "out"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(out_dir, &err), FCI_OK);
+
+    char real_file[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(real_file, sizeof(real_file), out_dir, "real.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(real_file, "real\n", 5U, 0644U, &err), FCI_OK);
+
+#if defined(FCI_OS_WINDOWS)
+    char sub_dir[FCI_MAX_PATH], sub_file[FCI_MAX_PATH], link_rel[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(sub_dir, sizeof(sub_dir), out_dir, "sub"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(sub_dir, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(sub_file, sizeof(sub_file), sub_dir, "item.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(sub_file, "item\n", 5U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(link_rel, sizeof(link_rel), out_dir, "linked"), FCI_OK);
+    char cwd[FCI_MAX_PATH], abs_sub[FCI_MAX_PATH], abs_link[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), &err), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(abs_sub, sizeof(abs_sub), cwd, sub_dir), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(abs_link, sizeof(abs_link), cwd, link_rel), FCI_OK);
+    for (char *p = abs_sub; *p != '\0'; ++p) if (*p == '/') *p = '\\';
+    for (char *p = abs_link; *p != '\0'; ++p) if (*p == '/') *p = '\\';
+    {
+        const char *a[6] = {"cmd", "/c", "mklink", "/J", abs_link, abs_sub};
+        fci_proc_spec_t ps;
+        fci_proc_result_t pr;
+        memset(&ps, 0, sizeof(ps));
+        ps.argv = a;
+        ps.argc = 6U;
+        EXPECT_EQ_U64(fci_proc_run(&ps, &pr, &err), FCI_OK);
+        EXPECT_EQ_U64((uint64_t)pr.exit_code, 0U);
+        fci_proc_result_free(&pr);
+    }
+    const char *single_outs[1] = {"out/linked"};
+#else
+    char link_path[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(link_path, sizeof(link_path), out_dir, "real-link.txt"), FCI_OK);
+    EXPECT_TRUE(symlink("real.txt", link_path) == 0);
+    const char *single_outs[1] = {"out/real-link.txt"};
+#endif
+
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 1U, &err), FCI_OK);
+    fci_digest_t key;
+    fci_blake3("cas-symlink-output-key", 22U, &key);
+    const char *outs[1] = {"out"};
+    uint64_t    arch = 0U;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "symlink-job", ws, outs, 1U, 0, 1ULL,
+                             "", 0U, "", 0U, &arch, &err),
+                  (uint64_t)(int64_t)FCI_ERR_UNSUP);
+    EXPECT_TRUE(strstr(err.msg, "symlink") != NULL || strstr(err.msg, "junction") != NULL);
+    fci_cas_restore_t rest;
+    memset(&rest, 0, sizeof(rest));
+    EXPECT_EQ_U64(fci_cas_get(&cas, &key, ws, &rest, &err), FCI_OK);
+    EXPECT_TRUE(!rest.hit);
+    fci_cas_restore_free(&rest);
+
+    fci_digest_t key2;
+    fci_blake3("cas-symlink-single-key", 23U, &key2);
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key2, "symlink-file-job", ws, single_outs, 1U, 0, 1ULL,
+                             "", 0U, "", 0U, &arch, &err),
+                  (uint64_t)(int64_t)FCI_ERR_UNSUP);
+
+    /* Without the link the same output stores normally. */
+#if defined(FCI_OS_WINDOWS)
+    (void)fci_remove_tree(link_rel, NULL);
+#else
+    (void)unlink(link_path);
+#endif
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "symlink-job-fixed", ws, outs, 1U, 0, 1ULL,
+                             "", 0U, "", 0U, &arch, &err),
+                  FCI_OK);
+    (void)fci_remove_tree(root, NULL);
+}
+
 /* #120 bug #12: fci_restore_file must atomically replace dst without mutating hardlinks */
 static void test_restore_file_atomic_preserves_hardlink(void) {
     char root[FCI_MAX_PATH], src1[FCI_MAX_PATH], src2[FCI_MAX_PATH];
@@ -18573,16 +18726,34 @@ static void test_dep_scanner_language_forms(void) {
         "@_exported import Other\n"
         "public import Third\n", &err);
     test_dep_write_rel(root, "Sources/Lib/Lib.swift", "public struct Thing {}\n", &err);
+    test_dep_write_rel(root, "Sources/Lib/Utils/Add.swift",
+        "public func add() -> Int { 1 }\n", &err);
     test_dep_write_rel(root, "Sources/Other/O.swift", "public struct O {}\n", &err);
     test_dep_write_rel(root, "Sources/Third/T.swift", "public struct T {}\n", &err);
+    test_dep_write_rel(root, "Sources/App/Views/View.swift",
+        "public struct View {}\n", &err);
     {
         const char *sw_ent[1] = {"Sources/App/App.swift"};
         fci_dep_scan_result_t s1, s2;
         EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_SWIFT, root, sw_ent, 1U, NULL, 0U,
                                    NULL, false, &s1, &err), FCI_OK);
-        EXPECT_EQ_U64(s1.files_scanned, 4U);
+        EXPECT_EQ_U64(s1.files_scanned, 6U);
         test_dep_write_rel(root, "Sources/Lib/Lib.swift",
             "public struct Thing { var v = 1 }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_SWIFT, root, sw_ent, 1U, NULL, 0U,
+                                   NULL, false, &s2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&s1.combined_digest, &s2.combined_digest));
+        /* Nested source inside an imported module changes the digest. */
+        fci_dep_scan_result_free(&s1);
+        test_dep_write_rel(root, "Sources/Lib/Utils/Add.swift",
+            "public func add() -> Int { 2 }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_SWIFT, root, sw_ent, 1U, NULL, 0U,
+                                   NULL, false, &s1, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&s2.combined_digest, &s1.combined_digest));
+        /* Nested source inside the entry module changes the digest too. */
+        fci_dep_scan_result_free(&s2);
+        test_dep_write_rel(root, "Sources/App/Views/View.swift",
+            "public struct View { var x = 1 }\n", &err);
         EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_SWIFT, root, sw_ent, 1U, NULL, 0U,
                                    NULL, false, &s2, &err), FCI_OK);
         EXPECT_TRUE(!fci_digest_eq(&s1.combined_digest, &s2.combined_digest));
@@ -22897,6 +23068,16 @@ static bool init_test_job_has_item(const char *const *items, size_t count,
     return false;
 }
 
+/* True when at least one non-exclusion job input matches `rel_path`. */
+static bool init_test_job_matches_path(const fci_job_t *j, const char *rel_path) {
+    for (size_t i = 0U; i < j->inputs_count; ++i) {
+        const char *pat = j->inputs[i];
+        if (pat == NULL || pat[0] == '!') continue;
+        if (strcmp(pat, rel_path) == 0 || fci_glob_match(pat, rel_path)) return true;
+    }
+    return false;
+}
+
 static bool init_test_json_bool(JsonValue *obj, const char *key, bool *out) {
     JsonValue *v = NULL;
     if (obj == NULL || json_obj_get(obj, key, &v) != JSON_OK) return false;
@@ -23716,6 +23897,67 @@ static void test_init_scan_refined_manifest_details(void) {
                                           j->outputs_count, "NetLib/bin"));
         EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
                                           j->outputs_count, "NetLib/obj"));
+    }
+    fci_pipeline_destroy(&p);
+    free(mj);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
+/* Regression: generated globs must match files whose extension, directory or
+ * nested build-file casing differs from the canonical lowercase spelling
+ * (for example main.C, App.TSX under Src/, or a lowercase nested
+ * cmakelists.txt), because glob matching is case-sensitive. */
+static void test_init_scan_case_correct_globs(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    fci_err_t err;
+    fci_init_report_t r;
+    init_test_root(root, sizeof(root), "caseglob");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    init_test_write(root, "ws/CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n");
+    init_test_write(root, "ws/sub/cmakelists.txt", "add_library(extra extra.cpp)\n");
+    init_test_write(root, "ws/main.C", "int main() { return 0; }\n");
+    init_test_write(root, "ws/Src/Lib.CPP", "int lib() { return 1; }\n");
+    init_test_write(root, "ws/Include/API.H", "#define API 1\n");
+    init_test_write(root, "ws/package.json",
+                    "{\"name\":\"demo\",\"scripts\":{\"build\":\"tsc -p tsconfig.json\"}}\n");
+    init_test_write(root, "ws/Src/App.TSX", "export const App = () => null;\n");
+    init_test_write(root, "ws/Public/logo.PNG", "png\n");
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    char *mj = NULL;
+    size_t mjl = 0U;
+    EXPECT_EQ_U64(fci_init_manifest_json(&r, &mj, &mjl, &err), FCI_OK);
+    fci_pipeline_t p;
+    memset(&p, 0, sizeof(p));
+    EXPECT_EQ_U64(fci_manifest_parse_mem(mj, mjl, ws, &p, &err), FCI_OK);
+
+    int32_t ci = fci_pipeline_find_job(&p, "c-build");
+    EXPECT_TRUE(ci >= 0);
+    if (ci >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)ci];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.c"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.C"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.CPP"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.H"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "**/cmakelists.txt"));
+        EXPECT_TRUE(init_test_job_matches_path(j, "main.C"));
+        EXPECT_TRUE(init_test_job_matches_path(j, "Src/Lib.CPP"));
+        EXPECT_TRUE(init_test_job_matches_path(j, "Include/API.H"));
+        EXPECT_TRUE(init_test_job_matches_path(j, "sub/cmakelists.txt"));
+    }
+    int32_t ji = fci_pipeline_find_job(&p, "js-build");
+    EXPECT_TRUE(ji >= 0);
+    if (ji >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)ji];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.tsx"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.TSX"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.PNG"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/Src/**"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/Public/**"));
+        EXPECT_TRUE(init_test_job_matches_path(j, "Src/App.TSX"));
+        EXPECT_TRUE(init_test_job_matches_path(j, "Public/logo.PNG"));
     }
     fci_pipeline_destroy(&p);
     free(mj);
@@ -29003,6 +29245,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_multilang_dep_scanner);
     RUN_TEST(test_rust_multiline_dep_tokens);
     RUN_TEST(test_direct_spawn_and_statcache_sched);
+    RUN_TEST(test_sched_rust_opaque_scan_deps_uncacheable);
 #if defined(FCI_OS_WINDOWS)
     RUN_TEST(test_windows_child_path_resolution);
     RUN_TEST(test_windows_remove_tree_retries_transient_locks);
@@ -29091,6 +29334,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_cas_quarantine_corrupt_metadata_and_mismatch);
     RUN_TEST(test_cas_quarantine_explicit_and_idempotent);
     RUN_TEST(test_cas_gc_preserves_quarantine);
+    RUN_TEST(test_cas_put_rejects_symlink_outputs);
     RUN_TEST(test_restore_file_atomic_preserves_hardlink);
     RUN_TEST(test_proc_run_env_path_and_cwd_resolution);
     RUN_TEST(test_dep_scan_asm_transitive_headers);
@@ -29130,6 +29374,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_init_scan_make_meson_ninja_xcode);
     RUN_TEST(test_init_scan_other_ecosystems);
     RUN_TEST(test_init_scan_refined_manifest_details);
+    RUN_TEST(test_init_scan_case_correct_globs);
     RUN_TEST(test_init_scan_package_scripts);
     RUN_TEST(test_init_scan_package_script_order);
     RUN_TEST(test_init_scan_existing_manifest);
