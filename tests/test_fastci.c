@@ -2916,6 +2916,182 @@ static void test_link_cache_thin_archive(void) {
 #endif
 }
 
+/* ---- 8g3. ar member header metadata (timestamps) must not bust link cache ---- */
+static void test_link_cache_archive_metadata_ignored(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *ar = fci_getenv("AR");
+    if (ar == NULL || ar[0] == '\0') ar = "ar";
+    const char *probe_cc[2] = {cc, "--version"};
+    const char *probe_ar[2] = {ar, "--version"};
+    if (!link_test_run(probe_cc, 2U) || !link_test_run(probe_ar, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], dep_src[FCI_MAX_PATH];
+    char dep_obj[FCI_MAX_PATH], libdep[FCI_MAX_PATH], main_src[FCI_MAX_PATH];
+    char main_obj[FCI_MAX_PATH], app[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_armeta_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), root, "dep.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_obj, sizeof(dep_obj), root, "dep.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(libdep, sizeof(libdep), root, "libdep.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *dep1 = "int dep(void) { return 1; }\n";
+    const char *dep2 = "int dep(void) { return 2; }\n";
+    const char *main_text = "int dep(void); int main(void) { return dep() == 1 ? 0 : 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_text, strlen(main_text), 0644U, &err), FCI_OK);
+    const char *cc_dep[5] = {cc, "-c", dep_src, "-o", dep_obj};
+    const char *cc_main[5] = {cc, "-c", main_src, "-o", main_obj};
+    const char *ar_argv[5] = {ar, "rcs", libdep, dep_obj, NULL};
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    EXPECT_TRUE(link_test_run(cc_main, 5U));
+    EXPECT_TRUE(link_test_run(ar_argv, 4U));
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[5] = {cc, main_obj, libdep, "-o", app};
+    const char *run_app[2] = {app, NULL};
+    fci_ccache_stats_t st1, st2, st3;
+    int code = -1;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 0);
+
+    /* Simulate a non-deterministic archiver: same members, different header
+     * date field (the linker never uses it). The link must be a cache hit. */
+    uint8_t *abuf = NULL;
+    size_t   alen = 0U;
+    EXPECT_EQ_U64(fci_read_file(libdep, 16U * 1024U * 1024U, &abuf, &alen, NULL), FCI_OK);
+    EXPECT_TRUE(abuf != NULL && alen > 40U && memcmp(abuf, "!<arch>\n", 8U) == 0);
+    if (abuf != NULL && alen > 40U) {
+        memcpy(abuf + 24U, "1700000000  ", 12U); /* date field of first member */
+        EXPECT_EQ_U64(fci_write_file_atomic(libdep, abuf, alen, 0644U, &err), FCI_OK);
+    }
+    free(abuf);
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && st2.cache_hit && fci_file_exists(app));
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 0);
+
+    /* Changing member content must still invalidate the cached link. */
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep2, strlen(dep2), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    EXPECT_TRUE(link_test_run(ar_argv, 4U));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && !st3.cache_hit && fci_file_exists(app));
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 1);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 8g4. Dynamic -l resolution hashes the selected shared object, not an unused archive ---- */
+static void test_link_cache_shared_preferred_over_static(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *ar = fci_getenv("AR");
+    if (ar == NULL || ar[0] == '\0') ar = "ar";
+    const char *probe_cc[2] = {cc, "--version"};
+    const char *probe_ar[2] = {ar, "--version"};
+    if (!link_test_run(probe_cc, 2U) || !link_test_run(probe_ar, 2U)) {
+        return;
+    }
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], dep_src[FCI_MAX_PATH];
+    char dep_obj[FCI_MAX_PATH], liba[FCI_MAX_PATH], libsh[FCI_MAX_PATH];
+    char main_src[FCI_MAX_PATH], main_obj[FCI_MAX_PATH], app[FCI_MAX_PATH];
+#if defined(__APPLE__)
+    const char *sh_flag = "-dynamiclib";
+    const char *sh_leaf = "libdep.dylib";
+#else
+    const char *sh_flag = "-shared";
+    const char *sh_leaf = "libdep.so";
+#endif
+    (void)snprintf(root, sizeof(root), ".fastci_t_libpick_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), root, "dep.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep_obj, sizeof(dep_obj), root, "dep.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(liba, sizeof(liba), root, "libdep.a"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(libsh, sizeof(libsh), root, sh_leaf), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *dep_sh = "int dep(void) { return 2; }\n";
+    const char *dep_static = "int dep(void) { return 9; }\n";
+    const char *dep_sh2 = "int dep(void) { return 3; }\n";
+    const char *main_text = "int dep(void); int main(void) { return dep() == 2 ? 0 : 1; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep_sh, strlen(dep_sh), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_text, strlen(main_text), 0644U, &err), FCI_OK);
+    const char *cc_main[5] = {cc, "-c", main_src, "-o", main_obj};
+    EXPECT_TRUE(link_test_run(cc_main, 5U));
+    const char *sh_argv[7] = {cc, "-fPIC", sh_flag, dep_src, "-o", libsh, NULL};
+    if (!link_test_run(sh_argv, 6U)) {
+        (void)fci_remove_tree(root, NULL);
+        return; /* platform cannot build a shared library this way */
+    }
+    /* Static archive with different behavior: linker must prefer the shared one. */
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep_static, strlen(dep_static), 0644U, &err), FCI_OK);
+    const char *cc_dep[5] = {cc, "-c", dep_src, "-o", dep_obj};
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    const char *ar_argv[5] = {ar, "rcs", liba, dep_obj, NULL};
+    EXPECT_TRUE(link_test_run(ar_argv, 4U));
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[7] = {cc, main_obj, "-L", root, "-ldep", "-o", app};
+    const char *run_app[2] = {app, NULL};
+    fci_ccache_stats_t st1, st2, st3;
+    int code = -1;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 7U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 0);
+
+    /* Editing the unused static archive must not invalidate the cached link. */
+    const char *dep_static2 = "int dep(void) { return 7; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep_static2, strlen(dep_static2), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(link_test_run(cc_dep, 5U));
+    EXPECT_TRUE(link_test_run(ar_argv, 4U));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 7U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && st2.cache_hit && fci_file_exists(app));
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 0);
+
+    /* Editing the selected shared object must invalidate the cached link. */
+    EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep_sh2, strlen(dep_sh2), 0644U, &err), FCI_OK);
+    EXPECT_TRUE(link_test_run(sh_argv, 6U));
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 7U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && !st3.cache_hit && fci_file_exists(app));
+    EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 1);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8h. Compiler specs files are inputs: a content change must not hit ---- */
 static void test_specs_file_change_not_cached(void) {
 #if !defined(FCI_OS_WINDOWS)
@@ -27917,6 +28093,8 @@ int main(int argc, char **argv) {
     RUN_TEST(test_link_cache_library);
     RUN_TEST(test_link_cache_ld_script);
     RUN_TEST(test_link_cache_thin_archive);
+    RUN_TEST(test_link_cache_archive_metadata_ignored);
+    RUN_TEST(test_link_cache_shared_preferred_over_static);
     RUN_TEST(test_link_filelist_not_cached);
     RUN_TEST(test_link_sanitizer_not_cached);
     RUN_TEST(test_link_script_attached_not_cached);

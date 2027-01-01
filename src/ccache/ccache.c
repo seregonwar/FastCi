@@ -2959,10 +2959,152 @@ static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
     return link_hash_file_refs(path, sc, acc, hash_error, depth, resolve);
 }
 
+enum {
+    LINK_TARGET_ELF = 0,
+    LINK_TARGET_DARWIN = 1,
+    LINK_TARGET_WINDOWS = 2
+};
+
+static bool link_ascii_contains_ci(const char *hay, const char *needle) {
+    if (hay == NULL || needle == NULL || needle[0] == '\0') {
+        return false;
+    }
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p != '\0'; ++p) {
+        size_t i = 0U;
+        while (i < nlen && p[i] != '\0' &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Determine the target library extension family from the host, driver name
+ * and explicit target flags. Cross tools that do not match one of the known
+ * families return -1 so callers use the conservative all-candidates path. */
+static int link_target_family(const char *const *argv, size_t argc) {
+    const char *driver = (argc > 0U) ? argv[0] : "";
+    const char *base = driver;
+    for (const char *p = driver; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    bool win = false;
+    bool mac = false;
+#if defined(FCI_OS_WINDOWS)
+    win = true;
+#endif
+#if defined(__APPLE__)
+    mac = true;
+#endif
+    if (link_ascii_contains_ci(base, "mingw") ||
+        link_ascii_contains_ci(base, "w64") ||
+        link_ascii_contains_ci(base, "msvc") ||
+        link_ascii_contains_ci(base, "windows")) {
+        win = true;
+    }
+    if (link_ascii_contains_ci(base, "darwin") ||
+        link_ascii_contains_ci(base, "apple")) {
+        mac = true;
+    }
+    for (size_t i = 1U; i < argc; ++i) {
+        const char *a = argv[i];
+        const char *t = NULL;
+        if (strcmp(a, "--target") == 0 || strcmp(a, "-target") == 0) {
+            if (i + 1U < argc) {
+                t = argv[++i];
+            }
+        } else if (strncmp(a, "--target=", 9U) == 0) {
+            t = a + 9U;
+        } else if (strncmp(a, "-target=", 8U) == 0) {
+            t = a + 8U;
+        }
+        if (t == NULL) {
+            continue;
+        }
+        if (link_ascii_contains_ci(t, "windows") ||
+            link_ascii_contains_ci(t, "mingw") ||
+            link_ascii_contains_ci(t, "msvc") ||
+            link_ascii_contains_ci(t, "win32")) {
+            win = true;
+        } else if (link_ascii_contains_ci(t, "darwin") ||
+                   link_ascii_contains_ci(t, "macos") ||
+                   link_ascii_contains_ci(t, "apple") ||
+                   link_ascii_contains_ci(t, "ios")) {
+            mac = true;
+        } else if (link_ascii_contains_ci(t, "linux") ||
+                   link_ascii_contains_ci(t, "gnu") ||
+                   link_ascii_contains_ci(t, "android") ||
+                   link_ascii_contains_ci(t, "freebsd") ||
+                   link_ascii_contains_ci(t, "netbsd") ||
+                   link_ascii_contains_ci(t, "openbsd")) {
+            /* Explicit ELF family target; keep host default. */
+        } else {
+            return -1;
+        }
+    }
+    if (win && mac) {
+        return -1;
+    }
+    if (win) {
+        return LINK_TARGET_WINDOWS;
+    }
+    if (mac) {
+        return LINK_TARGET_DARWIN;
+    }
+    return LINK_TARGET_ELF;
+}
+
+/* Static/-Bstatic/-dn switches (including ones forwarded through -Wl, and
+ * -Xlinker) change which archive/import candidate the linker picks; when any
+ * of them is present, hash every matching candidate instead of just the
+ * dynamic winner. */
+static bool link_args_need_all_candidates(const char *const *argv, size_t argc) {
+    for (size_t i = 1U; i < argc; ++i) {
+        const char *a = argv[i];
+        if (strcmp(a, "-static") == 0 || strcmp(a, "-static-pie") == 0 ||
+            strcmp(a, "-Bstatic") == 0 || strcmp(a, "-dn") == 0 ||
+            strcmp(a, "-non_shared") == 0) {
+            return true;
+        }
+        const char *p = NULL;
+        if (strncmp(a, "-Wl,", 4U) == 0) {
+            p = a + 4U;
+        } else if (strcmp(a, "-Xlinker") == 0 && i + 1U < argc) {
+            p = argv[i + 1U];
+            if (strcmp(p, "-Bstatic") == 0 || strcmp(p, "--Bstatic") == 0 ||
+                strcmp(p, "-static") == 0 || strcmp(p, "-dn") == 0 ||
+                strcmp(p, "-non_shared") == 0) {
+                return true;
+            }
+            continue;
+        }
+        while (p != NULL && *p != '\0') {
+            const char *end = strchr(p, ',');
+            size_t      len = end != NULL ? (size_t)(end - p) : strlen(p);
+            if ((len == 8U && memcmp(p, "-Bstatic", 8U) == 0) ||
+                (len == 9U && memcmp(p, "--Bstatic", 9U) == 0) ||
+                (len == 7U && memcmp(p, "-static", 7U) == 0) ||
+                (len == 3U && memcmp(p, "-dn", 3U) == 0) ||
+                (len == 11U && memcmp(p, "-non_shared", 11U) == 0)) {
+                return true;
+            }
+            p = (end != NULL) ? end + 1 : NULL;
+        }
+    }
+    return false;
+}
+
 static bool link_library_dir_digest(const char *dir, const char *name,
                                     fci_statcache_t *sc, fci_blake3_t *acc,
                                     bool *found, bool *hash_error, unsigned depth,
-                                    const link_resolve_t *resolve) {
+                                    const link_resolve_t *resolve,
+                                    bool hash_all, int target_family) {
     char candidate[FCI_MAX_PATH];
     if (name[0] == ':') {
         if (fci_path_join(candidate, sizeof(candidate), dir, name + 1) != FCI_OK) {
@@ -2977,6 +3119,10 @@ static bool link_library_dir_digest(const char *dir, const char *name,
         }
         return true;
     }
+    char paths[7][FCI_MAX_PATH];
+    bool exists[7];
+    memset(paths, 0, sizeof(paths));
+    memset(exists, 0, sizeof(exists));
     for (size_t f = 0U; f < 7U; ++f) {
         char leaf[256];
         int  n = 0;
@@ -2990,15 +3136,87 @@ static bool link_library_dir_digest(const char *dir, const char *name,
             default: n = snprintf(leaf, sizeof(leaf), "lib%s.lib", name); break;
         }
         if (n <= 0 || (size_t)n >= sizeof(leaf)) continue;
-        if (fci_path_join(candidate, sizeof(candidate), dir, leaf) != FCI_OK) continue;
+        if (fci_path_join(paths[f], sizeof(paths[f]), dir, leaf) != FCI_OK) continue;
         fci_stat_t st;
-        if (fci_stat(candidate, &st) == FCI_OK && st.exists && !st.is_dir) {
-            if (!link_hash_candidate(candidate, sc, acc, hash_error, depth, resolve)) {
+        if (fci_stat(paths[f], &st) == FCI_OK && st.exists && !st.is_dir) {
+            exists[f] = true;
+        }
+    }
+    if (hash_all || target_family < 0) {
+        for (size_t f = 0U; f < 7U; ++f) {
+            if (!exists[f]) continue;
+            if (!link_hash_candidate(paths[f], sc, acc, hash_error, depth, resolve)) {
                 return false;
             }
             *found = true;
         }
+        return true;
     }
+    /* Normal dynamic link: the linker picks the first candidate it finds in
+     * its own extension order. Hashing only that candidate avoids reading
+     * multi-megabyte static archives (e.g. libc.a) that the dynamic link never
+     * touches. If several shared/flavor candidates exist (cross-target
+     * ambiguity), fall back to hashing all of them. */
+    size_t shared_count = 0U;
+    size_t shared_idx   = 7U;
+    for (size_t f = 1U; f < 7U; ++f) {
+        if (exists[f]) {
+            shared_count++;
+            shared_idx = f;
+        }
+    }
+    size_t winner = 7U;
+    static const size_t k_order_elf[]    = {2U, 0U};
+    static const size_t k_order_darwin[] = {4U, 3U, 0U};
+    static const size_t k_order_windows[] = {1U, 5U, 6U, 0U};
+    const size_t *order = k_order_elf;
+    size_t order_n = sizeof(k_order_elf) / sizeof(k_order_elf[0]);
+    if (target_family == LINK_TARGET_DARWIN) {
+        order = k_order_darwin;
+        order_n = sizeof(k_order_darwin) / sizeof(k_order_darwin[0]);
+    } else if (target_family == LINK_TARGET_WINDOWS) {
+        order = k_order_windows;
+        order_n = sizeof(k_order_windows) / sizeof(k_order_windows[0]);
+    }
+    for (size_t i = 0U; i < order_n; ++i) {
+        if (exists[order[i]]) {
+            winner = order[i];
+            break;
+        }
+    }
+    if (winner == 0U) {
+        /* Only the static archive is usable in this directory unless some
+         * foreign shared candidate is also present (ambiguous family). */
+        if (shared_count > 0U) {
+            winner = 7U; /* hash all existing candidates below */
+        }
+    } else if (winner < 7U) {
+        if (shared_count == 1U && shared_idx == winner) {
+            if (!link_hash_candidate(paths[winner], sc, acc, hash_error, depth, resolve)) {
+                return false;
+            }
+            *found = true;
+            return true;
+        }
+        winner = 7U; /* multiple shared candidates: conservative */
+    } else if (shared_count > 0U) {
+        winner = 7U;
+    }
+    if (winner < 7U) {
+        if (!link_hash_candidate(paths[winner], sc, acc, hash_error, depth, resolve)) {
+            return false;
+        }
+        *found = true;
+        return true;
+    }
+    for (size_t f = 0U; f < 7U; ++f) {
+        if (!exists[f]) continue;
+        if (!link_hash_candidate(paths[f], sc, acc, hash_error, depth, resolve)) {
+            return false;
+        }
+        *found = true;
+    }
+    (void)candidate;
     return true;
 }
 
@@ -3083,6 +3301,11 @@ static bool link_trace_on(void) {
 }
 
 static char g_link_trace_dir[FCI_MAX_PATH];
+
+#if defined(__GNUC__) || defined(__clang__)
+static void link_trace_printf(const char *fmt, ...)
+    __attribute__((format(printf, 1, 2)));
+#endif
 
 static void link_trace_printf(const char *fmt, ...) {
     if (!link_trace_on() || g_link_trace_dir[0] == '\0') {
@@ -3339,6 +3562,8 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
     fci_blake3_t acc;
     fci_blake3_init(&acc);
     bool found = false;
+    bool hash_all = link_args_need_all_candidates(parse_argv, parse_argc);
+    int  family   = hash_all ? -1 : link_target_family(parse_argv, parse_argc);
     for (size_t i = 1U; i < parse_argc; ++i) {
         const char *dir = NULL;
         const char *a   = parse_argv[i];
@@ -3350,12 +3575,15 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
         }
         if (dir == NULL || dir[0] == '\0') continue;
         if (!link_library_dir_digest(dir, name, sc, &acc, &found, hash_error,
-                                     depth, &resolve)) {
+                                     depth, &resolve, hash_all, family)) {
             return false;
+        }
+        if (found && !hash_all) {
+            break;
         }
     }
 
-    const char *lp = fci_getenv("LIBRARY_PATH");
+    const char *lp = found ? NULL : fci_getenv("LIBRARY_PATH");
 #if defined(FCI_OS_WINDOWS)
     const char sep = ';';
 #else
@@ -3369,8 +3597,11 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
             memcpy(dir, lp, len);
             dir[len] = '\0';
             if (!link_library_dir_digest(dir, name, sc, &acc, &found, hash_error,
-                                         depth, &resolve)) {
+                                         depth, &resolve, hash_all, family)) {
                 return false;
+            }
+            if (found && !hash_all) {
+                break;
             }
         }
         lp = end != NULL ? end + 1 : NULL;
@@ -3380,8 +3611,12 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
         size_t start_idx = 0U;
         for (size_t i = 0U; i < defaults->count; ++i) {
             if (!link_library_dir_digest(defaults->items[i], name, sc, &acc,
-                                         &found, hash_error, depth, &resolve)) {
+                                         &found, hash_error, depth, &resolve,
+                                         hash_all, family)) {
                 return false;
+            }
+            if (found && !hash_all) {
+                break;
             }
         }
         start_idx = defaults->count;
@@ -3391,8 +3626,12 @@ static bool link_library_digest(const char *const *parse_argv, size_t parse_argc
             if (defaults->ready) {
                 for (size_t i = start_idx; i < defaults->count; ++i) {
                     if (!link_library_dir_digest(defaults->items[i], name, sc, &acc,
-                                                 &found, hash_error, depth, &resolve)) {
+                                                 &found, hash_error, depth, &resolve,
+                                                 hash_all, family)) {
                         return false;
+                    }
+                    if (found && !hash_all) {
+                        break;
                     }
                 }
             }
