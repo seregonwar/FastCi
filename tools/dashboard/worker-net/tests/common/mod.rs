@@ -345,6 +345,46 @@ pub fn long_process_spec(role: WorkerRole, timeout_ms: u64) -> JobSpec {
     }
 }
 
+/// Shell job whose direct child spawns a descendant that inherits stdout and
+/// stderr, then stays alive until the timeout fires.
+pub fn descendant_timeout_spec(role: WorkerRole, timeout_ms: u64) -> JobSpec {
+    #[cfg(windows)]
+    {
+        JobSpec::new(role, "cmd")
+            .args([
+                "/C".to_string(),
+                "start /B ping -n 20 127.0.0.1 & ping -n 20 127.0.0.1".to_string(),
+            ])
+            .timeout_ms(timeout_ms)
+    }
+    #[cfg(not(windows))]
+    {
+        JobSpec::new(role, "sh")
+            .args(["-c".to_string(), "sleep 20 & wait".to_string()])
+            .timeout_ms(timeout_ms)
+    }
+}
+
+/// Shell job that exits successfully while a background descendant keeps the
+/// inherited stdout/stderr pipes open.
+pub fn descendant_pipe_holder_spec(role: WorkerRole, timeout_ms: u64) -> JobSpec {
+    #[cfg(windows)]
+    {
+        JobSpec::new(role, "cmd")
+            .args([
+                "/C".to_string(),
+                "start /B ping -n 20 127.0.0.1 & echo parent-exit".to_string(),
+            ])
+            .timeout_ms(timeout_ms)
+    }
+    #[cfg(not(windows))]
+    {
+        JobSpec::new(role, "sh")
+            .args(["-c".to_string(), "sleep 20 & echo parent-exit".to_string()])
+            .timeout_ms(timeout_ms)
+    }
+}
+
 /// Direct short-running child (about 0.5-1 second) used to hold a worker busy.
 pub fn busy_process_spec(role: WorkerRole) -> JobSpec {
     #[cfg(windows)]

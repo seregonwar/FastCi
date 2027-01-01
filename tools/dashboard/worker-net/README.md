@@ -212,9 +212,14 @@ registration metadata.
   `String::from_utf8_lossy`. Multi-byte UTF-8 sequences split at a chunk
   boundary can therefore show replacement characters.
 - **Timeout and cancellation:** the job thread polls the direct child every
-  10 ms. On timeout it calls `Child::kill()`, waits for the child, joins the
-  output readers and reports `timed_out: true` with an error string. When the
-  worker stops or the session ends, active jobs are cancelled with the same
+  10 ms. On timeout or cancellation the whole job process tree is terminated
+  (SIGKILL to the child's own process group on Unix; `taskkill /T /F` plus a
+  kill-on-close Job Object on Windows), the direct child is reaped, the output
+  readers are joined and the result reports `timed_out: true` or a
+  cancellation error. Descendants that outlive a normally exiting direct
+  child are terminated the same way before the readers are joined, so a
+  background process holding stdout/stderr open cannot delay `JobFinished`.
+  When the worker stops or the session ends, active jobs go through the same
   kill-and-join cleanup before the connection is shut down.
 - **Result:** `JobResult { job_id, exit_code: Option<i32>, duration_ms,
   timed_out, output_truncated, error }`. `is_success()` is true only when
@@ -454,12 +459,13 @@ and rotate again if an old code may have been observed mid-handshake.
   user. The fresh scratch directory is a working-directory/separation measure,
   not a security sandbox. `work_dir` itself is trusted. There are no CPU,
   memory, disk or process-count quotas per job.
-- **Process-tree termination**: timeout/cancel kills only the direct child
-  process (`Child::kill`). Grandchildren are not killed. A descendant that
-  keeps stdout/stderr pipe handles open can delay job completion because the
-  worker joins its output reader threads before reporting `JobFinished`;
-  regular commands that exit cleanly (including `cmd /C` / `sh -c` one-shots)
-  are unaffected.
+- **Process-tree termination**: timeout, cancellation, and completion cleanup
+  terminate the job's process group (Unix) or Job Object (Windows), which
+  covers descendants that stay in the job's tree. A descendant that
+  intentionally detaches (`setsid()` on Unix, breakaway job flags on Windows,
+  or a Windows job assignment refusal with only a short-lived `taskkill /T`
+  fallback) is not tracked and can still hold stdout/stderr pipes open after
+  the direct child exits.
 - **Output fidelity**: stdout/stderr are relayed as UTF-8 lossy text chunks, so
   binary output is not preserved byte-for-byte and split multi-byte sequences
   can contain replacement characters. Output beyond the byte budget is dropped
@@ -549,7 +555,9 @@ This prevents a fast worker's `JobFinished` from being emitted before
 All tests use loopback `127.0.0.1:0` servers, short timers and stop flags. On
 Windows the test commands use `cmd /C ...`; on Unix they use `sh -c ...`.
 Timeout tests spawn a direct long-running child (`ping` on Windows, `sleep` on
-Unix) so killing the direct child is deterministic.
+Unix), and process-tree tests use shell jobs whose descendants inherit the
+output pipes to verify that timeout, completion and worker shutdown terminate
+the whole tree and still emit `JobFinished` promptly.
 
 PowerShell (Windows):
 
@@ -591,9 +599,11 @@ Test coverage (41 tests):
 
 Dependencies (all pure Rust; no C/OS build tooling): `snow` 0.10 (Noise),
 `serde`/`serde_json`, `getrandom` (OS RNG), `blake2` (PSK/fingerprint KDF),
-`curve25519-dalek` (public key derivation), `hex`, `thiserror`. `snow` is
-configured with only the ChaCha20-Poly1305, BLAKE2s, Curve25519 and `getrandom`
-provider features needed by the protocol.
+`curve25519-dalek` (public key derivation), `hex`, `thiserror`, plus
+target-specific process-containment helpers `rustix` (Unix process groups) and
+`win32job` (Windows Job Objects). `snow` is configured with only the
+ChaCha20-Poly1305, BLAKE2s, Curve25519 and `getrandom` provider features needed
+by the protocol.
 
 ## Known limitations and future work
 
@@ -601,7 +611,8 @@ provider features needed by the protocol.
 - No connection cap / rate limiting against LAN resource exhaustion.
 - No job queue, job cancellation API, or job history store; the dashboard owns
   scheduling and any persistent log of `JobFinished`/`JobOutput` events.
-- No process-tree kill / job-object containment for grandchildren.
+- Descendants that deliberately leave the job's process group / Job Object
+  (Unix `setsid()`, Windows breakaway job flags) are not tracked.
 - No byte-exact binary output or UTF-8 carry-over across chunk boundaries.
 - No automatic static key rotation or pairing-code expiry timer (rotate via
   the API/UI as needed).
