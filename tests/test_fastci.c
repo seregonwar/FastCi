@@ -28984,6 +28984,194 @@ static void test_win_relative_exe_resolved_against_cwd(void) {
 }
 #endif
 
+/* ---- Distributed CAS audit regressions: /ac size cap, GC cleanup budget ---- */
+static void test_ac_hdr_srv_thread(void *arg) {
+    test_trickle_srv_t *s = (test_trickle_srv_t *)arg;
+    fci_sock_t c = accept(s->listen_sock, NULL, NULL);
+    if (c == FCI_INVALID_SOCK) return;
+    s->accepted = true;
+    fci_sock_set_nodelay(c);
+    fci_sock_set_timeouts(c, 1000U);
+    /* Drain the request headers first so the next recv observes client close. */
+    char   req[4096];
+    size_t got = 0U;
+    uint64_t read_deadline = fci_now_ns() + 500ULL * 1000000ULL;
+    while (got + 1U < sizeof(req)) {
+        int64_t n = 0;
+        if (fci_sock_recv_some_deadline(c, (uint8_t *)req + got, sizeof(req) - 1U - got,
+                                        read_deadline, &n) != FCI_NET_IO_OK ||
+            n <= 0) {
+            break;
+        }
+        got += (size_t)n;
+        req[got] = '\0';
+        if (strstr(req, "\r\n\r\n") != NULL) break;
+    }
+    const char *hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Server: fastci-ac-cap-test\r\n"
+        "Content-Type: application/json\r\n"
+        "Content-Length: 16777217\r\n"
+        "Connection: close\r\n\r\n";
+    if (fci_sock_send_all(c, (const uint8_t *)hdr, strlen(hdr))) {
+        /* Hold the body back: the client must reject from Content-Length alone.
+         * It closes the socket immediately, waking this recv. */
+        uint8_t b = 0U;
+        int64_t n = 0;
+        (void)fci_sock_recv_some_deadline(c, &b, 1U,
+                                          fci_now_ns() + 500ULL * 1000000ULL, &n);
+    }
+    fci_sock_close(c);
+}
+
+static void test_remote_cas_ac_meta_cap_and_gc_budget(void) {
+    fci_err_t err;
+    fci_err_clear(&err);
+
+    /* Server PUT /ac above 16 MiB must be rejected with 413. */
+    {
+        char root[FCI_MAX_PATH], srv_dir[FCI_MAX_PATH];
+        (void)snprintf(root, sizeof(root), ".fastci_t_accap_%llu",
+                       (unsigned long long)fci_now_ns());
+        EXPECT_EQ_U64(fci_path_join(srv_dir, sizeof(srv_dir), root, "srv"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(srv_dir, &err), FCI_OK);
+        uint16_t       bound_port = 0U;
+        volatile int   ready      = 0;
+        test_srv_arg_t srv_arg;
+        memset(&srv_arg, 0, sizeof(srv_arg));
+        srv_arg.opts.storage_dir    = srv_dir;
+        srv_arg.opts.bind_host      = "127.0.0.1";
+        srv_arg.opts.port           = 0U;
+        srv_arg.opts.bearer_token   = "cap-token";
+        srv_arg.opts.max_requests   = 1U;
+        srv_arg.opts.bound_port_out = &bound_port;
+        srv_arg.opts.ready_flag     = &ready;
+        srv_arg.opts.quiet          = true;
+#if defined(FCI_OS_WINDOWS)
+        uintptr_t th = _beginthreadex(NULL, 0U, test_http_srv_thread, &srv_arg, 0U, NULL);
+        EXPECT_TRUE(th != 0U);
+#else
+        pthread_t th;
+        EXPECT_EQ_U64((uint64_t)pthread_create(&th, NULL, test_http_srv_thread, &srv_arg), 0U);
+#endif
+        for (uint32_t w = 0U; w < 400U && !ready; ++w) test_sleep_ms(5U);
+        EXPECT_TRUE(ready != 0 && bound_port != 0U);
+        char hex[65];
+        memset(hex, 'a', 64U);
+        hex[64] = '\0';
+        char req[1024];
+        int  rn = snprintf(req, sizeof(req),
+                           "PUT /ac/%s HTTP/1.1\r\n"
+                           "Host: 127.0.0.1\r\n"
+                           "Authorization: Bearer cap-token\r\n"
+                           "Content-Length: 16777217\r\n"
+                           "Connection: close\r\n\r\n",
+                           hex);
+        char resp[2048];
+        EXPECT_TRUE(rn > 0 && (size_t)rn < sizeof(req));
+        EXPECT_TRUE(test_raw_http_exchange(bound_port, req, (size_t)rn,
+                                           resp, sizeof(resp), NULL));
+        EXPECT_TRUE(strstr(resp, " 413 ") != NULL);
+#if defined(FCI_OS_WINDOWS)
+        (void)WaitForSingleObject((HANDLE)th, 5000U);
+        CloseHandle((HANDLE)th);
+#else
+        (void)pthread_join(th, NULL);
+#endif
+        EXPECT_EQ_U64(srv_arg.status, FCI_OK);
+        (void)fci_remove_tree(root, NULL);
+    }
+
+    /* Native HTTP client GET /ac with oversized Content-Length must fail from
+     * the response header without waiting for/downloading the body. */
+    {
+        char root[FCI_MAX_PATH], cas_dir[FCI_MAX_PATH];
+        (void)snprintf(root, sizeof(root), ".fastci_t_acget_%llu",
+                       (unsigned long long)fci_now_ns());
+        EXPECT_EQ_U64(fci_path_join(cas_dir, sizeof(cas_dir), root, "cas"), FCI_OK);
+        fci_cas_t cas;
+        EXPECT_EQ_U64(fci_cas_open(&cas, cas_dir, 1U, &err), FCI_OK);
+        test_trickle_srv_t srv;
+        memset(&srv, 0, sizeof(srv));
+        uint16_t port = 0U;
+        EXPECT_TRUE(test_trickle_listener_open(&srv, &port));
+        fci_thread_t *th = fci_thread_create(test_ac_hdr_srv_thread, &srv);
+        EXPECT_TRUE(th != NULL);
+        char url[128];
+        (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)port);
+        fci_remote_cas_opts_t ropts;
+        memset(&ropts, 0, sizeof(ropts));
+        ropts.url        = url;
+        ropts.timeout_ms = 1000U;
+        ropts.read_only  = true;
+        fci_remote_cas_t *rc = fci_remote_cas_open(&ropts, &err);
+        EXPECT_TRUE(rc != NULL);
+        fci_digest_t key;
+        fci_blake3("ac-oversize-key", 15U, &key);
+        bool hit = true;
+        uint64_t t0 = fci_now_ns();
+        EXPECT_EQ_U64(fci_remote_cas_fetch_action(rc, &cas, &key, &hit), FCI_OK);
+        uint64_t elapsed_ms = (fci_now_ns() - t0) / 1000000ULL;
+        EXPECT_TRUE(!hit);
+        EXPECT_TRUE(elapsed_ms < 250ULL);
+        fci_remote_cas_close(rc);
+        fci_thread_join(th);
+        EXPECT_TRUE(srv.accepted);
+        (void)fci_remove_tree(root, NULL);
+    }
+
+    /* GC must credit stale staging/orphan bytes reclaimed before deciding LRU
+     * evictions, so live entries stay when cleanup alone meets the budget. */
+    {
+        char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+        char outc[FCI_MAX_PATH];
+        (void)snprintf(root, sizeof(root), ".fastci_t_gcbudget_%llu",
+                       (unsigned long long)fci_now_ns());
+        EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(outc, sizeof(outc), ws, "out.bin"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(ws, &err), FCI_OK);
+        uint8_t buf[4096];
+        memset(buf, 0x5A, sizeof(buf));
+        EXPECT_EQ_U64(fci_write_file_atomic(outc, buf, sizeof(buf), 0644U, &err), FCI_OK);
+        fci_cas_t cas;
+        EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 1U, &err), FCI_OK);
+        fci_digest_t live_key;
+        fci_blake3("gc-budget-live", 14U, &live_key);
+        const char *outs[1] = {"out.bin"};
+        EXPECT_EQ_U64(fci_cas_put(&cas, &live_key, "job", ws, outs, 1U, 0, 1ULL,
+                                  "", 0U, "", 0U, NULL, &err), FCI_OK);
+        char live_obj[FCI_MAX_PATH], live_meta[FCI_MAX_PATH];
+        test_cas_active_paths(cdir, &live_key, live_obj, sizeof(live_obj),
+                              live_meta, sizeof(live_meta));
+        EXPECT_TRUE(fci_file_exists(live_meta));
+
+        char orphan[FCI_MAX_PATH + 200U], stale_tmp[FCI_MAX_PATH + 64U];
+        char sub[FCI_MAX_PATH + 32U];
+        (void)snprintf(sub, sizeof(sub), "%s/objects/ab", cdir);
+        EXPECT_EQ_U64(fci_mkdir_p(sub, &err), FCI_OK);
+        (void)snprintf(orphan, sizeof(orphan), "%s/%064d.slz", sub, 1);
+        (void)snprintf(stale_tmp, sizeof(stale_tmp), "%s/tmp/old.part", cdir);
+        char filler[8192];
+        memset(filler, 0x33, sizeof(filler));
+        EXPECT_EQ_U64(fci_write_file_atomic(orphan, filler, sizeof(filler), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_write_file_atomic(stale_tmp, filler, sizeof(filler), 0644U, &err), FCI_OK);
+        int64_t old_ns = (int64_t)fci_wall_time_ms() * 1000000LL -
+                         48LL * 60LL * 60LL * 1000000000LL;
+        EXPECT_TRUE(test_overwrite_preserve_mtime(orphan, 0U, (uint8_t)0x33, old_ns));
+        EXPECT_TRUE(test_overwrite_preserve_mtime(stale_tmp, 0U, (uint8_t)0x33, old_ns));
+        fci_cas_stats_t gc;
+        memset(&gc, 0, sizeof(gc));
+        EXPECT_EQ_U64(fci_cas_gc(&cas, 1ULL, &gc, &err), FCI_OK);
+        EXPECT_TRUE(gc.reclaimed_bytes >= 2U * sizeof(filler));
+        EXPECT_EQ_U64(gc.evicted_entries, 0U);
+        EXPECT_TRUE(fci_file_exists(live_meta));
+        EXPECT_TRUE(!fci_file_exists(orphan));
+        EXPECT_TRUE(!fci_file_exists(stale_tmp));
+        (void)fci_remove_tree(root, NULL);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--proc-echo-tag") == 0) {
         (void)printf("%s\n", argv[2]);
@@ -29411,6 +29599,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_hooks_execution_safety);
     RUN_TEST(test_hooks_pipeline_e2e);
     RUN_TEST(test_hooks_ccache_e2e);
+    RUN_TEST(test_remote_cas_ac_meta_cap_and_gc_budget);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

@@ -86,6 +86,14 @@ fci_status_t fci_remote_cas_fetch_blob(fci_remote_cas_t *rc,
                                        const fci_digest_t *key,
                                        bool *hit_out);
 
+/* Like fetch_blob, but refuses blobs larger than max_bytes before committing
+ * them to local CAS (max_bytes==0 uses the default per-kind cap). */
+fci_status_t fci_remote_cas_fetch_blob_bounded(fci_remote_cas_t *rc,
+                                               const fci_cas_t *local_cas,
+                                               const fci_digest_t *key,
+                                               uint64_t max_bytes,
+                                               bool *hit_out);
+
 void fci_remote_cas_push_blob(fci_remote_cas_t *rc,
                               const fci_cas_t *local_cas,
                               const fci_digest_t *key);
