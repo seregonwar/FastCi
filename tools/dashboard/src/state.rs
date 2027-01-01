@@ -96,6 +96,18 @@ impl Default for DashboardState {
     }
 }
 
+/// GitHub owner/repository names are case-insensitive, while API and local
+/// git remotes may report different casing for the same repository.
+fn same_repo_name(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+fn scope_matches(loaded: Option<&(String, String)>, login: &str, repo: &str) -> bool {
+    loaded.is_some_and(|(loaded_login, loaded_repo)| {
+        loaded_login == login && same_repo_name(loaded_repo, repo)
+    })
+}
+
 impl DashboardState {
     pub fn new() -> Self {
         Self::default()
@@ -206,8 +218,7 @@ impl DashboardState {
             let Some(login) = self.current_login() else {
                 return Screen::NoAccount;
             };
-            let scope = (login, repo.clone());
-            if self.runs_loaded_for.as_ref() != Some(&scope) {
+            if !scope_matches(self.runs_loaded_for.as_ref(), &login, repo) {
                 return Screen::LoadingRuns;
             }
             return if self.runs.is_empty() {
@@ -361,7 +372,11 @@ impl DashboardState {
                 self.repos = repos;
                 self.repos_error = None;
                 if let Some(selected) = &self.selected_repo {
-                    if !self.repos.iter().any(|repo| &repo.name == selected) {
+                    if !self
+                        .repos
+                        .iter()
+                        .any(|repo| same_repo_name(&repo.name, selected))
+                    {
                         self.clear_repo_selection();
                     }
                 }
@@ -431,7 +446,11 @@ impl DashboardState {
                 self.repos_more_error = None;
                 if !has_more {
                     if let Some(selected) = &self.selected_repo {
-                        if !self.repos.iter().any(|repo| &repo.name == selected) {
+                        if !self
+                            .repos
+                            .iter()
+                            .any(|repo| same_repo_name(&repo.name, selected))
+                        {
                             self.clear_repo_selection();
                         }
                     }
@@ -465,15 +484,22 @@ impl DashboardState {
             }
             Ok(more) => {
                 self.repos_more_error = None;
-                let mut seen: std::collections::HashSet<String> =
-                    self.repos.iter().map(|repo| repo.name.clone()).collect();
+                let mut seen: std::collections::HashSet<String> = self
+                    .repos
+                    .iter()
+                    .map(|repo| repo.name.to_lowercase())
+                    .collect();
                 for repo in more {
-                    if seen.insert(repo.name.clone()) {
+                    if seen.insert(repo.name.to_lowercase()) {
                         self.repos.push(repo);
                     }
                 }
                 if let Some(selected) = &self.selected_repo {
-                    if !self.repos.iter().any(|repo| &repo.name == selected) {
+                    if !self
+                        .repos
+                        .iter()
+                        .any(|repo| same_repo_name(&repo.name, selected))
+                    {
                         self.clear_repo_selection();
                     }
                 }
@@ -494,11 +520,17 @@ impl DashboardState {
     }
 
     pub fn select_repo(&mut self, full_name: &str) -> Option<u64> {
-        if self.current_login().is_none() || !self.repos.iter().any(|repo| repo.name == full_name) {
+        if self.current_login().is_none() {
             return None;
         }
+        let canonical = self
+            .repos
+            .iter()
+            .find(|repo| same_repo_name(&repo.name, full_name))?
+            .name
+            .clone();
         self.epoch += 1;
-        self.selected_repo = Some(full_name.to_owned());
+        self.selected_repo = Some(canonical);
         self.selected_run = None;
         self.clear_runs();
         self.clear_detail();
@@ -508,7 +540,10 @@ impl DashboardState {
     pub fn begin_runs_load(&mut self, epoch: u64, login: &str, repo: &str) -> bool {
         if epoch != self.epoch
             || self.selected_account.as_deref() != Some(login)
-            || self.selected_repo.as_deref() != Some(repo)
+            || !self
+                .selected_repo
+                .as_deref()
+                .is_some_and(|selected| same_repo_name(selected, repo))
         {
             return false;
         }
@@ -532,7 +567,10 @@ impl DashboardState {
     ) -> bool {
         if epoch != self.epoch
             || self.selected_account.as_deref() != Some(login)
-            || self.selected_repo.as_deref() != Some(repo)
+            || !self
+                .selected_repo
+                .as_deref()
+                .is_some_and(|selected| same_repo_name(selected, repo))
         {
             return false;
         }
@@ -563,8 +601,11 @@ impl DashboardState {
     ) -> bool {
         let scope = (login.to_owned(), repo.to_owned());
         if self.current_login().as_deref() != Some(login)
-            || self.selected_repo.as_deref() != Some(repo)
-            || self.runs_loaded_for.as_ref() != Some(&scope)
+            || !self
+                .selected_repo
+                .as_deref()
+                .is_some_and(|selected| same_repo_name(selected, repo))
+            || !scope_matches(self.runs_loaded_for.as_ref(), login, repo)
         {
             return false;
         }
@@ -604,7 +645,7 @@ impl DashboardState {
         }
         let login = self.current_login()?;
         let repo = self.selected_repo.clone()?;
-        if self.runs_loaded_for.as_ref() != Some(&(login.clone(), repo.clone())) {
+        if !scope_matches(self.runs_loaded_for.as_ref(), &login, &repo) {
             return None;
         }
         self.runs_loading_more = true;
@@ -620,11 +661,13 @@ impl DashboardState {
         page_number: u32,
         result: Result<RunsPage, String>,
     ) -> bool {
-        let scope = (login.to_owned(), repo.to_owned());
         if epoch != self.epoch
             || self.selected_account.as_deref() != Some(login)
-            || self.selected_repo.as_deref() != Some(repo)
-            || self.runs_loaded_for.as_ref() != Some(&scope)
+            || !self
+                .selected_repo
+                .as_deref()
+                .is_some_and(|selected| same_repo_name(selected, repo))
+            || !scope_matches(self.runs_loaded_for.as_ref(), login, repo)
         {
             return false;
         }
@@ -652,7 +695,7 @@ impl DashboardState {
     pub fn open_run(&mut self, id: u64) -> Option<u64> {
         let login = self.current_login()?;
         let repo = self.selected_repo.clone()?;
-        if self.runs_loaded_for.as_ref() != Some(&(login, repo)) {
+        if !scope_matches(self.runs_loaded_for.as_ref(), &login, &repo) {
             return None;
         }
         if !self.runs.iter().any(|run| run.id == id) {
@@ -690,7 +733,10 @@ impl DashboardState {
     ) -> bool {
         if epoch != self.epoch
             || self.selected_account.as_deref() != Some(login)
-            || self.selected_repo.as_deref() != Some(repo)
+            || !self
+                .selected_repo
+                .as_deref()
+                .is_some_and(|selected| same_repo_name(selected, repo))
             || self.selected_run != Some(run_id)
         {
             return false;
@@ -726,7 +772,10 @@ impl DashboardState {
     ) -> bool {
         if epoch != self.epoch
             || self.selected_account.as_deref() != Some(login)
-            || self.selected_repo.as_deref() != Some(repo)
+            || !self
+                .selected_repo
+                .as_deref()
+                .is_some_and(|selected| same_repo_name(selected, repo))
             || self.selected_run != Some(run_id)
         {
             return false;
@@ -756,7 +805,7 @@ impl DashboardState {
         let Some(repo) = self.selected_repo.clone() else {
             return Some(self.epoch);
         };
-        let loaded = self.runs_loaded_for.as_ref() == Some(&(login, repo));
+        let loaded = scope_matches(self.runs_loaded_for.as_ref(), &login, &repo);
         if loaded && self.runs_error.is_none() && !self.runs_loading {
             None
         } else {
@@ -1257,6 +1306,59 @@ mod tests {
         assert_eq!(state.screen(), Screen::Error("network down".into()));
         assert!(!state.repos_loading);
         assert!(!state.repos_loading_more);
+    }
+
+    #[test]
+    fn repo_identity_is_case_insensitive_but_preserves_canonical_name() {
+        let repo = |name: &str| Repo {
+            name: name.into(),
+            private: false,
+        };
+        let mut state = DashboardState::new();
+        let epoch = state.begin_refresh();
+        assert!(state.apply_accounts(epoch, Ok(accounts())));
+        assert!(state.begin_repos_load(epoch, "two"));
+        // Local clone scan primes lower-case names before the API responds.
+        assert!(state.apply_repos(epoch, "two", Ok(vec![repo("two/alpha")])));
+        let epoch = state.select_repo("TWO/ALPHA").expect("case-insensitive select");
+        assert_eq!(state.selected_repo.as_deref(), Some("two/alpha"));
+        assert!(state.begin_runs_load(epoch, "two", "two/alpha"));
+        assert!(state.apply_runs(
+            epoch,
+            "two",
+            "Two/Alpha",
+            Ok(RunsPage {
+                runs: vec![run(7)],
+                more: false,
+            })
+        ));
+        assert_eq!(state.screen(), Screen::Runs);
+        let epoch = state.open_run(7).expect("run visible under mixed-case scope");
+        assert!(state.begin_detail_load(epoch).is_some());
+        assert_eq!(state.selected_run, Some(7));
+
+        // A network refresh with canonical casing keeps the selection and run.
+        let refresh = state.begin_refresh();
+        assert!(state.apply_accounts(refresh, Ok(accounts())));
+        assert!(state.begin_repos_load(refresh, "two"));
+        let generation = state.repos_generation;
+        assert!(state.apply_repos_first_page(
+            refresh,
+            "two",
+            true,
+            Ok(vec![repo("Two/Alpha")])
+        ));
+        assert_eq!(state.selected_repo.as_deref(), Some("two/alpha"));
+        assert_eq!(state.selected_run, Some(7));
+        // Later pages dedupe case-insensitively and preserve selection.
+        assert!(state.apply_more_repos(
+            generation,
+            "two",
+            Ok(vec![repo("two/alpha"), repo("Two/Gamma")])
+        ));
+        let names: Vec<&str> = state.repos.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, vec!["Two/Alpha", "Two/Gamma"]);
+        assert_eq!(state.selected_repo.as_deref(), Some("two/alpha"));
     }
 
     #[test]

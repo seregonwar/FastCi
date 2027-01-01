@@ -308,20 +308,31 @@ pub fn parse_manifest(text: &str) -> Result<PipelineManifest, String> {
     let cache_dir = string_field(object, "cache_dir")?;
     let remote_cache = string_field(object, "remote_cache")?;
     let verify_inputs = string_field(object, "verify_inputs")?;
-    let raw_jobs = object
-        .get("jobs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| invalid("manifest is missing the jobs array"))?;
+    // The manifest accepts `jobs` either as an array of objects with explicit
+    // `id`s or as an object map keyed by job id (the key becomes the fallback
+    // id when the entry omits `id`), matching the FastCi CLI parser.
+    let raw_jobs: Vec<(Option<String>, &Value)> = match object.get("jobs") {
+        Some(Value::Array(items)) => items.iter().map(|item| (None, item)).collect(),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(key, item)| (Some(key.clone()), item))
+            .collect(),
+        _ => return Err(invalid("manifest is missing the jobs array")),
+    };
     if raw_jobs.is_empty() {
         return Err(invalid("manifest jobs array is empty"));
     }
     let mut jobs = Vec::new();
-    for (raw_index, raw_job) in raw_jobs.iter().enumerate() {
+    for (raw_index, (fallback_id, raw_job)) in raw_jobs.iter().enumerate() {
         let job = raw_job
             .as_object()
             .ok_or_else(|| invalid(format!("jobs[{raw_index}] must be an object")))?;
-        let raw_id = string_field(job, "id")?
-            .ok_or_else(|| invalid(format!("jobs[{raw_index}] is missing id")))?;
+        let raw_id = match string_field(job, "id")? {
+            Some(id) => id,
+            None => fallback_id
+                .clone()
+                .ok_or_else(|| invalid(format!("jobs[{raw_index}] is missing id")))?,
+        };
         if raw_id.is_empty() {
             return Err(invalid(format!("jobs[{raw_index}] has an empty id")));
         }
@@ -359,10 +370,14 @@ pub fn parse_manifest(text: &str) -> Result<PipelineManifest, String> {
                         .as_array()
                         .ok_or_else(|| invalid(format!("matrix.{key} must be an array")))?
                         .iter()
-                        .map(|item| {
-                            item.as_str().map(str::to_owned).ok_or_else(|| {
-                                invalid(format!("matrix.{key} values must be strings"))
-                            })
+                        .map(|item| match item {
+                            Value::String(value) => Ok(value.clone()),
+                            Value::Number(number) if number.is_i64() || number.is_u64() => {
+                                Ok(number.to_string())
+                            }
+                            _ => Err(invalid(format!(
+                                "matrix.{key} values must be strings or integers"
+                            ))),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     matrix.insert(key.clone(), values);
@@ -380,7 +395,16 @@ pub fn parse_manifest(text: &str) -> Result<PipelineManifest, String> {
             if jobs.len() >= 1024 {
                 return Err(invalid("manifest expands to more than 1024 jobs"));
             }
-            let id = expand_string(&raw_id, &combination);
+            let mut id = expand_string(&raw_id, &combination);
+            // Mirror the CLI: matrix jobs whose id does not embed a matrix
+            // variable get `-<value>` appended per axis so expanded ids stay
+            // unique and match `needs` entries.
+            if !combination.is_empty() && !raw_id.contains("${matrix.") {
+                for value in combination.values() {
+                    id.push('-');
+                    id.push_str(value);
+                }
+            }
             if id.is_empty() {
                 return Err(invalid(format!("job '{raw_id}' expands to an empty id")));
             }
@@ -1271,6 +1295,65 @@ mod tests {
             "1024-job manifest parsed and graphed in {elapsed:?}: {} nodes, {} edges",
             graph.nodes.len(),
             graph.edges.len()
+        );
+    }
+
+    #[test]
+    fn matches_cli_manifest_matrix_suffix_integers_and_jobs_map() {
+        let manifest = parse_manifest(
+            r#"{
+                "jobs": {
+                    "build": {
+                        "matrix": {"arch": ["x86", "arm"], "level": [1, 2]},
+                        "cmd": ["cc", "-DLEVEL=${matrix.level}", "${matrix.arch}.c"],
+                        "inputs": ["${matrix.arch}.c"]
+                    },
+                    "link": {
+                        "id": "link-all",
+                        "needs": [
+                            "build-x86-1", "build-x86-2",
+                            "build-arm-1", "build-arm-2"
+                        ],
+                        "cmd": ["cc", "-o", "app"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let ids: Vec<&str> = manifest.jobs.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "build-x86-1",
+                "build-x86-2",
+                "build-arm-1",
+                "build-arm-2",
+                "link-all"
+            ]
+        );
+        assert_eq!(
+            manifest.jobs[0].command,
+            JobCommand::Direct(vec![
+                "cc".into(),
+                "-DLEVEL=1".into(),
+                "x86.c".into()
+            ])
+        );
+        assert_eq!(manifest.jobs[0].matrix.get("level").map(String::as_str), Some("1"));
+        assert_eq!(manifest.jobs[4].needs.len(), 4);
+
+        // An explicit matrix variable in the id is not auto-suffixed.
+        let manifest = parse_manifest(
+            r#"{"jobs": [{"id": "build-${matrix.arch}", "matrix": {"arch": ["x86", "arm"]}, "cmd": ["x"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            manifest
+                .jobs
+                .iter()
+                .map(|job| job.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["build-x86", "build-arm"]
         );
     }
 }

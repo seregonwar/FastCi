@@ -93,8 +93,8 @@ pub struct DashboardApp {
     pub(crate) method_open: bool,
     pub(crate) last_loaded_at: Option<Instant>,
     pub(crate) ticker_active: bool,
-    runs_refreshing: bool,
-    detail_refreshing: bool,
+    runs_refreshing: HashSet<(String, String)>,
+    detail_refreshing: HashSet<(String, String, u64)>,
     last_live_refresh: Instant,
     pub(crate) copied: Option<String>,
     pub(crate) last_window_title: String,
@@ -181,8 +181,8 @@ impl DashboardApp {
             method_open: false,
             last_loaded_at: None,
             ticker_active: false,
-            runs_refreshing: false,
-            detail_refreshing: false,
+            runs_refreshing: HashSet::new(),
+            detail_refreshing: HashSet::new(),
             last_live_refresh: Instant::now(),
             copied: None,
             last_window_title: String::new(),
@@ -407,7 +407,7 @@ impl DashboardApp {
         if self
             .pipeline_notice
             .as_ref()
-            .is_some_and(|notice| notice.repo == repo)
+            .is_some_and(|notice| notice.repo.eq_ignore_ascii_case(&repo))
         {
             self.pipeline_notice = None;
         }
@@ -433,12 +433,19 @@ impl DashboardApp {
                             repo: repo.clone(),
                             message: clamp_report(&report),
                         });
-                        if app.view == AppView::Graph
-                            && app.state.current_scope().map(|(_, current)| current)
-                                == Some(repo.clone())
-                        {
+                        // Invalidate any cached graph for this repository even
+                        // when another view is active; otherwise returning to
+                        // the Graph tab later keeps showing MissingManifest.
+                        let same_scope = app.state.current_scope().is_some_and(
+                            |(_, current)| current.eq_ignore_ascii_case(&repo),
+                        );
+                        if same_scope {
                             app.pipeline = None;
-                            app.ensure_pipeline_loaded(cx);
+                            app.pipeline_generation =
+                                app.pipeline_generation.wrapping_add(1);
+                            if app.view == AppView::Graph {
+                                app.ensure_pipeline_loaded(cx);
+                            }
                         }
                     }
                     Err(error) => {
@@ -473,7 +480,8 @@ impl DashboardApp {
         };
         let Some(local) = self.local_repo(&repo).cloned() else {
             let already_missing = self.pipeline.as_ref().is_some_and(|pipeline| {
-                pipeline.repo == repo && matches!(pipeline.state, PipelineLoad::MissingClone)
+                pipeline.repo.eq_ignore_ascii_case(&repo)
+                    && matches!(pipeline.state, PipelineLoad::MissingClone)
             });
             if !already_missing {
                 self.pipeline = Some(PipelineView {
@@ -486,7 +494,9 @@ impl DashboardApp {
             return;
         };
         if let Some(existing) = &self.pipeline {
-            if existing.repo == repo && !matches!(existing.state, PipelineLoad::MissingClone) {
+            if existing.repo.eq_ignore_ascii_case(&repo)
+                && !matches!(existing.state, PipelineLoad::MissingClone)
+            {
                 return;
             }
         }
@@ -509,7 +519,9 @@ impl DashboardApp {
                 if app.pipeline_generation != generation || app.view != AppView::Graph {
                     return;
                 }
-                if app.state.current_scope().map(|(_, current)| current) != Some(repo.clone()) {
+                if !app.state.current_scope().is_some_and(|(_, current)| {
+                    current.eq_ignore_ascii_case(&repo)
+                }) {
                     return;
                 }
                 let state = match result {
@@ -1005,10 +1017,10 @@ impl DashboardApp {
     }
 
     fn spawn_runs_refresh(&mut self, cx: &mut Context<Self>, login: String, repo: String) {
-        if self.runs_refreshing {
+        let refresh_key = (login.clone(), repo.clone());
+        if !self.runs_refreshing.insert(refresh_key.clone()) {
             return;
         }
-        self.runs_refreshing = true;
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let login_for_task = login.clone();
@@ -1020,7 +1032,7 @@ impl DashboardApp {
             let ok = result.is_ok();
             let result = result.map_err(|error| error.to_string());
             this.update(cx, |app, cx| {
-                app.runs_refreshing = false;
+                app.runs_refreshing.remove(&refresh_key);
                 if app.state.apply_runs_refresh(&login, &repo, result) {
                     if ok {
                         app.last_loaded_at = Some(Instant::now());
@@ -1095,10 +1107,10 @@ impl DashboardApp {
         repo: String,
         run_id: u64,
     ) {
-        if self.detail_refreshing {
+        let refresh_key = (login.clone(), repo.clone(), run_id);
+        if !self.detail_refreshing.insert(refresh_key.clone()) {
             return;
         }
-        self.detail_refreshing = true;
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let login_for_task = login.clone();
@@ -1110,7 +1122,7 @@ impl DashboardApp {
             let ok = result.is_ok();
             let result = result.map_err(|error| error.to_string());
             this.update(cx, |app, cx| {
-                app.detail_refreshing = false;
+                app.detail_refreshing.remove(&refresh_key);
                 if app
                     .state
                     .apply_detail_refresh(epoch, &login, &repo, run_id, result)
@@ -1130,8 +1142,6 @@ impl DashboardApp {
     fn maybe_auto_refresh(&mut self, cx: &mut Context<Self>) {
         if self.view != AppView::Ci
             || self.last_live_refresh.elapsed() < LIVE_REFRESH_INTERVAL
-            || self.runs_refreshing
-            || self.detail_refreshing
             || self.state.runs_loading
             || self.state.detail_loading
             || self.state.repos_loading
@@ -1150,6 +1160,12 @@ impl DashboardApp {
             let Some((login, repo)) = self.state.current_scope() else {
                 return;
             };
+            if self
+                .detail_refreshing
+                .contains(&(login.clone(), repo.clone(), run_id))
+            {
+                return;
+            }
             let epoch = self.state.epoch;
             self.last_live_refresh = Instant::now();
             self.refresh_detail_in_background(cx, epoch, login, repo, run_id);
@@ -1161,6 +1177,9 @@ impl DashboardApp {
         if self.state.runs_loaded_for.is_none()
             || !self.state.runs.iter().any(|run| run.status != "completed")
         {
+            return;
+        }
+        if self.runs_refreshing.contains(&(login.clone(), repo.clone())) {
             return;
         }
         self.last_live_refresh = Instant::now();
@@ -1981,6 +2000,85 @@ mod tests {
         });
         visual_cx.run_until_parked();
         assert!(app.read_with(&visual_cx, |app, _| app.pipeline_notice.is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui::test]
+    async fn init_completing_while_other_view_is_active_invalidates_stale_manifest(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::VisualTestContext;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "fastci-dashboard-init-view-switch-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (client, _runner) = mock_client(false);
+        let window = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|cx| DashboardApp::new(cx, client, Some(false)))
+                })
+            })
+            .await
+            .unwrap();
+        let mut visual_cx = VisualTestContext::from_window(window.into(), cx);
+        let app = window.root(&mut visual_cx).unwrap();
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_local_repos(vec![LocalRepo {
+                full_name: "octo/demo".into(),
+                path: dir.clone(),
+                branch: Some("main".into()),
+                dirty: Some(0),
+                ahead: 0,
+                behind: 0,
+                last_commit: None,
+                has_fastci_config: false,
+            }]);
+            app.refresh(cx);
+        });
+        visual_cx.run_until_parked();
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.select_repo("octo/demo".into(), cx);
+            app.set_view(AppView::Graph, cx);
+        });
+        visual_cx.run_until_parked();
+        assert!(app.read_with(&visual_cx, |app, _| matches!(
+            app.pipeline().map(|pipeline| &pipeline.state),
+            Some(PipelineLoad::MissingManifest)
+        )));
+        // Start init and switch away before the background runner finishes.
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            app.set_fastci_init_runner(Arc::new(|path: &Path| {
+                std::fs::write(
+                    path.join("fastci.json"),
+                    r#"{"name":"generated","jobs":[{"id":"build","cmd":["cc","-c","main.c"]}]}"#,
+                )
+                .map_err(|error| error.to_string())?;
+                Ok("Generated fastci.json".to_owned())
+            }));
+            app.initialize_fastci_project(cx);
+            app.set_view(AppView::Ci, cx);
+        });
+        visual_cx.run_until_parked();
+        app.update_in(&mut visual_cx, |app, _window, cx| {
+            assert!(app
+                .local_repo("octo/demo")
+                .is_some_and(|local| local.has_fastci_config));
+            // The stale MissingManifest graph must have been invalidated even
+            // though the Graph view was not active when init finished.
+            assert!(app.pipeline().is_none());
+            app.set_view(AppView::Graph, cx);
+        });
+        visual_cx.run_until_parked();
+        assert!(app.read_with(&visual_cx, |app, _| matches!(
+            app.pipeline().map(|pipeline| &pipeline.state),
+            Some(PipelineLoad::Ready(_))
+        )));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

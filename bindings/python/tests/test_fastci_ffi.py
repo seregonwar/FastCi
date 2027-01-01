@@ -107,6 +107,18 @@ class FastCiFFITests(unittest.TestCase):
         self.assertEqual(client.version(), self.client.version())
         self.assertTrue(os.path.isabs(client.library_path))
 
+    def test_relative_library_directory_is_resolved(self) -> None:
+        library = self.client.library_path
+        if not os.path.isabs(library) or not os.path.isfile(library):
+            self.skipTest("library was found via system loader, no path to relativize")
+        source = Path(library)
+        with tempfile.TemporaryDirectory() as tmp:
+            copied = Path(tmp) / source.name
+            shutil.copy2(source, copied)
+            resolved = _native._resolve_explicit_library(os.path.relpath(tmp))
+            self.assertTrue(resolved.is_absolute())
+            self.assertEqual(resolved, copied.resolve())
+
     def test_abi_struct_layout(self) -> None:
         if ctypes.sizeof(ctypes.c_void_p) != 8:
             self.skipTest("ABI layout assertions cover 64-bit targets")
