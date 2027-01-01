@@ -37,6 +37,10 @@ const DEFAULT_WORKER_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONFIG_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_REASON_CHARS: usize = 512;
+/// Minimum budget charged per relayed `JobOutput` frame. Bounding frames as
+/// well as payload bytes prevents floods of tiny/empty chunks from producing
+/// unbounded server events within `max_job_output_bytes`.
+const JOB_OUTPUT_FRAME_OVERHEAD: usize = 64;
 /// While idle the accept loop sleeps this long between non-blocking accept
 /// attempts, which lets `stop()` join it promptly on every platform/address.
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(15);
@@ -62,8 +66,9 @@ pub struct ServerConfig {
     pub write_timeout: Duration,
     /// Maximum accepted wire frame size (clamped by the protocol's 1 MiB ceiling).
     pub max_frame_len: usize,
-    /// Maximum stdout+stderr bytes relayed per job; excess chunks are dropped
-    /// and the job is flagged with `output_truncated`.
+    /// Maximum stdout+stderr budget relayed per job (each relayed frame also
+    /// charges a small fixed overhead); excess chunks are dropped and the job
+    /// is flagged with `output_truncated`.
     pub max_job_output_bytes: usize,
 }
 
@@ -178,6 +183,9 @@ impl PairingState {
 }
 
 struct WorkerEntry {
+    /// Unique per connection so cleanup/messages from an older connection
+    /// with the same reusable `worker_id` can never touch a newer one.
+    registration_id: u64,
     snapshot: WorkerSnapshot,
     channel: Arc<SecureChannel>,
     last_seen_instant: Instant,
@@ -194,6 +202,7 @@ struct ServerInner {
     registration_lock: Mutex<()>,
     active_streams: Mutex<HashMap<u64, TcpStream>>,
     next_stream_id: AtomicU64,
+    next_registration_id: AtomicU64,
     conn_handles: Mutex<Vec<JoinHandle<()>>>,
     next_job_counter: AtomicU64,
     next_ping_nonce: AtomicU64,
@@ -208,6 +217,12 @@ impl ServerInner {
 
     fn is_registered(&self, worker_id: &str) -> bool {
         lock(&self.workers).contains_key(worker_id)
+    }
+
+    fn is_registration_active(&self, worker_id: &str, registration_id: u64) -> bool {
+        lock(&self.workers)
+            .get(worker_id)
+            .is_some_and(|entry| entry.registration_id == registration_id)
     }
 
     /// Registers a raw stream clone so `stop()` can shut it down and wake any
@@ -300,6 +315,7 @@ impl Server {
             registration_lock: Mutex::new(()),
             active_streams: Mutex::new(HashMap::new()),
             next_stream_id: AtomicU64::new(1),
+            next_registration_id: AtomicU64::new(1),
             conn_handles: Mutex::new(Vec::new()),
             next_job_counter: AtomicU64::new(1),
             next_ping_nonce: AtomicU64::new(1),
@@ -443,7 +459,7 @@ impl Server {
             });
         }
 
-        let (worker_id, channel) = {
+        let (worker_id, registration_id, channel) = {
             // Hold the workers lock while reserving and emitting the start
             // events so a fast JobFinished cannot be emitted before JobStarted.
             let mut workers = lock(&self.inner.workers);
@@ -506,13 +522,14 @@ impl Server {
             self.inner.emit(ServerEvent::WorkerUpdated {
                 worker: entry.snapshot.clone(),
             });
-            (worker_id, Arc::clone(&entry.channel))
+            (worker_id, entry.registration_id, Arc::clone(&entry.channel))
         };
 
         if let Err(err) = channel.send(&message) {
             remove_worker(
                 &self.inner,
                 &worker_id,
+                registration_id,
                 &format!("job dispatch failed: {err}"),
             );
             return Err(err);
@@ -660,34 +677,45 @@ fn monitor_loop(inner: Arc<ServerInner>) {
 
 fn monitor_tick(inner: &Arc<ServerInner>) {
     // Reap workers that have been silent for too long.
-    let expired: Vec<String> = {
+    let expired: Vec<(String, u64)> = {
         let workers = lock(&inner.workers);
         workers
             .iter()
             .filter(|(_, entry)| entry.last_seen_instant.elapsed() > inner.config.worker_timeout)
-            .map(|(id, _)| id.clone())
+            .map(|(id, entry)| (id.clone(), entry.registration_id))
             .collect()
     };
-    for worker_id in expired {
-        remove_worker(inner, &worker_id, "heartbeat timed out");
+    for (worker_id, registration_id) in expired {
+        remove_worker(inner, &worker_id, registration_id, "heartbeat timed out");
     }
 
     // Send a ping to every remaining worker. Do not hold the workers lock
     // while writing to sockets.
-    let targets: Vec<(String, Arc<SecureChannel>)> = {
+    let targets: Vec<(String, u64, Arc<SecureChannel>)> = {
         let workers = lock(&inner.workers);
         workers
             .iter()
-            .map(|(id, entry)| (id.clone(), Arc::clone(&entry.channel)))
+            .map(|(id, entry)| {
+                (
+                    id.clone(),
+                    entry.registration_id,
+                    Arc::clone(&entry.channel),
+                )
+            })
             .collect()
     };
-    for (worker_id, channel) in targets {
+    for (worker_id, registration_id, channel) in targets {
         if !inner.running.load(Ordering::SeqCst) {
             break;
         }
         let nonce = inner.next_ping_nonce.fetch_add(1, Ordering::Relaxed);
         if let Err(err) = channel.send(&ServerMessage::Ping { nonce }) {
-            remove_worker(inner, &worker_id, &format!("heartbeat send failed: {err}"));
+            remove_worker(
+                inner,
+                &worker_id,
+                registration_id,
+                &format!("heartbeat send failed: {err}"),
+            );
         }
     }
 }
@@ -733,10 +761,13 @@ fn handle_connection(inner: Arc<ServerInner>, mut stream: TcpStream, peer: Socke
     };
     drop(stream);
     let _ = channel.set_write_timeout(Some(inner.config.write_timeout));
-    let _ = channel.set_read_timeout(Some(inner.config.registration_timeout));
 
-    // First encrypted message must be Register.
-    let first = match channel.recv::<ClientMessage>() {
+    // First encrypted message must be Register, within one absolute deadline.
+    let Some(registration_deadline) = Instant::now().checked_add(inner.config.registration_timeout)
+    else {
+        return;
+    };
+    let first = match channel.recv_deadline::<ClientMessage>(registration_deadline) {
         Ok(message) => message,
         Err(err) => {
             if inner.running.load(Ordering::SeqCst) {
@@ -846,7 +877,9 @@ fn handle_connection(inner: Arc<ServerInner>, mut stream: TcpStream, peer: Socke
         jobs_timed_out: 0,
         jobs_rejected: 0,
     };
+    let registration_id = inner.next_registration_id.fetch_add(1, Ordering::Relaxed);
     let entry = WorkerEntry {
+        registration_id,
         snapshot: snapshot.clone(),
         channel: Arc::clone(&channel),
         last_seen_instant: now,
@@ -857,7 +890,17 @@ fn handle_connection(inner: Arc<ServerInner>, mut stream: TcpStream, peer: Socke
     drop(registration_guard);
 
     inner.emit(ServerEvent::WorkerConnected { worker: snapshot });
-    let _ = channel.set_read_timeout(None);
+    // A bounded read poll lets the handler notice stop/removal promptly on
+    // every platform (shutdown does not reliably wake a blocked recv on
+    // Windows) without treating an idle connection as broken. Error::Timeout
+    // is only produced when no byte of a frame arrived yet; a timeout in the
+    // middle of a frame is fatal and handled by the generic error arm.
+    let handler_poll_interval = inner
+        .config
+        .heartbeat_interval
+        .min(Duration::from_millis(200))
+        .max(Duration::from_millis(20));
+    let _ = channel.set_read_timeout(Some(handler_poll_interval));
 
     let mut reason = String::from("connection closed");
     loop {
@@ -865,20 +908,29 @@ fn handle_connection(inner: Arc<ServerInner>, mut stream: TcpStream, peer: Socke
             reason = "server stopped".to_string();
             break;
         }
+        if !inner.is_registration_active(&worker_id, registration_id) {
+            // The monitor/reaper removed this worker concurrently; it already
+            // emitted the disconnect events.
+            reason.clear();
+            break;
+        }
         match channel.recv::<ClientMessage>() {
             Ok(message) => {
-                touch_worker(&inner, &worker_id);
-                if let Err(err) = handle_client_message(&inner, &worker_id, message) {
+                touch_worker(&inner, &worker_id, registration_id);
+                if let Err(err) =
+                    handle_client_message(&inner, &worker_id, registration_id, message)
+                {
                     reason = truncate_reason(&err);
                     break;
                 }
-                if !inner.is_registered(&worker_id) {
+                if !inner.is_registration_active(&worker_id, registration_id) {
                     // The monitor/reaper removed this worker concurrently;
                     // it already emitted the disconnect events.
                     reason.clear();
                     break;
                 }
             }
+            Err(Error::Timeout) => continue,
             Err(err) => {
                 reason = if !inner.running.load(Ordering::SeqCst) {
                     "server stopped".to_string()
@@ -890,7 +942,7 @@ fn handle_connection(inner: Arc<ServerInner>, mut stream: TcpStream, peer: Socke
         }
     }
     if !reason.is_empty() {
-        remove_worker(&inner, &worker_id, &reason);
+        remove_worker(&inner, &worker_id, registration_id, &reason);
     }
 }
 
@@ -918,10 +970,13 @@ fn truncate_reason(reason: &str) -> String {
     reason.chars().take(MAX_REASON_CHARS).collect()
 }
 
-fn touch_worker(inner: &ServerInner, worker_id: &str) {
+fn touch_worker(inner: &ServerInner, worker_id: &str, registration_id: u64) {
     let timestamp = now_ms();
     let mut workers = lock(&inner.workers);
     if let Some(entry) = workers.get_mut(worker_id) {
+        if entry.registration_id != registration_id {
+            return;
+        }
         entry.snapshot.last_seen_ms = timestamp;
         entry.last_seen_instant = Instant::now();
     }
@@ -930,11 +985,13 @@ fn touch_worker(inner: &ServerInner, worker_id: &str) {
 fn handle_client_message(
     inner: &Arc<ServerInner>,
     worker_id: &str,
+    registration_id: u64,
     message: ClientMessage,
 ) -> std::result::Result<(), String> {
     let mut workers = lock(&inner.workers);
     let entry = workers
         .get_mut(worker_id)
+        .filter(|entry| entry.registration_id == registration_id)
         .ok_or_else(|| "worker is no longer registered".to_string())?;
 
     match message {
@@ -977,14 +1034,17 @@ fn handle_client_message(
             if current_job_id(entry).as_deref() != Some(job_id.as_str()) {
                 return Err(format!("job_output for unknown job `{job_id}`"));
             }
-            let bytes = data.len();
+            if data.is_empty() {
+                return Err("empty job_output frame".to_string());
+            }
+            let cost = data.len().saturating_add(JOB_OUTPUT_FRAME_OVERHEAD);
             let fits = entry
                 .current_output_bytes
-                .checked_add(bytes)
+                .checked_add(cost)
                 .map(|total| total <= inner.config.max_job_output_bytes)
                 .unwrap_or(false);
             if fits {
-                entry.current_output_bytes += bytes;
+                entry.current_output_bytes += cost;
                 inner.emit(ServerEvent::JobOutput {
                     job_id,
                     worker_id: worker_id.to_string(),
@@ -1039,8 +1099,24 @@ fn current_job_id(entry: &WorkerEntry) -> Option<String> {
 
 /// Removes a worker exactly once. Returns `true` if this call removed it and
 /// emitted the disconnect events.
-fn remove_worker(inner: &Arc<ServerInner>, worker_id: &str, reason: &str) -> bool {
-    let Some(entry) = lock(&inner.workers).remove(worker_id) else {
+fn remove_worker(
+    inner: &Arc<ServerInner>,
+    worker_id: &str,
+    registration_id: u64,
+    reason: &str,
+) -> bool {
+    let removed = {
+        let mut workers = lock(&inner.workers);
+        if workers
+            .get(worker_id)
+            .is_some_and(|entry| entry.registration_id == registration_id)
+        {
+            workers.remove(worker_id)
+        } else {
+            None
+        }
+    };
+    let Some(entry) = removed else {
         return false;
     };
     entry.channel.shutdown();
@@ -1077,9 +1153,178 @@ mod tests {
     use super::*;
     use crate::crypto::pairing_psk;
     use crate::protocol::{client_handshake, ClientMessage, ServerMessage};
-    use crate::types::{WorkerRegistration, WorkerRole};
+    use crate::types::{CurrentJob, OutputStream, WorkerRegistration, WorkerRole};
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc::RecvTimeoutError;
+
+    fn register_fake_worker(
+        server: &Server,
+        worker_id: &str,
+        roles: Vec<WorkerRole>,
+    ) -> Arc<SecureChannel> {
+        let psk = pairing_psk(&server.pairing_code()).unwrap();
+        let identity = ServerIdentity::generate().unwrap();
+        let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+        stream.set_nodelay(true).unwrap();
+        let hs =
+            client_handshake(&mut stream, &identity, &psk, None, Duration::from_secs(2)).unwrap();
+        let channel = SecureChannel::new(&stream, hs.transport, MAX_FRAME_LEN).unwrap();
+        channel
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        channel
+            .send(&ClientMessage::Register(WorkerRegistration {
+                worker_id: worker_id.to_string(),
+                name: "Fake Worker".to_string(),
+                roles,
+                capabilities: Vec::new(),
+                labels: Default::default(),
+            }))
+            .unwrap();
+        match channel.recv::<ServerMessage>().unwrap() {
+            ServerMessage::Welcome {
+                worker_id: welcomed,
+                ..
+            } => assert_eq!(welcomed, worker_id),
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+        drop(stream);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && server.worker(worker_id).is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            server.worker(worker_id).is_some(),
+            "worker did not register"
+        );
+        channel
+    }
+
+    #[test]
+    fn stale_registration_id_cannot_remove_or_mutate_new_worker_with_same_id() {
+        let identity = ServerIdentity::generate().unwrap();
+        let config = ServerConfig::new("127.0.0.1:0".parse().unwrap(), identity);
+        let (server, _rx) = Server::start(config).unwrap();
+        let _client = register_fake_worker(&server, "reused-id", vec![WorkerRole::Compile]);
+        let inner = Arc::clone(&server.inner);
+        let old_registration_id = {
+            let workers = lock(&inner.workers);
+            workers.get("reused-id").unwrap().registration_id
+        };
+        let new_registration_id = old_registration_id.wrapping_add(1);
+        {
+            // Simulate the old worker being reaped and a new connection with
+            // the same reusable id already registered.
+            let mut workers = lock(&inner.workers);
+            let old = workers.get("reused-id").unwrap();
+            let replacement = WorkerEntry {
+                registration_id: new_registration_id,
+                snapshot: old.snapshot.clone(),
+                channel: Arc::clone(&old.channel),
+                last_seen_instant: old.last_seen_instant,
+                current_output_bytes: 0,
+                output_truncated: false,
+            };
+            workers.insert("reused-id".to_string(), replacement);
+        }
+        assert!(!remove_worker(
+            &inner,
+            "reused-id",
+            old_registration_id,
+            "stale cleanup"
+        ));
+        assert!(inner.is_registration_active("reused-id", new_registration_id));
+        assert_eq!(server.workers().len(), 1);
+
+        let before = lock(&inner.workers)["reused-id"].snapshot.last_seen_ms;
+        thread::sleep(Duration::from_millis(2));
+        touch_worker(&inner, "reused-id", old_registration_id);
+        assert_eq!(
+            lock(&inner.workers)["reused-id"].snapshot.last_seen_ms,
+            before
+        );
+        assert!(handle_client_message(
+            &inner,
+            "reused-id",
+            old_registration_id,
+            ClientMessage::Pong { nonce: 1 },
+        )
+        .is_err());
+        assert!(remove_worker(
+            &inner,
+            "reused-id",
+            new_registration_id,
+            "real disconnect"
+        ));
+        assert!(server.worker("reused-id").is_none());
+        server.stop();
+    }
+
+    #[test]
+    fn empty_job_output_is_rejected_and_frames_charge_budget() {
+        let identity = ServerIdentity::generate().unwrap();
+        let mut config = ServerConfig::new("127.0.0.1:0".parse().unwrap(), identity);
+        config.max_job_output_bytes = 200;
+        let (server, _rx) = Server::start(config).unwrap();
+        let _client = register_fake_worker(&server, "budget-id", vec![WorkerRole::Compile]);
+        let inner = Arc::clone(&server.inner);
+        let registration_id = {
+            let mut workers = lock(&inner.workers);
+            let entry = workers.get_mut("budget-id").unwrap();
+            entry.snapshot.busy = true;
+            entry.snapshot.current_job = Some(CurrentJob {
+                job_id: "job-1".to_string(),
+                role: WorkerRole::Compile,
+                program: "true".to_string(),
+                started_at_ms: now_ms(),
+            });
+            entry.registration_id
+        };
+        assert!(handle_client_message(
+            &inner,
+            "budget-id",
+            registration_id,
+            ClientMessage::JobOutput {
+                job_id: "job-1".to_string(),
+                stream: OutputStream::Stdout,
+                data: String::new(),
+            },
+        )
+        .is_err());
+        let payload = "x".repeat(100);
+        assert!(handle_client_message(
+            &inner,
+            "budget-id",
+            registration_id,
+            ClientMessage::JobOutput {
+                job_id: "job-1".to_string(),
+                stream: OutputStream::Stdout,
+                data: payload.clone(),
+            },
+        )
+        .is_ok());
+        let after_first = lock(&inner.workers)["budget-id"].current_output_bytes;
+        assert_eq!(after_first, 100 + JOB_OUTPUT_FRAME_OVERHEAD);
+        assert!(handle_client_message(
+            &inner,
+            "budget-id",
+            registration_id,
+            ClientMessage::JobOutput {
+                job_id: "job-1".to_string(),
+                stream: OutputStream::Stdout,
+                data: payload,
+            },
+        )
+        .is_ok());
+        let (bytes, truncated) = {
+            let workers = lock(&inner.workers);
+            let entry = &workers["budget-id"];
+            (entry.current_output_bytes, entry.output_truncated)
+        };
+        assert_eq!(bytes, after_first);
+        assert!(truncated);
+        server.stop();
+    }
 
     #[test]
     fn unresponsive_worker_is_pinged_and_reaped_after_worker_timeout() {

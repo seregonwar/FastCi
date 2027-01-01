@@ -121,7 +121,10 @@ impl StaticKey {
     /// Loads a private key from `path`, or creates a new one (mode `0600` on
     /// Unix) if the file does not exist.
     ///
-    /// The file contains the private key as one line of hexadecimal text.
+    /// The file contains the private key as one line of hexadecimal text. A
+    /// new key is fully written and synced to a same-directory temporary file
+    /// and then published without clobbering, so concurrent processes never
+    /// observe a partially written key file.
     pub fn load_or_create(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         match fs::read_to_string(path) {
@@ -133,28 +136,89 @@ impl StaticKey {
                     }
                 }
                 let key = Self::generate()?;
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                match options.open(path) {
-                    Ok(mut file) => {
-                        writeln!(file, "{}", key.private_key_hex())?;
-                        let _ = file.sync_all();
-                        Ok(key)
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let contents = fs::read_to_string(path)?;
-                        Self::from_private_key_hex(&contents)
-                    }
-                    Err(err) => Err(Error::Io(err)),
+                let contents = format!("{}\n", key.private_key_hex());
+                if Self::publish_new_key(path, contents.as_bytes())? {
+                    Ok(key)
+                } else {
+                    let contents = fs::read_to_string(path)?;
+                    Self::from_private_key_hex(&contents)
                 }
             }
             Err(err) => Err(Error::Io(err)),
         }
+    }
+
+    /// Atomically publishes `contents` at `path` without clobbering an existing
+    /// file. Returns `Ok(true)` if this call created the file, `Ok(false)` if
+    /// another process won the race.
+    fn publish_new_key(path: &Path, contents: &[u8]) -> Result<bool> {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("key");
+        let mut last_collision = None;
+        for _ in 0..16u32 {
+            let nonce = hex::encode(random_array::<8>()?);
+            let tmp = parent.join(format!(".{file_name}.{nonce}.tmp"));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = match options.open(&tmp) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_collision = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(Error::Io(err)),
+            };
+            let write_result = file.write_all(contents).and_then(|()| file.sync_all());
+            drop(file);
+            if let Err(err) = write_result {
+                let _ = fs::remove_file(&tmp);
+                return Err(Error::Io(err));
+            }
+            let publish = match fs::hard_link(&tmp, path) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+                    // Filesystem without hard links: fall back to direct
+                    // create_new (still never clobbers an existing key).
+                    let mut options = OpenOptions::new();
+                    options.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        options.mode(0o600);
+                    }
+                    match options.open(path) {
+                        Ok(mut final_file) => final_file
+                            .write_all(contents)
+                            .and_then(|()| final_file.sync_all())
+                            .map(|()| true)
+                            .map_err(Error::Io),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                        Err(err) => Err(Error::Io(err)),
+                    }
+                }
+                Err(err) => Err(Error::Io(err)),
+            };
+            let _ = fs::remove_file(&tmp);
+            return publish;
+        }
+        Err(Error::Io(last_collision.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate a temporary key file",
+            )
+        })))
     }
 }
 
@@ -431,6 +495,40 @@ mod tests {
         let contents = fs::read_to_string(&path).unwrap();
         assert_eq!(contents.trim(), first.private_key_hex());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn concurrent_load_or_create_publishes_one_complete_key_atomically() {
+        let dir = temp_path("atomic").with_extension("dir");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("worker.key");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let barrier = std::sync::Arc::clone(&barrier);
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                StaticKey::load_or_create(&path).unwrap()
+            }));
+        }
+        let keys: Vec<StaticKey> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let hex = keys[0].private_key_hex();
+        for key in &keys {
+            assert_eq!(key.private_key_hex(), hex);
+        }
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["worker.key".to_string()]);
+        let loaded = StaticKey::load_or_create(&path).unwrap();
+        assert_eq!(loaded.private_key_hex(), hex);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
