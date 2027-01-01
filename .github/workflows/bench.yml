@@ -24,8 +24,6 @@ concurrency:
 
 env:
   FILC_VERSION: "0.687"
-  FASTCI_BENCH_DEBUG: "1"
-  FASTCI_LINK_TRACE: "1"
 
 jobs:
   bench-filc:

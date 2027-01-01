@@ -221,18 +221,7 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
                 cmd.append(f"-DCMAKE_C_COMPILER_LAUNCHER={launcher}")
             if linker:
                 cmd.append(f"-DCMAKE_C_LINKER_LAUNCHER={linker}")
-            if os.environ.get("FASTCI_BENCH_DEBUG"):
-                sys.stderr.write("[real_builds] configure: " + " ".join(cmd) + "\n")
             _, _, cfg_ms, _ = run_cmd(cmd, env=env)
-            if os.environ.get("FASTCI_BENCH_DEBUG"):
-                cache_txt = os.path.join(bdir, "CMakeCache.txt")
-                try:
-                    with open(cache_txt, "r", encoding="utf-8") as f:
-                        for line in f:
-                            if line.startswith("CMAKE_BUILD_TYPE"):
-                                sys.stderr.write("[real_builds] cache: " + line)
-                except OSError:
-                    pass
             return cfg_ms
 
         def build(bdir, env=None):
@@ -246,61 +235,6 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
             exe = os.path.join(bdir, "fci_app" + EXE_EXT)
             out, _, _, _ = run_cmd([exe])
             return out.strip()
-
-        def dbg_state(tag, bdir, cdir):
-            if not os.environ.get("FASTCI_BENCH_DEBUG"):
-                return
-            try:
-                with open(os.path.join(bdir, ".ninja_log"), "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()[-5:]
-                sys.stderr.write(f"[DEBUG] {tag} ninja_log: " + " | ".join(x.strip() for x in lines) + "\n")
-                sl = os.path.join(cdir, "stats.log")
-                if os.path.isfile(sl):
-                    with open(sl, "r", encoding="utf-8", errors="replace") as f:
-                        ll = [x.strip() for x in f if "link" in x]
-                    sys.stderr.write(f"[DEBUG] {tag} link stats: " + " | ".join(ll[-8:]) + "\n")
-                ld = os.path.join(cdir, "linkdirs")
-                sys.stderr.write(f"[DEBUG] {tag} linkdirs: {sorted(os.listdir(ld)) if os.path.isdir(ld) else None}\n")
-                tr = os.path.join(cdir, "linktrace.log")
-                if os.path.isfile(tr):
-                    with open(tr, "r", encoding="utf-8", errors="replace") as f:
-                        for line in f:
-                            sys.stderr.write(f"[LTRACE {tag}] {line.rstrip()}\n")
-                if os.path.isfile(sl):
-                    agg = {}
-                    with open(sl, "r", encoding="utf-8", errors="replace") as f:
-                        for line in f:
-                            parts = line.rstrip("\n").split("\t")
-                            if len(parts) < 5:
-                                continue
-                            try:
-                                ex, tot = int(parts[3]), int(parts[4])
-                            except ValueError:
-                                continue
-                            a = agg.setdefault((parts[1], parts[2]), [0, 0, 0, 0])
-                            a[0] += 1
-                            a[1] += ex
-                            a[2] += tot
-                            a[3] = max(a[3], tot)
-                    txt = "; ".join(
-                        f"{k[0]}/{k[1]} n={v[0]} exec={v[1]/1e6:.1f} total={v[2]/1e6:.1f} max={v[3]/1e6:.1f}"
-                        for k, v in sorted(agg.items())
-                    )
-                    sys.stderr.write(f"[DEBUG] {tag} stats: {txt}\n")
-                import hashlib
-                for rel in ("libfci_core.a", os.path.join("CMakeFiles", "fci_app.dir", "src", "main.c.o")):
-                    p = os.path.join(bdir, rel)
-                    if os.path.isfile(p):
-                        with open(p, "rb") as f:
-                            sys.stderr.write(f"[DEBUG] {tag} sha256 {rel}: {hashlib.sha256(f.read()).hexdigest()[:16]}\n")
-            except Exception as exc:
-                sys.stderr.write(f"[DEBUG] {tag} err: {exc}\n")
-
-        def dbg_link_cmd(bdir):
-            if not os.environ.get("FASTCI_BENCH_DEBUG"):
-                return
-            out, _, _, _ = run_cmd([ninja, "-C", bdir, "-t", "commands", "fci_app"], check=False)
-            sys.stderr.write("[DEBUG] link command: " + out.strip() + "\n")
 
         def reset_tu0():
             write_old(tu0_path, tu0_orig, age_sec=10.0)
@@ -425,16 +359,11 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
         fci_cold = build(b_fci, env=fci_env)
         if run_app(b_fci) != chk_orig:
             raise RuntimeError("FastCi CMake cold checksum mismatch")
-        if os.environ.get("FASTCI_BENCH_DEBUG"):
-            sys.stderr.write("[DEBUG] cmake version: " + run_cmd([cmake, "--version"], check=False)[0].splitlines()[0] + "\n")
-            dbg_link_cmd(b_fci)
-            dbg_state("cold", b_fci, fci_cache)
 
         mutate_tu0()
         fci_inc = build(b_fci, env=fci_env)
         if run_app(b_fci) != chk_mut:
             raise RuntimeError("FastCi CMake incremental checksum mismatch")
-        dbg_state("inc", b_fci, fci_cache)
 
         reset_tu0()
         clean_dir(b_fci)
@@ -442,7 +371,6 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
         fci_rest = build(b_fci, env=fci_env)
         if run_app(b_fci) != chk_orig:
             raise RuntimeError("FastCi CMake cache-restored checksum mismatch")
-        dbg_state("rest", b_fci, fci_cache)
 
         # --- Variant D: FastCi DAG full artifact restore (skips CMake + Ninja + link on hit) ---
         dag_rel_build = "build-dag"

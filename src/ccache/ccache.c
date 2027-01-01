@@ -26,7 +26,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2946,21 +2945,11 @@ static bool link_hash_linker_file(const char *path, fci_statcache_t *sc,
     return false;
 }
 
-static uint64_t g_link_trace_hash_calls;
-static uint64_t g_link_trace_hash_bytes;
-static uint64_t g_link_trace_hash_ns;
-
 static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
                                 fci_blake3_t *acc, bool *hash_error, unsigned depth,
                                 const link_resolve_t *resolve) {
     fci_digest_t fd;
-    uint64_t     nbytes = 0U;
-    uint64_t     h0 = fci_now_ns();
-    fci_status_t hst = fci_statcache_hash_file(sc, path, &fd, &nbytes, NULL, NULL);
-    g_link_trace_hash_ns += fci_now_ns() - h0;
-    g_link_trace_hash_calls++;
-    g_link_trace_hash_bytes += nbytes;
-    if (hst != FCI_OK) {
+    if (fci_statcache_hash_file(sc, path, &fd, NULL, NULL, NULL) != FCI_OK) {
         *hash_error = true;
         return false;
     }
@@ -3305,38 +3294,6 @@ static bool link_libdirs_parse(const char *text, size_t len, cc_pathvec_t *d) {
 /* Ask the driver for its default library search directories, passing through
  * the flags that change them (multilib, sysroot, -B, target). Performed only
  * when a `-l` library was not found in -L or LIBRARY_PATH. */
-static bool link_trace_on(void) {
-    const char *ev = fci_getenv("FASTCI_LINK_TRACE");
-    return ev != NULL && ev[0] != '\0' && ev[0] != '0';
-}
-
-static char g_link_trace_dir[FCI_MAX_PATH];
-
-#if defined(__GNUC__) || defined(__clang__)
-static void link_trace_printf(const char *fmt, ...)
-    __attribute__((format(printf, 1, 2)));
-#endif
-
-static void link_trace_printf(const char *fmt, ...) {
-    if (!link_trace_on() || g_link_trace_dir[0] == '\0') {
-        return;
-    }
-    char path[FCI_MAX_PATH + 32U];
-    int  n = snprintf(path, sizeof(path), "%s/linktrace.log", g_link_trace_dir);
-    if (n <= 0 || (size_t)n >= sizeof(path)) {
-        return;
-    }
-    FILE *fp = fopen(path, "ab");
-    if (fp == NULL) {
-        return;
-    }
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(fp, fmt, ap);
-    va_end(ap);
-    fclose(fp);
-}
-
 /* Context for the per-command small side caches (driver library resolution and
  * default library search directories). Set only while computing one link key
  * inside link_implicit_hash; cleared before returning. */
@@ -3518,10 +3475,7 @@ static bool link_libdirs_probe(const char *const *parse_argv, size_t parse_argc,
     fci_proc_result_t res;
     memset(&res, 0, sizeof(res));
     bool ok = false;
-    uint64_t probe_t0 = fci_now_ns();
     fci_status_t probe_st = fci_proc_run(&spec, &res, NULL);
-    link_trace_printf("libdirs probe=%.2fms st=%d\n",
-                      (double)(fci_now_ns() - probe_t0) / 1e6, (int)probe_st);
     if (probe_st == FCI_OK && !res.timed_out &&
         res.exit_code == 0 && res.stdout_buf != NULL && res.stdout_len > 0U) {
         ok = link_libdirs_parse((const char *)res.stdout_buf, res.stdout_len, d);
@@ -3794,12 +3748,7 @@ static bool link_implicit_driver_lib(const char *const *base_args, size_t base_a
             spec.max_output_bytes = 8192U;
             fci_proc_result_t res;
             memset(&res, 0, sizeof(res));
-            uint64_t probe_t0 = fci_now_ns();
             fci_status_t probe_st = fci_proc_run(&spec, &res, NULL);
-            link_trace_printf("driver-lib %s%s probe=%.2fms st=%d\n",
-                              name, k_ext[e],
-                              (double)(fci_now_ns() - probe_t0) / 1e6,
-                              (int)probe_st);
             if (probe_st != FCI_OK || res.timed_out ||
                 res.exit_code != 0 || res.stdout_buf == NULL ||
                 res.stdout_len == 0U) {
@@ -4061,7 +4010,6 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
     bool   have_cmd_key = false;
     fci_digest_t cmd_key;
     memset(&cmd_key, 0, sizeof(cmd_key));
-    uint64_t t_ih0 = fci_now_ns();
     if (link_cmd_cache_key(h, args, n + 1U, &cmd_key)) {
         have_cmd_key = true;
         if (link_cmd_cache_load(cdir, &cmd_key, &cached_text, &cached_len)) {
@@ -4072,13 +4020,11 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
         g_link_probe_cdir = cdir;
         g_link_probe_key  = &cmd_key;
     }
-    uint64_t t_ih_key = fci_now_ns() - t_ih0;
 
     const char *text = cached_text;
     size_t      len  = cached_len;
     fci_proc_result_t res;
     memset(&res, 0, sizeof(res));
-    uint64_t t_ih_spawn = 0U;
     if (text == NULL) {
         fci_proc_spec_t spec;
         memset(&spec, 0, sizeof(spec));
@@ -4086,11 +4032,7 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
         spec.argc             = n + 1U;
         spec.timeout_ms       = 15000U;
         spec.max_output_bytes = (size_t)LINK_CMD_CACHE_MAX;
-        uint64_t sp0 = fci_now_ns();
         fci_status_t spst = fci_proc_run(&spec, &res, NULL);
-        t_ih_spawn = fci_now_ns() - sp0;
-        link_trace_printf("dashhash spawn=%.2fms st=%d\n",
-                          (double)t_ih_spawn / 1e6, (int)spst);
         if (spst != FCI_OK || res.timed_out ||
             res.output_truncated || res.exit_code != 0 ||
             res.stderr_buf == NULL || res.stderr_len == 0U ||
@@ -4305,12 +4247,6 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
         }
     }
 
-    uint64_t t_ih_total = fci_now_ns() - t_ih0;
-    link_trace_printf("implicit total=%.2fms keyload=%.2f spawn=%.2f rest=%.2f cached=%d textlen=%zu\n",
-                      (double)t_ih_total / 1e6, (double)t_ih_key / 1e6,
-                      (double)t_ih_spawn / 1e6,
-                      (double)(t_ih_total - t_ih_key - t_ih_spawn) / 1e6,
-                      cached_text != NULL ? 1 : 0, len);
     cc_pathvec_free(&ldirs);
     free(synth);
     fci_proc_result_free(&res);
@@ -4745,9 +4681,6 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     resolve.defaults   = &defdirs;
 
     const char *cdir = resolve_cache_dir(opts);
-    if (link_trace_on() && cdir != NULL && strlen(cdir) < sizeof(g_link_trace_dir)) {
-        memcpy(g_link_trace_dir, cdir, strlen(cdir) + 1U);
-    }
     fci_cas_t   cas;
     fci_err_t   cerr;
     fci_err_clear(&cerr);
@@ -4765,10 +4698,6 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     }
 
     uint64_t     t_scan = fci_now_ns();
-    g_link_trace_hash_calls = 0U;
-    g_link_trace_hash_bytes = 0U;
-    g_link_trace_hash_ns    = 0U;
-    uint64_t     t_phase_ident = 0U, t_phase_toolset = 0U, t_phase_implicit = 0U, t_phase_argv = 0U;
     fci_blake3_t lh;
     fci_blake3_init(&lh);
     hash_str(&lh, "fastci-link-v1");
@@ -4777,7 +4706,6 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     hash_str(&lh, fci_os_arch_name());
     hash_compiler_identity(&lh, parse_argv[0], cdir, tname);
     hash_toolchain_overrides(&lh, parse_argv, parse_argc);
-    t_phase_ident = fci_now_ns() - t_scan;
     if (!cc_is_clang_driver_name(tname)) {
         /* Clang's real linker is captured from `-###` below (path + stat),
          * so the extra -print-search-dirs driver spawn only repeats work. */
@@ -4787,7 +4715,6 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
             cc_toolset_hash(&lh, &ts);
         }
     }
-    t_phase_toolset = fci_now_ns() - t_scan - t_phase_ident;
 
     char out_base[256];
     tool_basename(link_out, out_base, sizeof(out_base));
@@ -4820,14 +4747,11 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     link_fuse_ld_hash(&lh, parse_argv, parse_argc, &ok);
     {
         bool implicit_ok = true;
-        uint64_t ti = fci_now_ns();
         link_implicit_hash(&lh, parse_argv, parse_argc, sc, cdir, &defdirs, &implicit_ok);
-        t_phase_implicit = fci_now_ns() - ti;
         if (!implicit_ok) {
             ok = false;
         }
     }
-    uint64_t t_argv0 = fci_now_ns();
     memset(&ld_state, 0, sizeof(ld_state));
     for (size_t i = 1U; i < parse_argc && ok; ++i) {
         const char *a = parse_argv[i];
@@ -4988,13 +4912,10 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
             hash_str(&lh, a);
         }
     }
-    uint64_t t_flush0 = fci_now_ns();
-    t_phase_argv = t_flush0 - t_argv0;
     if (sc != NULL) {
         (void)fci_statcache_flush(sc, NULL);
         fci_statcache_close(sc);
     }
-    uint64_t t_flush = fci_now_ns() - t_flush0;
     cc_pathvec_free(&defdirs);
     if (!ok) {
         return false;
@@ -5005,13 +4926,6 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
 
     st_local->cacheable     = true;
     st_local->scan_ns       = fci_now_ns() - t_scan;
-    link_trace_printf("scan total=%.2fms ident=%.2f toolset=%.2f implicit=%.2f argv=%.2f flush=%.2f hash=%.2fms calls=%llu bytes=%llu\n",
-                      (double)st_local->scan_ns / 1e6, (double)t_phase_ident / 1e6,
-                      (double)t_phase_toolset / 1e6, (double)t_phase_implicit / 1e6,
-                      (double)t_phase_argv / 1e6, (double)t_flush / 1e6,
-                      (double)g_link_trace_hash_ns / 1e6,
-                      (unsigned long long)g_link_trace_hash_calls,
-                      (unsigned long long)g_link_trace_hash_bytes);
     st_local->headers_hashed = input_count;
 
     *rc_out = exec_with_blob_cache(opts, argv, argc, "link", link_out,
