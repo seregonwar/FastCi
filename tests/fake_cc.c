@@ -175,6 +175,7 @@ int main(int argc, char **argv) {
     }
     const char *in  = NULL;
     const char *out = NULL;
+    const char *dep_out = NULL;
     const char *pos_in = NULL;
     const char *inc_dirs[16];
     size_t      inc_count = 0U;
@@ -212,6 +213,10 @@ int main(int argc, char **argv) {
             if (a[0] == '/') msvc_mode = true;
         } else if (strcmp(a, "-P") == 0) {
             saw_dash_P = true;
+        } else if (strcmp(a, "-MF") == 0 && i + 1 < argc) {
+            dep_out = argv[++i];
+        } else if (starts_with(a, "-MF") && a[3] != '\0') {
+            dep_out = a + 3;
         } else if (strcmp(a, "-I") == 0 || strcmp(a, "/I") == 0) {
             if (i + 1 < argc && inc_count < 16U) inc_dirs[inc_count++] = argv[++i];
         } else if ((starts_with(a, "-I") || starts_with(a, "/I")) && a[2] != '\0') {
@@ -288,5 +293,18 @@ int main(int argc, char **argv) {
     size_t wrote = fwrite(data, 1U, len, fp);
     (void)fclose(fp);
     free(data);
-    return wrote == len ? 0 : 6;
+    if (wrote != len) {
+        return 6;
+    }
+    if (dep_out != NULL) {
+        FILE *df = fopen(dep_out, "wb");
+        if (df == NULL) {
+            return 7;
+        }
+        (void)fprintf(df, "%s: %s\n", out, in);
+        if (fclose(df) != 0) {
+            return 7;
+        }
+    }
+    return 0;
 }
