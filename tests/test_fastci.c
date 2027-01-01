@@ -2836,9 +2836,10 @@ static void test_ccache_compiler_key_gaps(void) {
         EXPECT_EQ_U64(sum.misses, 2U);
     }
 
-#if !defined(FCI_OS_WINDOWS)
-    /* C) Joined -Xlinker=-Bstatic must hash every library candidate, including
-     * the static archive the linker now selects. */
+#if !defined(FCI_OS_WINDOWS) && !defined(FCI_OS_MACOS)
+    /* C) --static linker selection must hash every library candidate,
+     * including the static archive the linker now selects. Fil-C needs its
+     * runtime libraries, so the -nostdlib link is skipped there. */
     {
         const char *ar = fci_getenv("AR");
         if (ar == NULL || ar[0] == '\0') ar = "ar";
@@ -2848,7 +2849,7 @@ static void test_ccache_compiler_key_gaps(void) {
             .argv = probe_ar, .argc = 2U}, &pres, NULL) == FCI_OK &&
             pres.exit_code == 0);
         fci_proc_result_free(&pres);
-        if (have_ar) {
+        if (have_ar && !FCI_IS_FILC) {
             char work[FCI_MAX_PATH], libdir[FCI_MAX_PATH], dep_src[FCI_MAX_PATH];
             char dep_obj[FCI_MAX_PATH], dep_pic[FCI_MAX_PATH], lib_so[FCI_MAX_PATH];
             char lib_a[FCI_MAX_PATH], main_src[FCI_MAX_PATH], main_obj[FCI_MAX_PATH];
@@ -2904,7 +2905,9 @@ static void test_ccache_compiler_key_gaps(void) {
             }
         }
     }
+#endif
 
+#if !defined(FCI_OS_WINDOWS)
     /* D) `zig cc` probes must preserve the `cc` subcommand; otherwise the
      * implicit include-directory probe fails and the cache lacks its dirs. */
     {
