@@ -176,6 +176,165 @@ static bool sched_env_key_eq(const char *a, const char *b) {
 #endif
 }
 
+/* Runtime-only child environment for hybrid DAG + compiler-cache jobs:
+ * - prepends the directory containing the running fastci binary to PATH so
+ *   generated launchers (`fastci`) resolve even when the parent invoked us by
+ *   absolute path or omitted the directory from PATH;
+ * - points inherited FASTCI_CACHE_DIR at the pipeline CAS root so the wrapper
+ *   shares content-addressed storage with the DAG job cache.
+ * These entries are NOT part of merged_env/action-key hashing: absolute install
+ * paths must never poison cache keys across machines/runners. */
+typedef struct {
+    fci_env_kv_t *items;
+    size_t        count;
+    char         *owned_path;
+    char         *owned_cache;
+} sched_spawn_env_t;
+
+static void sched_spawn_env_free(sched_spawn_env_t *se) {
+    if (se == NULL) return;
+    free(se->items);
+    free(se->owned_path);
+    free(se->owned_cache);
+    memset(se, 0, sizeof(*se));
+}
+
+static bool sched_path_list_has_dir(const char *path_list, char sep, const char *dir) {
+    if (path_list == NULL || path_list[0] == '\0' || dir == NULL || dir[0] == '\0') {
+        return false;
+    }
+    size_t      dl = strlen(dir);
+    const char *p  = path_list;
+    for (;;) {
+        const char *q = strchr(p, sep);
+        size_t      l = (q != NULL) ? (size_t)(q - p) : strlen(p);
+        while (l > 0U && (p[0] == ' ' || p[0] == '\t')) {
+            p++;
+            l--;
+        }
+        while (l > 0U && (p[l - 1U] == ' ' || p[l - 1U] == '\t')) l--;
+        if (l >= 2U && p[0] == '"' && p[l - 1U] == '"') {
+            p++;
+            l -= 2U;
+        }
+        if (l == dl && memcmp(p, dir, dl) == 0) return true;
+        if (q == NULL) break;
+        p = q + 1;
+    }
+    return false;
+}
+
+static fci_status_t sched_spawn_env_build(const char *exe_dir, const char *cache_dir,
+                                          const fci_env_kv_t *merged, size_t merged_n,
+                                          sched_spawn_env_t *out, fci_err_t *err) {
+    memset(out, 0, sizeof(*out));
+    bool have_exe  = (exe_dir != NULL && exe_dir[0] != '\0');
+    bool have_cache = (cache_dir != NULL && cache_dir[0] != '\0');
+    bool explicit_cache = false;
+    for (size_t i = 0U; i < merged_n; ++i) {
+        if (merged[i].key != NULL && sched_env_key_eq(merged[i].key, "FASTCI_CACHE_DIR")) {
+            explicit_cache = true;
+            break;
+        }
+    }
+    bool inject_cache = have_cache && !explicit_cache;
+    if (!have_exe && !inject_cache) {
+        return FCI_OK;
+    }
+
+    fci_env_kv_t *items = (fci_env_kv_t *)malloc((merged_n + 2U) * sizeof(*items));
+    if (items == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM building child environment");
+    }
+    size_t n = 0U;
+    for (size_t i = 0U; i < merged_n; ++i) {
+        items[n++] = merged[i];
+    }
+
+    if (have_exe) {
+        size_t pidx = (size_t)-1;
+        for (size_t i = 0U; i < n; ++i) {
+            if (items[i].key != NULL && sched_env_key_eq(items[i].key, "PATH")) {
+                pidx = i;
+                break;
+            }
+        }
+        const char *base = (pidx != (size_t)-1) ? items[pidx].val : fci_getenv("PATH");
+        if (base == NULL) base = "";
+#if defined(FCI_OS_WINDOWS)
+        const char sep = ';';
+#else
+        const char sep = ':';
+#endif
+        if (!sched_path_list_has_dir(base, sep, exe_dir)) {
+            size_t el = strlen(exe_dir);
+            size_t bl = strlen(base);
+            char  *nv = (char *)malloc(el + bl + 2U);
+            if (nv == NULL) {
+                free(items);
+                return fci_err_set(err, FCI_ERR_NOMEM,
+                                   "OOM prepending fastci to child PATH");
+            }
+            if (bl > 0U) {
+                (void)snprintf(nv, el + bl + 2U, "%s%c%s", exe_dir, sep, base);
+            } else {
+                memcpy(nv, exe_dir, el + 1U);
+            }
+            out->owned_path = nv;
+            if (pidx != (size_t)-1) {
+                items[pidx].val = nv;
+            } else {
+                items[n].key = "PATH";
+                items[n].val = nv;
+                n++;
+            }
+        }
+    }
+
+    if (inject_cache) {
+        size_t cl = strlen(cache_dir);
+        char  *cv = (char *)malloc(cl + 1U);
+        if (cv == NULL) {
+            free(items);
+            free(out->owned_path);
+            out->owned_path = NULL;
+            return fci_err_set(err, FCI_ERR_NOMEM,
+                               "OOM exporting FASTCI_CACHE_DIR to child");
+        }
+        memcpy(cv, cache_dir, cl + 1U);
+        out->owned_cache = cv;
+        items[n].key = "FASTCI_CACHE_DIR";
+        items[n].val = cv;
+        n++;
+    }
+
+    out->items = items;
+    out->count = n;
+    return FCI_OK;
+}
+
+static fci_status_t sched_abs_path(const char *in, char *out, size_t out_cap) {
+    if (in == NULL || in[0] == '\0') {
+        if (out_cap == 0U) return FCI_ERR_LIMIT;
+        out[0] = '\0';
+        return FCI_OK;
+    }
+    bool abs = (in[0] == '/' || in[0] == '\\');
+#if defined(FCI_OS_WINDOWS)
+    if (!abs && in[0] != '\0' && in[1] == ':') abs = true;
+#endif
+    if (abs) {
+        size_t len = strlen(in);
+        if (len >= out_cap) return FCI_ERR_LIMIT;
+        memcpy(out, in, len + 1U);
+        return FCI_OK;
+    }
+    char cwd[FCI_MAX_PATH];
+    fci_status_t st = fci_getcwd(cwd, sizeof(cwd), NULL);
+    if (st != FCI_OK) return st;
+    return fci_path_join(out, out_cap, cwd, in);
+}
+
 static bool env_list_contains(const fci_env_kv_t *list, size_t count, const char *key) {
     for (size_t i = 0; i < count; ++i) {
         if (list[i].key != NULL && sched_env_key_eq(list[i].key, key)) {
@@ -675,6 +834,8 @@ typedef struct {
 
     fci_mutex_t            *mu;
     fci_cond_t             *cv;
+    char                    exe_dir[FCI_MAX_PATH];
+    char                    cache_path[FCI_MAX_PATH];
 } sched_ctx_t;
 
 typedef struct {
@@ -982,13 +1143,26 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
         }
     }
 
+    sched_spawn_env_t spawn_env;
+    st = sched_spawn_env_build(ctx->exe_dir, ctx->cache_path,
+                               merged_env, merged_env_n, &spawn_env, &err);
+    if (st != FCI_OK) {
+        free(direct_buf);
+        free(merged_env);
+        run->state       = FCI_JOB_FAILED;
+        run->exit_code   = -1;
+        run->duration_ns = fci_now_ns() - t0;
+        (void)snprintf(run->error_msg, sizeof(run->error_msg), "%s", err.msg);
+        return;
+    }
+
     fci_proc_spec_t pspec;
     memset(&pspec, 0, sizeof(pspec));
     pspec.argv             = run_argv;
     pspec.argc             = run_argc;
     pspec.cwd              = cwd_full;
-    pspec.env              = merged_env;
-    pspec.env_count        = merged_env_n;
+    pspec.env              = (spawn_env.items != NULL) ? spawn_env.items : merged_env;
+    pspec.env_count        = (spawn_env.items != NULL) ? spawn_env.count : merged_env_n;
     pspec.timeout_ms       = job->timeout_ms;
     pspec.max_output_bytes = FCI_MAX_LOG_BYTES;
     pspec.merge_stderr     = false;
@@ -1022,6 +1196,7 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
     }
 
     free(direct_buf);
+    sched_spawn_env_free(&spawn_env);
     free(merged_env);
 
     if (used_direct_sh && st == FCI_OK) {
@@ -1239,11 +1414,38 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
         }
     }
 
+    /* Resolve our executable directory once so hybrid launchers resolve via PATH. */
+    {
+        char exe_path[FCI_MAX_PATH];
+        if (fci_executable_path(exe_path, sizeof(exe_path), NULL) == FCI_OK) {
+            const char *sl = strrchr(exe_path, '/');
+            if (sl == NULL) sl = strrchr(exe_path, '\\');
+            if (sl != NULL) {
+                size_t dlen = (size_t)(sl - exe_path);
+                if (dlen == 0U) {
+                    ctx.exe_dir[0] = '/';
+                    ctx.exe_dir[1] = '\0';
+                } else if (dlen < sizeof(ctx.exe_dir)) {
+                    memcpy(ctx.exe_dir, exe_path, dlen);
+                    ctx.exe_dir[dlen] = '\0';
+                }
+            }
+        }
+    }
+
     /* Open CAS (and optional Remote CAS) if caching is enabled */
     if (opts->use_cache && !opts->dry_run) {
         const char *cdir = (opts->cache_dir != NULL && opts->cache_dir[0] != '\0')
                            ? opts->cache_dir
-                           : pipeline->cache_dir;
+                           : NULL;
+        if (cdir == NULL) {
+            const char *env_cdir = fci_getenv("FASTCI_CACHE_DIR");
+            if (!pipeline->cache_dir_explicit && env_cdir != NULL && env_cdir[0] != '\0') {
+                cdir = env_cdir;
+            } else {
+                cdir = pipeline->cache_dir;
+            }
+        }
         char cpath[FCI_MAX_PATH];
         if (cdir != NULL && (cdir[0] == '/' || cdir[0] == '\\' ||
                              (isalpha((unsigned char)cdir[0]) && cdir[1] == ':'))) {
@@ -1252,6 +1454,12 @@ fci_status_t fci_sched_run(const fci_pipeline_t *pipeline,
             fci_status_t st = fci_path_join(cpath, sizeof(cpath), pipeline->workspace_root,
                                             cdir ? cdir : ".fastci/cache");
             if (st != FCI_OK) return st;
+        }
+        char abs_cpath[FCI_MAX_PATH];
+        if (sched_abs_path(cpath, abs_cpath, sizeof(abs_cpath)) == FCI_OK) {
+            (void)snprintf(ctx.cache_path, sizeof(ctx.cache_path), "%s", abs_cpath);
+        } else {
+            (void)snprintf(ctx.cache_path, sizeof(ctx.cache_path), "%s", cpath);
         }
         fci_status_t cst = fci_cas_open(&ctx.cas, cpath, workers, err);
         if (cst != FCI_OK) {

@@ -231,6 +231,8 @@ static void iscan_report_clear(fci_init_report_t *r) {
             iscan_free_str_array(j->scan_deps, j->scan_dep_count);
             free(j->lang);
             iscan_free_str_array(j->search_dirs, j->search_dir_count);
+            iscan_free_str_array(j->env_keys, j->env_count);
+            iscan_free_str_array(j->env_vals, j->env_count);
         }
         free(r->manifest_jobs);
     }
@@ -328,6 +330,48 @@ static bool iscan_job_add_search_dir(fci_init_job_t *j, const char *s) {
     char *dup = iscan_strdup(s);
     if (dup == NULL) return false;
     j->search_dirs[j->search_dir_count++] = dup;
+    return true;
+}
+
+static bool iscan_job_add_env(fci_init_job_t *j, const char *key, const char *val) {
+    if (key == NULL || key[0] == '\0' || val == NULL) return false;
+    for (size_t i = 0U; i < j->env_count; ++i) {
+        if (j->env_keys[i] != NULL && strcmp(j->env_keys[i], key) == 0) {
+            char *nv = iscan_strdup(val);
+            if (nv == NULL) return false;
+            free(j->env_vals[i]);
+            j->env_vals[i] = nv;
+            return true;
+        }
+    }
+    char **nk = (char **)realloc(j->env_keys, (j->env_count + 1U) * sizeof(char *));
+    if (nk == NULL) return false;
+    j->env_keys = nk;
+    char **nv = (char **)realloc(j->env_vals, (j->env_count + 1U) * sizeof(char *));
+    if (nv == NULL) return false;
+    j->env_vals = nv;
+    char *kd = iscan_strdup(key);
+    char *vd = iscan_strdup(val);
+    if (kd == NULL || vd == NULL) {
+        free(kd);
+        free(vd);
+        return false;
+    }
+    j->env_keys[j->env_count] = kd;
+    j->env_vals[j->env_count] = vd;
+    j->env_count++;
+    return true;
+}
+
+static bool iscan_report_set_job_env(fci_init_report_t *r, const char *job_id,
+                                     const char *key, const char *val) {
+    if (r == NULL || job_id == NULL) return false;
+    for (size_t i = 0U; i < r->manifest_job_count; ++i) {
+        if (r->manifest_jobs[i].id != NULL &&
+            strcmp(r->manifest_jobs[i].id, job_id) == 0) {
+            return iscan_job_add_env(&r->manifest_jobs[i], key, val);
+        }
+    }
     return true;
 }
 
@@ -1494,6 +1538,58 @@ static bool iscan_add_build_test_pair(iscan_ctx_t *ctx,
     return true;
 }
 
+static bool iscan_tool_in_path(const char *tool) {
+    if (tool == NULL || tool[0] == '\0') return false;
+    const char *path = fci_getenv("PATH");
+    if (path == NULL || path[0] == '\0') return false;
+#if defined(FCI_OS_WINDOWS)
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    const char *p = path;
+    for (;;) {
+        const char *q = strchr(p, sep);
+        size_t      l = (q != NULL) ? (size_t)(q - p) : strlen(p);
+        while (l > 0U && (p[0] == ' ' || p[0] == '\t')) {
+            p++;
+            l--;
+        }
+        while (l > 0U && (p[l - 1U] == ' ' || p[l - 1U] == '\t')) l--;
+        if (l > 0U && l < FCI_MAX_PATH - 8U) {
+            char dir[FCI_MAX_PATH];
+            memcpy(dir, p, l);
+            dir[l] = '\0';
+            char cand[FCI_MAX_PATH];
+#if defined(FCI_OS_WINDOWS)
+            int n = snprintf(cand, sizeof(cand), "%s\\%s.exe", dir, tool);
+#else
+            int n = snprintf(cand, sizeof(cand), "%s/%s", dir, tool);
+#endif
+            if (n > 0 && (size_t)n < sizeof(cand) && fci_is_regular_file(cand)) {
+                return true;
+            }
+        }
+        if (q == NULL) break;
+        p = q + 1;
+    }
+    return false;
+}
+
+/* Prefer Ninja when it and a compiler driver are on PATH: CMake's compiler
+ * launcher variables are only honored by Makefile/Ninja generators (not
+ * Visual Studio), so this is what makes the Windows hybrid path effective. */
+static bool iscan_cmake_ninja_available(void) {
+    if (!iscan_tool_in_path("ninja")) return false;
+#if defined(FCI_OS_WINDOWS)
+    return iscan_tool_in_path("cl") || iscan_tool_in_path("clang") ||
+           iscan_tool_in_path("gcc");
+#else
+    return iscan_tool_in_path("cc") || iscan_tool_in_path("gcc") ||
+           iscan_tool_in_path("clang");
+#endif
+}
+
 static bool iscan_detect_cmake(iscan_ctx_t *ctx) {
     if (!iscan_root_file(ctx->files, "CMakeLists.txt")) return true;
     ctx->have_cmake = true;
@@ -1533,14 +1629,25 @@ static bool iscan_detect_cmake(iscan_ctx_t *ctx) {
     if (has_glob && !iscan_input_list_add(in, &n_in, in_cap, "!**/build/**")) {
         return false;
     }
+    char cmake_cmd[512];
+    int  cmn = snprintf(
+        cmake_cmd, sizeof(cmake_cmd),
+        "cmake -B build%s -DCMAKE_BUILD_TYPE=Release "
+        "-DCMAKE_C_COMPILER_LAUNCHER=fastci -DCMAKE_CXX_COMPILER_LAUNCHER=fastci "
+        "-DCMAKE_C_LINKER_LAUNCHER=fastci -DCMAKE_CXX_LINKER_LAUNCHER=fastci "
+        "&& cmake --build build --parallel",
+        iscan_cmake_ninja_available() ? " -G Ninja" : "");
+    if (cmn <= 0 || (size_t)cmn >= sizeof(cmake_cmd)) {
+        return false;
+    }
     return iscan_add_build_test_pair(
-        ctx, "c-build",
-        "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel",
+        ctx, "c-build", cmake_cmd,
         "c-test", "ctest --test-dir build --output-on-failure --parallel",
         in, n_in, out, 1U, "c", sd, n_sd,
         "CMake project detected; CMakeLists files, cmake modules and C/C++ source "
-        "globs are hashed (build directories excluded); configure/wrap compilers with fastci "
-        "(CMAKE_C_COMPILER_LAUNCHER / CMAKE_CXX_COMPILER_LAUNCHER) for per-TU compiler caching",
+        "globs are hashed (build directories excluded); hybrid DAG + compiler cache "
+        "restores the whole build on clean hits and uses fastci compiler/linker launchers "
+        "for per-TU caching on incremental edits",
         "no inputs, outputs, or scan_deps declared for the test step; FastCi manifest "
         "parser marks it uncacheable, so ctest reruns every build");
 }
@@ -1871,11 +1978,17 @@ static bool iscan_detect_cargo(iscan_ctx_t *ctx) {
                        "files are hashed; configure RUSTC_WRAPPER=fastci for per-crate "
                        "compiler caching");
     }
-    return iscan_add_build_test_pair(
-        ctx, "rust-build", "cargo build --release", "rust-test", "cargo test --release",
-        in, n_in, out, 1U, "rust", sd, n_sd, note,
-        "no inputs, outputs, or scan_deps declared for the test step; FastCi manifest "
-        "parser marks it uncacheable, so cargo test reruns every time");
+    if (!iscan_add_build_test_pair(
+            ctx, "rust-build", "cargo build --release", "rust-test", "cargo test --release",
+            in, n_in, out, 1U, "rust", sd, n_sd, note,
+            "no inputs, outputs, or scan_deps declared for the test step; FastCi manifest "
+            "parser marks it uncacheable, so cargo test reruns every time")) {
+        return false;
+    }
+    if (!iscan_report_set_job_env(ctx->r, "rust-build", "RUSTC_WRAPPER", "fastci")) {
+        return false;
+    }
+    return iscan_report_set_job_env(ctx->r, "rust-test", "RUSTC_WRAPPER", "fastci");
 }
 
 static bool iscan_go_embed_add_pattern(iscan_ctx_t *ctx, const char **in, size_t *n_in,
@@ -3277,8 +3390,9 @@ fci_status_t fci_init_manifest_json(const fci_init_report_t *report,
     ok = ok && iscan_json_set_checked(root, ja, "version", json_make_stringz(ja, "1"));
     ok = ok && iscan_json_set_checked(root, ja, "name",
                                        json_make_stringz(ja, "fastci-pipeline"));
-    ok = ok && iscan_json_set_checked(root, ja, "cache_dir",
-                                       json_make_stringz(ja, ".fastci/cache"));
+    /* cache_dir is intentionally omitted so the default (.fastci/cache) can be
+     * overridden by FASTCI_CACHE_DIR / --cache-dir on CI runners while the
+     * hybrid compiler launcher shares the same CAS root. */
     JsonValue *jobs = json_make_array(ja);
     ok = ok && jobs != NULL;
     if (ok) {
@@ -3341,6 +3455,16 @@ fci_status_t fci_init_manifest_json(const fci_init_report_t *report,
                                                            job->search_dir_count, ja);
                 ok = ok && arr != NULL;
                 ok = ok && iscan_json_set_checked(jo, ja, "search_dirs", arr);
+            }
+            if (ok && job->env_count > 0U) {
+                JsonValue *eo = json_make_object(ja);
+                ok = ok && eo != NULL;
+                for (size_t e = 0U; ok && e < job->env_count; ++e) {
+                    ok = ok && iscan_json_set_checked(
+                                   eo, ja, job->env_keys[e],
+                                   json_make_stringz(ja, job->env_vals[e]));
+                }
+                ok = ok && iscan_json_set_checked(jo, ja, "env", eo);
             }
             if (!ok || json_arr_push(jobs, ja, jo) != JSON_OK) {
                 ok = false;
