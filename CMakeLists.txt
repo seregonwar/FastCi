@@ -165,6 +165,7 @@ set(FASTCI_LIB_SOURCES
   src/ccache/ccache.c
   src/ccache/ccache_config.c
   src/ccache/ccache_stats.c
+  src/ccache/ccache_rsp.c
   src/dist/dist_archive.c
   src/dist/dist_sched.c
   src/dist/dist_http.c
