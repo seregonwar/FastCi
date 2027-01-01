@@ -553,6 +553,49 @@ impl DashboardState {
         true
     }
 
+    /// Merges a refreshed first runs page into an already displayed list
+    /// without discarding extra loaded pages or changing the selected run.
+    pub fn apply_runs_refresh(
+        &mut self,
+        login: &str,
+        repo: &str,
+        result: Result<RunsPage, String>,
+    ) -> bool {
+        let scope = (login.to_owned(), repo.to_owned());
+        if self.current_login().as_deref() != Some(login)
+            || self.selected_repo.as_deref() != Some(repo)
+            || self.runs_loaded_for.as_ref() != Some(&scope)
+        {
+            return false;
+        }
+        match result {
+            Err(error) => {
+                if self.runs.is_empty() {
+                    self.runs_error = Some(error);
+                    self.runs_loaded_for = None;
+                }
+            }
+            Ok(page) => {
+                let mut merged = page.runs;
+                let fresh_ids: std::collections::HashSet<u64> =
+                    merged.iter().map(|run| run.id).collect();
+                for existing in &self.runs {
+                    if !fresh_ids.contains(&existing.id) {
+                        merged.push(existing.clone());
+                    }
+                }
+                self.runs = merged;
+                self.runs_page = self.runs_page.max(1);
+                if self.runs_page == 1 {
+                    self.runs_more = page.more;
+                }
+                self.runs_error = None;
+                self.runs_loaded_for = Some(scope);
+            }
+        }
+        true
+    }
+
     /// Requests the next page of runs. Returns `(epoch, page, login, repo)`.
     pub fn begin_more_runs(&mut self) -> Option<(u64, u32, String, String)> {
         if !self.runs_more || self.runs_loading || self.runs_loading_more || self.runs_page >= 9999
@@ -666,6 +709,33 @@ impl DashboardState {
                     self.detail = Some(detail);
                     self.detail_error = None;
                 }
+            }
+        }
+        true
+    }
+
+    /// Silently replaces a displayed run detail after a background refresh.
+    /// Errors and mismatched runs keep the previously shown detail visible.
+    pub fn apply_detail_refresh(
+        &mut self,
+        epoch: u64,
+        login: &str,
+        repo: &str,
+        run_id: u64,
+        result: Result<RunDetail, String>,
+    ) -> bool {
+        if epoch != self.epoch
+            || self.selected_account.as_deref() != Some(login)
+            || self.selected_repo.as_deref() != Some(repo)
+            || self.selected_run != Some(run_id)
+        {
+            return false;
+        }
+        if let Ok(detail) = result {
+            if detail.run.id == run_id {
+                self.detail = Some(detail);
+                self.detail_error = None;
+                self.detail_loading = false;
             }
         }
         true
@@ -1267,6 +1337,98 @@ mod tests {
         ));
         assert_eq!(state.repos.len(), 1);
         assert_eq!(state.repos[0].name, "two/remote");
+    }
+
+    #[test]
+    fn background_ci_refresh_merges_runs_and_keeps_detail_on_errors() {
+        let mut state = loaded_state();
+        let epoch = state.select_repo("two/alpha").unwrap();
+        assert!(state.begin_runs_load(epoch, "two", "two/alpha"));
+        let mut active = run(1);
+        active.status = "in_progress".into();
+        assert!(state.apply_runs(
+            epoch,
+            "two",
+            "two/alpha",
+            Ok(RunsPage {
+                runs: vec![active],
+                more: true,
+            })
+        ));
+        let (next_epoch, page, login, repo) = state.begin_more_runs().unwrap();
+        assert_eq!(page, 2);
+        assert!(state.apply_more_runs(
+            next_epoch,
+            &login,
+            &repo,
+            page,
+            Ok(RunsPage {
+                runs: vec![run(2)],
+                more: true,
+            })
+        ));
+        assert_eq!(
+            state.runs.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // A refreshed first page replaces updated rows and keeps older pages.
+        let mut finished = run(1);
+        finished.status = "completed".into();
+        assert!(state.apply_runs_refresh(
+            "two",
+            "two/alpha",
+            Ok(RunsPage {
+                runs: vec![finished, run(3)],
+                more: true,
+            })
+        ));
+        assert_eq!(
+            state.runs.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![1, 3, 2]
+        );
+        assert_eq!(state.runs[0].status, "completed");
+        assert_eq!(state.runs_page, 2);
+        assert!(state.runs_more);
+        assert!(!state.apply_runs_refresh(
+            "two",
+            "other/repo",
+            Ok(RunsPage {
+                runs: Vec::new(),
+                more: false
+            })
+        ));
+
+        // A failed background refresh keeps the displayed list visible.
+        assert!(state.apply_runs_refresh("two", "two/alpha", Err("offline".into())));
+        assert_eq!(state.runs.len(), 3);
+        assert!(state.runs_error.is_none());
+
+        // Detail refresh updates in place and ignores errors or stale epochs.
+        let epoch = state.open_run(1).unwrap();
+        assert_eq!(state.begin_detail_load(epoch).map(|_| ()), Some(()));
+        assert!(state.apply_detail(
+            epoch,
+            "two",
+            "two/alpha",
+            1,
+            Ok(detail(1, vec![job(10, Some(1.0))]))
+        ));
+        assert!(state.apply_detail_refresh(epoch, "two", "two/alpha", 1, Err("offline".into())));
+        assert_eq!(state.detail.as_ref().unwrap().jobs[0].saved_s, Some(1.0));
+        let mut updated = detail(1, vec![job(10, Some(2.0))]);
+        updated.run.status = "completed".into();
+        assert!(state.apply_detail_refresh(epoch, "two", "two/alpha", 1, Ok(updated)));
+        assert_eq!(state.detail.as_ref().unwrap().jobs[0].saved_s, Some(2.0));
+        assert_eq!(state.detail.as_ref().unwrap().run.status, "completed");
+        assert!(!state.apply_detail_refresh(
+            epoch + 1,
+            "two",
+            "two/alpha",
+            1,
+            Ok(detail(1, Vec::new()))
+        ));
+        assert!(state.detail.is_some());
     }
 
     #[test]

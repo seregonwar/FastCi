@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Periodic advisory analysis workflow (`.github/workflows/analysis-advisory.yml`, weekly + manual): clang-tidy (`clang-analyzer-*`, `bugprone-*`, `performance-*`, `portability-*`) over project sources and Valgrind memcheck on a manifest/CAS unit subset, with uploaded reports for triage.
 - Fuzz coverage for hook registries and hook stdout JSON (`fuzz/fuzz_hooks.c`), wired into CI smoke runs; scheduled continuous fuzzing now runs 300 s per target (six targets) with the persisted corpus.
 - `SUPPORT.md`: official v1.0 platform support matrix with Tier 1 platform CI/release coverage, per-platform limitations and explicit best-effort non-goals; linked from README, ROADMAP and verification docs.
+- Dashboard speed and local context improvements: local GitHub clones found on disk prime the project list immediately and show branch, dirty/ahead/behind state, latest commit, `fastci.json` presence and an "Open folder" action while the GitHub list refreshes in the background; runs pages and run details are cached in memory for instant revisits, explicit Refresh clears the CI caches, in-progress runs/jobs refresh silently every 12 seconds, and account avatars use an anti-aliased circular mask.
 
 ## [0.6.0] - 2026-12-31
 
