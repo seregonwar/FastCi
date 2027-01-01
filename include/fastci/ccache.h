@@ -101,5 +101,8 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
 fci_status_t fci_ccache_summary(const char *cache_dir, fci_ccache_summary_t *out, fci_err_t *err);
 fci_status_t fci_ccache_stats_zero(const char *cache_dir, fci_err_t *err);
 const char  *fci_ccache_default_cache_dir(void);
+/* Default statcache verification for compiler-cache calls when neither
+ * opts->has_verify_inputs nor FASTCI_VERIFY_INPUTS overrides it. */
+fci_statcache_verify_t fci_ccache_default_verify_mode(void);
 
 #endif /* FCI_CCACHE_H */

@@ -375,6 +375,23 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
         fci_rest = build(b_fci, env=fci_env)
         if run_app(b_fci) != chk_orig:
             raise RuntimeError("FastCi CMake cache-restored checksum mismatch")
+        if os.environ.get("FASTCI_BENCH_DEBUG"):
+            try:
+                with open(os.path.join(b_fci, ".ninja_log"), "r", encoding="utf-8", errors="replace") as _lf:
+                    _lines = _lf.readlines()[-6:]
+                sys.stderr.write("[DEBUG] fastci restore ninja_log:\n" + "".join(_lines))
+                with open(os.path.join(b_fci, "build.ninja"), "r", encoding="utf-8", errors="replace") as _bf:
+                    _bn = _bf.read()
+                for _line in _bn.splitlines():
+                    if "LINK_LIBRARIES" in _line or "LINK_FLAGS" in _line or "build fci_app" in _line:
+                        sys.stderr.write("[DEBUG] build.ninja: " + _line + "\n")
+                with open(os.path.join(fci_cache, "stats.log"), "r", encoding="utf-8", errors="replace") as _sf:
+                    _sl = [x for x in _sf.readlines() if "link" in x]
+                sys.stderr.write("[DEBUG] fastci stats link lines:\n" + "".join(_sl[-10:]))
+                _ldir = os.path.join(fci_cache, "linkdirs")
+                sys.stderr.write("[DEBUG] linkdirs: " + repr(os.listdir(_ldir) if os.path.isdir(_ldir) else None) + "\n")
+            except Exception as _de:
+                sys.stderr.write(f"[DEBUG] diagnostic error: {_de}\n")
 
         # --- Variant D: FastCi DAG full artifact restore (skips CMake + Ninja + link on hit) ---
         dag_rel_build = "build-dag"

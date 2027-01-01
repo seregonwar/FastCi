@@ -577,9 +577,14 @@ static bool resolve_compiler_path(const char *cmd, char *out, size_t out_cap) {
 }
 
 static bool cc_is_clang_driver_name(const char *tname) {
-    return tname != NULL &&
-           (strcmp(tname, "clang") == 0 || strcmp(tname, "clang++") == 0 ||
-            strncmp(tname, "clang-", 6U) == 0);
+    if (tname == NULL) {
+        return false;
+    }
+    if (strcmp(tname, "clang") == 0 || strcmp(tname, "clang++") == 0) {
+        return true;
+    }
+    return strncmp(tname, "clang-", 6U) == 0 &&
+           tname[6] >= '0' && tname[6] <= '9';
 }
 
 static void hash_str(fci_blake3_t *h, const char *s) {
@@ -993,17 +998,21 @@ static const char *resolve_cache_dir(const fci_ccache_opts_t *opts) {
     return (cdir != NULL && cdir[0] != '\0') ? cdir : ".fastci/cache";
 }
 
-static fci_statcache_verify_t resolve_verify_mode(const fci_ccache_opts_t *opts) {
-    if (opts != NULL && opts->has_verify_inputs) {
-        return opts->verify_inputs;
-    }
-    const char *ev = fci_getenv("FASTCI_VERIFY_INPUTS");
+fci_statcache_verify_t fci_ccache_default_verify_mode(void) {
     /* Compiler-cache default: exact stat identity (size/mtime/ctime/inode plus
      * the Windows USN) is trusted on POSIX after the 2 s same-tick guard, like
      * ccache's inode cache; recent files still verify the keyed sample MAC.
      * Windows automatically upgrades FAST to SAMPLE inside the statcache.
      * `sample`/`strict` remain available via --verify-inputs/FASTCI_VERIFY_INPUTS. */
-    fci_statcache_verify_t mode = FCI_STATCACHE_FAST;
+    return FCI_STATCACHE_FAST;
+}
+
+static fci_statcache_verify_t resolve_verify_mode(const fci_ccache_opts_t *opts) {
+    if (opts != NULL && opts->has_verify_inputs) {
+        return opts->verify_inputs;
+    }
+    const char *ev = fci_getenv("FASTCI_VERIFY_INPUTS");
+    fci_statcache_verify_t mode = fci_ccache_default_verify_mode();
     if (ev != NULL && ev[0] != '\0') {
         (void)fci_statcache_verify_from_name(ev, &mode);
     }

@@ -8575,6 +8575,8 @@ static void test_statcache_v2_tamper_and_critical_inputs(void) {
  * trust such metadata for buffered hashes or manifest record verification;
  * recent files must verify the stored sample MAC or rehash. */
 static void test_statcache_recent_fast_guards(void) {
+    EXPECT_EQ_U64((uint64_t)fci_ccache_default_verify_mode(),
+                  (uint64_t)FCI_STATCACHE_FAST);
     char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], fpath[FCI_MAX_PATH];
     char fpath2[FCI_MAX_PATH], fpath3[FCI_MAX_PATH], fpath4[FCI_MAX_PATH], fpath5[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_scfast_%llu",
