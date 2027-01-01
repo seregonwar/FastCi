@@ -551,6 +551,12 @@ static fci_status_t compute_action_key(const fci_pipeline_t *p,
         if (tst != FCI_OK) {
             return tst;
         }
+        if (tres.timed_out || tres.output_truncated) {
+            fci_proc_result_free(&tres);
+            mark_uncacheable(out_uncacheable, opaque_reason, opaque_reason_cap,
+                             "toolchain fingerprint command timed out or output was truncated");
+            return FCI_OK;
+        }
         uint8_t ec_le[4];
         fci_store_le32(ec_le, (uint32_t)tres.exit_code);
         fci_blake3_update(&h, ec_le, 4U);
@@ -893,15 +899,17 @@ static void execute_job(sched_ctx_t *ctx, uint32_t idx, uint32_t worker_id) {
         fci_cas_restore_t rest;
         fci_err_clear(&err);
         bool from_remote = false;
-        bool got_hit     = (fci_cas_get(&ctx->cas, &run->action_key, p->workspace_root,
-                                        &rest, &err) == FCI_OK && rest.hit);
+        bool got_hit     = (fci_cas_get_ex(&ctx->cas, &run->action_key, p->workspace_root,
+                                           job->outputs, job->outputs_count,
+                                           &rest, &err) == FCI_OK && rest.hit);
         if (!got_hit && ctx->remote_cas != NULL) {
             bool rhit = false;
             (void)fci_remote_cas_fetch_action(ctx->remote_cas, &ctx->cas, &run->action_key, &rhit);
             if (rhit) {
                 fci_err_clear(&err);
-                if (fci_cas_get(&ctx->cas, &run->action_key, p->workspace_root,
-                                &rest, &err) == FCI_OK && rest.hit) {
+                if (fci_cas_get_ex(&ctx->cas, &run->action_key, p->workspace_root,
+                                   job->outputs, job->outputs_count,
+                                   &rest, &err) == FCI_OK && rest.hit) {
                     got_hit     = true;
                     from_remote = true;
                 }

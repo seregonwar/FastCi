@@ -19571,6 +19571,413 @@ static void test_dep_scan_audit_regressions(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+/* Helpers defined later in the test file. */
+static void init_test_root(char *root, size_t cap, const char *tag);
+static void init_test_write(const char *root, const char *rel, const char *body);
+static bool init_test_job_has_item(const char *const *items, size_t count,
+                                   const char *needle);
+static bool test_json_escape(const char *s, char *out, size_t cap);
+
+/* Regression coverage for the second pipeline scan/init audit batch. */
+static void test_pipeline_scan_audit_round2(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_pipe2_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+
+    /* 1. Non-C relative search dirs resolve against relative_base (job cwd). */
+    test_dep_write_rel(root, "relpy/sub/app.py", "import lib\n", &err);
+    test_dep_write_rel(root, "relpy/sub/pylib/lib.py", "X = 1\n", &err);
+    {
+        char py_ws[FCI_MAX_PATH], py_cwd[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(py_ws, sizeof(py_ws), root, "relpy"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(py_cwd, sizeof(py_cwd), py_ws, "sub"), FCI_OK);
+        const char *ent[1]  = {"sub/app.py"};
+        const char *dirs[1] = {"pylib"};
+        fci_dep_scan_c_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.relative_base = py_cwd;
+        fci_dep_scan_result_t res;
+        EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_PYTHON, py_ws, ent, 1U, dirs, 1U,
+                                      &opts, NULL, true, &res, &err), FCI_OK);
+        EXPECT_EQ_U64(res.files_scanned, 2U);
+        EXPECT_TRUE(test_res_has_suffix(&res, "pylib/lib.py"));
+        fci_dep_scan_result_free(&res);
+    }
+    test_dep_write_rel(root, "reljs/sub/main.js", "import 'pkg';\n", &err);
+    test_dep_write_rel(root, "reljs/sub/jsdir/pkg.js", "export const x = 1;\n", &err);
+    {
+        char js_ws[FCI_MAX_PATH], js_cwd[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(js_ws, sizeof(js_ws), root, "reljs"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(js_cwd, sizeof(js_cwd), js_ws, "sub"), FCI_OK);
+        const char *ent[1]  = {"sub/main.js"};
+        const char *dirs[1] = {"jsdir"};
+        fci_dep_scan_c_opts_t opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.relative_base = js_cwd;
+        fci_dep_scan_result_t res;
+        EXPECT_EQ_U64(fci_dep_scan_ex(FCI_LANG_JS, js_ws, ent, 1U, dirs, 1U,
+                                      &opts, NULL, true, &res, &err), FCI_OK);
+        EXPECT_EQ_U64(res.files_scanned, 2U);
+        EXPECT_TRUE(test_res_has_suffix(&res, "jsdir/pkg.js"));
+        fci_dep_scan_result_free(&res);
+    }
+
+    /* 2. Go import prefix stripping beyond four leading segments. */
+    test_dep_write_rel(root, "golong/main.go",
+        "package main\nimport _ \"a/b/c/d/e/f\"\n", &err);
+    test_dep_write_rel(root, "golong/f/f.go", "package f\n", &err);
+    {
+        const char *ent[1]  = {"golong/main.go"};
+        const char *dirs[1] = {"golong"};
+        fci_dep_scan_result_t res;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_GO, root, ent, 1U, dirs, 1U,
+                                   NULL, false, &res, &err), FCI_OK);
+        EXPECT_EQ_U64(res.files_scanned, 2U);
+        fci_dep_scan_result_free(&res);
+    }
+
+    /* 3. Python dynamic imports: literal resolved, computed opaque. */
+    test_dep_write_rel(root, "pydyn/app.py",
+        "import importlib\n"
+        "m = importlib.import_module(\"pkg.mod\")\n"
+        "n = __import__(\"pkg.other\")\n", &err);
+    test_dep_write_rel(root, "pydyn/pkg/mod.py", "M = 1\n", &err);
+    test_dep_write_rel(root, "pydyn/pkg/other.py", "O = 1\n", &err);
+    {
+        const char *ent[1] = {"pydyn/app.py"};
+        fci_dep_scan_result_t r1, r2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 3U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        test_dep_write_rel(root, "pydyn/pkg/other.py", "O = 2\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, ent, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        test_dep_write_rel(root, "pydyn/bad.py",
+            "import importlib\n"
+            "name = \"pkg.mod\"\n"
+            "m = importlib.import_module(name)\n", &err);
+        const char *bad_ent[1] = {"pydyn/bad.py"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, bad_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_TRUE(r1.has_opaque_dep);
+        fci_dep_scan_result_free(&r1);
+
+        test_dep_write_rel(root, "pydyn/fstr.py",
+            "m = __import__(f\"pkg.{x}\")\n", &err);
+        const char *fstr_ent[1] = {"pydyn/fstr.py"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_PYTHON, root, fstr_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_TRUE(r1.has_opaque_dep);
+        fci_dep_scan_result_free(&r1);
+    }
+
+    /* 4. C# nested project directory namespace resolution + internal opaque. */
+    test_dep_write_rel(root, "csnested/App/Models/User.cs",
+        "namespace App.Models { public class User {} }\n", &err);
+    test_dep_write_rel(root, "csnested/App/Services/Service.cs",
+        "using App.Models;\npublic class Service {}\n", &err);
+    {
+        const char *ent[1] = {"csnested/App/Services/Service.cs"};
+        fci_dep_scan_result_t r1, r2;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_CSHARP, root, ent, 1U, NULL, 0U,
+                                   NULL, true, &r1, &err), FCI_OK);
+        EXPECT_EQ_U64(r1.files_scanned, 2U);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        EXPECT_TRUE(test_res_has_suffix(&r1, "Models/User.cs"));
+        test_dep_write_rel(root, "csnested/App/Models/User.cs",
+            "namespace App.Models { public class User { int v = 1; } }\n", &err);
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_CSHARP, root, ent, 1U, NULL, 0U,
+                                   NULL, false, &r2, &err), FCI_OK);
+        EXPECT_TRUE(!fci_digest_eq(&r1.combined_digest, &r2.combined_digest));
+        fci_dep_scan_result_free(&r1);
+        fci_dep_scan_result_free(&r2);
+
+        test_dep_write_rel(root, "csnested/App/Services/Bad.cs",
+            "using App.Missing;\nclass Bad {}\n", &err);
+        const char *bad_ent[1] = {"csnested/App/Services/Bad.cs"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_CSHARP, root, bad_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_TRUE(r1.has_opaque_dep);
+        fci_dep_scan_result_free(&r1);
+
+        test_dep_write_rel(root, "csnested/App/ServicesGood/Sys.cs",
+            "using System;\nclass Sys {}\n", &err);
+        const char *sys_ent[1] = {"csnested/App/ServicesGood/Sys.cs"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_CSHARP, root, sys_ent, 1U, NULL, 0U,
+                                   NULL, false, &r1, &err), FCI_OK);
+        EXPECT_TRUE(!r1.has_opaque_dep);
+        fci_dep_scan_result_free(&r1);
+    }
+
+    /* 5. C++20 import/export module directives are recognized and opaque
+     *    (while the same words inside strings/comments are not). */
+    test_dep_write_rel(root, "cppmod/unit.cpp",
+        "export module foo;\nimport bar;\n", &err);
+    test_dep_write_rel(root, "cppmod/plain.cpp",
+        "const char *s = \"import fake;\";\n"
+        "// import fake;\n"
+        "int v(void) { return 1; }\n", &err);
+    {
+        const char *ent[1] = {"cppmod/unit.cpp"};
+        fci_dep_scan_result_t res;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_C, root, ent, 1U, NULL, 0U,
+                                   NULL, false, &res, &err), FCI_OK);
+        EXPECT_TRUE(res.has_import_directive);
+        fci_dep_scan_result_free(&res);
+
+        const char *plain[1] = {"cppmod/plain.cpp"};
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_C, root, plain, 1U, NULL, 0U,
+                                   NULL, false, &res, &err), FCI_OK);
+        EXPECT_TRUE(!res.has_import_directive);
+        fci_dep_scan_result_free(&res);
+    }
+
+    /* 6. JS object-literal `}` followed by division must not start a regex
+     *    that swallows a later require; block `}` followed by regex still works. */
+    test_dep_write_rel(root, "jsobj/main.js",
+        "const cfg = { ratio: 1 } / 2;\n"
+        "const dep = require('./dep');\n"
+        "if (cfg) {}\n"
+        "/abc/.test('x');\n"
+        "const dep2 = require('./dep2');\n", &err);
+    test_dep_write_rel(root, "jsobj/dep.js", "module.exports = { v: 1 };\n", &err);
+    test_dep_write_rel(root, "jsobj/dep2.js", "module.exports = { v: 2 };\n", &err);
+    {
+        const char *ent[1] = {"jsobj/main.js"};
+        fci_dep_scan_result_t res;
+        EXPECT_EQ_U64(fci_dep_scan(FCI_LANG_JS, root, ent, 1U, NULL, 0U,
+                                   NULL, true, &res, &err), FCI_OK);
+        EXPECT_EQ_U64(res.files_scanned, 3U);
+        EXPECT_TRUE(!res.has_opaque_dep);
+        EXPECT_TRUE(test_res_has_suffix(&res, "jsobj/dep.js"));
+        EXPECT_TRUE(test_res_has_suffix(&res, "jsobj/dep2.js"));
+        fci_dep_scan_result_free(&res);
+    }
+
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_init_scan_audit_round2(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    fci_err_t err;
+    init_test_root(root, sizeof(root), "audit2");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    fci_err_clear(&err);
+
+    /* Go //go:embed assets become inputs of the generated go-build job. */
+    init_test_write(root, "ws/go.mod", "module example.com/demo\n");
+    init_test_write(root, "ws/cmd/main.go",
+        "package main\n"
+        "import _ \"embed\"\n"
+        "//go:embed assets\n"
+        "//go:embed all:secret\n"
+        "var content embed.FS\n"
+        "func main() {}\n");
+    init_test_write(root, "ws/cmd/assets/msg.txt", "hello\n");
+    init_test_write(root, "ws/cmd/assets/sub/inner.txt", "inner\n");
+    init_test_write(root, "ws/cmd/secret/.hidden", "hidden\n");
+
+    /* More than 32 Maven/Gradle modules must all be included. */
+    init_test_write(root, "ws/pom.xml", "<project></project>\n");
+    init_test_write(root, "ws/build.gradle.kts", "plugins {}\n");
+    init_test_write(root, "ws/settings.gradle.kts", "rootProject.name = \"demo\"\n");
+    for (unsigned m = 1U; m <= 40U; ++m) {
+        char rel[128];
+        (void)snprintf(rel, sizeof(rel), "ws/m%02u/pom.xml", m);
+        init_test_write(root, rel, "<project></project>\n");
+        (void)snprintf(rel, sizeof(rel), "ws/m%02u/build.gradle.kts", m);
+        init_test_write(root, rel, "plugins {}\n");
+    }
+
+    fci_init_report_t r;
+    memset(&r, 0, sizeof(r));
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    char *mj = NULL;
+    size_t mjl = 0U;
+    EXPECT_EQ_U64(fci_init_manifest_json(&r, &mj, &mjl, &err), FCI_OK);
+    fci_pipeline_t p;
+    memset(&p, 0, sizeof(p));
+    EXPECT_EQ_U64(fci_manifest_parse_mem(mj, mjl, ws, &p, &err), FCI_OK);
+
+    int32_t gi = fci_pipeline_find_job(&p, "go-build");
+    EXPECT_TRUE(gi >= 0);
+    if (gi >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)gi];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "cmd/assets"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "cmd/secret"));
+    }
+    int32_t ji = fci_pipeline_find_job(&p, "java-build");
+    EXPECT_TRUE(ji >= 0);
+    if (ji >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)ji];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/pom.xml"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "m40/pom.xml"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                           j->outputs_count, "m40/target"));
+    }
+    int32_t gri = fci_pipeline_find_job(&p, "gradle-test");
+    EXPECT_TRUE(gri >= 0);
+    if (gri >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)gri];
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                           "m40/build.gradle.kts"));
+        EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
+                                           j->outputs_count, "m40/build"));
+    }
+
+    fci_pipeline_destroy(&p);
+    free(mj);
+    fci_init_report_free(&r);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_hook_dep_dir_hashes_cache_dirs(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_hookdir_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    test_dep_write_rel(root, "deps/target/.cache/state.txt", "v1\n", &err);
+
+    char hp[1024];
+    EXPECT_TRUE(test_json_escape(FASTCI_FAKE_HOOK, hp, sizeof(hp)));
+    char reg_json[4096];
+    int rn = snprintf(reg_json, sizeof(reg_json),
+        "{\"hooks\":{\"h\":{\"command\":[\"%s\",\"--mode\",\"valid\",\"--dep\",\"deps\"],"
+        "\"timeout_ms\":2000,\"max_output_bytes\":4096}}}", hp);
+    EXPECT_TRUE(rn > 0 && (size_t)rn < sizeof(reg_json));
+    fci_hook_registry_t reg;
+    memset(&reg, 0, sizeof(reg));
+    EXPECT_EQ_U64(fci_hook_registry_parse_mem(reg_json, (size_t)rn, root, &reg, &err), FCI_OK);
+    const fci_hook_def_t *hook = fci_hook_registry_find(&reg, "h");
+    EXPECT_TRUE(hook != NULL);
+    if (hook != NULL) {
+        fci_hook_request_t req;
+        memset(&req, 0, sizeof(req));
+        req.workspace_root = root;
+        req.kind           = "dep";
+        req.job_id         = "job1";
+        fci_blake3_t h1, h2;
+        fci_blake3_init(&h1);
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_hook_run_and_hash(hook, &req, NULL, FCI_STATCACHE_STRICT,
+                                            &h1, NULL, &err), FCI_OK);
+        fci_digest_t d1, d2;
+        fci_blake3_final(&h1, &d1);
+        test_dep_write_rel(root, "deps/target/.cache/state.txt", "v2\n", &err);
+        fci_blake3_init(&h2);
+        fci_err_clear(&err);
+        EXPECT_EQ_U64(fci_hook_run_and_hash(hook, &req, NULL, FCI_STATCACHE_STRICT,
+                                            &h2, NULL, &err), FCI_OK);
+        fci_blake3_final(&h2, &d2);
+        EXPECT_TRUE(!fci_digest_eq(&d1, &d2));
+    }
+    fci_hook_registry_free(&reg);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_sched_toolchain_truncated_uncacheable(void) {
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_tctrunc_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    test_dep_write_rel(root, "src.txt", "v1\n", &err);
+#if defined(FCI_OS_WINDOWS)
+    static const char k_json[] =
+        "{\"name\":\"tctrunc\",\"cache_dir\":\".cache\",\"jobs\":[{\"id\":\"j\","
+        "\"shell\":\"echo hi>out.txt\","
+        "\"toolchain_cmd\":[\"cmd\",\"/c\","
+        "\"for /L %i in (1,1,2000) do @echo xxxxxxxxxx\"],"
+        "\"inputs\":[\"src.txt\"],\"outputs\":[\"out.txt\"]}]}";
+#else
+    static const char k_json[] =
+        "{\"name\":\"tctrunc\",\"cache_dir\":\".cache\",\"jobs\":[{\"id\":\"j\","
+        "\"shell\":\"echo hi > out.txt\","
+        "\"toolchain_cmd\":[\"sh\",\"-c\","
+        "\"i=0; while [ $i -lt 2000 ]; do echo xxxxxxxxxx; i=$((i+1)); done\"],"
+        "\"inputs\":[\"src.txt\"],\"outputs\":[\"out.txt\"]}]}";
+#endif
+    fci_pipeline_t p;
+    memset(&p, 0, sizeof(p));
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_json, sizeof(k_json) - 1U, root, &p, &err), FCI_OK);
+    fci_sched_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.max_workers = 1U;
+    sopts.use_cache   = true;
+    sopts.fail_fast   = true;
+    fci_run_summary_t s1, s2;
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s1, &err), FCI_OK);
+    EXPECT_TRUE(s1.success && s1.jobs_passed == 1U);
+    fci_run_summary_free(&s1);
+    EXPECT_EQ_U64(fci_sched_run(&p, &sopts, &s2, &err), FCI_OK);
+    EXPECT_TRUE(s2.success && s2.jobs_passed == 1U && s2.jobs_cached == 0U);
+    fci_run_summary_free(&s2);
+    fci_pipeline_destroy(&p);
+    (void)fci_remove_tree(root, NULL);
+}
+
+static void test_cas_restore_prunes_stale_outputs(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH], cdir[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_casprune_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    fci_cas_t cas;
+    EXPECT_EQ_U64(fci_cas_open(&cas, cdir, 1U, &err), FCI_OK);
+
+    test_dep_write_rel(ws, "out/keep.txt", "keep-v1\n", &err);
+    test_dep_write_rel(ws, "out/old.txt", "old-v1\n", &err);
+    fci_digest_t key;
+    fci_blake3("cas-prune-key", 13U, &key);
+    const char *outs[1] = {"out"};
+    uint64_t arch_bytes = 0;
+    EXPECT_EQ_U64(fci_cas_put(&cas, &key, "job", ws, outs, 1U, 0, 1000ULL,
+                              "o", 1U, "", 0U, &arch_bytes, &err), FCI_OK);
+    EXPECT_TRUE(arch_bytes > 0U);
+
+    test_dep_write_rel(ws, "out/keep.txt", "keep-modified\n", &err);
+    test_dep_write_rel(ws, "out/stale-extra.txt", "stale\n", &err);
+    char old_path[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(old_path, sizeof(old_path), ws, "out/old.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(old_path), FCI_OK);
+
+    fci_cas_restore_t rest;
+    EXPECT_EQ_U64(fci_cas_get_ex(&cas, &key, ws, outs, 1U, &rest, &err), FCI_OK);
+    EXPECT_TRUE(rest.hit);
+    EXPECT_EQ_U64(rest.unpacked_files, 2U);
+    fci_cas_restore_free(&rest);
+
+    char p[FCI_MAX_PATH];
+    uint8_t *data = NULL;
+    size_t   len  = 0U;
+    EXPECT_EQ_U64(fci_path_join(p, sizeof(p), ws, "out/keep.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_read_file(p, 1024U, &data, &len, &err), FCI_OK);
+    EXPECT_EQ_U64(len, 8U);
+    EXPECT_TRUE(data != NULL && memcmp(data, "keep-v1\n", 8U) == 0);
+    free(data);
+    data = NULL;
+    EXPECT_EQ_U64(fci_path_join(p, sizeof(p), ws, "out/old.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_read_file(p, 1024U, &data, &len, &err), FCI_OK);
+    EXPECT_EQ_U64(len, 7U);
+    EXPECT_TRUE(data != NULL && memcmp(data, "old-v1\n", 7U) == 0);
+    free(data);
+    EXPECT_EQ_U64(fci_path_join(p, sizeof(p), ws, "out/stale-extra.txt"), FCI_OK);
+    EXPECT_TRUE(!fci_file_exists(p));
+
+    (void)fci_remove_tree(root, NULL);
+}
+
 static void test_ccache_audit_regressions(void) {
     char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_cc121_%llu", (unsigned long long)fci_now_ns());
@@ -29745,6 +30152,11 @@ int main(int argc, char **argv) {
     RUN_TEST(test_dep_scanner_language_forms);
     RUN_TEST(test_dep_scan_issue211_stale_cache_fixes);
     RUN_TEST(test_dep_scan_audit_regressions);
+    RUN_TEST(test_pipeline_scan_audit_round2);
+    RUN_TEST(test_init_scan_audit_round2);
+    RUN_TEST(test_hook_dep_dir_hashes_cache_dirs);
+    RUN_TEST(test_sched_toolchain_truncated_uncacheable);
+    RUN_TEST(test_cas_restore_prunes_stale_outputs);
     RUN_TEST(test_ccache_audit_regressions);
     RUN_TEST(test_ccache_compiler_key_gaps);
     RUN_TEST(test_sched_remote_report_bench_audit);
