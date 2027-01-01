@@ -419,6 +419,39 @@ static bool iscan_files_have_nested_name(const iscan_ctx_t *ctx, const char *nam
     return false;
 }
 
+/* True when any discovered file lives under a directory named `segment`
+ * (for example a nested crate's `src/` or `tests/` tree). */
+static bool iscan_files_have_dir_segment(const iscan_ctx_t *ctx, const char *segment) {
+    if (ctx == NULL || ctx->files == NULL || segment == NULL || segment[0] == '\0') {
+        return false;
+    }
+    size_t slen = strlen(segment);
+    for (size_t i = 0U; i < ctx->files->count; ++i) {
+        const char *p = ctx->files->paths[i];
+        while (p != NULL && *p != '\0') {
+            while (*p == '/' || *p == '\\') p++;
+            const char *start = p;
+            while (*p != '\0' && *p != '/' && *p != '\\') p++;
+            size_t len = (size_t)(p - start);
+            if (len == slen) {
+                bool equal = true;
+                for (size_t k = 0U; k < len; ++k) {
+                    unsigned char a = (unsigned char)start[k];
+                    unsigned char b = (unsigned char)segment[k];
+                    if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+                    if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+                    if (a != b) {
+                        equal = false;
+                        break;
+                    }
+                }
+                if (equal && *p != '\0') return true;
+            }
+        }
+    }
+    return false;
+}
+
 static bool iscan_str_array_contains(const char *const *items, size_t count, const char *s) {
     for (size_t i = 0U; i < count; ++i) {
         if (items[i] != NULL && strcmp(items[i], s) == 0) return true;
@@ -1080,13 +1113,35 @@ static bool iscan_add_package_inputs(iscan_ctx_t *ctx, fci_init_job_t *j) {
         {".ts", "**/*.ts"}, {".tsx", "**/*.tsx"}, {".js", "**/*.js"},
         {".jsx", "**/*.jsx"}, {".mjs", "**/*.mjs"}, {".cjs", "**/*.cjs"},
         {".vue", "**/*.vue"}, {".svelte", "**/*.svelte"}, {".css", "**/*.css"},
-        {".scss", "**/*.scss"}, {".less", "**/*.less"}, {".html", "**/*.html"}
+        {".scss", "**/*.scss"}, {".less", "**/*.less"}, {".html", "**/*.html"},
+        {".json", "**/*.json"}, {".yaml", "**/*.yaml"}, {".yml", "**/*.yml"},
+        {".toml", "**/*.toml"}, {".txt", "**/*.txt"}, {".md", "**/*.md"},
+        {".mdx", "**/*.mdx"}, {".xml", "**/*.xml"}, {".graphql", "**/*.graphql"},
+        {".gql", "**/*.gql"}, {".svg", "**/*.svg"}, {".png", "**/*.png"},
+        {".jpg", "**/*.jpg"}, {".jpeg", "**/*.jpeg"}, {".gif", "**/*.gif"},
+        {".webp", "**/*.webp"}, {".ico", "**/*.ico"}, {".woff", "**/*.woff"},
+        {".woff2", "**/*.woff2"}, {".ttf", "**/*.ttf"}, {".otf", "**/*.otf"},
+        {".wasm", "**/*.wasm"}
     };
     bool has_glob = false;
     for (size_t i = 0U; i < sizeof(k_globs) / sizeof(k_globs[0]); ++i) {
         if (iscan_files_have_ext(ctx, k_globs[i][0])) {
             if (!iscan_job_add_input_unique(j, k_globs[i][1])) return false;
             has_glob = true;
+        }
+    }
+    /* Keep non-code assets under source/static trees in the key too: build
+     * scripts bundle JSON data, images, fonts and public/static files that
+     * would otherwise change the output of a cached log-only step. */
+    static const char *const k_asset_dirs[] = {"src", "public", "static", "assets"};
+    for (size_t i = 0U; i < sizeof(k_asset_dirs) / sizeof(k_asset_dirs[0]); ++i) {
+        if (iscan_files_have_dir_segment(ctx, k_asset_dirs[i])) {
+            char pattern[64];
+            int  n = snprintf(pattern, sizeof(pattern), "**/%s/**", k_asset_dirs[i]);
+            if (n > 0 && (size_t)n < sizeof(pattern)) {
+                if (!iscan_job_add_input_unique(j, pattern)) return false;
+                has_glob = true;
+            }
         }
     }
     if (has_glob) {
@@ -1097,8 +1152,6 @@ static bool iscan_add_package_inputs(iscan_ctx_t *ctx, fci_init_job_t *j) {
         for (size_t i = 0U; i < sizeof(k_excludes) / sizeof(k_excludes[0]); ++i) {
             if (!iscan_job_add_input_unique(j, k_excludes[i])) return false;
         }
-    } else if (iscan_dir_in(ctx->root, "src")) {
-        if (!iscan_job_add_input_unique(j, "src")) return false;
     }
     if (iscan_dir_in(ctx->root, "src")) {
         if (!iscan_job_add_search_dir(j, "src")) return false;
@@ -1431,6 +1484,9 @@ static bool iscan_detect_make(iscan_ctx_t *ctx) {
         size_t n_in = 0U;
         in[n_in++] = marker;
         in[n_in++] = "Kconfig";
+        if (iscan_file_exists_in(ctx->root, "Kbuild")) {
+            in[n_in++] = "Kbuild";
+        }
         static const char *const k_kernel_dirs[] = {
             "arch", "block", "certs", "crypto", "drivers", "fs", "include",
             "init", "io_uring", "ipc", "kernel", "lib", "mm", "net", "rust",
@@ -1616,7 +1672,7 @@ static bool iscan_detect_cargo(iscan_ctx_t *ctx) {
         }
         free(text);
     }
-    const char *in[8];
+    const char *in[12];
     size_t n_in = 0U;
     const char *sd[1];
     size_t n_sd = 0U;
@@ -1637,6 +1693,11 @@ static bool iscan_detect_cargo(iscan_ctx_t *ctx) {
     if (iscan_files_have_ext(ctx, ".rs")) {
         in[n_in++] = "**/*.rs";
         in[n_in++] = "!**/target/**";
+    }
+    if (iscan_files_have_dir_segment(ctx, "src")) {
+        /* include_str!/include_bytes! and build scripts may embed assets in
+         * any crate's src tree; keep those files in the cache key too. */
+        in[n_in++] = "**/src/**";
     }
     if (iscan_dir_in(ctx->root, "src")) {
         sd[n_sd++] = "src";
@@ -1691,7 +1752,7 @@ static bool iscan_detect_zig(iscan_ctx_t *ctx) {
     if (!iscan_root_file(ctx->files, "build.zig")) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "zig") || !iscan_add_file(r, "build.zig")) return false;
-    const char *in[6];
+    const char *in[10];
     size_t n_in = 0U;
     const char *sd[1];
     size_t n_sd = 0U;
@@ -1704,6 +1765,9 @@ static bool iscan_detect_zig(iscan_ctx_t *ctx) {
         in[n_in++] = "**/*.zig";
         in[n_in++] = "!zig-out";
         in[n_in++] = "!.zig-cache";
+    }
+    if (iscan_files_have_dir_segment(ctx, "src")) {
+        in[n_in++] = "**/src/**";
     }
     if (iscan_dir_in(ctx->root, "src")) {
         sd[n_sd++] = "src";
@@ -1751,6 +1815,17 @@ static bool iscan_detect_python(iscan_ctx_t *ctx) {
     if (iscan_files_have_ext(ctx, ".pyi")) {
         if (!iscan_input_list_add(in, &n_in, in_cap, "**/*.pyi")) return false;
         has_globs = true;
+    }
+    static const char *const k_py_dirs[][2] = {
+        {"src", "**/src/**"}, {"tests", "**/tests/**"}
+    };
+    for (size_t i = 0U; i < sizeof(k_py_dirs) / sizeof(k_py_dirs[0]); ++i) {
+        if (iscan_files_have_dir_segment(ctx, k_py_dirs[i][0])) {
+            if (!iscan_input_list_add(in, &n_in, in_cap, k_py_dirs[i][1])) {
+                return false;
+            }
+            has_globs = true;
+        }
     }
     if (has_globs) {
         static const char *const k_excludes[] = {
@@ -1828,6 +1903,9 @@ static bool iscan_detect_maven(iscan_ctx_t *ctx) {
         modules++;
     }
     if (n_in == 0U) in[n_in++] = "pom.xml";
+    if (n_in + 4U < 96U && iscan_dir_in(ctx->root, ".mvn")) {
+        in[n_in++] = ".mvn";
+    }
     bool has_glob = false;
     if (n_in + 4U < 96U && iscan_files_have_ext(ctx, ".java")) {
         in[n_in++] = "**/*.java";
@@ -1937,6 +2015,16 @@ static bool iscan_detect_gradle(iscan_ctx_t *ctx) {
         in[n_in++] = "**/*.kt";
         has_glob = true;
     }
+    /* Version catalogs (gradle/libs.versions.toml) and *.properties files
+     * change resolved dependency/build behavior without touching build.gradle. */
+    if (n_in + 4U < 96U && iscan_files_have_ext(ctx, ".toml")) {
+        in[n_in++] = "**/*.toml";
+        has_glob = true;
+    }
+    if (n_in + 4U < 96U && iscan_files_have_ext(ctx, ".properties")) {
+        in[n_in++] = "**/*.properties";
+        has_glob = true;
+    }
     if (has_glob && n_in + 2U < 96U) {
         in[n_in++] = "!**/build/**";
         in[n_in++] = "!**/.gradle/**";
@@ -1961,7 +2049,9 @@ static bool iscan_detect_dotnet(iscan_ctx_t *ctx) {
     for (size_t i = 0U; i < ctx->files->count; ++i) {
         const char *p = ctx->files->paths[i];
         bool is_sln = iscan_ends_with_ci(p, ".sln");
-        bool is_proj = iscan_ends_with_ci(p, ".csproj");
+        bool is_proj = iscan_ends_with_ci(p, ".csproj") ||
+                       iscan_ends_with_ci(p, ".fsproj") ||
+                       iscan_ends_with_ci(p, ".vbproj");
         if (!is_sln && !is_proj) continue;
         if (!iscan_add_file(ctx->r, p)) return false;
         found++;
@@ -2010,6 +2100,15 @@ static bool iscan_detect_dotnet(iscan_ctx_t *ctx) {
             in[n_in++] = k_globs[i][1];
             has_glob = true;
         }
+    }
+    static const char *const k_support_globs[] = {
+        "**/*.props", "**/*.targets", "**/*.resx", "**/*.json",
+        "**/*.config", "**/*.xml", "**/*.cshtml", "**/wwwroot/**"
+    };
+    for (size_t i = 0U; i < sizeof(k_support_globs) / sizeof(k_support_globs[0]); ++i) {
+        if (n_in + 3U >= 96U) break;
+        in[n_in++] = k_support_globs[i];
+        has_glob = true;
     }
     if (has_glob && n_in + 2U < 96U) {
         in[n_in++] = "!**/bin/**";
