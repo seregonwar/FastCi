@@ -182,7 +182,7 @@
         <li><strong>Gate Windows &amp; macOS behind a fast Linux pre-check:</strong> Run formatting, static analysis, and unit tests on <code>ubuntu-latest</code> first; skip Windows/macOS jobs on broken commits.</li>
         <li><strong>Always use Ninja + MSVC <code>/Z7</code> on Windows:</strong> Never use MSBuild solution builds when Ninja works, and never pass <code>/Zi</code> (shared PDB locks kill cache hits).</li>
         <li><strong>Exclude cache &amp; build dirs from Windows Defender on self-hosted runners:</strong> Add <code>FASTCI_CACHE_DIR</code> and <code>build/</code> to Defender exclusions to avoid real-time scanning on every restored <code>.obj</code>.</li>
-        <li><strong>Use <code>fastci wrap</code> + <code>CMAKE_*_LINKER_LAUNCHER</code>:</strong> Caching final static libs and binaries avoids re-linking unchanged executables on macOS and Windows.</li>
+        <li><strong>Use <code>fastci wrap</code> + <code>CMAKE_*_LINKER_LAUNCHER</code>:</strong> Caching final static libs and binaries avoids re-linking unchanged executables. Unix link steps cache the driver <code>-###</code> expansion and macOS probe results, so warm link hits are typically 1&ndash;4 ms; safe MSVC link modes are cached fail-closed while unmodeled links stay direct.</li>
         <li><strong>Avoid MSVC PDB side outputs in cached builds:</strong> <code>/Z7</code> objects cache fully, while <code>/Zi</code>/<code>/ZI</code> bail to a direct compile because PDB contents are build-directory specific.</li>
         <li><strong>Warm a shared Remote CAS on <code>main</code>:</strong> Let branch pushes populate the remote cache while PRs read from it with <code>FASTCI_REMOTE_READ_ONLY=1</code>.</li>
       </ol>
