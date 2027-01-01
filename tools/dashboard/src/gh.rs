@@ -847,7 +847,11 @@ impl GithubClient {
 
         let jobs = self.fetch_jobs(login, repo, &raw_jobs, &token);
         let detail = RunDetail { run, jobs };
-        self.store_run_detail(login, repo, run_id, detail.clone());
+        // A transient job-log failure must not be cached as part of the run
+        // detail, otherwise reopening the run serves the stale error forever.
+        if !detail.jobs.iter().any(|job| job.error.is_some()) {
+            self.store_run_detail(login, repo, run_id, detail.clone());
+        }
         Ok(detail)
     }
 
@@ -1698,6 +1702,10 @@ mod tests {
             16,
         );
         let first = client.run_detail("one", "owner/repo", 777).unwrap();
+        assert!(
+            client.cached_run_detail("one", "owner/repo", 777).is_none(),
+            "run detail with a failed job log must not be cached"
+        );
         let second = client.run_detail("one", "owner/repo", 777).unwrap();
         assert_eq!(first, second);
         let calls = calls.lock().unwrap();
