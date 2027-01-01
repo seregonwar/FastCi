@@ -5776,4 +5776,3 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     }
     return st;
 }
-

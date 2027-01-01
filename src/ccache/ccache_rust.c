@@ -899,4 +899,3 @@ bool try_exec_rustc(const fci_ccache_opts_t *opts,
                                    &key, &cas, t_total, st_local, err);
     return true;
 }
-

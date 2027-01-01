@@ -176,4 +176,3 @@ bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
                                    &cas, t_total, st_local, err);
     return true;
 }
-

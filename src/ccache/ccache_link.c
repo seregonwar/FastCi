@@ -4749,4 +4749,3 @@ void cc_hash_diag_and_codegen_env(fci_blake3_t *h) {
         }
     }
 }
-

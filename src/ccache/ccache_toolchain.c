@@ -678,4 +678,3 @@ void cc_toolset_hash(fci_blake3_t *h, const cc_toolset_t *ts) {
         fci_blake3_update(h, meta, 16U);
     }
 }
-
