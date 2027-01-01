@@ -4,6 +4,21 @@ A native desktop application (Rust + GPUI) that shows your GitHub projects, thei
 Actions runs, the time FastCi saved in each run, and a secure Fleet view for
 pairing remote build workers on a private network.
 
+## Download
+
+Prebuilt `fastci-dashboard` archives are attached to
+[GitHub releases](https://github.com/seregonwar/FastCi/releases/latest):
+
+- Windows x64: `fastci-dashboard-windows-x86_64.zip`
+- macOS Apple Silicon: `fastci-dashboard-macos-arm64.tar.gz`
+- Linux x86_64: `fastci-dashboard-linux-x86_64.tar.gz`
+
+Checksums are in `fastci-dashboard-SHA256SUMS.txt` and each archive has a
+GitHub build-provenance attestation (`gh attestation verify <asset> --repo
+seregonwar/FastCi`). You still need the GitHub CLI (`gh` 2.81+) signed in with
+`gh auth login`. See also the download page on
+[fastci.dev/download.html](https://fastci.dev/download.html).
+
 ## Build and run
 
 You need [Rust](https://rustup.rs) (stable) and [GitHub CLI](https://cli.github.com)

@@ -22,6 +22,7 @@
   /* 2. Search Index */
   var SEARCH_INDEX = [
     { title: "FastCi — Overview & Benchmarks", path: "index.html", section: "Home", tags: "fastci landing overview quickstart benchmarks security fil-c ai toolkit cli license" },
+    { title: "Download FastCi Desktop", path: "download.html", section: "Desktop", tags: "download desktop app dashboard gpui windows macos linux workers fleet saved time actions" },
     { title: "Documentation Hub & Getting Started", path: "docs/index.html", section: "Docs", tags: "docs hub install github actions cmake ninja cargo rustc_wrapper init doctor quick start" },
     { title: "High-Performance CI Playbook", path: "docs/performance-playbook.html", section: "Playbook", tags: "dag critical path weight cpu_slots mem_mb cmd vs shell windows 2x macos 10x cost ntfs usn z7 zi chrome trace perfetto profiling" },
     { title: "Manifest Reference (fastci.json)", path: "docs/manifest-reference.html", section: "Reference", tags: "manifest json schema jobs inputs critical_inputs outputs scan_deps include_dirs lang matrix toolchain_cmd verify_inputs glob exclusions" },

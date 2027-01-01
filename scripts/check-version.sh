@@ -87,7 +87,7 @@ if [ "$cmake_version" != "$ffi_doc_version" ]; then
     exit 1
 fi
 
-for page in site/docs/*.html; do
+for page in site/download.html site/docs/*.html; do
     page_version="$(sed -n 's/.*fastci\.dev.* v\([0-9][0-9.]*\) (pre-v1\.0\.0).*/\1/p' \
         "$page" | head -n 1)"
     if [ -z "$page_version" ] || [ "$page_version" != "$cmake_version" ]; then

@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en" data-root="./">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Download FastCi Desktop — Native Dashboard for GitHub Actions &amp; Workers</title>
+  <meta name="description" content="Download FastCi Desktop, the native Rust + GPUI app for browsing GitHub Projects and Actions runs, estimating time saved, and pairing secure private-LAN build workers." />
+  <link rel="canonical" href="https://fastci.dev/download.html" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://fastci.dev/download.html" />
+  <meta property="og:title" content="Download FastCi Desktop" />
+  <meta property="og:description" content="Native desktop dashboard for FastCi GitHub Actions runs, saved time estimates and secure private-LAN workers." />
+  <meta property="og:image" content="https://fastci.dev/assets/social-preview.svg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&amp;family=JetBrains+Mono:wght@400;600&amp;display=swap" />
+  <link rel="stylesheet" href="./assets/style.css" />
+  <script src="./assets/app.js"></script>
+</head>
+<body>
+<header class="site-nav"><div class="nav-inner"><div class="nav-left">
+<button type="button" class="icon-btn mobile-menu-btn" data-menu-toggle aria-expanded="false" aria-label="Toggle navigation">&#9776;</button>
+<a class="brand" href="./index.html"><img src="./assets/logo.svg" alt="" width="24" height="24" /><span>FastCi</span></a>
+<nav class="nav-links" aria-label="Primary"><a href="./index.html">Home</a><a href="./docs/index.html">Docs</a><a href="./docs/cli-reference.html">CLI</a><a class="active" href="./download.html">Desktop app</a></nav></div>
+<div class="nav-actions">
+        <a class="nav-pill-btn" href="./llms.txt" title="Machine-readable index for LLMs">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+          <span>llms.txt</span>
+          <kbd>md</kbd>
+        </a>
+        <button type="button" class="icon-btn" data-search-open aria-label="Search documentation" title="Search (/ or Ctrl+K)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        </button>
+        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle color theme"></button>
+        <a class="icon-btn" href="https://github.com/seregonwar/FastCi" target="_blank" rel="noopener" aria-label="GitHub repository" title="GitHub">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.12-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11.02 11.02 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.79-.01 3.17 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+        </a>
+      </div></div></header>
+<main>
+<section class="band hero"><div class="wrap">
+  <div>
+    <h1>FastCi Desktop</h1>
+    <p class="lead">A native app for your FastCi CI: browse GitHub Projects and Actions runs, see the time the cache saved, and pair secure private-LAN build workers.</p>
+    <div class="acts"><a class="btn btn-dark" href="#platforms">Download for your platform</a><a class="btn" href="./docs/index.html">Install the CLI</a></div>
+  </div>
+  <div class="mark" aria-hidden="true"><img src="./assets/logo.svg" alt="" width="220" height="220" style="margin:0 auto" /></div>
+</div></section>
+
+<section class="band" id="platforms"><div class="wrap">
+  <div class="intro"><h2>Download FastCi Desktop</h2><p>Standalone native binaries built from the tagged release. No toolchain needed — install the GitHub CLI (<code>gh</code> 2.81+) to sign in.</p></div>
+  <div class="dl-grid">
+    <article class="dl-card">
+      <h3>Windows x64</h3>
+      <p>Windows 10/11, x86_64. Unzip and run <code>fastci-dashboard.exe</code>.</p>
+      <span class="dl-meta">fastci-dashboard-windows-x86_64.zip</span>
+      <a class="btn btn-dark" href="https://github.com/seregonwar/FastCi/releases/latest/download/fastci-dashboard-windows-x86_64.zip">Download for Windows</a>
+    </article>
+    <article class="dl-card">
+      <h3>macOS Apple Silicon</h3>
+      <p>macOS on arm64 (M-series). Extract, make executable and run <code>fastci-dashboard</code>.</p>
+      <span class="dl-meta">fastci-dashboard-macos-arm64.tar.gz</span>
+      <a class="btn btn-dark" href="https://github.com/seregonwar/FastCi/releases/latest/download/fastci-dashboard-macos-arm64.tar.gz">Download for macOS</a>
+    </article>
+    <article class="dl-card">
+      <h3>Linux x86_64</h3>
+      <p>Desktop Linux on x86_64 (X11/Wayland, Vulkan). Extract and run <code>fastci-dashboard</code>.</p>
+      <span class="dl-meta">fastci-dashboard-linux-x86_64.tar.gz</span>
+      <a class="btn btn-dark" href="https://github.com/seregonwar/FastCi/releases/latest/download/fastci-dashboard-linux-x86_64.tar.gz">Download for Linux</a>
+    </article>
+  </div>
+  <p class="dl-note">Each archive includes <code>LICENSE</code>, <code>README.md</code> and the dashboard guide. SHA-256 checksums are published as <a href="https://github.com/seregonwar/FastCi/releases/latest/download/fastci-dashboard-SHA256SUMS.txt"><code>fastci-dashboard-SHA256SUMS.txt</code></a>. Other platforms can <a href="https://github.com/seregonwar/FastCi/blob/main/docs/dashboard.md">build from source</a>.</p>
+</div></section>
+
+<section class="band cream"><div class="wrap">
+  <div class="intro"><h2>What it does</h2><p>The desktop app stays local. GitHub tokens stay in <code>gh</code>; nothing is sent to third parties.</p></div>
+  <div class="ways">
+    <article><h3>Projects &amp; CI runs</h3><p>Inspect repositories from every account configured in <code>gh</code>, open Actions runs, and read per-job logs with keyboard navigation.</p><a class="more" href="https://github.com/seregonwar/FastCi/blob/main/docs/dashboard.md">Dashboard guide</a></article>
+    <article><h3>Time saved</h3><p>See cache hits, misses and the estimated time FastCi saved per run and in totals, always labelled as estimates.</p><a class="more" href="./docs/performance-playbook.html">Performance playbook</a></article>
+    <article><h3>Private-LAN workers</h3><p>Pair Compile and Publish workers over encrypted Noise channels, watch live job output, and dispatch tasks without a shell.</p><a class="more" href="./docs/compiler-and-remote-cache.html">Remote &amp; distributed</a></article>
+  </div>
+</div></section>
+
+<section class="band"><div class="wrap">
+  <div class="intro"><h2>Before you start</h2></div>
+  <div class="split">
+    <div>
+      <ol>
+        <li>Install <a href="https://cli.github.com/">GitHub CLI</a> 2.81 or newer and run <code>gh auth login</code> for each account you want to view.</li>
+        <li>Download the archive for your platform above and extract it.</li>
+        <li>Run <code>fastci-dashboard</code> (or <code>fastci-dashboard.exe</code> on Windows). On Unix, <code>chmod +x fastci-dashboard</code> first if needed.</li>
+      </ol>
+      <p>The same binary also runs a worker: <code>fastci-dashboard worker --connect HOST:PORT --code CODE --pin FINGERPRINT --name my-worker --roles compile</code>.</p>
+    </div>
+    <div>
+      <h3>Verify the download</h3>
+      <pre data-label="Terminal"><code># Compare SHA-256 against the published checksum file
+sha256sum -c fastci-dashboard-SHA256SUMS.txt
+
+# Or verify the GitHub build-provenance attestation
+gh attestation verify fastci-dashboard-windows-x86_64.zip --repo seregonwar/FastCi</code></pre>
+      <p class="dl-note"><a href="https://github.com/seregonwar/FastCi/releases/latest">All release assets and checksums</a> · <a href="https://github.com/seregonwar/FastCi/blob/main/SUPPORT.md">Platform support matrix</a></p>
+    </div>
+  </div>
+</div></section>
+</main>
+<footer class="site-footer"><div class="footer-inner"><span>&copy; 2026 Seregon. fastci.dev · FastCi v0.6.0 (pre-v1.0.0), GPL-3.0-only</span><div class="footer-links">
+<a href="./index.html">Home</a><a href="./docs/index.html">Docs</a><a href="./llms.txt">llms.txt</a><a href="./llms-full.txt">llms-full.txt</a><a href="./schema/fastci.schema.json">Schema</a><a href="https://github.com/seregonwar/FastCi">GitHub</a><a href="https://github.com/seregonwar/FastCi/blob/main/LICENSE">License</a><a href="https://github.com/seregonwar/FastCi/blob/main/SECURITY.md">Report a vulnerability</a></div></div></footer>
+</body>
+</html>
