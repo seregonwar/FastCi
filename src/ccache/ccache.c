@@ -6623,7 +6623,7 @@ static bool rustc_hash_target_input(fci_blake3_t *h, fci_statcache_t *sc,
             const char sep = ':';
 #endif
             const char *p = rtp;
-            while (*p != '\0' && !found) {
+            while (p != NULL && *p != '\0' && !found) {
                 const char *end = strchr(p, sep);
                 size_t      len = end != NULL ? (size_t)(end - p) : strlen(p);
                 if (len > 0U && len < FCI_MAX_PATH - 64U) {

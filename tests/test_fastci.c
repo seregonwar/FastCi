@@ -8987,12 +8987,13 @@ static void test_multilang_wrap_cache(void) {
     memset(&copts, 0, sizeof(copts));
     copts.cache_dir = cdir;
 
-    test_env_slot_t env_saved[3] = {
+    test_env_slot_t env_saved[4] = {
         {"FASTCI_RUST_ENV_PROBE", false, NULL},
         {"MACOSX_DEPLOYMENT_TARGET", false, NULL},
-        {"SOURCE_DATE_EPOCH", false, NULL}
+        {"SOURCE_DATE_EPOCH", false, NULL},
+        {"RUST_TARGET_PATH", false, NULL}
     };
-    test_env_save_all(env_saved, 3U);
+    test_env_save_all(env_saved, 4U);
     test_env_set_var("FASTCI_RUST_ENV_PROBE", "one");
 
     /* Rust Cargo RUSTC_WRAPPER style invocation. Cargo always passes
@@ -9087,7 +9088,42 @@ static void test_multilang_wrap_cache(void) {
     EXPECT_TRUE(!r11.cache_hit);
     EXPECT_EQ_U64(fci_ccache_exec(&copts, r_sys_argv, 17U, &r12, &err), FCI_OK);
     EXPECT_TRUE(r12.cache_hit);
-    test_env_restore_all(env_saved, 3U);
+
+    /* RUST_TARGET_PATH resolution: a target JSON found there is hashed, and a
+     * single-path search with no matching JSON must not crash or fail. */
+    char target_dir[FCI_MAX_PATH], tgt_env_json[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(target_dir, sizeof(target_dir), root, "targets"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(tgt_env_json, sizeof(tgt_env_json), target_dir,
+                                "custom-target.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(target_dir, &err), FCI_OK);
+    static const char k_tgt_v1[] = "{\"llvm-target\":\"env-v1\"}";
+    static const char k_tgt_v2[] = "{\"llvm-target\":\"env-v2-longer\"}";
+    EXPECT_EQ_U64(fci_write_file_atomic(tgt_env_json, k_tgt_v1, sizeof(k_tgt_v1) - 1U,
+                                        0644U, &err), FCI_OK);
+    test_env_set_var("RUST_TARGET_PATH", target_dir);
+    const char *r_tgt_argv[17] = {
+        fake_rustc, "--crate-name", "demo", "--crate-type", "rlib",
+        "--emit=dep-info,link", "--out-dir", out_dir, "--extern", ext_arg,
+        "-L", deps_arg, "--sysroot", sysroot_dir, "--target", "custom-target", rs_src
+    };
+    fci_ccache_stats_t r13, r14, r15, r16;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_tgt_argv, 17U, &r13, &err), FCI_OK);
+    EXPECT_TRUE(r13.exit_code == 0 && r13.cacheable && !r13.cache_hit);
+    EXPECT_EQ_U64(fci_remove_file(out_rlib), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_tgt_argv, 17U, &r14, &err), FCI_OK);
+    EXPECT_TRUE(r14.cache_hit);
+    EXPECT_EQ_U64(fci_write_file_atomic(tgt_env_json, k_tgt_v2, sizeof(k_tgt_v2) - 1U,
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_tgt_argv, 17U, &r15, &err), FCI_OK);
+    EXPECT_TRUE(!r15.cache_hit);
+    const char *r_missing_argv[17] = {
+        fake_rustc, "--crate-name", "demo", "--crate-type", "rlib",
+        "--emit=dep-info,link", "--out-dir", out_dir, "--extern", ext_arg,
+        "-L", deps_arg, "--sysroot", sysroot_dir, "--target", "missing-target", rs_src
+    };
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_missing_argv, 17U, &r16, &err), FCI_OK);
+    EXPECT_TRUE(r16.exit_code == 0 && r16.cacheable);
+    test_env_restore_all(env_saved, 4U);
 
     /* esbuild single-outfile caching + TS transitive dependency invalidation */
     char of_arg[FCI_MAX_PATH + 16U];
