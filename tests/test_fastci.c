@@ -2234,6 +2234,31 @@ static void test_link_cache(void) {
     EXPECT_EQ_U64(st4.exit_code, 0);
     EXPECT_TRUE(st4.cacheable && !st4.cache_hit && fci_file_exists(app));
 
+    /* A corrupt cached `-###` expansion must be rejected (re-probed) and the
+     * rewritten record must still produce a valid output-cache hit. */
+    char ldir[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(ldir, sizeof(ldir), cdir, "linkdirs"), FCI_OK);
+    fci_str_list_t lfiles;
+    memset(&lfiles, 0, sizeof(lfiles));
+    EXPECT_EQ_U64(fci_walk_files_strict(ldir, false, false, &lfiles, &err), FCI_OK);
+    size_t lch_count = 0U;
+    for (size_t i = 0U; i < lfiles.count; ++i) {
+        size_t n = strlen(lfiles.paths[i]);
+        if (n >= 4U && strcmp(lfiles.paths[i] + n - 4U, ".lch") == 0) {
+            char lp[FCI_MAX_PATH];
+            EXPECT_EQ_U64(fci_path_join(lp, sizeof(lp), ldir, lfiles.paths[i]), FCI_OK);
+            EXPECT_EQ_U64(fci_write_file_atomic(lp, "garbage", 7U, 0644U, &err), FCI_OK);
+            lch_count++;
+        }
+    }
+    fci_str_list_free(&lfiles);
+    EXPECT_TRUE(lch_count >= 1U);
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    fci_ccache_stats_t st5;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st5, &err), FCI_OK);
+    EXPECT_EQ_U64(st5.exit_code, 0);
+    EXPECT_TRUE(st5.cache_hit && fci_file_exists(app));
+
     (void)fci_remove_tree(root, NULL);
 #endif
 }
@@ -8551,7 +8576,7 @@ static void test_statcache_v2_tamper_and_critical_inputs(void) {
  * recent files must verify the stored sample MAC or rehash. */
 static void test_statcache_recent_fast_guards(void) {
     char root[FCI_MAX_PATH], sc_path[FCI_MAX_PATH], fpath[FCI_MAX_PATH];
-    char fpath2[FCI_MAX_PATH], fpath3[FCI_MAX_PATH], fpath4[FCI_MAX_PATH];
+    char fpath2[FCI_MAX_PATH], fpath3[FCI_MAX_PATH], fpath4[FCI_MAX_PATH], fpath5[FCI_MAX_PATH];
     (void)snprintf(root, sizeof(root), ".fastci_t_scfast_%llu",
                    (unsigned long long)fci_now_ns());
     EXPECT_EQ_U64(fci_mkdir_p(root, NULL), FCI_OK);
@@ -8560,6 +8585,7 @@ static void test_statcache_recent_fast_guards(void) {
     EXPECT_EQ_U64(fci_path_join(fpath2,  sizeof(fpath2),  root, "mac.bin"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(fpath3,  sizeof(fpath3),  root, "rec.bin"), FCI_OK);
     EXPECT_EQ_U64(fci_path_join(fpath4,  sizeof(fpath4),  root, "recok.bin"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(fpath5,  sizeof(fpath5),  root, "fastmac.bin"), FCI_OK);
 
     uint8_t payload_a[64];
     uint8_t payload_b[64];
@@ -8581,6 +8607,8 @@ static void test_statcache_recent_fast_guards(void) {
     EXPECT_EQ_U64(fci_write_file_atomic(fpath3, payload_b, sizeof(payload_b), 0644U, &err),
                   FCI_OK);
     EXPECT_EQ_U64(fci_write_file_atomic(fpath4, payload_b, sizeof(payload_b), 0644U, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(fpath5, payload_a, sizeof(payload_a), 0644U, &err),
                   FCI_OK);
 
     fci_statcache_t *sc = fci_statcache_open(sc_path);
@@ -8673,6 +8701,41 @@ static void test_statcache_recent_fast_guards(void) {
         EXPECT_TRUE(fci_statcache_verify_record(fpath4, key4, FCI_STATCACHE_FAST, &rec4));
     }
     free(fdata);
+
+    /* 5. A FAST-mode cold miss on a recent file must persist the sample MAC,
+     * so the next FAST lookup verifies the sample and hits instead of
+     * rehashing (and manifests saved under the FAST default keep their MAC). */
+    fci_statcache_t *sc3 = fci_statcache_open(NULL);
+    EXPECT_TRUE(sc3 != NULL);
+    if (sc3 != NULL) {
+        fci_statcache_set_verify(sc3, FCI_STATCACHE_FAST);
+        fdata = NULL;
+        flen  = 0U;
+        memset(&fmeta, 0, sizeof(fmeta));
+        EXPECT_EQ_U64(fci_read_file_meta(fpath5, 1024U, &fdata, &flen, &fmeta, &err), FCI_OK);
+        if (fdata != NULL && flen == sizeof(payload_a)) {
+            hit = true;
+            fci_statcache_hash_buffer_ex(sc3, fpath5, fdata, flen, &fmeta, &got1, &hit);
+            EXPECT_TRUE(!hit);
+            EXPECT_TRUE(fci_digest_eq(&got1, &da));
+            fci_statcache_record_t rec5;
+            EXPECT_TRUE(fci_statcache_get_record(sc3, fpath5, &rec5));
+            EXPECT_TRUE((rec5.flags & 1U) != 0U); /* HAS_MAC persisted */
+            uint8_t key5[FCI_BLAKE3_OUT_LEN];
+            fci_statcache_get_sample_key(sc3, key5);
+            EXPECT_TRUE(fci_statcache_verify_record(fpath5, key5,
+                                                    FCI_STATCACHE_FAST, &rec5));
+            hit = false;
+            fci_statcache_hash_buffer_ex(sc3, fpath5, fdata, flen, &fmeta, &got1, &hit);
+            EXPECT_TRUE(hit);
+            EXPECT_TRUE(fci_digest_eq(&got1, &da));
+            fci_statcache_stats_t st5;
+            fci_statcache_stats(sc3, &st5);
+            EXPECT_TRUE(st5.verified_hits >= 1U);
+        }
+        free(fdata);
+        fci_statcache_close(sc3);
+    }
     fci_statcache_close(sc2);
     fci_statcache_close(sc);
     (void)fci_remove_tree(root, NULL);
@@ -11754,7 +11817,9 @@ static void test_ccache_unmodeled_file_flags_not_cached(void) {
         "-specs=specs.txt",
         "-fprofile-use=profdir",
         "-fprofile-arcs",
-        "-fprofile-generate"
+        "-fprofile-generate",
+        "-fno-integrated-as",
+        "-no-integrated-as"
     };
     for (size_t i = 0U; i < sizeof(gcc_flags) / sizeof(gcc_flags[0]); ++i) {
         const char *argv[6] = {FASTCI_FAKE_CC, gcc_flags[i], "-c", src, "-o", obj};
@@ -13823,6 +13888,125 @@ static void test_ccache_dir_change_probe_reuse(void) {
     EXPECT_TRUE(!st.cache_hit);
     EXPECT_EQ_U64(fci_remove_file(opt2), FCI_OK);
     (void)fci_remove_tree(root, NULL);
+}
+
+/* An in-place source edit leaves the watched directory mtime unchanged, so
+ * the manifest falls into the Tier-2 stale-file rehash. After that lookup
+ * misses, Path A3 must NOT spawn a preprocess-only probe just to rediscover
+ * the same includes before compiling: one compiler invocation for the edit.
+ * Reverting the source content still hits the original object from Tier 2. */
+static void test_ccache_source_edit_skips_extra_probe(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    if (!link_test_run(probe, 2U)) {
+        return;
+    }
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH], tools[FCI_MAX_PATH];
+    char cache[FCI_MAX_PATH], src[FCI_MAX_PATH], obj[FCI_MAX_PATH], hdr[FCI_MAX_PATH];
+    char wrap[FCI_MAX_PATH], log[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_incprobe_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(tools, sizeof(tools), root, "tools"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), ws, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), ws, "h.h"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), ws, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(wrap, sizeof(wrap), tools, "ccwrap"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(log, sizeof(log), tools, "log.txt"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(ws, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(tools, &err), FCI_OK);
+    const char *script =
+        "#!/bin/sh\n"
+        "printf '%s\\n' \"$*\" >> \"$FASTCI_TEST_WRAP_LOG\"\n"
+        "exec \"$FASTCI_TEST_REAL_CC\" \"$@\"\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(wrap, script, strlen(script), 0755U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(log, "", 0U, 0644U, &err), FCI_OK);
+    const char *hdr_src  = "#define HVAL 1\n";
+    const char *orig_src = "#include \"h.h\"\nint fci_incprobe(void) { return HVAL; }\n";
+    const char *mut_src  = "#include \"h.h\"\nint fci_incprobe(void) { return 2; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(hdr, hdr_src, strlen(hdr_src), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, orig_src, strlen(orig_src), 0644U, &err), FCI_OK);
+
+    EXPECT_EQ_U64(setenv("FASTCI_TEST_REAL_CC", cc, 1), 0);
+    EXPECT_EQ_U64(setenv("FASTCI_TEST_WRAP_LOG", log, 1), 0);
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cache;
+    const char *argv[6] = {wrap, "-O0", "-c", src, "-o", obj};
+    fci_ccache_stats_t st;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.exit_code == 0 && st.cacheable && !st.cache_hit);
+    fci_digest_t d_orig, d_mut;
+    EXPECT_EQ_U64(fci_blake3_file(obj, &d_orig, NULL, &err), FCI_OK);
+
+    /* In-place edit (no directory mtime change) -> Tier-2 miss -> one compile. */
+    EXPECT_EQ_U64(fci_write_file_atomic(log, "", 0U, 0644U, &err), FCI_OK);
+    {
+        FILE *fp = fopen(src, "wb");
+        EXPECT_TRUE(fp != NULL);
+        if (fp != NULL) {
+            (void)fwrite(mut_src, 1U, strlen(mut_src), fp);
+            (void)fclose(fp);
+        }
+    }
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.exit_code == 0 && st.cacheable && !st.cache_hit);
+    EXPECT_EQ_U64(fci_blake3_file(obj, &d_mut, NULL, &err), FCI_OK);
+    EXPECT_TRUE(!fci_digest_eq(&d_orig, &d_mut));
+    {
+        uint8_t *ldata = NULL;
+        size_t   llen  = 0U;
+        EXPECT_EQ_U64(fci_read_file(log, 1024U * 1024U, &ldata, &llen, NULL), FCI_OK);
+        size_t invocations = 0U;
+        if (ldata != NULL) {
+            char  *text = (char *)ldata;
+            char  *p    = text;
+            while (*p != '\0') {
+                char *nl = strchr(p, '\n');
+                if (nl != NULL) *nl = '\0';
+                if (strstr(p, "unit.c") != NULL) invocations++;
+                if (nl == NULL) break;
+                p = nl + 1;
+            }
+        }
+        free(ldata);
+        EXPECT_EQ_U64((uint64_t)invocations, 1U);
+    }
+
+    /* Restoring the original content hits the first object with no compile. */
+    EXPECT_EQ_U64(fci_write_file_atomic(log, "", 0U, 0644U, &err), FCI_OK);
+    {
+        FILE *fp = fopen(src, "wb");
+        EXPECT_TRUE(fp != NULL);
+        if (fp != NULL) {
+            (void)fwrite(orig_src, 1U, strlen(orig_src), fp);
+            (void)fclose(fp);
+        }
+    }
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 6U, &st, &err), FCI_OK);
+    EXPECT_TRUE(st.exit_code == 0 && st.cacheable && st.cache_hit);
+    fci_digest_t d_back;
+    EXPECT_EQ_U64(fci_blake3_file(obj, &d_back, NULL, &err), FCI_OK);
+    EXPECT_TRUE(fci_digest_eq(&d_orig, &d_back));
+    {
+        uint8_t *ldata = NULL;
+        size_t   llen  = 0U;
+        (void)fci_read_file(log, 1024U * 1024U, &ldata, &llen, NULL);
+        bool ran = (ldata != NULL && strstr((const char *)ldata, "unit.c") != NULL);
+        EXPECT_TRUE(!ran);
+        free(ldata);
+    }
+
+    (void)unsetenv("FASTCI_TEST_REAL_CC");
+    (void)unsetenv("FASTCI_TEST_WRAP_LOG");
+    (void)fci_remove_tree(root, NULL);
+#endif
 }
 
 #if defined(_MSC_VER)
@@ -27525,6 +27709,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ccache_record_command_line_output_key);
 #endif
     RUN_TEST(test_ccache_dir_change_probe_reuse);
+    RUN_TEST(test_ccache_source_edit_skips_extra_probe);
     RUN_TEST(test_msvc_cl_env_not_cached);
     RUN_TEST(test_rust_cargo_env_not_stale);
     RUN_TEST(test_rust_cache_cross_process_gc);

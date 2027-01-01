@@ -122,7 +122,7 @@
           </thead>
           <tbody>
             <tr><td><code>FASTCI_CACHE_DIR</code></td><td><code>.fastci/cache</code></td><td>Default cache directory for <code>wrap</code>/<code>cc</code>, <code>cache</code>/<code>stats</code>, and <code>doctor</code>; <code>fastci run</code> uses the manifest <code>cache_dir</code> unless <code>--cache-dir</code>/<code>--cache</code> is passed.</td></tr>
-            <tr><td><code>FASTCI_VERIFY_INPUTS</code></td><td><code>sample</code></td><td>Override input verification mode: <code>fast</code> | <code>sample</code> | <code>strict</code>.</td></tr>
+            <tr><td><code>FASTCI_VERIFY_INPUTS</code></td><td><code>sample</code> (run) / <code>fast</code> (cc/wrap on POSIX)</td><td>Override input verification mode: <code>fast</code> | <code>sample</code> | <code>strict</code>. The compiler wrapper defaults to exact-stat <code>fast</code> on POSIX (recent files still sample-verify; Windows upgrades to <code>sample</code>).</td></tr>
             <tr><td><code>FASTCI_CC_DISABLE</code></td><td><code>0</code></td><td>Set <code>1</code> to bypass the compiler cache and pass invocations straight through.</td></tr>
             <tr><td><code>FASTCI_STATS</code></td><td><code>1</code></td><td>Set <code>0</code> to stop recording wrapper statistics to <code>stats.log</code>.</td></tr>
             <tr><td><code>FASTCI_STATS_MAX_BYTES</code></td><td><code>268435456</code> (256 MiB)</td><td>Override the stats log cap (valid 1 KiB..256 MiB).</td></tr>

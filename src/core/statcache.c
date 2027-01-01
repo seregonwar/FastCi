@@ -804,7 +804,11 @@ fci_status_t fci_statcache_hash_file_ex(fci_statcache_t *sc,
     bool     have_prev     = false;
     bool     have_cur_key  = false;
     bool     meta_same_mt  = false;
-    bool     need_sample   = (verify == FCI_STATCACHE_SAMPLE);
+    /* FAST still records a sample MAC for recent files: a subsequent FAST
+     * verification must sample-verify them until they age past the same-tick
+     * guard instead of falling back to a rehash on every hit. */
+    bool     need_sample   = (verify == FCI_STATCACHE_SAMPLE) ||
+                             (verify == FCI_STATCACHE_FAST && sc_meta_is_recent(&fst));
     uint8_t  cur_key[FCI_BLAKE3_OUT_LEN];
     memset(cur_key, 0, sizeof(cur_key));
     uint8_t  sample_mac[SC_MAC_LEN];
@@ -1179,7 +1183,9 @@ do_hash:
             fci_mutex_unlock(sc->mu);
         }
 
-        if (verify == FCI_STATCACHE_SAMPLE && sample_flags == 0U) {
+        if ((verify == FCI_STATCACHE_SAMPLE ||
+             (verify == FCI_STATCACHE_FAST && sc_meta_is_recent(&fst))) &&
+            sample_flags == 0U) {
             sc_sample_buf_mac(cur_key, file_path, plen_sz, fst.mtime_ns,
                               data, len, sample_mac);
             sample_flags = SC_FLAG_HAS_MAC;

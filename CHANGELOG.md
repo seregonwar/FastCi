@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- Warm-path performance work: compiler wrapper defaults to exact-stat `fast` verification on POSIX (recent files still sample-verify and FAST cold misses now persist the sample MAC; Windows upgrades to `sample`); stale-file misses skip the redundant Path A3 preprocess probe; Clang compile-only paths skip the GCC toolset probe (with `-fno-integrated-as`/`-no-integrated-as` bailing direct); link cache caches the CRC-protected `-###` driver expansion under `<cache>/linkdirs` so Clang/Fil-C link hits no longer re-spawn the driver; benchmark CMake link launcher now covers all Unix targets. Warm CMake restore, incremental edits and link hits drop to milliseconds.
 - Periodic advisory analysis workflow (`.github/workflows/analysis-advisory.yml`, weekly + manual): clang-tidy (`clang-analyzer-*`, `bugprone-*`, `performance-*`, `portability-*`) over project sources and Valgrind memcheck on a manifest/CAS unit subset, with uploaded reports for triage.
 - Fuzz coverage for hook registries and hook stdout JSON (`fuzz/fuzz_hooks.c`), wired into CI smoke runs; scheduled continuous fuzzing now runs 300 s per target (six targets) with the persisted corpus.
 - `SUPPORT.md`: official v1.0 platform support matrix with Tier 1 platform CI/release coverage, per-platform limitations and explicit best-effort non-goals; linked from README, ROADMAP and verification docs.

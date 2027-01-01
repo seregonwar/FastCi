@@ -576,6 +576,12 @@ static bool resolve_compiler_path(const char *cmd, char *out, size_t out_cap) {
     return false;
 }
 
+static bool cc_is_clang_driver_name(const char *tname) {
+    return tname != NULL &&
+           (strcmp(tname, "clang") == 0 || strcmp(tname, "clang++") == 0 ||
+            strncmp(tname, "clang-", 6U) == 0);
+}
+
 static void hash_str(fci_blake3_t *h, const char *s) {
     const char *p   = (s != NULL) ? s : "";
     uint64_t    len = (uint64_t)strlen(p);
@@ -586,6 +592,8 @@ static void hash_str(fci_blake3_t *h, const char *s) {
         fci_blake3_update(h, p, (size_t)len);
     }
 }
+
+static bool cc_mem_contains(const uint8_t *p, size_t n, const char *needle);
 
 typedef struct {
     bool       valid;
@@ -730,13 +738,25 @@ static void hash_compiler_identity_ex(fci_blake3_t *h, const char *cmd,
                 (pres.stdout_len > 0 || pres.stderr_len > 0)) {
                 fci_blake3_t vh;
                 fci_blake3_init(&vh);
+                bool target_in_version = false;
                 if (pres.stdout_buf != NULL && pres.stdout_len > 0) {
                     fci_blake3_update(&vh, pres.stdout_buf, pres.stdout_len);
+                    if (cc_mem_contains((const uint8_t *)pres.stdout_buf,
+                                        pres.stdout_len, "Target:")) {
+                        target_in_version = true;
+                    }
                 }
                 if (pres.stderr_buf != NULL && pres.stderr_len > 0) {
                     fci_blake3_update(&vh, pres.stderr_buf, pres.stderr_len);
+                    if (cc_mem_contains((const uint8_t *)pres.stderr_buf,
+                                        pres.stderr_len, "Target:")) {
+                        target_in_version = true;
+                    }
                 }
-                if (probe_dumpmachine) {
+                /* Clang/Apple Clang already print the default target triple in
+                 * --version; a second -dumpmachine spawn would hash the same
+                 * value. GCC --version omits it, so keep the extra probe there. */
+                if (probe_dumpmachine && !target_in_version) {
                     const char       *dm_argv[3] = {resolved, "-dumpmachine", NULL};
                     fci_proc_spec_t   dspec;
                     fci_proc_result_t dres_dm;
@@ -978,7 +998,12 @@ static fci_statcache_verify_t resolve_verify_mode(const fci_ccache_opts_t *opts)
         return opts->verify_inputs;
     }
     const char *ev = fci_getenv("FASTCI_VERIFY_INPUTS");
-    fci_statcache_verify_t mode = FCI_STATCACHE_SAMPLE;
+    /* Compiler-cache default: exact stat identity (size/mtime/ctime/inode plus
+     * the Windows USN) is trusted on POSIX after the 2 s same-tick guard, like
+     * ccache's inode cache; recent files still verify the keyed sample MAC.
+     * Windows automatically upgrades FAST to SAMPLE inside the statcache.
+     * `sample`/`strict` remain available via --verify-inputs/FASTCI_VERIFY_INPUTS. */
+    fci_statcache_verify_t mode = FCI_STATCACHE_FAST;
     if (ev != NULL && ev[0] != '\0') {
         (void)fci_statcache_verify_from_name(ev, &mode);
     }
@@ -3272,8 +3297,152 @@ static bool link_is_linker_basename(const char *path) {
     return false;
 }
 
+/* Cache the compiler driver's `-###` expansion that names implicit linker
+ * inputs. For Clang/Fil-C this spawns the whole driver on every link-cache
+ * lookup (tens of ms on macOS/Windows, ~180 ms on slow WSL); for GCC it is
+ * smaller but still a process spawn per link. The expansion is a pure function
+ * of compiler identity, toolchain, full argv and the effective environment, so
+ * a CRC32C-protected record under <cdir>/linkdirs/ is safe to reuse. Every
+ * implicit input is still re-hashed on each link lookup; only the expansion
+ * discovery is skipped. */
+enum {
+    LINK_CMD_CACHE_MAGIC  = 0x31434C46U, /* "FCL1" */
+    LINK_CMD_CACHE_HEADER = 12U,
+    LINK_CMD_CACHE_MAX    = 1024U * 1024U
+};
+
+static bool link_cmd_cache_key(const fci_blake3_t *prefix_h,
+                               const char *const *args, size_t argc,
+                               fci_digest_t *out) {
+    fci_env_snapshot_t snap;
+    fci_err_t          e;
+    fci_err_clear(&e);
+    if (fci_env_snapshot_build(NULL, 0U, &snap, &e) != FCI_OK) {
+        return false;
+    }
+    fci_blake3_t ck = *prefix_h;
+    hash_str(&ck, "link-cmd-v1");
+    for (size_t i = 0U; i < argc; ++i) {
+        hash_str(&ck, args[i] != NULL ? args[i] : "");
+    }
+    char cwd[FCI_MAX_PATH];
+    if (fci_getcwd(cwd, sizeof(cwd), NULL) != FCI_OK) {
+        cwd[0] = '\0';
+    }
+    hash_str(&ck, "cwd");
+    hash_str(&ck, cwd);
+    uint64_t envc = 0U;
+    for (size_t i = 0U; i < snap.count; ++i) {
+        const char *k = snap.entries[i].key;
+        /* Shell bookkeeping variables change per invocation without affecting
+         * compiler driver output; all real environment inputs are hashed. */
+        if (strcmp(k, "_") == 0 || strcmp(k, "SHLVL") == 0 ||
+            strcmp(k, "OLDPWD") == 0) {
+            continue;
+        }
+        envc++;
+    }
+    uint8_t le[8];
+    fci_store_le64(le, envc);
+    fci_blake3_update(&ck, le, 8U);
+    for (size_t i = 0U; i < snap.count; ++i) {
+        const char *k = snap.entries[i].key;
+        if (strcmp(k, "_") == 0 || strcmp(k, "SHLVL") == 0 ||
+            strcmp(k, "OLDPWD") == 0) {
+            continue;
+        }
+        hash_str(&ck, k);
+        hash_str(&ck, snap.entries[i].val);
+    }
+    fci_blake3_final(&ck, out);
+    fci_env_snapshot_free(&snap);
+    return true;
+}
+
+static bool link_cmd_cache_path(const char *cdir, const fci_digest_t *key,
+                                char *dir_out, size_t dir_cap,
+                                char *path_out, size_t path_cap) {
+    if (cdir == NULL || cdir[0] == '\0' || key == NULL) {
+        return false;
+    }
+    char hex[65];
+    fci_digest_to_hex(key, hex);
+    int dn = snprintf(dir_out, dir_cap, "%s/linkdirs", cdir);
+    int pn = snprintf(path_out, path_cap, "%s/linkdirs/%s.lch", cdir, hex);
+    if (dn <= 0 || (size_t)dn >= dir_cap || pn <= 0 || (size_t)pn >= path_cap) {
+        return false;
+    }
+    return !fci_path_has_parent_ref(dir_out) && !fci_path_has_parent_ref(path_out);
+}
+
+static bool link_cmd_cache_load(const char *cdir, const fci_digest_t *key,
+                                char **text_out, size_t *len_out) {
+    char     dir[FCI_MAX_PATH];
+    char     path[FCI_MAX_PATH + 96U];
+    if (!link_cmd_cache_path(cdir, key, dir, sizeof(dir), path, sizeof(path))) {
+        return false;
+    }
+    uint8_t *raw = NULL;
+    size_t   raw_len = 0U;
+    if (fci_read_file(path, (size_t)LINK_CMD_CACHE_HEADER + (size_t)LINK_CMD_CACHE_MAX,
+                      &raw, &raw_len, NULL) != FCI_OK ||
+        raw == NULL || raw_len < (size_t)LINK_CMD_CACHE_HEADER) {
+        free(raw);
+        return false;
+    }
+    uint32_t magic = fci_load_le32(raw + 0U);
+    uint32_t crc   = fci_load_le32(raw + 4U);
+    uint32_t glen  = fci_load_le32(raw + 8U);
+    if (magic != (uint32_t)LINK_CMD_CACHE_MAGIC ||
+        (size_t)glen != raw_len - (size_t)LINK_CMD_CACHE_HEADER ||
+        glen == 0U || glen > (uint32_t)LINK_CMD_CACHE_MAX ||
+        memchr(raw + (size_t)LINK_CMD_CACHE_HEADER, '\0', (size_t)glen) != NULL ||
+        fci_crc32c(raw + (size_t)LINK_CMD_CACHE_HEADER, (size_t)glen) != crc) {
+        free(raw);
+        return false;
+    }
+    char *txt = (char *)malloc((size_t)glen + 1U);
+    if (txt == NULL) {
+        free(raw);
+        return false;
+    }
+    memcpy(txt, raw + (size_t)LINK_CMD_CACHE_HEADER, (size_t)glen);
+    txt[glen] = '\0';
+    free(raw);
+    *text_out = txt;
+    *len_out  = (size_t)glen;
+    return true;
+}
+
+static void link_cmd_cache_store(const char *cdir, const fci_digest_t *key,
+                                 const char *text, size_t len) {
+    if (text == NULL || len == 0U || len > (size_t)LINK_CMD_CACHE_MAX) {
+        return;
+    }
+    char dir[FCI_MAX_PATH];
+    char path[FCI_MAX_PATH + 96U];
+    if (!link_cmd_cache_path(cdir, key, dir, sizeof(dir), path, sizeof(path))) {
+        return;
+    }
+    if (fci_mkdir_p(dir, NULL) != FCI_OK) {
+        return;
+    }
+    size_t   total = (size_t)LINK_CMD_CACHE_HEADER + len;
+    uint8_t *raw   = (uint8_t *)malloc(total);
+    if (raw == NULL) {
+        return;
+    }
+    fci_store_le32(raw + 0U, (uint32_t)LINK_CMD_CACHE_MAGIC);
+    fci_store_le32(raw + 8U, (uint32_t)len);
+    memcpy(raw + (size_t)LINK_CMD_CACHE_HEADER, text, len);
+    fci_store_le32(raw + 4U, fci_crc32c(raw + (size_t)LINK_CMD_CACHE_HEADER, len));
+    (void)fci_write_file_atomic(path, raw, total, 0644U, NULL);
+    free(raw);
+}
+
 static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
                                size_t parse_argc, fci_statcache_t *sc,
+                               const char *cdir,
                                cc_pathvec_t *defdirs, bool *ok) {
     if (parse_argc < 1U) {
         *ok = false;
@@ -3297,23 +3466,45 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
     args[n]     = "-###";
     args[n + 1U] = NULL;
 
-    fci_proc_spec_t spec;
-    memset(&spec, 0, sizeof(spec));
-    spec.argv             = args;
-    spec.argc             = n + 1U;
-    spec.timeout_ms       = 15000U;
-    spec.max_output_bytes = 1024U * 1024U;
+    char  *cached_text = NULL;
+    size_t cached_len  = 0U;
+    bool   have_cmd_key = false;
+    fci_digest_t cmd_key;
+    memset(&cmd_key, 0, sizeof(cmd_key));
+    if (link_cmd_cache_key(h, args, n + 1U, &cmd_key)) {
+        have_cmd_key = true;
+        if (link_cmd_cache_load(cdir, &cmd_key, &cached_text, &cached_len)) {
+            /* cache hit */
+        }
+    }
+
+    const char *text = cached_text;
+    size_t      len  = cached_len;
     fci_proc_result_t res;
     memset(&res, 0, sizeof(res));
-    if (fci_proc_run(&spec, &res, NULL) != FCI_OK || res.timed_out ||
-        res.exit_code != 0 || res.stderr_buf == NULL || res.stderr_len == 0U) {
-        fci_proc_result_free(&res);
-        free(args);
-        *ok = false;
-        return;
+    if (text == NULL) {
+        fci_proc_spec_t spec;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv             = args;
+        spec.argc             = n + 1U;
+        spec.timeout_ms       = 15000U;
+        spec.max_output_bytes = (size_t)LINK_CMD_CACHE_MAX;
+        if (fci_proc_run(&spec, &res, NULL) != FCI_OK || res.timed_out ||
+            res.output_truncated || res.exit_code != 0 ||
+            res.stderr_buf == NULL || res.stderr_len == 0U ||
+            memchr(res.stderr_buf, '\0', res.stderr_len) != NULL) {
+            fci_proc_result_free(&res);
+            free(cached_text);
+            free(args);
+            *ok = false;
+            return;
+        }
+        text = res.stderr_buf;
+        len  = res.stderr_len;
+        if (have_cmd_key) {
+            link_cmd_cache_store(cdir, &cmd_key, text, len);
+        }
     }
-    const char *text = res.stderr_buf;
-    size_t      len  = res.stderr_len;
 
     /* First pass: collect the -L and -syslibroot directories named by the real link line. */
     cc_pathvec_t ldirs;
@@ -3361,6 +3552,7 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
     if (synth == NULL) {
         cc_pathvec_free(&ldirs);
         fci_proc_result_free(&res);
+        free(cached_text);
         free(args);
         *ok = false;
         return;
@@ -3473,6 +3665,7 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
     cc_pathvec_free(&ldirs);
     free(synth);
     fci_proc_result_free(&res);
+    free(cached_text);
     free(args);
     if (!found || herr) {
         *ok = false;
@@ -3901,7 +4094,9 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     hash_str(&lh, fci_os_arch_name());
     hash_compiler_identity(&lh, parse_argv[0], cdir, tname);
     hash_toolchain_overrides(&lh, parse_argv, parse_argc);
-    {
+    if (!cc_is_clang_driver_name(tname)) {
+        /* Clang's real linker is captured from `-###` below (path + stat),
+         * so the extra -print-search-dirs driver spawn only repeats work. */
         cc_toolset_t ts;
         memset(&ts, 0, sizeof(ts));
         if (cc_toolset_get(parse_argv, parse_argc, cdir, NULL, &ts)) {
@@ -3933,7 +4128,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     link_fuse_ld_hash(&lh, parse_argv, parse_argc, &ok);
     {
         bool implicit_ok = true;
-        link_implicit_hash(&lh, parse_argv, parse_argc, sc, &defdirs, &implicit_ok);
+        link_implicit_hash(&lh, parse_argv, parse_argc, sc, cdir, &defdirs, &implicit_ok);
         if (!implicit_ok) {
             ok = false;
         }
@@ -10056,6 +10251,10 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                    strcmp(a, "-v") == 0 || strcmp(a, "-###") == 0 || strcmp(a, "--verbose") == 0 ||
                    strcmp(a, "-march=native") == 0 || strcmp(a, "-mcpu=native") == 0 ||
                    strcmp(a, "-mtune=native") == 0 ||
+                   /* External assembler driver path: keep the toolset probe in
+                    * the key by refusing the integrated-assembler fast path. */
+                   strcmp(a, "-fno-integrated-as") == 0 ||
+                   strcmp(a, "-no-integrated-as") == 0 ||
                    strcmp(a, "-include-pch") == 0 || strcmp(a, "-include-pth") == 0 ||
                    strncmp(a, "-include-pch=", 13U) == 0 || strncmp(a, "-include-pth=", 13U) == 0 ||
                    strcmp(a, "-ftest-coverage") == 0 || strcmp(a, "--coverage") == 0 ||
@@ -10563,7 +10762,15 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     hash_str(&prefix_h, fci_os_arch_name());
     hash_compiler_identity_ex(&prefix_h, parse_argv[0], cdir, tname, &cinfo);
     hash_toolchain_overrides(&prefix_h, parse_argv, parse_argc);
-    if (!is_msvc && strcmp(tname, "zig") != 0) {
+    /* Clang compiles with its integrated cc1/assembler by default: all codegen
+     * lives in the driver binary already fingerprinted above. Probing
+     * `-print-search-dirs` only to find GCC cc1/as/ld names costs a full driver
+     * spawn on every cold cache just to hash unrelated/absent binaries.
+     * `-fno-integrated-as`/`-no-integrated-as` bail to direct execution, and link
+     * steps still perform the full toolset probe. */
+    const bool clang_integrated_compile =
+        (!is_msvc && compile_only && cc_is_clang_driver_name(tname));
+    if (!is_msvc && strcmp(tname, "zig") != 0 && !clang_integrated_compile) {
         cc_toolset_t ts;
         memset(&ts, 0, sizeof(ts));
         if (cc_toolset_get(parse_argv, parse_argc, cdir, &cinfo, &ts)) {
@@ -10853,6 +11060,7 @@ path_c_compiler_exact:;
      * shadow headers, only file metadata (mtime/inode) changed (e.g. git checkout,
      * cmake reconfigure, clean copytree). Re-hash listed files via BLAKE3-256 and
      * check local/remote CAS with zero compiler spawns. */
+    const bool had_stale_files = (stale_files.count > 0U);
     if (stale_files.count > 0U) {
         fci_digest_t stale_comb;
         const char  *stale_bail = NULL;
@@ -10951,11 +11159,17 @@ path_c_compiler_exact:;
      * dependency list with a preprocess-only run, build the same key the compile
      * path would, and serve a hit without compiling. On a miss, compile below.
      * Skipped for -MMD (its list deliberately omits system headers, so the key
-     * would never match) and when no manifest existed (a true first build). The
-     * list omits files that were looked for and not found; the key covers those
-     * through the existence fingerprint of __has_include/__has_embed operands,
-     * and the probe gives up when an operand could not be read. */
-    if (have_man_path && !user_has_mmd && fci_file_exists(man_path)) {
+     * would never match), when no manifest existed (a true first build), and
+     * after a Tier-2 stale-file miss: the exact old dependency list was already
+     * rehashed with current contents and missed, so (for the common incremental
+     * source edit) a second compiler spawn just to rediscover the same includes
+     * only delays the compile. Skipping it is a pure miss-path optimization:
+     * a cache hit is never fabricated, and the fresh compile stores the new
+     * manifest for later edits. The list omits files that were looked for and
+     * not found; the key covers those through the existence fingerprint of
+     * __has_include/__has_embed operands, and the probe gives up when an operand
+     * could not be read. */
+    if (!had_stale_files && have_man_path && !user_has_mmd && fci_file_exists(man_path)) {
         char probe_tmp[FCI_MAX_PATH];
         fci_str_list_t pdeps;
         memset(&pdeps, 0, sizeof(pdeps));

@@ -242,7 +242,7 @@ Matrix IDs: if `id` does not contain `${matrix.*}`, FastCi appends `-<value>` fo
 
 ### Core & Cache
 - `FASTCI_CACHE_DIR`: Default cache directory (`.fastci/cache`) for `wrap`/`cc`, `cache`/`stats`, and `doctor`; `fastci run` uses the manifest `cache_dir` unless `--cache-dir`/`--cache` is passed.
-- `FASTCI_VERIFY_INPUTS`: `fast` | `sample` | `strict` (default `sample`).
+- `FASTCI_VERIFY_INPUTS`: `fast` | `sample` | `strict` (default `sample` for `fastci run`/manifests; `fast` for `fastci cc`/`wrap` on POSIX, where recent files still verify the sample MAC and Windows upgrades to `sample`).
 - `FASTCI_CC_DISABLE=1`: Pass through compiler/linker invocations directly without caching (DAG cache is controlled by `fastci run --no-cache`; statcache by `--no-stat-cache`; concurrency by `-j`/`--workers` or manifest `workers`).
 - `FASTCI_STATS=0`: Disable wrapper stats recording.
 - `FASTCI_STATS_MAX_BYTES`: Override stats log cap (valid 1 KiB..256 MiB, default 256 MiB).
