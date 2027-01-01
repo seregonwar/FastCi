@@ -7,10 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
-    busy_process_spec, cleanup_dir, collected_output, echo_both_spec, echo_literal_spec,
-    exit_7_spec, long_process_spec, scratch_and_env_spec, scratch_only_spec, start_test_server,
-    start_test_server_with, test_worker_config, wait_for_job_result, wait_for_worker, wait_until,
-    EventLog, WorkerGuard,
+    busy_process_spec, cleanup_dir, collected_output, descendant_pipe_holder_spec,
+    descendant_timeout_spec, echo_both_spec, echo_literal_spec, exit_7_spec, long_process_spec,
+    scratch_and_env_spec, scratch_only_spec, start_test_server, start_test_server_with,
+    test_worker_config, wait_for_job_result, wait_for_worker, wait_until, EventLog, WorkerGuard,
 };
 use worker_net::{Error, JobSpec, OutputStream, ServerEvent, WorkerRole};
 
@@ -486,6 +486,92 @@ fn timed_out_job_is_killed_and_worker_stays_usable() {
     assert_eq!(snapshot.jobs_succeeded, 1);
     assert_eq!(snapshot.jobs_timed_out, 1);
     assert!(!snapshot.busy);
+
+    guard.stop().expect("worker stops");
+    cleanup_dir(&work_dir);
+}
+
+#[test]
+fn timeout_kills_descendants_holding_output_pipes() {
+    let test = start_test_server();
+    let config = test_worker_config(
+        test.addr,
+        &test.server.pairing_code(),
+        "tree-timeout-worker",
+        vec![WorkerRole::Compile],
+    );
+    let worker_id = config.worker_id.clone();
+    let work_dir = config.work_dir.clone();
+    let guard = WorkerGuard::spawn(config);
+    wait_for_worker(&test, &worker_id, Duration::from_secs(5));
+
+    let started = Instant::now();
+    let job_id = test
+        .server
+        .dispatch_job(
+            &worker_id,
+            descendant_timeout_spec(WorkerRole::Compile, 400),
+        )
+        .expect("dispatch job with descendant");
+    let result = wait_for_job_result(&test.events, &job_id, Duration::from_secs(5));
+    let elapsed = started.elapsed();
+
+    assert!(result.timed_out, "expected timeout: {result:?}");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "descendant kept the timed-out job alive: {elapsed:?}"
+    );
+    let snapshot = test.server.worker(&worker_id).expect("worker snapshot");
+    assert!(!snapshot.busy);
+    assert_eq!(snapshot.jobs_timed_out, 1);
+
+    guard.stop().expect("worker stops");
+    cleanup_dir(&work_dir);
+}
+
+#[test]
+fn completed_job_with_background_descendant_finishes_promptly() {
+    let test = start_test_server();
+    let config = test_worker_config(
+        test.addr,
+        &test.server.pairing_code(),
+        "tree-exit-worker",
+        vec![WorkerRole::Compile],
+    );
+    let worker_id = config.worker_id.clone();
+    let work_dir = config.work_dir.clone();
+    let guard = WorkerGuard::spawn(config);
+    wait_for_worker(&test, &worker_id, Duration::from_secs(5));
+
+    let started = Instant::now();
+    let job_id = test
+        .server
+        .dispatch_job(
+            &worker_id,
+            descendant_pipe_holder_spec(WorkerRole::Compile, 10_000),
+        )
+        .expect("dispatch job with background descendant");
+    let result = wait_for_job_result(&test.events, &job_id, Duration::from_secs(5));
+    let elapsed = started.elapsed();
+
+    assert!(result.is_success(), "job should succeed: {result:?}");
+    assert!(!result.timed_out);
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "background descendant delayed JobFinished: {elapsed:?}"
+    );
+    assert!(
+        collected_output(&test.events, &job_id, OutputStream::Stdout).contains("parent-exit"),
+        "missing direct child output"
+    );
+    assert_eq!(
+        fs::read_dir(&work_dir).unwrap().count(),
+        0,
+        "scratch directory must be removed after the job"
+    );
+    let snapshot = test.server.worker(&worker_id).expect("worker snapshot");
+    assert!(!snapshot.busy);
+    assert_eq!(snapshot.jobs_succeeded, 1);
 
     guard.stop().expect("worker stops");
     cleanup_dir(&work_dir);

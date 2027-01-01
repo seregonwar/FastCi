@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::{ErrorKind, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -738,7 +738,8 @@ where
     };
 
     // Clean up any running job before tearing down the channel. Cancellation
-    // kills the direct child process; the job thread then joins readers and exits.
+    // terminates the job's process tree; the job thread then joins readers and
+    // exits.
     if let Some(mut active) = active_job.take() {
         active.cancel.store(true, Ordering::SeqCst);
         if let Some(handle) = active.handle.take() {
@@ -938,6 +939,126 @@ fn output_reader_loop<R: Read>(
     }
 }
 
+/// Sends SIGKILL to the process group led by `pid` (created with
+/// `CommandExt::process_group(0)` on Unix).
+#[cfg(unix)]
+fn kill_unix_process_group(pid: u32) {
+    let Ok(raw) = i32::try_from(pid) else {
+        return;
+    };
+    if let Some(pgid) = rustix::process::Pid::from_raw(raw) {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+}
+
+/// Fallback process-tree kill for Windows when Job Object containment is
+/// unavailable: `taskkill /T` walks the child tree while the direct child is
+/// still alive.
+#[cfg(windows)]
+fn kill_windows_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+}
+
+/// Kill-on-close Windows Job Object wrapping a job's direct child and every
+/// descendant it spawns after assignment. Dropping the wrapper closes the
+/// last job handle, which terminates every process still assigned to it.
+#[cfg(windows)]
+mod windows_job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    pub(super) struct JobObject {
+        _job: win32job::Job,
+    }
+
+    impl JobObject {
+        /// Creates a kill-on-close job and assigns `child` to it. Returns
+        /// `None` when the OS refuses assignment (for example a restricted
+        /// parent job); callers then fall back to `taskkill /T`.
+        pub(super) fn contain(child: &Child) -> Option<Self> {
+            let job = win32job::Job::create().ok()?;
+            let mut info = job.query_extended_limit_info().ok()?;
+            info.limit_kill_on_job_close();
+            job.set_extended_limit_info(&info).ok()?;
+            job.assign_process(child.as_raw_handle() as isize).ok()?;
+            Some(Self { _job: job })
+        }
+    }
+}
+
+/// OS-level containment for the processes started by one job.
+struct ProcessTree {
+    #[cfg(unix)]
+    pid: u32,
+    #[cfg(unix)]
+    killed: bool,
+    #[cfg(windows)]
+    job: Option<windows_job::JobObject>,
+}
+
+impl ProcessTree {
+    fn new(child: &Child) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                pid: child.id(),
+                killed: false,
+            }
+        }
+        #[cfg(windows)]
+        {
+            Self {
+                job: windows_job::JobObject::contain(child),
+            }
+        }
+    }
+
+    /// Kills the direct child and every descendant currently reachable.
+    /// The caller still reaps the direct child with `Child::wait`.
+    fn kill(&mut self, child: &mut Child) {
+        #[cfg(windows)]
+        {
+            // The direct child is still alive here, so `taskkill /T` can walk
+            // its descendants even if one was spawned before the job
+            // assignment or if Job Object assignment failed.
+            kill_windows_tree(child.id());
+        }
+        self.terminate_tree();
+        let _ = child.kill();
+    }
+
+    /// Terminates descendants that outlived the direct child and releases the
+    /// containment handle. Called before joining output readers so a lingering
+    /// descendant cannot keep the stdout/stderr pipes open indefinitely.
+    fn cleanup(&mut self) {
+        self.terminate_tree();
+    }
+
+    fn terminate_tree(&mut self) {
+        #[cfg(unix)]
+        {
+            if !self.killed {
+                kill_unix_process_group(self.pid);
+                self.killed = true;
+            }
+        }
+        #[cfg(windows)]
+        {
+            // Closing the last Job Object handle with KILL_ON_JOB_CLOSE
+            // terminates every process still assigned to the job.
+            self.job.take();
+        }
+    }
+}
+
 /// Executes one accepted job and returns its result. Runs on a per-job thread.
 #[allow(clippy::too_many_arguments)]
 fn execute_job(
@@ -989,6 +1110,14 @@ fn execute_job(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Run the job as its own process group leader so timeout, cancel and
+        // completion cleanup can terminate the whole tree, including
+        // descendants that inherited the stdout/stderr pipes.
+        command.process_group(0);
+    }
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -999,6 +1128,7 @@ fn execute_job(
             return result;
         }
     };
+    let mut tree = ProcessTree::new(&child);
 
     let budget = Arc::new(OutputBudget::new(max_output_bytes));
     let chunk_size = channel.max_output_chunk_len();
@@ -1025,8 +1155,9 @@ fn execute_job(
     let stdout_handle = match stdout_reader {
         Some(Ok(handle)) => Some(handle),
         Some(Err(err)) => {
-            let _ = child.kill();
+            tree.kill(&mut child);
             let _ = child.wait();
+            tree.cleanup();
             let _ = std::fs::remove_dir_all(&scratch);
             result.error = Some(format!("failed to start stdout reader thread: {err}"));
             result.duration_ms = elapsed_ms(started);
@@ -1037,8 +1168,9 @@ fn execute_job(
     let stderr_handle = match stderr_reader {
         Some(Ok(handle)) => Some(handle),
         Some(Err(err)) => {
-            let _ = child.kill();
+            tree.kill(&mut child);
             let _ = child.wait();
+            tree.cleanup();
             if let Some(handle) = stdout_handle {
                 let _ = handle.join();
             }
@@ -1068,7 +1200,7 @@ fn execute_job(
             Ok(None) => {
                 if cancel.load(Ordering::SeqCst) {
                     cancelled = true;
-                    let _ = child.kill();
+                    tree.kill(&mut child);
                     match child.wait() {
                         Ok(status) => exit_code = status.code(),
                         Err(err) => {
@@ -1079,7 +1211,7 @@ fn execute_job(
                 }
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    tree.kill(&mut child);
                     match child.wait() {
                         Ok(status) => exit_code = status.code(),
                         Err(err) => {
@@ -1092,15 +1224,19 @@ fn execute_job(
             }
             Err(err) => {
                 wait_error = Some(format!("failed to poll job process: {err}"));
-                let _ = child.kill();
+                tree.kill(&mut child);
                 let _ = child.wait();
                 break;
             }
         }
     }
 
-    // Join output readers so every chunk is sent before JobFinished. Readers
-    // stop naturally at EOF once the direct child (and its pipe writers) exit.
+    // Terminate any descendant that outlived the direct child before joining
+    // the output readers: an inherited stdout/stderr pipe held open by a
+    // background descendant would otherwise block the readers (and therefore
+    // JobFinished) until that descendant exits. Readers then see EOF and every
+    // chunk is sent before JobFinished.
+    tree.cleanup();
     if let Some(handle) = stdout_handle {
         let _ = handle.join();
     }
