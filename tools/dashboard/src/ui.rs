@@ -8,7 +8,7 @@ use gpui::{
 };
 use worker_net::WorkerRole;
 
-use crate::app::{AppView, DashboardApp};
+use crate::app::{AppView, DashboardApp, PipelineLoad};
 use crate::fleet::{self, JobState};
 use crate::format::{
     cache_hit_percent, commas, count, event_label, format_date, format_time, job_duration,
@@ -99,6 +99,11 @@ impl Render for DashboardApp {
         });
         let base_title = match self.view {
             AppView::Ci => self.state.title(),
+            AppView::Graph => self
+                .state
+                .selected_repo
+                .clone()
+                .unwrap_or_else(|| "Pipeline graph".to_owned()),
             AppView::Fleet => "Workers".to_owned(),
         };
         let title = format!("{base_title} - FastCi");
@@ -409,8 +414,6 @@ fn render_view_tabs(
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_view(view, cx)))
             .child(content)
     };
-    let fleet_workers = app.fleet.workers.len();
-    let running = app.fleet.is_running();
     div()
         .mx(px(12.))
         .mb(px(10.))
@@ -423,10 +426,20 @@ fn render_view_tabs(
         .child(tab(
             AppView::Ci,
             "view-ci",
-            "CI runs",
+            "Runs",
             icons::ACTIVITY,
             None,
-            running,
+            false,
+            palette,
+            cx,
+        ))
+        .child(tab(
+            AppView::Graph,
+            "view-graph",
+            "Graph",
+            icons::GRAPH,
+            None,
+            false,
             palette,
             cx,
         ))
@@ -435,8 +448,8 @@ fn render_view_tabs(
             "view-fleet",
             "Workers",
             icons::SERVER,
-            Some(fleet_workers),
-            running,
+            None,
+            false,
             palette,
             cx,
         ))
@@ -912,6 +925,10 @@ fn render_main(app: &DashboardApp, palette: Palette, cx: &mut Context<DashboardA
     let state = &app.state;
     let title = match app.view {
         AppView::Ci => state.title(),
+        AppView::Graph => state
+            .selected_repo
+            .clone()
+            .unwrap_or_else(|| "Pipeline graph".to_owned()),
         AppView::Fleet => "Workers".to_owned(),
     };
     let subtitle = header_subtitle(app);
@@ -1017,6 +1034,8 @@ fn render_main(app: &DashboardApp, palette: Palette, cx: &mut Context<DashboardA
     let screen = state.screen();
     let content: AnyElement = if app.view == AppView::Fleet {
         render_fleet(app, palette, cx)
+    } else if app.view == AppView::Graph {
+        crate::ui_pipeline::render_graph(app, palette, cx)
     } else {
         match screen {
         Screen::LoadingAccounts => loading_panel(
@@ -1156,6 +1175,7 @@ fn render_main(app: &DashboardApp, palette: Palette, cx: &mut Context<DashboardA
     let body = div()
         .id(match app.view {
             AppView::Ci => "main-scroll-ci",
+            AppView::Graph => "main-scroll-graph",
             AppView::Fleet => "main-scroll-fleet",
         })
         .flex_1()
@@ -1197,6 +1217,9 @@ fn render_main(app: &DashboardApp, palette: Palette, cx: &mut Context<DashboardA
 
 fn header_subtitle(app: &DashboardApp) -> Option<String> {
     let state = &app.state;
+    if app.view == AppView::Graph {
+        return Some(crate::ui_pipeline::graph_header_subtitle(app));
+    }
     if app.view == AppView::Fleet {
         return Some(if let Some(addr) = app.fleet.local_addr() {
             format!(
@@ -1213,7 +1236,7 @@ fn header_subtitle(app: &DashboardApp) -> Option<String> {
             "Encrypted private-LAN worker network · server stopped".to_owned()
         });
     }
-    if let Some((login, repo)) = state.current_scope() {
+    if let Some((_login, repo)) = state.current_scope() {
         if let Some(run) = state.selected_run.and_then(|id| {
             state
                 .detail
@@ -1223,53 +1246,76 @@ fn header_subtitle(app: &DashboardApp) -> Option<String> {
         }) {
             let branch = run.branch.clone().unwrap_or_else(|| "–".to_owned());
             return Some(format!(
-                "{login}/{repo} · {} #{} · {branch}",
+                "{repo} · {} #{} · {branch}",
                 run.workflow, run.number
             ));
         }
-        return Some(format!("{login}/{repo}"));
+        return Some(repo);
     }
     state.current_login()
 }
 
 fn render_status_bar(app: &DashboardApp, palette: Palette) -> AnyElement {
     let state = &app.state;
-    let (context, right) = if app.view == AppView::Fleet {
-        let fleet = &app.fleet;
-        let context = if let Some(addr) = fleet.local_addr() {
-            format!(
-                "Workers · listening on {}",
-                fleet::suggested_endpoint(addr.port())
-            )
-        } else {
-            "Workers · server stopped".to_owned()
-        };
-        let active = fleet
-            .jobs
-            .iter()
-            .filter(|job| job.state == JobState::Running)
-            .count();
-        let right = format!(
-            "{} online · {} job{} · {} running",
-            fleet.workers.len(),
-            fleet.jobs.len(),
-            if fleet.jobs.len() == 1 { "" } else { "s" },
-            active
-        );
-        (context, right)
-    } else {
-        let context = match state.current_scope() {
-            Some((login, repo)) => format!("{login} · {repo}"),
-            None => state
-                .current_login()
-                .map(|login| format!("{login} · No project"))
-                .unwrap_or_else(|| "No account".to_owned()),
-        };
-        let updated = match app.last_loaded_at {
-            Some(instant) => format_updated_age(instant.elapsed()),
-            None => "Not loaded yet".to_owned(),
-        };
-        (context, updated)
+    let (context, right) = match app.view {
+        AppView::Fleet => {
+            let fleet = &app.fleet;
+            let context = if let Some(addr) = fleet.local_addr() {
+                format!(
+                    "Workers · listening on {}",
+                    fleet::suggested_endpoint(addr.port())
+                )
+            } else {
+                "Workers · server stopped".to_owned()
+            };
+            let active = fleet
+                .jobs
+                .iter()
+                .filter(|job| job.state == JobState::Running)
+                .count();
+            let right = format!(
+                "{} online · {} job{} · {} running",
+                fleet.workers.len(),
+                fleet.jobs.len(),
+                if fleet.jobs.len() == 1 { "" } else { "s" },
+                active
+            );
+            (context, right)
+        }
+        AppView::Graph => {
+            let context = match state.current_scope() {
+                Some((_login, repo)) => repo,
+                None => "Pipeline graph".to_owned(),
+            };
+            let right = match app.pipeline() {
+                Some(pipeline) => match &pipeline.state {
+                    PipelineLoad::Ready(graph) => format!(
+                        "{} jobs · {} cacheable",
+                        graph.total_jobs, graph.cacheable_jobs
+                    ),
+                    PipelineLoad::Loading => "Loading fastci.json".to_owned(),
+                    PipelineLoad::MissingClone => "No local clone".to_owned(),
+                    PipelineLoad::MissingManifest => "No fastci.json".to_owned(),
+                    PipelineLoad::Error(_) => "Manifest error".to_owned(),
+                },
+                None => "Pipeline graph".to_owned(),
+            };
+            (context, right)
+        }
+        AppView::Ci => {
+            let context = match state.current_scope() {
+                Some((_login, repo)) => repo,
+                None => state
+                    .current_login()
+                    .map(|login| format!("{login} · No project"))
+                    .unwrap_or_else(|| "No account".to_owned()),
+            };
+            let updated = match app.last_loaded_at {
+                Some(instant) => format_updated_age(instant.elapsed()),
+                None => "Not loaded yet".to_owned(),
+            };
+            (context, updated)
+        }
     };
     div()
         .flex()

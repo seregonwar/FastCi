@@ -28,7 +28,8 @@ sudo apt-get install build-essential pkg-config libfontconfig-dev \
   `gh auth login` again and refresh. Switching in the dashboard does not change
   the account your terminal uses.
 - **CI runs** come from GitHub Actions. Select one to see what FastCi saved.
-  Press `Ctrl+1` for CI and `Ctrl+2` for Fleet.
+  Press `Ctrl+1` for Runs, `Ctrl+2` for the pipeline Graph and `Ctrl+3` for
+  Workers.
 
 ### Local clones
 
@@ -52,6 +53,31 @@ Already-fetched repository lists are cached in memory for the session so
 switching back to an account is instant; nothing is duplicated on disk. The
 local `git` command is used only to read status/log data and failures fall back
 to the filesystem data (branch, remote, config).
+
+## Pipeline graph
+
+The **Graph** tab renders the selected local clone's `fastci.json` as an
+interactive build DAG, similar to the FastCi website demo but using real
+project data:
+
+- Jobs expand matrix definitions and appear as nodes coloured by cache policy
+  (teal: cacheable, orange: runs every time, red: missing source input).
+- Source files and artifacts are file nodes with edges from inputs to jobs,
+  jobs to outputs and `needs` dependencies. Implicit producer/consumer links
+  through matching output/input paths are drawn without duplicating an explicit
+  `needs` edge.
+- Local file presence is checked on disk: missing source inputs are warnings,
+  while unbuilt artifacts are shown as `not built`.
+- Click a node to highlight its direct dependencies/dependents (others dim)
+  and open the inspector with command, cache setting, inputs, outputs, matrix
+  values, resources, timeout, retries and connected nodes. `Esc` clears the
+  selection.
+- Shows project summary chips (jobs, cacheable/always-run counts, files,
+  missing inputs, cache dir, verify mode), the local path/branch and buttons to
+  reload the manifest or open the clone folder.
+- Large manifests are bounded to the first 160 jobs and 256 files with a
+  visible notice. Projects without a local clone or without `fastci.json` get
+  a short guide instead of an empty canvas.
 
 ## CI runs cache and live updates
 

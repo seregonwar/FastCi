@@ -61,6 +61,10 @@ icon!(
     SERVER,
     r#"<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>"#
 );
+icon!(
+    GRAPH,
+    r#"<circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M7 6h10M6.2 7.7l4.6 8.6M17.8 7.7l-4.6 8.6"/>"#
+);
 icon!(PLAY, r#"<path d="m7 4 13 8-13 8z"/>"#);
 icon!(STOP, r#"<rect x="6" y="6" width="12" height="12" rx="1"/>"#);
 icon!(
