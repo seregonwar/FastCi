@@ -1878,11 +1878,126 @@ static bool iscan_detect_cargo(iscan_ctx_t *ctx) {
         "parser marks it uncacheable, so cargo test reruns every time");
 }
 
+static bool iscan_go_embed_add_pattern(iscan_ctx_t *ctx, const char **in, size_t *n_in,
+                                       size_t cap, const char *go_path,
+                                       const char *pat, size_t plen) {
+    while (plen > 0U && (pat[plen - 1U] == '\r' || pat[plen - 1U] == '\n')) plen--;
+    if (plen > 4U && memcmp(pat, "all:", 4U) == 0) {
+        pat += 4U;
+        plen -= 4U;
+    }
+    if (plen == 0U || plen > 512U) return true;
+    if (pat[0] == '/' || pat[0] == '\\') return true;
+    if (plen >= 2U && pat[1] == ':') return true;
+    char   clean[512];
+    size_t c = 0U;
+    size_t i = 0U;
+    while (i < plen) {
+        while (i < plen && (pat[i] == '/' || pat[i] == '\\')) i++;
+        size_t seg0 = i;
+        while (i < plen && pat[i] != '/' && pat[i] != '\\') i++;
+        size_t seglen = i - seg0;
+        if (seglen == 0U) continue;
+        if (seglen == 1U && pat[seg0] == '.') continue;
+        if (seglen == 2U && pat[seg0] == '.' && pat[seg0 + 1U] == '.') return true;
+        if (c + seglen + 2U > sizeof(clean)) return true;
+        if (c > 0U) clean[c++] = '/';
+        memcpy(clean + c, pat + seg0, seglen);
+        c += seglen;
+    }
+    if (c == 0U) return true;
+    clean[c] = '\0';
+
+    char   gdir[FCI_MAX_PATH];
+    size_t gl    = strlen(go_path);
+    size_t slash = SIZE_MAX;
+    for (size_t k = 0U; k < gl; ++k) {
+        if (go_path[k] == '/' || go_path[k] == '\\') slash = k;
+    }
+    if (slash == SIZE_MAX) {
+        gdir[0] = '\0';
+    } else {
+        if (slash >= sizeof(gdir)) return true;
+        memcpy(gdir, go_path, slash);
+        gdir[slash] = '\0';
+    }
+    char full[FCI_MAX_PATH];
+    int  n;
+    if (gdir[0] != '\0') {
+        n = snprintf(full, sizeof(full), "%s/%s", gdir, clean);
+    } else {
+        n = snprintf(full, sizeof(full), "%s", clean);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(full)) return true;
+    if (iscan_str_array_contains(in, *n_in, full)) return true;
+    if (*n_in + 2U >= cap) return true;
+    const char *interned = iscan_ctx_pattern(ctx, full);
+    if (interned == NULL) return false;
+    in[(*n_in)++] = interned;
+    return true;
+}
+
+static bool iscan_go_embed_scan_file(iscan_ctx_t *ctx, const char **in, size_t *n_in,
+                                     size_t cap, const char *go_path, const char *text) {
+    const char *p = text;
+    while (*p != '\0') {
+        const char *eol  = strchr(p, '\n');
+        size_t      llen = (eol != NULL) ? (size_t)(eol - p) : strlen(p);
+        if (llen >= 10U && memcmp(p, "//go:embed", 10U) == 0 &&
+            (llen == 10U || p[10] == ' ' || p[10] == '\t')) {
+            const char *q   = p + 10U;
+            const char *end = p + llen;
+            while (q < end) {
+                while (q < end && (*q == ' ' || *q == '\t' || *q == '\r')) q++;
+                if (q >= end) break;
+                char   tok[512];
+                size_t tl = 0U;
+                if (*q == '"' || *q == '`') {
+                    char quote  = *q++;
+                    bool closed = false;
+                    while (q < end) {
+                        if (quote == '"' && *q == '\\' && q + 1U < end) {
+                            q++;
+                            char ec = *q++;
+                            if (tl + 1U < sizeof(tok)) tok[tl++] = ec;
+                            continue;
+                        }
+                        if (*q == quote) {
+                            closed = true;
+                            break;
+                        }
+                        if (tl + 1U < sizeof(tok)) tok[tl++] = *q;
+                        q++;
+                    }
+                    if (!closed) {
+                        q = end;
+                        break;
+                    }
+                    q++;
+                } else {
+                    const char *start = q;
+                    while (q < end && *q != ' ' && *q != '\t' && *q != '\r') q++;
+                    tl = (size_t)(q - start);
+                    if (tl >= sizeof(tok)) tl = sizeof(tok) - 1U;
+                    memcpy(tok, start, tl);
+                }
+                tok[tl] = '\0';
+                if (!iscan_go_embed_add_pattern(ctx, in, n_in, cap, go_path, tok, tl)) {
+                    return false;
+                }
+            }
+        }
+        if (eol == NULL) break;
+        p = eol + 1;
+    }
+    return true;
+}
+
 static bool iscan_detect_go(iscan_ctx_t *ctx) {
     if (!iscan_root_file(ctx->files, "go.mod")) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "go") || !iscan_add_file(r, "go.mod")) return false;
-    const char *in[12];
+    const char *in[128];
     size_t n_in = 0U;
     in[n_in++] = "go.mod";
     if (iscan_file_exists_in(ctx->root, "go.sum")) in[n_in++] = "go.sum";
@@ -1893,13 +2008,24 @@ static bool iscan_detect_go(iscan_ctx_t *ctx) {
                                 ".go")) {
             return false;
         }
+        /* //go:embed can pull arbitrary workspace files into the binary. */
+        for (size_t i = 0U; i < ctx->files->count; ++i) {
+            const char *path = ctx->files->paths[i];
+            if (!iscan_ends_with_ci(path, ".go")) continue;
+            char *text = iscan_read_text(ctx->root, path, 2U * 1024U * 1024U);
+            if (text == NULL) continue;
+            bool ok = iscan_go_embed_scan_file(ctx, in, &n_in, sizeof(in) / sizeof(in[0]),
+                                               path, text);
+            free(text);
+            if (!ok) return false;
+        }
     }
     const char *sd[] = {"."};
     if (!iscan_add_suggested_job(ctx, "go-build", "go build ./...", NULL,
                                  in, n_in, NULL, 0U, NULL, 0U, "go", sd, 1U,
                                  NULL,
-                                 "go.mod detected; all Go sources are hashed; "
-                                 "`go build ./...` writes compiled packages into "
+                                 "go.mod detected; all Go sources and //go:embed assets "
+                                 "are hashed; `go build ./...` writes compiled packages into "
                                  "GOCACHE rather than the workspace, so add explicit "
                                  "binary outputs only if you need artifact restore")) {
         return false;
@@ -2013,73 +2139,78 @@ static bool iscan_detect_python(iscan_ctx_t *ctx) {
                                    "dependency tracking");
 }
 
+/* Append an interned generated input/output path if missing. Capacity overflow
+ * is a non-fatal skip so very large monorepos still produce a valid manifest. */
+static bool iscan_ctx_add_string(iscan_ctx_t *ctx, const char **list, size_t *count,
+                                 size_t cap, const char *s) {
+    if (s == NULL || s[0] == '\0') return true;
+    if (iscan_str_array_contains(list, *count, s)) return true;
+    if (*count >= cap) return true;
+    const char *interned = iscan_ctx_pattern(ctx, s);
+    if (interned == NULL) return false;
+    list[(*count)++] = interned;
+    return true;
+}
+
 static bool iscan_detect_maven(iscan_ctx_t *ctx) {
     if (!iscan_root_file(ctx->files, "pom.xml")) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "maven") || !iscan_add_file(r, "pom.xml")) return false;
-    const char *in[128];
+    const char *in[256];
     size_t n_in = 0U;
-    const char *out[64];
+    size_t in_cap = sizeof(in) / sizeof(in[0]) - 24U;
+    const char *out[FCI_MAX_OUTPUTS];
     size_t n_out = 0U;
-    char dir_buf[32][FCI_MAX_PATH - 16];
-    char src_buf[32][FCI_MAX_PATH];
-    char out_buf[32][FCI_MAX_PATH];
-    size_t modules = 0U;
-    for (size_t i = 0U; i < ctx->files->count && modules < 32U; ++i) {
+    for (size_t i = 0U; i < ctx->files->count; ++i) {
         const char *path = ctx->files->paths[i];
         if (!iscan_basename_is(path, "pom.xml")) continue;
-        if (n_in < 96U && !iscan_str_array_contains(in, n_in, path)) {
-            in[n_in++] = path;
-        }
+        if (!iscan_ctx_add_string(ctx, in, &n_in, in_cap, path)) return false;
         const char *slash = NULL;
         for (const char *p = path; *p != '\0'; ++p) {
             if (*p == '/' || *p == '\\') slash = p;
         }
+        char   dir[FCI_MAX_PATH];
         size_t dlen = 0U;
         if (slash != NULL) {
             dlen = (size_t)(slash - path);
-            if (dlen >= sizeof(dir_buf[modules])) continue;
-            memcpy(dir_buf[modules], path, dlen);
+            if (dlen >= sizeof(dir)) continue;
+            memcpy(dir, path, dlen);
         }
-        dir_buf[modules][dlen] = '\0';
-        const char *dir = dir_buf[modules];
-        if (n_in < 96U) {
-            if (dir[0] == '\0') {
-                if (iscan_dir_in(ctx->root, "src")) {
-                    (void)snprintf(src_buf[modules], sizeof(src_buf[modules]), "src");
-                    in[n_in++] = src_buf[modules];
-                }
-            } else if (snprintf(src_buf[modules], sizeof(src_buf[modules]), "%s/src", dir) > 0 &&
-                       iscan_dir_in(ctx->root, src_buf[modules])) {
-                in[n_in++] = src_buf[modules];
+        dir[dlen] = '\0';
+        char rel[FCI_MAX_PATH + 32];
+        if (dir[0] == '\0') {
+            if (iscan_dir_in(ctx->root, "src")) {
+                if (!iscan_ctx_add_string(ctx, in, &n_in, in_cap, "src")) return false;
             }
+            (void)snprintf(rel, sizeof(rel), "target");
+        } else {
+            (void)snprintf(rel, sizeof(rel), "%s/src", dir);
+            if (iscan_dir_in(ctx->root, rel)) {
+                if (!iscan_ctx_add_string(ctx, in, &n_in, in_cap, rel)) return false;
+            }
+            (void)snprintf(rel, sizeof(rel), "%s/target", dir);
         }
-        if (n_out < 64U) {
-            if (dir[0] == '\0') {
-                (void)snprintf(out_buf[modules], sizeof(out_buf[modules]), "target");
-            } else {
-                (void)snprintf(out_buf[modules], sizeof(out_buf[modules]), "%s/target", dir);
-            }
-            bool dup = false;
-            for (size_t k = 0U; k < n_out; ++k) {
-                if (strcmp(out[k], out_buf[modules]) == 0) dup = true;
-            }
-            if (!dup) out[n_out++] = out_buf[modules];
-        }
-        modules++;
+        if (!iscan_ctx_add_string(ctx, out, &n_out, FCI_MAX_OUTPUTS, rel)) return false;
     }
     if (n_in == 0U) in[n_in++] = "pom.xml";
-    if (n_in + 8U < 128U && iscan_dir_in(ctx->root, ".mvn")) {
-        in[n_in++] = ".mvn";
+    if (iscan_dir_in(ctx->root, ".mvn")) {
+        if (!iscan_ctx_add_string(ctx, in, &n_in, in_cap, ".mvn")) return false;
     }
     bool has_glob = false;
-    if (n_in + 8U < 128U && iscan_files_have_ext(ctx, ".java")) {
-        if (!iscan_add_ext_glob(ctx, in, &n_in, 128U, &has_glob, ".java")) return false;
+    if (n_in + 8U < sizeof(in) / sizeof(in[0]) &&
+        !iscan_add_nested_name_glob(ctx, in, &n_in, sizeof(in) / sizeof(in[0]),
+                                    &has_glob, "pom.xml")) {
+        return false;
     }
-    if (n_in + 8U < 128U && iscan_files_have_ext(ctx, ".kt")) {
-        if (!iscan_add_ext_glob(ctx, in, &n_in, 128U, &has_glob, ".kt")) return false;
+    if (n_in + 8U < sizeof(in) / sizeof(in[0]) && iscan_files_have_ext(ctx, ".java")) {
+        if (!iscan_add_ext_glob(ctx, in, &n_in, sizeof(in) / sizeof(in[0]),
+                                &has_glob, ".java")) return false;
     }
-    if (has_glob && n_in + 2U < 128U) {
+    if (n_in + 8U < sizeof(in) / sizeof(in[0]) && iscan_files_have_ext(ctx, ".kt")) {
+        if (!iscan_add_ext_glob(ctx, in, &n_in, sizeof(in) / sizeof(in[0]),
+                                &has_glob, ".kt")) return false;
+    }
+    if (has_glob && n_in + 2U < sizeof(in) / sizeof(in[0])) {
         in[n_in++] = "!**/target/**";
     }
     if (!iscan_add_suggested_job(ctx, "java-build", "mvn -B -T 1C test-compile", NULL,
@@ -2112,80 +2243,83 @@ static bool iscan_detect_gradle(iscan_ctx_t *ctx) {
     if (!detected) return true;
     fci_init_report_t *r = ctx->r;
     if (!iscan_add_ecosystem(r, "gradle")) return false;
-    const char *in[128];
+    const char *in[256];
     size_t n_in = 0U;
-    const char *out[64];
+    size_t in_cap = sizeof(in) / sizeof(in[0]) - 32U;
+    const char *out[FCI_MAX_OUTPUTS];
     size_t n_out = 0U;
-    char dir_buf[32][FCI_MAX_PATH - 16];
-    char src_buf[32][FCI_MAX_PATH];
-    char out_buf[32][FCI_MAX_PATH];
-    size_t modules = 0U;
-    for (size_t i = 0U; i < ctx->files->count && modules < 32U; ++i) {
+    for (size_t i = 0U; i < ctx->files->count; ++i) {
         const char *path = ctx->files->paths[i];
         bool is_build = iscan_basename_is(path, "build.gradle") ||
                         iscan_basename_is(path, "build.gradle.kts");
         bool is_settings = iscan_basename_is(path, "settings.gradle") ||
                            iscan_basename_is(path, "settings.gradle.kts");
         if (!is_build && !is_settings) continue;
-        if (n_in < 96U && !iscan_str_array_contains(in, n_in, path)) {
-            in[n_in++] = path;
-        }
+        if (!iscan_ctx_add_string(ctx, in, &n_in, in_cap, path)) return false;
         if (!is_build) continue;
         const char *slash = NULL;
         for (const char *p = path; *p != '\0'; ++p) {
             if (*p == '/' || *p == '\\') slash = p;
         }
+        char   dir[FCI_MAX_PATH];
         size_t dlen = 0U;
         if (slash != NULL) {
             dlen = (size_t)(slash - path);
-            if (dlen >= sizeof(dir_buf[modules])) continue;
-            memcpy(dir_buf[modules], path, dlen);
+            if (dlen >= sizeof(dir)) continue;
+            memcpy(dir, path, dlen);
         }
-        dir_buf[modules][dlen] = '\0';
-        const char *dir = dir_buf[modules];
+        dir[dlen] = '\0';
+        char rel[FCI_MAX_PATH + 32];
         if (dir[0] == '\0') {
-            if (iscan_dir_in(ctx->root, "src") && n_in < 96U) {
-                (void)snprintf(src_buf[modules], sizeof(src_buf[modules]), "src");
-                if (!iscan_str_array_contains(in, n_in, src_buf[modules])) {
-                    in[n_in++] = src_buf[modules];
-                }
+            if (iscan_dir_in(ctx->root, "src")) {
+                if (!iscan_ctx_add_string(ctx, in, &n_in, in_cap, "src")) return false;
             }
-            (void)snprintf(out_buf[modules], sizeof(out_buf[modules]), "build");
+            (void)snprintf(rel, sizeof(rel), "build");
         } else {
-            if (n_in < 96U &&
-                snprintf(src_buf[modules], sizeof(src_buf[modules]), "%s/src", dir) > 0 &&
-                iscan_dir_in(ctx->root, src_buf[modules]) &&
-                !iscan_str_array_contains(in, n_in, src_buf[modules])) {
-                in[n_in++] = src_buf[modules];
+            (void)snprintf(rel, sizeof(rel), "%s/src", dir);
+            if (iscan_dir_in(ctx->root, rel)) {
+                if (!iscan_ctx_add_string(ctx, in, &n_in, in_cap, rel)) return false;
             }
-            (void)snprintf(out_buf[modules], sizeof(out_buf[modules]), "%s/build", dir);
+            (void)snprintf(rel, sizeof(rel), "%s/build", dir);
         }
-        if (n_out < 64U && !iscan_str_array_contains(out, n_out, out_buf[modules])) {
-            out[n_out++] = out_buf[modules];
-        }
-        modules++;
+        if (!iscan_ctx_add_string(ctx, out, &n_out, FCI_MAX_OUTPUTS, rel)) return false;
     }
-    if (iscan_file_exists_in(ctx->root, "gradle.properties") && n_in < 96U) {
-        if (!iscan_str_array_contains(in, n_in, "gradle.properties")) {
-            in[n_in++] = "gradle.properties";
+    if (iscan_file_exists_in(ctx->root, "gradle.properties")) {
+        if (!iscan_ctx_add_string(ctx, in, &n_in, in_cap, "gradle.properties")) {
+            return false;
         }
     }
     bool has_glob = false;
-    if (n_in + 8U < 128U && iscan_files_have_ext(ctx, ".java")) {
-        if (!iscan_add_ext_glob(ctx, in, &n_in, 128U, &has_glob, ".java")) return false;
+    if (n_in + 8U < sizeof(in) / sizeof(in[0])) {
+        static const char *const k_desc_globs[] = {
+            "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"
+        };
+        for (size_t i = 0U; i < sizeof(k_desc_globs) / sizeof(k_desc_globs[0]); ++i) {
+            if (!iscan_add_nested_name_glob(ctx, in, &n_in, sizeof(in) / sizeof(in[0]),
+                                            &has_glob, k_desc_globs[i])) {
+                return false;
+            }
+        }
     }
-    if (n_in + 8U < 128U && iscan_files_have_ext(ctx, ".kt")) {
-        if (!iscan_add_ext_glob(ctx, in, &n_in, 128U, &has_glob, ".kt")) return false;
+    if (n_in + 8U < sizeof(in) / sizeof(in[0]) && iscan_files_have_ext(ctx, ".java")) {
+        if (!iscan_add_ext_glob(ctx, in, &n_in, sizeof(in) / sizeof(in[0]),
+                                &has_glob, ".java")) return false;
+    }
+    if (n_in + 8U < sizeof(in) / sizeof(in[0]) && iscan_files_have_ext(ctx, ".kt")) {
+        if (!iscan_add_ext_glob(ctx, in, &n_in, sizeof(in) / sizeof(in[0]),
+                                &has_glob, ".kt")) return false;
     }
     /* Version catalogs (gradle/libs.versions.toml) and *.properties files
      * change resolved dependency/build behavior without touching build.gradle. */
-    if (n_in + 8U < 128U && iscan_files_have_ext(ctx, ".toml")) {
-        if (!iscan_add_ext_glob(ctx, in, &n_in, 128U, &has_glob, ".toml")) return false;
+    if (n_in + 8U < sizeof(in) / sizeof(in[0]) && iscan_files_have_ext(ctx, ".toml")) {
+        if (!iscan_add_ext_glob(ctx, in, &n_in, sizeof(in) / sizeof(in[0]),
+                                &has_glob, ".toml")) return false;
     }
-    if (n_in + 8U < 128U && iscan_files_have_ext(ctx, ".properties")) {
-        if (!iscan_add_ext_glob(ctx, in, &n_in, 128U, &has_glob, ".properties")) return false;
+    if (n_in + 8U < sizeof(in) / sizeof(in[0]) && iscan_files_have_ext(ctx, ".properties")) {
+        if (!iscan_add_ext_glob(ctx, in, &n_in, sizeof(in) / sizeof(in[0]),
+                                &has_glob, ".properties")) return false;
     }
-    if (has_glob && n_in + 2U < 128U) {
+    if (has_glob && n_in + 2U < sizeof(in) / sizeof(in[0])) {
         in[n_in++] = "!**/build/**";
         in[n_in++] = "!**/.gradle/**";
     }
