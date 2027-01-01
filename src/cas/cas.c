@@ -1758,10 +1758,15 @@ fci_status_t fci_cas_gc(const fci_cas_t *cas, uint64_t max_bytes,
         return st;
     }
 
+    uint64_t reclaimed_before = out->reclaimed_bytes;
     cas_cleanup_stale_tmp(cas, out);
     cas_cleanup_orphan_objects(cas, out);
+    uint64_t reclaimed_cleanup = out->reclaimed_bytes - reclaimed_before;
 
     uint64_t total = out->total_archive_bytes + out->total_meta_bytes;
+    /* Staging/orphan cleanup already freed space outside the live LRU
+     * entries; account for it so we do not evict live entries needlessly. */
+    total = (total > reclaimed_cleanup) ? (total - reclaimed_cleanup) : 0U;
     if (total > max_bytes && count > 0) {
         qsort(items, count, sizeof(gc_item_t), cmp_gc_oldest);
         for (size_t i = 0; i < count && total > max_bytes; ++i) {
