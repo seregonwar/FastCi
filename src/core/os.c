@@ -65,6 +65,7 @@
 #  if defined(FCI_OS_MACOS)
 #    include <sys/clonefile.h>
 #    include <sys/sysctl.h>
+#    include <mach-o/dyld.h>
 #  endif
 #  if defined(__linux__)
 #    include <sys/prctl.h>
@@ -1010,6 +1011,69 @@ fci_status_t fci_getcwd(char *out, size_t out_cap, fci_err_t *err) {
     }
 #endif
     return FCI_OK;
+}
+
+fci_status_t fci_executable_path(char *out, size_t out_cap, fci_err_t *err) {
+    if (out == NULL || out_cap == 0U) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid executable path buffer");
+    }
+    out[0] = '\0';
+#if defined(FCI_OS_WINDOWS)
+    wchar_t wbuf[FCI_MAX_PATH + 16U];
+    DWORD n = GetModuleFileNameW(NULL, wbuf, (DWORD)(sizeof(wbuf) / sizeof(wbuf[0])));
+    if (n == 0U || n >= (DWORD)(sizeof(wbuf) / sizeof(wbuf[0]))) {
+        return fci_err_set(err, FCI_ERR_IO, "cannot resolve executable path");
+    }
+    wbuf[n] = L'\0';
+    char *utf8 = fci_win_wide_to_utf8(wbuf);
+    if (utf8 == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "OOM converting executable path");
+    }
+    size_t len = strlen(utf8);
+    if (len >= out_cap) {
+        free(utf8);
+        return fci_err_set(err, FCI_ERR_LIMIT, "executable path buffer too small");
+    }
+    memcpy(out, utf8, len + 1U);
+    free(utf8);
+    for (char *p = out; *p != '\0'; ++p) {
+        if (*p == '\\') *p = '/';
+    }
+    return FCI_OK;
+#elif defined(__linux__)
+    char buf[FCI_MAX_PATH + 16U];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1U);
+    if (n < 0 || (size_t)n >= out_cap) {
+        return fci_err_set(err, (n < 0) ? FCI_ERR_IO : FCI_ERR_LIMIT,
+                           "cannot resolve executable path");
+    }
+    buf[n] = '\0';
+    memcpy(out, buf, (size_t)n + 1U);
+    return FCI_OK;
+#elif defined(FCI_OS_MACOS)
+    char     raw[FCI_MAX_PATH + 16U];
+    uint32_t sz = (uint32_t)sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) != 0) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "cannot resolve executable path");
+    }
+    char resolved[FCI_MAX_PATH];
+    if (realpath(raw, resolved) == NULL) {
+        size_t len = strlen(raw);
+        if (len >= out_cap) {
+            return fci_err_set(err, FCI_ERR_LIMIT, "executable path buffer too small");
+        }
+        memcpy(out, raw, len + 1U);
+        return FCI_OK;
+    }
+    size_t len = strlen(resolved);
+    if (len >= out_cap) {
+        return fci_err_set(err, FCI_ERR_LIMIT, "executable path buffer too small");
+    }
+    memcpy(out, resolved, len + 1U);
+    return FCI_OK;
+#else
+    return fci_err_set(err, FCI_ERR_UNSUP, "executable path unavailable on this platform");
+#endif
 }
 
 #if defined(FCI_OS_WINDOWS)

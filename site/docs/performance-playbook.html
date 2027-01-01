@@ -90,6 +90,7 @@
         <li><strong>Keep <code>needs</code> minimal:</strong> Never make <code>lint</code> or <code>format</code> depend on <code>build</code> unless it reads generated headers.</li>
         <li><strong>Assign realistic <code>weight</code> values:</strong> Put high weights (e.g., <code>100</code>&ndash;<code>500</code>) on core library builds and link steps so the scheduler never delays them behind short 1-second jobs.</li>
         <li><strong>Decompose coarse monoliths:</strong> Two 20-second library targets + one 2-second link finishes in ~22s instead of 42s and doubles cache reuse.</li>
+        <li><strong>Use the hybrid default:</strong> <code>fastci init</code> caches whole-job outputs for near-instant clean restores <em>and</em> enables FastCi compiler/linker launchers (CMake) and <code>RUSTC_WRAPPER</code> (Cargo) inside those jobs, so incremental edits only rebuild affected translation units instead of the whole job. The GitHub Action enables those launchers by default.</li>
       </ul>
 
       <h2 id="cmd-vs-shell">2. Prefer Direct-Spawn <code>cmd</code> Over <code>shell</code></h2>

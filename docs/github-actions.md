@@ -16,7 +16,9 @@ By default, the Action:
 2. Prepends `fastci` to `GITHUB_PATH` and exports `FASTCI_CACHE_DIR`.
 3. Restores and saves the local CAS + Statcache v5 (`FCS2`) directory via `actions/cache@v4`.
 4. Prints `fastci stats --json` once before the build. Add `- run: fastci stats --json` with `if: always()` as the last step to see the time saved in the [dashboard](dashboard.md); use `fastci report` for a local hit/miss/heaviest-entry/near-hit breakdown or `fastci metrics --format prometheus|otel-json` for monitoring export (see [reporting.md](reporting.md)).
-5. Optionally configures `CMAKE_C_COMPILER_LAUNCHER`, `CMAKE_CXX_COMPILER_LAUNCHER`, the CMake linker launchers, `RUSTC_WRAPPER`, and Remote CAS environment variables (safe MSVC `link.exe`/`lld-link`/`cl` link-mode steps are cached fail-closed with unsupported options falling back directly). External dependency scanner hooks can be configured in a job step with `FASTCI_HOOKS_FILE` / `FASTCI_DEP_HOOK` (ccache) or manifest `hooks` / job `dep_hook` (DAG); see [hooks.md](hooks.md).
+5. By default configures the hybrid compiler-cache launchers: `CMAKE_C_COMPILER_LAUNCHER`, `CMAKE_CXX_COMPILER_LAUNCHER`, the CMake linker launchers and `RUSTC_WRAPPER` (set `enable-cmake-launcher: 'false'` / `enable-rustc-wrapper: 'false'` to opt out), plus Remote CAS environment variables (safe MSVC `link.exe`/`lld-link`/`cl` link-mode steps are cached fail-closed with unsupported options falling back directly). External dependency scanner hooks can be configured in a job step with `FASTCI_HOOKS_FILE` / `FASTCI_DEP_HOOK` (ccache) or manifest `hooks` / job `dep_hook` (DAG); see [hooks.md](hooks.md).
+
+`fastci init` generated manifests follow the same hybrid default: CMake build jobs pass `-DCMAKE_C/CXX_COMPILER_LAUNCHER=fastci` and linker launchers (with `-G Ninja` when Ninja plus a compiler driver are on `PATH`), Cargo jobs set `RUSTC_WRAPPER=fastci`, and `cache_dir` is omitted so `FASTCI_CACHE_DIR`/`--cache-dir` applies. Clean warm runs restore the whole output from the DAG CAS; incremental edits rerun the job but the nested FastCi wrapper reuses unchanged translation units.
 
 ---
 
@@ -33,8 +35,8 @@ By default, the Action:
 | `remote-cache` | `""` | Optional Remote CAS URL, exported as `FASTCI_REMOTE_CACHE` (`FASTCI_REMOTE_URL` is also accepted by the CLI). Schemes: `http://`, `https://`, `file://`, plaintext `redis://` (RESP2), and path-style S3-compatible gateway `s3://bucket[/prefix]?endpoint=http(s)://...` (Bearer token only, no AWS SigV4); see [remote-cache.md](remote-cache.md). |
 | `remote-token` | `""` | Optional Bearer token for Remote CAS, exported as `FASTCI_REMOTE_TOKEN` (always pass via `${{ secrets.* }}`). |
 | `remote-read-only` | `""` | Force read-only Remote CAS (`true`/`false`). When empty, automatically sets `FASTCI_REMOTE_READ_ONLY=1` on `pull_request` events! |
-| `enable-cmake-launcher` | `false` | Export `CMAKE_C_COMPILER_LAUNCHER`, `CMAKE_CXX_COMPILER_LAUNCHER`, `CMAKE_C_LINKER_LAUNCHER` and `CMAKE_CXX_LINKER_LAUNCHER` as `fastci`. |
-| `enable-rustc-wrapper` | `false` | Export `RUSTC_WRAPPER=fastci` for Cargo builds. |
+| `enable-cmake-launcher` | `true` | Export `CMAKE_C_COMPILER_LAUNCHER`, `CMAKE_CXX_COMPILER_LAUNCHER`, `CMAKE_C_LINKER_LAUNCHER` and `CMAKE_CXX_LINKER_LAUNCHER` as `fastci` for hybrid DAG + compiler caching; set `false` to opt out. |
+| `enable-rustc-wrapper` | `true` | Export `RUSTC_WRAPPER=fastci` for Cargo builds (hybrid DAG + compiler caching); set `false` to opt out. |
 | `run-doctor` | `false` | Run `fastci doctor` after installation to print diagnostics. |
 
 ## Outputs

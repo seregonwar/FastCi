@@ -27,7 +27,7 @@ Three complementary acceleration layers:
    - Statcache v5 (`statcache.bin`, `FCS2` format) with NTFS USN validation on Windows and a keyed BLAKE3-256 sample MAC (`verify_inputs: "sample"`; full coverage up to 4 KiB, 4 x 1 KiB head/mid/tail/secret-interior windows above 4 KiB), strict CRC/framing/flag/NUL validation, and parent-ref checks that only reject exact `..` segments.
    - SIMD-accelerated 10-language transitive dependency scanner (`scan_deps`) with fail-closed opaque dependency handling; strict directory walking for correctness-critical cache keys.
    - Reporting/analysis: `fastci report` (hit/miss, per-tool stats, time saved, heaviest entries, near-hits), `fastci metrics` (deterministic Prometheus 0.0.4 / OTLP JSON), and read-only `fastci init --json` workspace discovery/cacheability/heuristic impact estimate.
-   - `fastci init` generated manifests: Linux kernel trees get an out-of-tree `linux-kernel-build` job (`make O=.fastci-kernel-build defconfig`); CMake/Make/Meson/Ninja hash build descriptors and C/C++/ObjC/ASM source globs; Cargo/Go/Zig/Python/JS hash lockfiles, toolchain/config markers and source globs with build/cache directories excluded; Maven/Gradle/.NET/Swift declare per-module artifact outputs. Suggested test steps without declared inputs/outputs stay uncacheable, overlapping outputs between unordered jobs are dropped, and existing manifests are never overwritten without `--force`.
+   - `fastci init` generated manifests default to hybrid DAG + compiler-cache mode (CMake build jobs pass compiler/linker launcher flags, Cargo sets `RUSTC_WRAPPER=fastci`, and `cache_dir` is omitted so `FASTCI_CACHE_DIR`/`--cache-dir` applies, with the scheduler exposing the same resolved cache root and its own executable directory to child jobs): Linux kernel trees get an out-of-tree `linux-kernel-build` job (`make O=.fastci-kernel-build defconfig`); CMake/Make/Meson/Ninja hash build descriptors and C/C++/ObjC/ASM source globs; Cargo/Go/Zig/Python/JS hash lockfiles, toolchain/config markers and source globs with build/cache directories excluded; Maven/Gradle/.NET/Swift declare per-module artifact outputs. Suggested test steps without declared inputs/outputs stay uncacheable, overlapping outputs between unordered jobs are dropped, and existing manifests are never overwritten without `--force`.
 3. **Remote CAS & Sandboxed Distributed Compilation**:
    - `fastci remote-serve`: multi-threaded HTTP/1.1 Keep-Alive CAS server with Bearer auth, disk quota LRU eviction, strict framing, absolute deadlines/size caps, and `--read-only` mode.
    - Remote backends: `http://`/`https://` (Keep-Alive pooling/`curl` TLS), `file://`, plaintext RESP2 `redis://[user[:password]@]host[:port][/prefix]` (`rediss://` rejected; `FASTCI_REDIS_USERNAME`/`FASTCI_REDIS_PASSWORD` fallbacks), and path-style S3-compatible gateway `s3://bucket[/prefix]?endpoint=http(s)://host[:port][&region=REGION]` (optional Bearer token, `curl` HTTPS, no AWS SigV4, `FASTCI_S3_ENDPOINT` fallback). `FASTCI_REMOTE_URL` aliases `FASTCI_REMOTE_CACHE`. Redis/S3 adapters reject `FASTCI_REMOTE_SIGN_KEY`; all downloaded payloads are BLAKE3-verified.
@@ -47,8 +47,8 @@ Exact inputs defined in `action.yml`:
 - `remote-cache`: optional Remote CAS URL (`http://`, `https://`, `file://`, plaintext `redis://`, or S3-compatible gateway `s3://bucket[/prefix]?endpoint=http(s)://...` with Bearer token only and no AWS SigV4).
 - `remote-token`: optional Bearer token (always pass via `${{ secrets.* }}`; masked automatically with `::add-mask::`).
 - `remote-read-only`: `true` | `false` | `""` (empty defaults to `true` on `pull_request` and `pull_request_target`!).
-- `enable-cmake-launcher`: exports `CMAKE_C/CXX_COMPILER_LAUNCHER` and `CMAKE_C/CXX_LINKER_LAUNCHER=fastci`. Default: `false`.
-- `enable-rustc-wrapper`: exports `RUSTC_WRAPPER=fastci`. Default: `false`.
+- `enable-cmake-launcher`: exports `CMAKE_C/CXX_COMPILER_LAUNCHER` and `CMAKE_C/CXX_LINKER_LAUNCHER=fastci`. Default: `true` (hybrid DAG + compiler cache; set `false` to opt out).
+- `enable-rustc-wrapper`: exports `RUSTC_WRAPPER=fastci`. Default: `true` (hybrid DAG + compiler cache; set `false` to opt out).
 - `run-doctor`: runs `fastci doctor` after install. Default: `false`.
 
 Exact outputs:
@@ -110,7 +110,7 @@ Verified against `src/pipeline/manifest.c` and `include/fastci/types.h`.
 | `$schema` | string | — | Optional (`https://fastci.dev/schema/fastci.schema.json`) |
 | `name` | string | `fastci-pipeline` | Pipeline display name |
 | `version` | string | `"1"` | Must be exactly `"1"` when present (absent is legacy v1; other strings/types rejected); document cap 8 MiB |
-| `cache_dir` | string | `.fastci/cache` | Local CAS & statcache path, relative to workspace root; overridden by `fastci run --cache-dir`/`--cache` (wrapper/cache commands also honor `FASTCI_CACHE_DIR`) |
+| `cache_dir` | string | `.fastci/cache` | Local CAS & statcache path, relative to workspace root; overridden by `fastci run --cache-dir`/`--cache`, or by `FASTCI_CACHE_DIR` when `cache_dir` is omitted (generated manifests omit it so CI/runner cache paths apply; the hybrid compiler wrapper receives the same resolved cache root) |
 | `verify_inputs` | `"fast" \| "sample" \| "strict"` | `"sample"` | Overridden by `--verify-inputs` or `FASTCI_VERIFY_INPUTS` |
 | `remote_cache` | string | none | Remote CAS URL (`http://`, `https://`, `file://`, `redis://`, `s3://bucket[/prefix]?endpoint=...`); overridden by `--remote-cache` / `FASTCI_REMOTE_CACHE` / `FASTCI_REMOTE_URL` |
 | `remote_read_only` | boolean | `false` | Read-only Remote CAS; overridden by `--remote-read-only` / `FASTCI_REMOTE_READ_ONLY=1` |
@@ -200,7 +200,7 @@ Matrix IDs: if `id` does not contain `${matrix.*}`, FastCi appends `-<value>` fo
 - Point `FASTCI_CACHE_DIR` to a short local path on the same NTFS volume as the workspace (`C:\fc` or `%RUNNER_TEMP%\fastci-cache`) so FastCi uses zero-copy NTFS hardlinks and USN journal validation.
 - Keep `verify_inputs: "sample"` (default) for CI builds (keyed BLAKE3-256 sample MAC + exact metadata/USN check); switch to `"strict"` only for release signing/reproducibility audits.
 - On MSVC, avoid `/Zi` (shared `vc140.pdb` lock prevents per-TU compiler caching); prefer `/Z7` (embedded debug info) in CI builds so every `.obj` is 100% cacheable!
-- On macOS (10x GitHub Actions minute multiplier), enable Remote CAS (`fastci remote-serve`) + `enable-cmake-launcher: true` or `enable-rustc-wrapper: true` so PR builds hit warm cache in seconds.
+- On macOS (10x GitHub Actions minute multiplier), pair Remote CAS (`fastci remote-serve`) with the default hybrid mode (`enable-cmake-launcher`/`enable-rustc-wrapper` are already `true`; generated DAG manifests add the launchers automatically) so PR builds hit warm cache in seconds.
 
 ### Rule 5: Inspect & Eliminate Cache Misses Scientifically
 - Run `fastci stats` (or `fastci cache stats --json`) at the end of CI jobs. It reports exact hit rate, direct-mode hits, remote hits, and itemized reasons why invocations were uncacheable (e.g. MSVC `/Zi`, unresolved computed `#include`, `-M` depfile mismatch, unsupported flag).
@@ -243,7 +243,7 @@ Matrix IDs: if `id` does not contain `${matrix.*}`, FastCi appends `-<value>` fo
 ## 6. Environment Variables (`FASTCI_*`)
 
 ### Core & Cache
-- `FASTCI_CACHE_DIR`: Default cache directory (`.fastci/cache`) for `wrap`/`cc`, `cache`/`stats`, and `doctor`; `fastci run` uses the manifest `cache_dir` unless `--cache-dir`/`--cache` is passed.
+- `FASTCI_CACHE_DIR`: Default cache directory (`.fastci/cache`) for `wrap`/`cc`, `cache`/`stats`, and `doctor`; `fastci run` uses it when the manifest omits `cache_dir` (generated manifests do so) and `--cache-dir`/`--cache` is not passed; an explicit manifest `cache_dir` wins.
 - `FASTCI_VERIFY_INPUTS`: `fast` | `sample` | `strict` (default `sample` for `fastci run`/manifests; `fast` for `fastci cc`/`wrap` on POSIX, where recent files still verify the sample MAC and Windows upgrades to `sample`).
 - `FASTCI_CC_DISABLE=1`: Pass through compiler/linker invocations directly without caching (DAG cache is controlled by `fastci run --no-cache`; statcache by `--no-stat-cache`; concurrency by `-j`/`--workers` or manifest `workers`).
 - `FASTCI_STATS=0`: Disable wrapper stats recording.

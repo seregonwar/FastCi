@@ -22,7 +22,7 @@
     },
     "cache_dir": {
       "type": "string",
-      "description": "Local Content-Addressable Storage (CAS) and statcache directory, relative to the workspace root. Overridden by fastci run --cache-dir/--cache."
+      "description": "Local Content-Addressable Storage (CAS) and statcache directory, relative to the workspace root. Overridden by fastci run --cache-dir/--cache; when omitted, FASTCI_CACHE_DIR (if set) supplies the cache root (generated manifests omit cache_dir for hybrid CI caching)."
     },
     "verify_inputs": {
       "type": "string",

@@ -52,8 +52,8 @@ Works out of the box on `ubuntu-latest`, `macos-latest`, and `windows-latest` wi
 ```yaml
 - uses: seregonwar/FastCi@v0.6.0
   with:
-    enable-cmake-launcher: 'true'   # exports CMAKE_C/CXX_COMPILER_LAUNCHER=fastci
-    enable-rustc-wrapper: 'true'    # exports RUSTC_WRAPPER=fastci
+    enable-cmake-launcher: 'true'   # default true: hybrid DAG + compiler/linker cache
+    enable-rustc-wrapper: 'true'    # default true: hybrid DAG + Rust compiler cache
     verify-inputs: sample           # fast | sample | strict
     # Optional shared Remote CAS (automatically read-only on pull_request events):
     # remote-cache: ${{ vars.FASTCI_REMOTE_CACHE }}
@@ -88,6 +88,8 @@ cmake -S . -B build -G Ninja \
   -DCMAKE_C_LINKER_LAUNCHER=fastci -DCMAKE_CXX_LINKER_LAUNCHER=fastci
 cmake --build build --parallel
 ```
+
+> **Hybrid default:** `fastci init` generates DAG jobs that cache the whole build output (near-instant clean restore) *and* run supported C/C++ builds with FastCi compiler/linker launchers and Cargo with `RUSTC_WRAPPER=fastci`. A one-file edit therefore re-enters the DAG job but only recompiles affected translation units, while a clean warm job still restores directly from CAS. The GitHub Action enables these launchers by default (`enable-cmake-launcher`/`enable-rustc-wrapper: 'false'` opts out).
 
 > **MSVC link steps** (`link.exe`, `lld-link.exe`, and `cl.exe` link mode) are cached fail-closed: simple EXE/DLL links fingerprint input objects, resources, `.drectve`-resolved CRT/SDK/static libraries, response files, toolchain identity and linker environment. Options or inputs that are ambiguous or unmodeled (incremental links, `/MAP`, `/DEBUG:FASTLINK`, `/PDBSTRIPPED`, `/ORDER`, signing/assembly inputs, unknown flags, unresolved default libraries) stay transparent direct pass-throughs. The compiler cache for `cl.exe` works normally and the link cache also covers GCC, Clang and MinGW.
 

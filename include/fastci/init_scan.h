@@ -39,6 +39,9 @@ typedef struct {
     char  *lang;
     char **search_dirs;
     size_t search_dir_count;
+    char **env_keys;
+    char **env_vals;
+    size_t env_count;
 } fci_init_job_t;
 
 typedef struct {

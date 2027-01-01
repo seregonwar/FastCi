@@ -69,6 +69,7 @@ typedef struct {
     const char   *version;
     const char            *workspace_root;
     const char            *cache_dir;
+    bool                   cache_dir_explicit; /* true when manifest sets cache_dir */
     const char            *remote_cache;     /* optional file://, http://, https:// URL */
     bool                   remote_read_only; /* pull-only remote cache */
     fci_statcache_verify_t verify_inputs;    /* pipeline default: fast | sample | strict */

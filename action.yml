@@ -44,13 +44,13 @@ inputs:
     required: false
     default: ''
   enable-cmake-launcher:
-    description: 'Export CMAKE_C/CXX_COMPILER_LAUNCHER and CMAKE_C/CXX_LINKER_LAUNCHER=fastci.'
+    description: 'Export CMAKE_C/CXX_COMPILER_LAUNCHER and CMAKE_C/CXX_LINKER_LAUNCHER=fastci (default true: hybrid DAG + compiler cache; set false to opt out).'
     required: false
-    default: 'false'
+    default: 'true'
   enable-rustc-wrapper:
-    description: 'Export RUSTC_WRAPPER=fastci for Cargo builds.'
+    description: 'Export RUSTC_WRAPPER=fastci for Cargo builds (default true: hybrid DAG + compiler cache; set false to opt out).'
     required: false
-    default: 'false'
+    default: 'true'
   run-doctor:
     description: 'Run fastci doctor after installation.'
     required: false

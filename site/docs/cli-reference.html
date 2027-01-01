@@ -175,8 +175,8 @@
             <tr><td><code>remote-cache</code></td><td><code>""</code></td><td>Sets <code>FASTCI_REMOTE_CACHE</code>.</td></tr>
             <tr><td><code>remote-token</code></td><td><code>""</code></td><td>Optional Remote CAS bearer token (pass from <code>${{ secrets.* }}</code>).</td></tr>
             <tr><td><code>remote-read-only</code></td><td><code>""</code> (auto on PRs)</td><td>Sets <code>FASTCI_REMOTE_READ_ONLY</code> (empty defaults to read-only on <code>pull_request</code> events).</td></tr>
-            <tr><td><code>enable-cmake-launcher</code></td><td><code>false</code></td><td>Exports <code>CMAKE_C/CXX_COMPILER_LAUNCHER=fastci</code> and linker launchers.</td></tr>
-            <tr><td><code>enable-rustc-wrapper</code></td><td><code>false</code></td><td>Exports <code>RUSTC_WRAPPER=fastci</code> for Cargo builds.</td></tr>
+            <tr><td><code>enable-cmake-launcher</code></td><td><code>true</code></td><td>Exports <code>CMAKE_C/CXX_COMPILER_LAUNCHER=fastci</code> and linker launchers for hybrid DAG + compiler caching (set <code>false</code> to opt out).</td></tr>
+            <tr><td><code>enable-rustc-wrapper</code></td><td><code>true</code></td><td>Exports <code>RUSTC_WRAPPER=fastci</code> for Cargo builds (set <code>false</code> to opt out).</td></tr>
             <tr><td><code>run-doctor</code></td><td><code>false</code></td><td>Runs <code>fastci doctor</code> after install.</td></tr>
           </tbody>
         </table>

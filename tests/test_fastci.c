@@ -24354,6 +24354,137 @@ static void test_init_scan_refined_manifest_details(void) {
  * nested build-file casing differs from the canonical lowercase spelling
  * (for example main.C, App.TSX under Src/, or a lowercase nested
  * cmakelists.txt), because glob matching is case-sensitive. */
+static bool init_test_job_env_equals(const fci_job_t *j, const char *key,
+                                     const char *expected) {
+    for (size_t i = 0U; i < j->env_count; ++i) {
+        if (j->env[i].key != NULL && strcmp(j->env[i].key, key) == 0) {
+            return j->env[i].val != NULL && strcmp(j->env[i].val, expected) == 0;
+        }
+    }
+    return false;
+}
+
+/* Hybrid default: generated DAG jobs layer FastCi compiler/linker launchers
+ * (CMake) and RUSTC_WRAPPER (Cargo) over whole-job CAS restore, omit cache_dir
+ * so FASTCI_CACHE_DIR/--cache-dir applies, and the scheduler exposes the
+ * running fastci directory/cache to child jobs without hashing them into keys. */
+static void test_hybrid_default_manifest_and_spawn_env(void) {
+    char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
+    fci_err_t err;
+    init_test_root(root, sizeof(root), "hybrid");
+    EXPECT_EQ_U64(fci_path_join(ws, sizeof(ws), root, "ws"), FCI_OK);
+    fci_err_clear(&err);
+
+    init_test_write(root, "ws/CMakeLists.txt",
+                    "cmake_minimum_required(VERSION 3.20)\nproject(demo C)\n");
+    init_test_write(root, "ws/src/main.c", "int main(void) { return 0; }\n");
+    init_test_write(root, "ws/Cargo.toml",
+                    "[package]\nname = \"demo\"\nversion = \"0.0.0\"\nedition = \"2021\"\n");
+    init_test_write(root, "ws/src/lib.rs", "pub fn f() {}\n");
+
+    fci_init_report_t r;
+    memset(&r, 0, sizeof(r));
+    EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
+    char  *mj = NULL;
+    size_t mjl = 0U;
+    EXPECT_EQ_U64(fci_init_manifest_json(&r, &mj, &mjl, &err), FCI_OK);
+    fci_pipeline_t p;
+    memset(&p, 0, sizeof(p));
+    EXPECT_EQ_U64(fci_manifest_parse_mem(mj, mjl, ws, &p, &err), FCI_OK);
+    EXPECT_TRUE(!p.cache_dir_explicit);
+    EXPECT_TRUE(strcmp(p.cache_dir, ".fastci/cache") == 0);
+
+    int32_t ci = fci_pipeline_find_job(&p, "c-build");
+    EXPECT_TRUE(ci >= 0);
+    if (ci >= 0) {
+        const fci_job_t *j = &p.jobs[(size_t)ci];
+        EXPECT_TRUE(strstr(j->shell_cmd, "-DCMAKE_C_COMPILER_LAUNCHER=fastci") != NULL);
+        EXPECT_TRUE(strstr(j->shell_cmd, "-DCMAKE_CXX_COMPILER_LAUNCHER=fastci") != NULL);
+        EXPECT_TRUE(strstr(j->shell_cmd, "-DCMAKE_C_LINKER_LAUNCHER=fastci") != NULL);
+        EXPECT_TRUE(strstr(j->shell_cmd, "-DCMAKE_CXX_LINKER_LAUNCHER=fastci") != NULL);
+    }
+    int32_t ri = fci_pipeline_find_job(&p, "rust-build");
+    EXPECT_TRUE(ri >= 0);
+    if (ri >= 0) {
+        EXPECT_TRUE(init_test_job_env_equals(&p.jobs[(size_t)ri],
+                                             "RUSTC_WRAPPER", "fastci"));
+    }
+    int32_t rti = fci_pipeline_find_job(&p, "rust-test");
+    EXPECT_TRUE(rti >= 0);
+    if (rti >= 0) {
+        EXPECT_TRUE(init_test_job_env_equals(&p.jobs[(size_t)rti],
+                                             "RUSTC_WRAPPER", "fastci"));
+    }
+    fci_pipeline_destroy(&p);
+    free(mj);
+    fci_init_report_free(&r);
+
+    /* Child jobs can resolve `fastci` via the injected PATH and see the
+     * pipeline CAS directory in FASTCI_CACHE_DIR even when invoked by full path. */
+    char ws2[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(ws2, sizeof(ws2), root, "ws2"), FCI_OK);
+    char cwd[FCI_MAX_PATH], root_abs[FCI_MAX_PATH], ws2_abs[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_getcwd(cwd, sizeof(cwd), NULL), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(root_abs, sizeof(root_abs), cwd, root), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(ws2_abs, sizeof(ws2_abs), root_abs, "ws2"), FCI_OK);
+    char cache_abs_full[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(cache_abs_full, sizeof(cache_abs_full), ws2_abs,
+                                "cache"), FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+    static const char k_env_manifest[] =
+        "{\"jobs\":[{\"id\":\"envjob\",\"shell\":"
+        "\"fastci version > fastci.txt && > envdir.txt echo %FASTCI_CACHE_DIR%\"}]}";
+#else
+    static const char k_env_manifest[] =
+        "{\"jobs\":[{\"id\":\"envjob\",\"shell\":"
+        "\"fastci version > fastci.txt && echo $FASTCI_CACHE_DIR > envdir.txt\"}]}";
+#endif
+    fci_pipeline_t envp;
+    memset(&envp, 0, sizeof(envp));
+    EXPECT_EQ_U64(fci_manifest_parse_mem(k_env_manifest, sizeof(k_env_manifest) - 1U,
+                                         ws2, &envp, &err), FCI_OK);
+    fci_sched_opts_t sopts;
+    memset(&sopts, 0, sizeof(sopts));
+    sopts.max_workers = 1U;
+    sopts.use_cache   = true;
+    sopts.cache_dir   = cache_abs_full;
+    fci_run_summary_t sum;
+    EXPECT_EQ_U64(fci_sched_run(&envp, &sopts, &sum, &err), FCI_OK);
+    EXPECT_TRUE(sum.success && sum.jobs_passed == 1U);
+    fci_run_summary_free(&sum);
+
+    char ver_path[FCI_MAX_PATH], env_path[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(ver_path, sizeof(ver_path), ws2, "fastci.txt"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(env_path, sizeof(env_path), ws2, "envdir.txt"), FCI_OK);
+    uint8_t *vdata = NULL;
+    size_t   vlen  = 0U;
+    EXPECT_EQ_U64(fci_read_file(ver_path, 4096U, &vdata, &vlen, &err), FCI_OK);
+    EXPECT_TRUE(vdata != NULL && vlen > 0U);
+    if (vdata != NULL) {
+        bool found = false;
+        for (size_t i = 0U; i + 6U <= vlen; ++i) {
+            if (memcmp(vdata + i, "FastCi", 6U) == 0) {
+                found = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(found);
+    }
+    free(vdata);
+    uint8_t *edata = NULL;
+    size_t   elen  = 0U;
+    EXPECT_EQ_U64(fci_read_file(env_path, 4096U, &edata, &elen, &err), FCI_OK);
+    if (edata != NULL) {
+        while (elen > 0U && (edata[elen - 1U] == '\n' || edata[elen - 1U] == '\r')) {
+            edata[--elen] = '\0';
+        }
+        EXPECT_TRUE(strcmp((const char *)edata, cache_abs_full) == 0);
+    }
+    free(edata);
+    fci_pipeline_destroy(&envp);
+    (void)fci_remove_tree(root, NULL);
+}
+
 static void test_init_scan_case_correct_globs(void) {
     char root[FCI_MAX_PATH], ws[FCI_MAX_PATH];
     fci_err_t err;
@@ -30376,6 +30507,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_init_scan_make_meson_ninja_xcode);
     RUN_TEST(test_init_scan_other_ecosystems);
     RUN_TEST(test_init_scan_refined_manifest_details);
+    RUN_TEST(test_hybrid_default_manifest_and_spawn_env);
     RUN_TEST(test_init_scan_case_correct_globs);
     RUN_TEST(test_init_scan_package_scripts);
     RUN_TEST(test_init_scan_package_script_order);

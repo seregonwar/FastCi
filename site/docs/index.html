@@ -120,12 +120,12 @@
             <tr>
               <td><strong>Tier 1: Drop-in Compiler &amp; Link Cache</strong></td>
               <td>2 lines in GitHub Actions or CMake/Cargo</td>
-              <td>Direct-mode C/C++/ASM/Rust/Zig/Swift caching + GCC/Clang/MinGW and safe MSVC link caching with <code>CMAKE_*_LAUNCHER</code> or <code>RUSTC_WRAPPER</code>; optional external scanner hooks.</td>
+              <td>Direct-mode C/C++/ASM/Rust/Zig/Swift caching + GCC/Clang/MinGW and safe MSVC link caching with <code>CMAKE_*_LAUNCHER</code> or <code>RUSTC_WRAPPER</code> (enabled by default in the GitHub Action); optional external scanner hooks.</td>
             </tr>
             <tr>
               <td><strong>Tier 2: DAG Pipeline Runner</strong></td>
               <td>One <code>fastci.json</code> file</td>
-              <td>Critical-path parallel scheduler, memory-aware slot reservation, incremental CAS per job, matrix expansion, Chrome trace profiling.</td>
+              <td>Critical-path parallel scheduler, memory-aware slot reservation, incremental CAS per job, matrix expansion, Chrome trace profiling, and hybrid defaults: <code>fastci init</code> caches whole-job outputs while layering FastCi compiler/linker launchers inside CMake/Cargo jobs for incremental edits.</td>
             </tr>
             <tr>
               <td><strong>Tier 3: Shared Remote CAS &amp; Distributed Pool</strong></td>

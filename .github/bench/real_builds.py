@@ -372,47 +372,53 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
         if run_app(b_fci) != chk_orig:
             raise RuntimeError("FastCi CMake cache-restored checksum mismatch")
 
-        # --- Variant D: FastCi DAG full artifact restore (skips CMake + Ninja + link on hit) ---
-        dag_rel_build = "build-dag"
-        dag_bin_rel = f"{dag_rel_build}/fci_app{EXE_EXT}"
-        cfg_cmd = [cmake, "-S", ".", "-B", dag_rel_build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"]
-        if c_compiler:
-            cfg_cmd.append(f"-DCMAKE_C_COMPILER={c_compiler}")
-        manifest = {
-            "version": "1",
-            "name": "cmake-ninja-dag",
-            "cache_dir": os.path.join(work, "fastci-dag-cas"),
-            "jobs": [
-                {
-                    "id": "build-app",
-                    "cmd": [
-                        sys.executable, "-c",
-                        "import subprocess,sys; "
-                        f"subprocess.check_call({cfg_cmd!r}); "
-                        f"subprocess.check_call({[cmake, '--build', dag_rel_build]!r})",
-                    ],
-                    "inputs": ["CMakeLists.txt", "include", "src"],
-                    "outputs": [dag_bin_rel],
-                }
-            ],
-        }
+        # --- Variant D: FastCi hybrid default (generated manifest: whole-job CAS restore
+        #     + FastCi compiler/linker launchers inside the DAG build command) ---
+        dag_cache = os.path.join(work, "fastci-dag-cas")
+        clean_dir(os.path.join(src_dir, "build"))
+        run_cmd([fastci_bin, "init", "--force"], cwd=src_dir)
         mpath = os.path.join(src_dir, "fastci.json")
-        with open(mpath, "w", encoding="utf-8") as f:
-            json.dump(manifest, f)
-
+        if not os.path.exists(mpath):
+            raise RuntimeError("fastci init did not generate fastci.json")
         rep_cold = os.path.join(work, "dag_cold.json")
         rep_warm = os.path.join(work, "dag_warm.json")
-        run_cmd([fastci_bin, "run", "-f", mpath, "--report", rep_cold], cwd=src_dir)
-        clean_dir(os.path.join(src_dir, dag_rel_build))
+        rep_inc = os.path.join(work, "dag_inc.json")
+        reset_tu0()
+        _, _, dag_cold_ms, _ = run_cmd(
+            [fastci_bin, "run", "-f", mpath, "-t", "c-build",
+             "--cache-dir", dag_cache, "--report", rep_cold], cwd=src_dir
+        )
+        clean_dir(os.path.join(src_dir, "build"))
         _, _, dag_proc_ms, _ = run_cmd(
-            [fastci_bin, "run", "-f", mpath, "--report", rep_warm], cwd=src_dir
+            [fastci_bin, "run", "-f", mpath, "-t", "c-build",
+             "--cache-dir", dag_cache, "--report", rep_warm], cwd=src_dir
         )
         with open(rep_warm, "r", encoding="utf-8") as f:
             wrep = json.load(f)
         if wrep.get("jobs_cached", 0) != 1:
             raise RuntimeError("FastCi DAG CMake restore did not hit cache")
-        if run_app(os.path.join(src_dir, dag_rel_build)) != chk_orig:
+        if run_app(os.path.join(src_dir, "build")) != chk_orig:
             raise RuntimeError("FastCi DAG CMake restored binary checksum mismatch")
+
+        # Simulate a new commit on a fresh runner: the DAG key misses (no saved
+        # build dir), but the shared CAS still has every unchanged TU for the
+        # nested compiler wrapper.
+        clean_dir(os.path.join(src_dir, "build"))
+        mutate_tu0()
+        _, _, dag_inc_proc_ms, _ = run_cmd(
+            [fastci_bin, "run", "-f", mpath, "-t", "c-build",
+             "--cache-dir", dag_cache, "--report", rep_inc], cwd=src_dir
+        )
+        if run_app(os.path.join(src_dir, "build")) != chk_mut:
+            raise RuntimeError("FastCi hybrid CMake incremental checksum mismatch")
+        st_out, _, _, _ = run_cmd(
+            [fastci_bin, "cache", "stats", "--cache-dir", dag_cache, "--json"],
+            cwd=src_dir
+        )
+        dag_stats = json.loads(st_out)
+        if int(dag_stats.get("hits", 0)) <= 0:
+            raise RuntimeError("FastCi hybrid CMake incremental made no compiler-cache hits")
+        reset_tu0()
 
         return {
             "status": "ok",
@@ -431,6 +437,9 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
                 "cache_restored_ms": round(fci_rest, 2),
                 "dag_restore_ms": round(wrep["wall_ms"], 2),
                 "dag_proc_ms": round(dag_proc_ms, 2),
+                "hybrid_cold_ms": round(dag_cold_ms, 2),
+                "hybrid_incremental_proc_ms": round(dag_inc_proc_ms, 2),
+                "hybrid_wrapper_hits": int(dag_stats.get("hits", 0)),
             },
         }
     finally:
@@ -765,37 +774,28 @@ def bench_cargo(fastci_bin):
         if run_bin() != chk_orig:
             raise RuntimeError("FastCi Cargo cache-restored checksum mismatch")
 
-        # --- Variant D: FastCi DAG full artifact restore ---
+        # --- Variant D: FastCi hybrid default (generated manifest: whole-job CAS restore
+        #     + RUSTC_WRAPPER=fastci inside the DAG build job) ---
+        dag_cache = os.path.join(work, "fastci-cargo-dag-cas")
+        dag_env = base_env.copy()
+        dag_env["CARGO_NET_OFFLINE"] = "true"
         cargo_clean()
-        bin_rel = f"target/release/app_cli{EXE_EXT}"
-        manifest = {
-            "version": "1",
-            "name": "cargo-dag",
-            "cache_dir": os.path.join(work, "fastci-cargo-dag-cas"),
-            "jobs": [
-                {
-                    "id": "cargo-release",
-                    "cmd": [cargo, "build", "--release", "--offline"],
-                    "inputs": [
-                        "Cargo.toml",
-                        "core_math/Cargo.toml", "core_math/src",
-                        "codec/Cargo.toml", "codec/src",
-                        "app_cli/Cargo.toml", "app_cli/src",
-                    ],
-                    "outputs": [bin_rel],
-                }
-            ],
-        }
+        run_cmd([fastci_bin, "init", "--force"], cwd=ws, env=dag_env)
         mpath = os.path.join(ws, "fastci.json")
-        with open(mpath, "w", encoding="utf-8") as f:
-            json.dump(manifest, f)
-
+        if not os.path.exists(mpath):
+            raise RuntimeError("fastci init did not generate Cargo fastci.json")
         rep_cold = os.path.join(work, "cargo_dag_cold.json")
         rep_warm = os.path.join(work, "cargo_dag_warm.json")
-        run_cmd([fastci_bin, "run", "-f", mpath, "--report", rep_cold], cwd=ws, env=base_env)
+        rep_inc = os.path.join(work, "cargo_dag_inc.json")
+        reset_main()
+        _, _, dag_cold_ms, _ = run_cmd(
+            [fastci_bin, "run", "-f", mpath, "-t", "rust-build",
+             "--cache-dir", dag_cache, "--report", rep_cold], cwd=ws, env=dag_env
+        )
         cargo_clean()
         _, _, dag_proc_ms, _ = run_cmd(
-            [fastci_bin, "run", "-f", mpath, "--report", rep_warm], cwd=ws, env=base_env
+            [fastci_bin, "run", "-f", mpath, "-t", "rust-build",
+             "--cache-dir", dag_cache, "--report", rep_warm], cwd=ws, env=dag_env
         )
         with open(rep_warm, "r", encoding="utf-8") as f:
             wrep = json.load(f)
@@ -803,6 +803,25 @@ def bench_cargo(fastci_bin):
             raise RuntimeError("FastCi DAG Cargo restore did not hit cache")
         if run_bin() != chk_orig:
             raise RuntimeError("FastCi DAG Cargo restored binary checksum mismatch")
+
+        # New commit on a fresh runner: DAG key misses, wrapper reuses
+        # unchanged crates from the shared CAS.
+        cargo_clean()
+        mutate_main()
+        _, _, dag_inc_proc_ms, _ = run_cmd(
+            [fastci_bin, "run", "-f", mpath, "-t", "rust-build",
+             "--cache-dir", dag_cache, "--report", rep_inc], cwd=ws, env=dag_env
+        )
+        if run_bin() != chk_mut:
+            raise RuntimeError("FastCi hybrid Cargo incremental checksum mismatch")
+        st_out, _, _, _ = run_cmd(
+            [fastci_bin, "cache", "stats", "--cache-dir", dag_cache, "--json"],
+            cwd=ws, env=dag_env
+        )
+        dag_stats = json.loads(st_out)
+        if int(dag_stats.get("hits", 0)) <= 0:
+            raise RuntimeError("FastCi hybrid Cargo incremental made no compiler-cache hits")
+        reset_main()
 
         return {
             "status": "ok",
@@ -820,6 +839,9 @@ def bench_cargo(fastci_bin):
                 "cache_restored_ms": round(fci_rest, 2),
                 "dag_restore_ms": round(wrep["wall_ms"], 2),
                 "dag_proc_ms": round(dag_proc_ms, 2),
+                "hybrid_cold_ms": round(dag_cold_ms, 2),
+                "hybrid_incremental_proc_ms": round(dag_inc_proc_ms, 2),
+                "hybrid_wrapper_hits": int(dag_stats.get("hits", 0)),
             },
         }
     finally:

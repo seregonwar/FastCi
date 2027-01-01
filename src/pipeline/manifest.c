@@ -1799,8 +1799,10 @@ fci_status_t fci_manifest_parse_mem(const char *json_text, size_t json_len,
         out->name = fci_arena_strdup(&out->arena, "fastci-pipeline");
     }
 
+    out->cache_dir_explicit = false;
     if (json_obj_get(root, "cache_dir", &v) == JSON_OK && json_is_string(v)) {
         out->cache_dir = arena_dup_json_str(&out->arena, v);
+        out->cache_dir_explicit = true;
     } else {
         out->cache_dir = fci_arena_strdup(&out->arena, ".fastci/cache");
     }

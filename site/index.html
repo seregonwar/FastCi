@@ -104,7 +104,7 @@
 </div></section>
 
 <section class="band cream" id="benchmarks"><div class="wrap">
-  <div class="intro"><h2>Real builds, byte-for-byte identical</h2><p>The first build costs almost nothing extra and later builds mostly disappear. On the continuous multi-platform suite FastCi now leads the native Linux, macOS and Windows cache-restore benchmarks, and its DAG CAS restore stays in the low milliseconds.</p></div>
+  <div class="intro"><h2>Real builds, byte-for-byte identical</h2><p>The first build costs almost nothing extra and later builds mostly disappear. On the continuous multi-platform suite FastCi now leads the native Linux, macOS and Windows cache-restore benchmarks, and its hybrid DAG + compiler-cache default restores clean builds in the low milliseconds while incremental edits reuse unchanged translation units.</p></div>
   <h3>Continuous CI: CMake + Ninja (32 TUs) — latest main <code>e5669ef</code></h3>
   <div class="table-wrap"><table class="num">
     <thead><tr><th>Target</th><th>Cold (FastCi / ccache / sccache)</th><th>Incremental</th><th>Cache restored</th><th>FastCi DAG restore</th></tr></thead>
