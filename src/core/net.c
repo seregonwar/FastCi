@@ -226,14 +226,10 @@ fci_net_io_result_t fci_sock_send_all_deadline(fci_sock_t s, const uint8_t *buf,
     fci_net_io_result_t rc = FCI_NET_IO_OK;
     /* Sending on a blocking socket after poll() can still block up to
      * SO_SNDTIMEO when the send buffer fills mid-transfer, overshooting the
-     * absolute deadline. Use nonblocking sends (per-call MSG_DONTWAIT where
-     * available, temporary nonblocking mode otherwise) and retry via poll. */
-    bool toggled_nonblock = false;
-#if defined(FCI_OS_WINDOWS)
-    toggled_nonblock = fci_sock_set_nonblock(s, true);
-#elif !defined(MSG_DONTWAIT)
-    toggled_nonblock = fci_sock_set_nonblock(s, true);
-#endif
+     * absolute deadline. Switch to nonblocking mode for the send loop and
+     * retry via poll (MSG_DONTWAIT alone is not honored consistently across
+     * platforms/options) then restore blocking mode. */
+    bool toggled_nonblock = fci_sock_set_nonblock(s, true);
     while (sent < len) {
         int ready = fci_sock_wait_ready(s, true, deadline_ns);
         if (ready == 0) {
@@ -269,9 +265,6 @@ fci_net_io_result_t fci_sock_send_all_deadline(fci_sock_t s, const uint8_t *buf,
         int flags = 0;
 #  if defined(MSG_NOSIGNAL)
         flags |= MSG_NOSIGNAL;
-#  endif
-#  if defined(MSG_DONTWAIT)
-        flags |= MSG_DONTWAIT;
 #  endif
         ssize_t n = send(s, buf + sent, rem, flags);
         if (n > 0) {
