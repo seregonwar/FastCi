@@ -2867,7 +2867,7 @@ typedef struct {
 static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                              bool follow_links, bool strict, uint32_t depth,
                              walk_dir_id_t *ancestors, walk_frame_t *frames,
-                             fci_str_list_t *out, fci_err_t *err) {
+                             fci_str_list_t *out, bool *link_found, fci_err_t *err) {
     if (depth > 64U) {
         return fci_err_set(err, FCI_ERR_LIMIT, "directory nesting depth exceeded");
     }
@@ -2936,6 +2936,12 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
         }
         bool is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         if (is_reparse && !follow_links) {
+            if (link_found != NULL) {
+                *link_found = true;
+                free(name);
+                FindClose(h);
+                return FCI_OK;
+            }
             free(name);
             continue;
         }
@@ -3017,12 +3023,12 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                 ancestors[depth + 1U] = child_id;
             }
             fci_status_t rc = walk_rec(root, next_rel, skip_vcs, follow_links, strict,
-                                       depth + 1U, ancestors, frames, out, err);
+                                       depth + 1U, ancestors, frames, out, link_found, err);
             if (rc != FCI_OK) {
                 FindClose(h);
                 return rc;
             }
-        } else {
+        } else if (out != NULL) {
             fci_status_t rc = fci_str_list_push(out, next_rel);
             if (rc != FCI_OK) {
                 FindClose(h);
@@ -3113,12 +3119,13 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                 }
                 ancestors[depth + 1U] = child_id;
                 fci_status_t rc = walk_rec(root, next_rel, skip_vcs, true, strict,
-                                           depth + 1U, ancestors, frames, out, err);
+                                           depth + 1U, ancestors, frames, out, link_found,
+                                           err);
                 if (rc != FCI_OK) {
                     closedir(d);
                     return rc;
                 }
-            } else if (S_ISREG(tst.st_mode)) {
+            } else if (S_ISREG(tst.st_mode) && out != NULL) {
                 fci_status_t rc = fci_str_list_push(out, next_rel);
                 if (rc != FCI_OK) {
                     closedir(d);
@@ -3137,16 +3144,22 @@ static fci_status_t walk_rec(const char *root, const char *rel, bool skip_vcs,
                                    next_full, strerror(e));
             }
             if (S_ISLNK(lsb.st_mode)) {
+                if (link_found != NULL) {
+                    *link_found = true;
+                    closedir(d);
+                    return FCI_OK;
+                }
                 continue;
             }
             if (S_ISDIR(lsb.st_mode)) {
                 fci_status_t rc = walk_rec(root, next_rel, skip_vcs, false, strict,
-                                           depth + 1U, ancestors, frames, out, err);
+                                           depth + 1U, ancestors, frames, out, link_found,
+                                           err);
                 if (rc != FCI_OK) {
                     closedir(d);
                     return rc;
                 }
-            } else if (S_ISREG(lsb.st_mode)) {
+            } else if (S_ISREG(lsb.st_mode) && out != NULL) {
                 fci_status_t rc = fci_str_list_push(out, next_rel);
                 if (rc != FCI_OK) {
                     closedir(d);
@@ -3298,10 +3311,50 @@ static fci_status_t walk_files_impl(const char *root, bool skip_vcs, bool follow
     if (frames == NULL) {
         return fci_err_set(err, FCI_ERR_NOMEM, "out of memory walking directory");
     }
-    rc = walk_rec(root, "", skip_vcs, follow_links, strict, 0, ancestors, frames, out, err);
+    rc = walk_rec(root, "", skip_vcs, follow_links, strict, 0, ancestors, frames, out,
+                  NULL, err);
     free(frames);
     if (rc == FCI_OK) {
         fci_str_list_sort(out);
+    }
+    return rc;
+}
+
+fci_status_t fci_path_tree_has_link(const char *root, bool *out_has_link, fci_err_t *err) {
+    if (root == NULL || out_has_link == NULL) {
+        return fci_err_set(err, FCI_ERR_INVAL, "invalid path_tree_has_link arguments");
+    }
+    *out_has_link = false;
+    fci_stat_t st;
+    if (fci_stat(root, &st) != FCI_OK) {
+        return fci_err_set(err, FCI_ERR_IO, "cannot stat path: %s", root);
+    }
+    if (!st.exists) {
+        return fci_err_set(err, FCI_ERR_NOTFOUND, "path not found: %s", root);
+    }
+    if (st.is_symlink) {
+        *out_has_link = true;
+        return FCI_OK;
+    }
+    if (!st.is_dir) {
+        return FCI_OK;
+    }
+#if defined(FCI_OS_WINDOWS)
+    char wbuf[FCI_MAX_PATH + 8U];
+    root = fci_path_long(root, wbuf, sizeof(wbuf));
+#endif
+    walk_dir_id_t ancestors[66];
+    memset(ancestors, 0, sizeof(ancestors));
+    walk_frame_t *frames = (walk_frame_t *)malloc(sizeof(*frames) * 66U);
+    if (frames == NULL) {
+        return fci_err_set(err, FCI_ERR_NOMEM, "out of memory walking directory");
+    }
+    bool         found = false;
+    fci_status_t rc    = walk_rec(root, "", false, false, true, 0, ancestors, frames,
+                                  NULL, &found, err);
+    free(frames);
+    if (rc == FCI_OK && found) {
+        *out_has_link = true;
     }
     return rc;
 }
