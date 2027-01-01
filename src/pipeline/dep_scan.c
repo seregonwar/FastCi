@@ -1358,6 +1358,99 @@ static void enqueue_dir_siblings(const char *dir, const char *ext, bool skip_go_
     fci_str_list_free(&files);
 }
 
+/* Enqueue every matching file under `dir` recursively (used for Swift module
+ * directories, whose sources may live in arbitrary subdirectories). */
+static void enqueue_dir_tree(const char *dir, const char *ext,
+                             const char *skip_file,
+                             dep_set_t *visited_dirs, path_queue_t *queue,
+                             bool *opaque) {
+    char norm_dir[FCI_MAX_PATH];
+    normalize_path(dir, norm_dir, sizeof(norm_dir));
+    if (norm_dir[0] == '\0' || !fci_is_dir(norm_dir)) {
+        return;
+    }
+    char key[FCI_MAX_PATH + 32];
+    (void)snprintf(key, sizeof(key), "%s\n%s\ntree", norm_dir, ext);
+    uint64_t dh = fci_mix64(key, strlen(key), 0x9E3779B97F4A7C15ULL);
+    if (dep_set_contains(visited_dirs, key, dh)) {
+        return;
+    }
+    fci_digest_t zero_d;
+    memset(&zero_d, 0, sizeof(zero_d));
+    (void)dep_set_insert(visited_dirs, key, dh, &zero_d);
+
+    fci_str_list_t files;
+    memset(&files, 0, sizeof(files));
+    if (fci_walk_files_strict(norm_dir, false, false, &files, NULL) != FCI_OK) {
+        if (opaque != NULL) *opaque = true;
+        fci_str_list_free(&files);
+        return;
+    }
+    for (size_t i = 0U; i < files.count; ++i) {
+        const char *rel = files.paths[i];
+        if (!dep_has_suffix(rel, ext)) {
+            continue;
+        }
+        if (skip_file != NULL && skip_file[0] != '\0') {
+            char cand[FCI_MAX_PATH];
+            if (fci_path_join(cand, sizeof(cand), norm_dir, rel) != FCI_OK) continue;
+            char norm_cand[FCI_MAX_PATH];
+            normalize_path(cand, norm_cand, sizeof(norm_cand));
+            if (dep_path_eq(norm_cand, skip_file)) continue;
+        }
+        (void)try_enqueue_file(norm_dir, rel, queue);
+    }
+    fci_str_list_free(&files);
+}
+
+/* Resolves the Swift module directory containing `current_file`: the nearest
+ * `.../Sources/<Module>` or `.../Tests/<Module>` ancestor for SwiftPM layouts,
+ * otherwise the file's own directory. Swift module sources can be nested
+ * below that directory (for example Sources/Math/Utils/Add.swift). */
+static void swift_module_dir(const char *current_file, char *out, size_t out_cap) {
+    dir_of_path(current_file, out, out_cap);
+    const char *base_end = NULL;
+    const char *p        = current_file;
+    while (*p != '\0') {
+        while (*p == '/' || *p == '\\') p++;
+        const char *start = p;
+        while (*p != '\0' && *p != '/' && *p != '\\') p++;
+        size_t len = (size_t)(p - start);
+        bool   is_root =
+            (len == 7U && memcmp(start, "Sources", 7U) == 0) ||
+            (len == 6U && memcmp(start, "Source", 6U) == 0) ||
+            (len == 5U && memcmp(start, "Tests", 5U) == 0) ||
+            (len == 4U && memcmp(start, "Test", 4U) == 0);
+        if (!is_root) continue;
+        const char *q = p;
+        while (*q == '/' || *q == '\\') q++;
+        if (*q == '\0') break;
+        const char *mod_start = q;
+        while (*q != '\0' && *q != '/' && *q != '\\') q++;
+        if (q == mod_start) continue;
+        base_end = q;
+    }
+    if (base_end != NULL) {
+        size_t n = (size_t)(base_end - current_file);
+        if (n > 0U && n < out_cap) {
+            char candidate[FCI_MAX_PATH];
+            if (n < sizeof(candidate)) {
+                memcpy(candidate, current_file, n);
+                candidate[n] = '\0';
+                char norm[FCI_MAX_PATH];
+                normalize_path(candidate, norm, sizeof(norm));
+                if (norm[0] != '\0' && fci_is_dir(norm)) {
+                    (void)snprintf(out, out_cap, "%s", norm);
+                    return;
+                }
+            }
+        }
+    }
+    char norm[FCI_MAX_PATH];
+    normalize_path(out, norm, sizeof(norm));
+    (void)snprintf(out, out_cap, "%s", norm);
+}
+
 static bool is_ident_char(uint8_t ch) {
     return isalnum(ch) || ch == '_';
 }
@@ -5847,7 +5940,9 @@ static void scan_swift_buffer(const uint8_t *buf, size_t len,
     };
     char cur_dir[FCI_MAX_PATH];
     dir_of_path(current_file, cur_dir, sizeof(cur_dir));
-    enqueue_dir_siblings(cur_dir, ".swift", false, current_file, visited_dirs, queue, opaque);
+    char module_dir[FCI_MAX_PATH];
+    swift_module_dir(current_file, module_dir, sizeof(module_dir));
+    enqueue_dir_tree(module_dir, ".swift", current_file, visited_dirs, queue, opaque);
 
     uint8_t *clean = dep_sanitize_swift(buf, len, opaque);
     if (clean == NULL) {
@@ -5919,8 +6014,7 @@ static void scan_swift_buffer(const uint8_t *buf, size_t len,
                     if (resolve_search_base(search_dirs[i], workspace_root, base, sizeof(base)) &&
                         fci_path_join(cand, sizeof(cand), base, mod) == FCI_OK &&
                         fci_is_dir(cand)) {
-                        enqueue_dir_siblings(cand, ".swift", false, NULL, visited_dirs, queue,
-                                             opaque);
+                        enqueue_dir_tree(cand, ".swift", NULL, visited_dirs, queue, opaque);
                         found = true;
                     }
                 }
@@ -5930,8 +6024,7 @@ static void scan_swift_buffer(const uint8_t *buf, size_t len,
                     (void)snprintf(src_mod, sizeof(src_mod), "Sources/%s", mod);
                     if (fci_path_join(cand, sizeof(cand), workspace_root, src_mod) == FCI_OK &&
                         fci_is_dir(cand)) {
-                        enqueue_dir_siblings(cand, ".swift", false, NULL, visited_dirs, queue,
-                                             opaque);
+                        enqueue_dir_tree(cand, ".swift", NULL, visited_dirs, queue, opaque);
                         found = true;
                     }
                 }

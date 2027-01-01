@@ -148,6 +148,12 @@ fci_status_t fci_walk_files_ex(const char *root, bool skip_vcs, bool follow_link
 fci_status_t fci_walk_files_strict(const char *root, bool skip_vcs, bool follow_links,
                                    fci_str_list_t *out, fci_err_t *err);
 
+/* Reports whether `root` is, or its directory tree contains, a symbolic link
+ * or Windows reparse point (symlink/junction). Never follows links; strict
+ * traversal errors (unreadable directories, excessive depth) propagate. A
+ * missing root returns FCI_ERR_NOTFOUND. */
+fci_status_t fci_path_tree_has_link(const char *root, bool *out_has_link, fci_err_t *err);
+
 /* Subprocess execution */
 typedef struct {
     const char *key;
