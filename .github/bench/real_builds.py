@@ -240,6 +240,29 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
             out, _, _, _ = run_cmd([exe])
             return out.strip()
 
+        def dbg_state(tag, bdir, cdir):
+            if not os.environ.get("FASTCI_BENCH_DEBUG"):
+                return
+            try:
+                with open(os.path.join(bdir, ".ninja_log"), "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()[-5:]
+                sys.stderr.write(f"[DEBUG] {tag} ninja_log: " + " | ".join(x.strip() for x in lines) + "\n")
+                sl = os.path.join(cdir, "stats.log")
+                if os.path.isfile(sl):
+                    with open(sl, "r", encoding="utf-8", errors="replace") as f:
+                        ll = [x.strip() for x in f if "link" in x]
+                    sys.stderr.write(f"[DEBUG] {tag} link stats: " + " | ".join(ll[-8:]) + "\n")
+                ld = os.path.join(cdir, "linkdirs")
+                sys.stderr.write(f"[DEBUG] {tag} linkdirs: {sorted(os.listdir(ld)) if os.path.isdir(ld) else None}\n")
+            except Exception as exc:
+                sys.stderr.write(f"[DEBUG] {tag} err: {exc}\n")
+
+        def dbg_link_cmd(bdir):
+            if not os.environ.get("FASTCI_BENCH_DEBUG"):
+                return
+            out, _, _, _ = run_cmd([ninja, "-C", bdir, "-t", "commands", "fci_app"], check=False)
+            sys.stderr.write("[DEBUG] link command: " + out.strip() + "\n")
+
         def reset_tu0():
             write_old(tu0_path, tu0_orig, age_sec=10.0)
 
@@ -363,11 +386,16 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
         fci_cold = build(b_fci, env=fci_env)
         if run_app(b_fci) != chk_orig:
             raise RuntimeError("FastCi CMake cold checksum mismatch")
+        if os.environ.get("FASTCI_BENCH_DEBUG"):
+            sys.stderr.write("[DEBUG] cmake version: " + run_cmd([cmake, "--version"], check=False)[0].splitlines()[0] + "\n")
+            dbg_link_cmd(b_fci)
+            dbg_state("cold", b_fci, fci_cache)
 
         mutate_tu0()
         fci_inc = build(b_fci, env=fci_env)
         if run_app(b_fci) != chk_mut:
             raise RuntimeError("FastCi CMake incremental checksum mismatch")
+        dbg_state("inc", b_fci, fci_cache)
 
         reset_tu0()
         clean_dir(b_fci)
@@ -375,6 +403,7 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
         fci_rest = build(b_fci, env=fci_env)
         if run_app(b_fci) != chk_orig:
             raise RuntimeError("FastCi CMake cache-restored checksum mismatch")
+        dbg_state("rest", b_fci, fci_cache)
 
         # --- Variant D: FastCi DAG full artifact restore (skips CMake + Ninja + link on hit) ---
         dag_rel_build = "build-dag"
