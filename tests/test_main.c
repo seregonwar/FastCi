@@ -436,6 +436,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_hooks_execution_safety);
     RUN_TEST(test_hooks_pipeline_e2e);
     RUN_TEST(test_hooks_ccache_e2e);
+    RUN_TEST(test_remote_cas_ac_meta_cap_and_gc_budget);
 
     printf("FastCi tests finished: %d passed, %d failed (peak RSS = %llu KiB)\n",
            g_passed, g_failed, (unsigned long long)fci_os_self_peak_rss_kb());

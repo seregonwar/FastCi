@@ -228,6 +228,7 @@ void test_hooks_manifest_and_output_validation(void);
 void test_hooks_execution_safety(void);
 void test_hooks_pipeline_e2e(void);
 void test_hooks_ccache_e2e(void);
+void test_remote_cas_ac_meta_cap_and_gc_budget(void);
 void test_report_stats_time_saved_and_tools(void);
 void test_report_heaviest_entries(void);
 void test_report_near_hits(void);

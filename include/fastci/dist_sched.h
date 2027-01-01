@@ -140,6 +140,10 @@ fci_status_t fci_dist_sched_create(uint32_t max_jobs, uint32_t max_workers,
                                    fci_dist_sched_t **out, fci_err_t *err);
 void fci_dist_sched_destroy(fci_dist_sched_t *s);
 
+/* Raise the next job id high-water mark (for example to a time/random-based
+ * epoch) so a restarted service does not reuse ids from a previous run. */
+void fci_dist_sched_seed_ids(fci_dist_sched_t *s, uint64_t next_id);
+
 fci_dist_rc_t fci_dist_sched_set_quotas(fci_dist_sched_t *s,
                                         const fci_dist_quotas_t *quotas);
 fci_dist_rc_t fci_dist_sched_get_quotas(const fci_dist_sched_t *s,
@@ -189,6 +193,16 @@ fci_dist_rc_t fci_dist_sched_complete_ex(fci_dist_sched_t *s, const char *worker
                                          uint64_t job_id, const char *object_key,
                                          const char *stderr_key,
                                          int exit_code, int64_t now_ms);
+/* Same as complete_ex/fail, but also require the result to carry the job's
+ * request_key so a stale result from an earlier run cannot complete a newer
+ * job that happens to reuse the same numeric id. */
+fci_dist_rc_t fci_dist_sched_complete_key(fci_dist_sched_t *s, const char *worker_id,
+                                          uint64_t job_id, const char *request_key,
+                                          const char *object_key, const char *stderr_key,
+                                          int exit_code, int64_t now_ms);
+fci_dist_rc_t fci_dist_sched_fail_key(fci_dist_sched_t *s, const char *worker_id,
+                                      uint64_t job_id, const char *request_key,
+                                      const char *reason, int64_t now_ms);
 fci_dist_rc_t fci_dist_sched_fail(fci_dist_sched_t *s, const char *worker_id,
                                   uint64_t job_id, const char *reason, int64_t now_ms);
 fci_dist_rc_t fci_dist_sched_get(const fci_dist_sched_t *s, uint64_t job_id,
