@@ -816,7 +816,10 @@ fn render_repos_pane(
             }
         } else {
             for repo in repos {
-                let selected = state.selected_repo.as_deref() == Some(repo.name.as_str());
+                let selected = state
+                    .selected_repo
+                    .as_deref()
+                    .is_some_and(|repo_name| repo_name.eq_ignore_ascii_case(&repo.name));
                 let (owner, name) = repo
                     .name
                     .split_once('/')

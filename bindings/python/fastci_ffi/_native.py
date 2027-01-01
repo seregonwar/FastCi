@@ -147,7 +147,9 @@ def _resolve_explicit_library(library_path: object) -> Path:
         for name in _library_names():
             candidate = path / name
             if candidate.is_file():
-                return candidate
+                # Resolve so Windows os.add_dll_directory() receives an
+                # absolute directory even when a relative path was passed.
+                return candidate.resolve()
         raise FastCiFFILibraryError(
             f"no FastCi FFI shared library found in directory: {path}"
         )
