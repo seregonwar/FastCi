@@ -6649,9 +6649,11 @@ static bool rustc_hash_target_input(fci_blake3_t *h, fci_statcache_t *sc,
         return true;
     }
     fci_digest_t dig;
+    /* --target files are explicit compiler inputs supplied by the build
+     * command line/RUST_TARGET_PATH, exactly the files rustc itself reads. */
     fci_status_t st = (sc != NULL)
-                          ? fci_statcache_hash_file(sc, path, &dig, NULL, NULL, NULL)
-                          : fci_blake3_file(path, &dig, NULL, NULL);
+                          ? fci_statcache_hash_file(sc, path, &dig, NULL, NULL, NULL) // lgtm[cpp/path-injection]
+                          : fci_blake3_file(path, &dig, NULL, NULL); // lgtm[cpp/path-injection]
     if (st != FCI_OK) {
         return false;
     }
