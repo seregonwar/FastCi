@@ -10563,6 +10563,9 @@ static void test_globs_exclusions_and_toolchain_cmd(void) {
     EXPECT_TRUE(!fci_glob_match("*.c", "src/main.c"));
     EXPECT_TRUE(fci_glob_match("src/**/*.c", "src/a/b/main.c"));
     EXPECT_TRUE(fci_glob_match("src/**/*.c", "src/main.c"));
+    EXPECT_TRUE(fci_glob_match("**/src/**", "src/data.json"));
+    EXPECT_TRUE(fci_glob_match("**/src/**", "crates/a/src/data.json"));
+    EXPECT_TRUE(fci_glob_match("**/tests/**", "tests/fixtures/data.json"));
     EXPECT_TRUE(fci_glob_match("src/**/*.h", "src\\sub\\types.h"));
     EXPECT_TRUE(fci_glob_match("a?c", "abc"));
     EXPECT_TRUE(!fci_glob_match("a?c", "a/c"));
@@ -22993,6 +22996,7 @@ static void test_init_scan_make_meson_ninja_xcode(void) {
                     "VERSION = 6\nPATCHLEVEL = 12\nSUBLEVEL = 0\n"
                     "all:\n\techo build\ntest:\n\techo test\n");
     init_test_write(root, "ws/Kconfig", "mainmenu \"Kernel\"\n");
+    init_test_write(root, "ws/Kbuild", "obj-y += init/\n");
     init_test_write(root, "ws/arch/x86/Kconfig", "config X86\n\tbool\n");
     init_test_write(root, "ws/kernel/fork.c", "int fork(void) { return 0; }\n");
     init_test_write(root, "ws/scripts/Makefile.build", "all:\n");
@@ -23027,6 +23031,8 @@ static void test_init_scan_make_meson_ninja_xcode(void) {
     EXPECT_EQ_U64(kpipe.jobs[0].outputs_count, 1U);
     EXPECT_STREQ(kpipe.jobs[0].outputs[0], ".fastci-kernel-build");
     EXPECT_TRUE(kpipe.jobs[0].inputs_count >= 6U);
+    EXPECT_TRUE(init_test_job_has_item(kpipe.jobs[0].inputs,
+                                       kpipe.jobs[0].inputs_count, "Kbuild"));
     fci_pipeline_destroy(&kpipe);
     free(kmj);
     fci_init_report_free(&r);
@@ -23191,6 +23197,7 @@ static void test_init_scan_refined_manifest_details(void) {
     init_test_write(root, "ws/src/main.c", "int main(void) { return 0; }\n");
     init_test_write(root, "ws/include/main.h", "#define FOO 1\n");
     init_test_write(root, "ws/nested/extra.cpp", "int extra() { return 1; }\n");
+    init_test_write(root, "ws/tests/fixtures/data.json", "{}\n");
     fci_err_clear(&err);
     EXPECT_EQ_U64(fci_init_scan(ws, NULL, true, &r, &err), FCI_OK);
     EXPECT_EQ_U64(fci_init_manifest_json(&r, &mj, &mjl, &err), FCI_OK);
@@ -23208,6 +23215,7 @@ static void test_init_scan_refined_manifest_details(void) {
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
                                           ".cargo/config.toml"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.rs"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/src/**"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "!**/target/**"));
         EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
                                           j->outputs_count, "target/release"));
@@ -23229,6 +23237,7 @@ static void test_init_scan_refined_manifest_details(void) {
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "build.zig"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "build.zig.zon"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.zig"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/src/**"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "!zig-out"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "!.zig-cache"));
         EXPECT_TRUE(init_test_job_has_item((const char *const *)j->outputs,
@@ -23243,6 +23252,8 @@ static void test_init_scan_refined_manifest_details(void) {
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "tox.ini"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.py"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.pyi"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/src/**"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/tests/**"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
                                           "!**/__pycache__/**"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
@@ -23285,9 +23296,13 @@ static void test_init_scan_refined_manifest_details(void) {
     init_test_write(root, "ws/app/src/Main.kt", "fun main() {}\n");
     init_test_write(root, "ws/lib/build.gradle", "plugins {}\n");
     init_test_write(root, "ws/lib/src/Lib.java", "class Lib {}\n");
+    init_test_write(root, "ws/gradle/libs.versions.toml", "[versions]\n");
+    init_test_write(root, "ws/.mvn/maven.config", "-T 1C\n");
     init_test_write(root, "ws/Demo.sln", "Microsoft Visual Studio Solution File\n");
     init_test_write(root, "ws/NetApp/NetApp.csproj", "<Project></Project>\n");
     init_test_write(root, "ws/NetApp/Program.cs", "class Program {}\n");
+    init_test_write(root, "ws/NetApp/Directory.Build.props", "<Project></Project>\n");
+    init_test_write(root, "ws/NetApp/appsettings.json", "{}\n");
     init_test_write(root, "ws/NetLib/NetLib.csproj", "<Project></Project>\n");
     init_test_write(root, "ws/NetLib/Lib.cs", "class Lib {}\n");
     fci_err_clear(&err);
@@ -23303,6 +23318,7 @@ static void test_init_scan_refined_manifest_details(void) {
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "pom.xml"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "module/pom.xml"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "module/src"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, ".mvn"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.java"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
                                           "!**/target/**"));
@@ -23327,6 +23343,9 @@ static void test_init_scan_refined_manifest_details(void) {
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "lib/src"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.java"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.kt"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.toml"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
+                                          "**/*.properties"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
                                           "!**/build/**"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
@@ -23348,6 +23367,8 @@ static void test_init_scan_refined_manifest_details(void) {
                                           "NetLib/NetLib.csproj"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "Demo.sln"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.cs"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.props"));
+        EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count, "**/*.json"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
                                           "!**/bin/**"));
         EXPECT_TRUE(init_test_job_has_item(j->inputs, j->inputs_count,
@@ -23411,8 +23432,8 @@ static void test_init_scan_package_scripts(void) {
     EXPECT_TRUE(r.steps[(size_t)ib].cacheable);
     EXPECT_TRUE(r.steps[(size_t)it].cacheable);
     EXPECT_TRUE(r.steps[(size_t)il].cacheable);
-    EXPECT_EQ_U64(r.steps[(size_t)ib].inputs_count, 8U);
-    EXPECT_EQ_U64(r.steps[(size_t)it].inputs_count, 8U);
+    EXPECT_EQ_U64(r.steps[(size_t)ib].inputs_count, 10U);
+    EXPECT_EQ_U64(r.steps[(size_t)it].inputs_count, 10U);
     EXPECT_TRUE(strstr(r.steps[(size_t)ib].reason, "opaque") != NULL);
     EXPECT_TRUE(!r.steps[(size_t)ii].cacheable);
     EXPECT_TRUE(strstr(r.steps[(size_t)ii].reason, "network") != NULL);
