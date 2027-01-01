@@ -53,6 +53,18 @@ switching back to an account is instant; nothing is duplicated on disk. The
 local `git` command is used only to read status/log data and failures fall back
 to the filesystem data (branch, remote, config).
 
+## CI runs cache and live updates
+
+- The first page of runs and every opened run detail (including parsed job
+  logs) are cached in memory for the session, so revisiting a project or run
+  is instant. Nothing is written to disk.
+- Cached runs lists older than 30 seconds refresh silently in the background;
+  completed run details are reused until an explicit **Refresh** (or F5),
+  which clears the CI caches and fetches fresh data.
+- In-progress runs and jobs refresh automatically every 12 seconds without a
+  loading screen, and a failed background refresh keeps the last good data
+  visible.
+
 ## Where the numbers come from
 
 The dashboard reads the job logs. GitHub deletes them after the retention

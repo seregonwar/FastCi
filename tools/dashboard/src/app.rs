@@ -32,6 +32,8 @@ pub enum FleetTab {
 
 type AvatarLoader = Arc<dyn Fn(&str) -> Result<Image, String> + Send + Sync>;
 
+const LIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(12);
+
 pub struct DashboardApp {
     pub(crate) state: DashboardState,
     pub(crate) client: Arc<GithubClient>,
@@ -49,6 +51,9 @@ pub struct DashboardApp {
     pub(crate) method_open: bool,
     pub(crate) last_loaded_at: Option<Instant>,
     pub(crate) ticker_active: bool,
+    runs_refreshing: bool,
+    detail_refreshing: bool,
+    last_live_refresh: Instant,
     pub(crate) copied: Option<String>,
     pub(crate) last_window_title: String,
     pub(crate) view: AppView,
@@ -129,6 +134,9 @@ impl DashboardApp {
             method_open: false,
             last_loaded_at: None,
             ticker_active: false,
+            runs_refreshing: false,
+            detail_refreshing: false,
+            last_live_refresh: Instant::now(),
             copied: None,
             last_window_title: String::new(),
             view: AppView::Ci,
@@ -341,7 +349,10 @@ impl DashboardApp {
             .state
             .detail
             .as_ref()
-            .map(|detail| detail.jobs.iter().any(|job| job.status != "completed"))
+            .map(|detail| {
+                detail.run.status != "completed"
+                    || detail.jobs.iter().any(|job| job.status != "completed")
+            })
             .unwrap_or(false);
         let live_fleet = self.view == AppView::Fleet
             && self.fleet.is_running()
@@ -359,6 +370,7 @@ impl DashboardApp {
             let keep_going = this
                 .update(cx, |app, cx| {
                     if app.needs_ticker() {
+                        app.maybe_auto_refresh(cx);
                         cx.notify();
                         true
                     } else {
@@ -381,6 +393,8 @@ impl DashboardApp {
         }
         self.account_menu_open = false;
         self.reset_detail_view_state();
+        self.client.clear_ci_cache();
+        self.last_live_refresh = Instant::now();
         let epoch = self.state.begin_refresh();
         self.start_local_repo_scan(cx);
         self.fetch_accounts(cx, epoch);
@@ -701,6 +715,17 @@ impl DashboardApp {
             return;
         }
         self.reset_detail_view_state();
+        if let Some((page, fresh)) = self.client.cached_runs(&login, &repo) {
+            if self.state.apply_runs(epoch, &login, &repo, Ok(page)) {
+                self.ensure_ticker(cx);
+                cx.notify();
+                if fresh {
+                    return;
+                }
+                self.spawn_runs_refresh(cx, login, repo);
+                return;
+            }
+        }
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let login_for_task = login.clone();
@@ -726,6 +751,36 @@ impl DashboardApp {
         .detach();
     }
 
+    fn spawn_runs_refresh(&mut self, cx: &mut Context<Self>, login: String, repo: String) {
+        if self.runs_refreshing {
+            return;
+        }
+        self.runs_refreshing = true;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let login_for_task = login.clone();
+            let repo_for_task = repo.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.runs(&login_for_task, &repo_for_task, 1) })
+                .await;
+            let ok = result.is_ok();
+            let result = result.map_err(|error| error.to_string());
+            this.update(cx, |app, cx| {
+                app.runs_refreshing = false;
+                if app.state.apply_runs_refresh(&login, &repo, result) {
+                    if ok {
+                        app.last_loaded_at = Some(Instant::now());
+                    }
+                    app.ensure_ticker(cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn start_detail_load(
         &mut self,
         cx: &mut Context<Self>,
@@ -738,6 +793,21 @@ impl DashboardApp {
             return;
         }
         self.reset_detail_view_state();
+        if let Some(detail) = self.client.cached_run_detail(&login, &repo, run_id) {
+            let finished = detail.run.status == "completed"
+                && detail.jobs.iter().all(|job| job.status == "completed");
+            if self
+                .state
+                .apply_detail(epoch, &login, &repo, run_id, Ok(detail))
+            {
+                self.ensure_ticker(cx);
+                cx.notify();
+                if !finished {
+                    self.refresh_detail_in_background(cx, epoch, login, repo, run_id);
+                }
+                return;
+            }
+        }
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let login_for_task = login.clone();
@@ -762,6 +832,86 @@ impl DashboardApp {
             .ok();
         })
         .detach();
+    }
+
+    fn refresh_detail_in_background(
+        &mut self,
+        cx: &mut Context<Self>,
+        epoch: u64,
+        login: String,
+        repo: String,
+        run_id: u64,
+    ) {
+        if self.detail_refreshing {
+            return;
+        }
+        self.detail_refreshing = true;
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let login_for_task = login.clone();
+            let repo_for_task = repo.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.run_detail(&login_for_task, &repo_for_task, run_id) })
+                .await;
+            let ok = result.is_ok();
+            let result = result.map_err(|error| error.to_string());
+            this.update(cx, |app, cx| {
+                app.detail_refreshing = false;
+                if app
+                    .state
+                    .apply_detail_refresh(epoch, &login, &repo, run_id, result)
+                {
+                    if ok {
+                        app.last_loaded_at = Some(Instant::now());
+                    }
+                    app.ensure_ticker(cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn maybe_auto_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.view != AppView::Ci
+            || self.last_live_refresh.elapsed() < LIVE_REFRESH_INTERVAL
+            || self.runs_refreshing
+            || self.detail_refreshing
+            || self.state.runs_loading
+            || self.state.detail_loading
+            || self.state.repos_loading
+        {
+            return;
+        }
+        if let Some(run_id) = self.state.selected_run {
+            let Some(detail) = &self.state.detail else {
+                return;
+            };
+            let live = detail.run.status != "completed"
+                || detail.jobs.iter().any(|job| job.status != "completed");
+            if !live {
+                return;
+            }
+            let Some((login, repo)) = self.state.current_scope() else {
+                return;
+            };
+            let epoch = self.state.epoch;
+            self.last_live_refresh = Instant::now();
+            self.refresh_detail_in_background(cx, epoch, login, repo, run_id);
+            return;
+        }
+        let Some((login, repo)) = self.state.current_scope() else {
+            return;
+        };
+        if self.state.runs_loaded_for.is_none()
+            || !self.state.runs.iter().any(|run| run.status != "completed")
+        {
+            return;
+        }
+        self.last_live_refresh = Instant::now();
+        self.spawn_runs_refresh(cx, login, repo);
     }
 
     pub fn select_account(&mut self, login: String, cx: &mut Context<Self>) {
@@ -1261,6 +1411,79 @@ mod tests {
         });
         visual_cx.run_until_parked();
         assert!(!app.read_with(&visual_cx, |app, _| app.fleet.is_running()));
+    }
+
+    #[gpui::test]
+    async fn cached_runs_and_details_make_revisits_instant(cx: &mut TestAppContext) {
+        let (client, runner) = mock_client(false);
+        let app = cx.new(|cx| DashboardApp::new(cx, client, Some(false)));
+        app.update(cx, |app, cx| app.refresh(cx));
+        cx.run_until_parked();
+        app.update(cx, |app, cx| app.select_repo("octo/demo".into(), cx));
+        cx.run_until_parked();
+        let count = |needle: &str| {
+            runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(args, _)| args.iter().any(|arg| arg == needle))
+                .count()
+        };
+        let runs_path = "repos/octo/demo/actions/runs?per_page=50&page=1";
+        let run_path = "repos/octo/demo/actions/runs/42";
+        assert_eq!(count(runs_path), 1);
+        assert_eq!(count(run_path), 0);
+
+        // Re-selecting the same repository uses the fresh in-memory runs cache.
+        app.update(cx, |app, cx| app.select_repo("octo/demo".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(count(runs_path), 1);
+
+        // A completed run detail is reused when reopening the run.
+        app.update(cx, |app, cx| app.open_run(42, cx));
+        cx.run_until_parked();
+        assert_eq!(count(run_path), 1);
+        app.update(cx, |app, cx| {
+            assert_eq!(app.screen(), Screen::RunDetail);
+            app.back_to_runs(cx);
+        });
+        cx.run_until_parked();
+        app.update(cx, |app, cx| {
+            assert_eq!(app.screen(), Screen::Runs);
+            app.open_run(42, cx);
+        });
+        cx.run_until_parked();
+        app.update(cx, |app, _cx| {
+            assert_eq!(app.screen(), Screen::RunDetail);
+        });
+        assert_eq!(count(run_path), 1);
+
+        // Live (in-progress) details are refreshed automatically in the
+        // background and updated in place without a loading screen.
+        app.update(cx, |app, cx| {
+            app.state.detail.as_mut().unwrap().run.status = "in_progress".into();
+            app.last_live_refresh = Instant::now() - Duration::from_secs(30);
+            app.maybe_auto_refresh(cx);
+        });
+        cx.run_until_parked();
+        app.update(cx, |app, _cx| {
+            assert_eq!(app.screen(), Screen::RunDetail);
+            assert_eq!(app.state.detail.as_ref().unwrap().run.status, "completed");
+        });
+        assert_eq!(count(run_path), 2);
+
+        // Explicit refresh invalidates the CI caches and fetches fresh data.
+        app.update(cx, |app, cx| {
+            app.back_to_runs(cx);
+        });
+        cx.run_until_parked();
+        app.update(cx, |app, cx| app.refresh(cx));
+        cx.run_until_parked();
+        assert_eq!(count(runs_path), 2);
+        app.update(cx, |app, cx| app.open_run(42, cx));
+        cx.run_until_parked();
+        assert_eq!(count(run_path), 3);
     }
 
     #[gpui::test]

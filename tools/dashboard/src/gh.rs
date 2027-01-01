@@ -425,17 +425,34 @@ fn parse_raw_job(value: &Value) -> Result<RawJob, GhError> {
 
 type JobKey = (String, String, u64);
 
+const RUNS_CACHE_CAPACITY: usize = 128;
+const DETAIL_CACHE_CAPACITY: usize = 64;
+const RUNS_CACHE_FRESH_FOR: Duration = Duration::from_secs(30);
+
 #[derive(Clone)]
 struct CacheEntry {
     parsed: ParsedLog,
     last_used: u64,
 }
 
+#[derive(Clone)]
+struct CachedRuns {
+    page: RunsPage,
+    fetched_at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedDetail {
+    detail: RunDetail,
+    last_used: u64,
+}
+
 /// Client for the GitHub API endpoints the dashboard needs.
 ///
-/// Parsed job logs are cached in memory because logs of finished jobs never
-/// change. The cache is bounded (least-recently-used entries are evicted) and
-/// concurrent requests for the same job log are coalesced.
+/// Parsed job logs and recent CI data are cached in memory because finished
+/// logs never change; caches are bounded and concurrent requests for the same
+/// job log are coalesced. Repository lists are cached in memory only for the
+/// current session; local git clones provide the persistent instant list.
 pub struct GithubClient {
     runner: Arc<dyn GhRunner>,
     parsed: Mutex<HashMap<JobKey, CacheEntry>>,
@@ -443,6 +460,8 @@ pub struct GithubClient {
     in_flight: Mutex<HashMap<JobKey, Arc<Mutex<()>>>>,
     cache_capacity: usize,
     repos_cache: Mutex<HashMap<String, Vec<Repo>>>,
+    runs_cache: Mutex<HashMap<(String, String), CachedRuns>>,
+    detail_cache: Mutex<HashMap<JobKey, CachedDetail>>,
 }
 
 impl GithubClient {
@@ -458,7 +477,80 @@ impl GithubClient {
             in_flight: Mutex::new(HashMap::new()),
             cache_capacity: cache_capacity.max(1),
             repos_cache: Mutex::new(HashMap::new()),
+            runs_cache: Mutex::new(HashMap::new()),
+            detail_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns the cached first runs page for `login`/`repo` and whether it
+    /// was fetched recently enough to skip a background refresh.
+    pub fn cached_runs(&self, login: &str, repo: &str) -> Option<(RunsPage, bool)> {
+        validate_account(login).ok()?;
+        validate_repo(repo).ok()?;
+        let cache = self.runs_cache.lock().expect("runs cache");
+        let entry = cache.get(&(login.to_owned(), repo.to_owned()))?;
+        let fresh = entry.fetched_at.elapsed() < RUNS_CACHE_FRESH_FOR;
+        Some((entry.page.clone(), fresh))
+    }
+
+    /// Returns a previously fetched run detail, including parsed job logs.
+    pub fn cached_run_detail(&self, login: &str, repo: &str, run_id: u64) -> Option<RunDetail> {
+        validate_account(login).ok()?;
+        validate_repo(repo).ok()?;
+        let mut cache = self.detail_cache.lock().expect("run detail cache");
+        let key = (login.to_owned(), repo.to_owned(), run_id);
+        let entry = cache.get_mut(&key)?;
+        entry.last_used = self.cache_tick.fetch_add(1, Ordering::Relaxed);
+        Some(entry.detail.clone())
+    }
+
+    /// Drops cached runs and run details so an explicit refresh reads fresh
+    /// data from GitHub.
+    pub fn clear_ci_cache(&self) {
+        self.runs_cache.lock().expect("runs cache").clear();
+        self.detail_cache.lock().expect("run detail cache").clear();
+    }
+
+    fn store_runs(&self, login: &str, repo: &str, page: RunsPage) {
+        let key = (login.to_owned(), repo.to_owned());
+        let mut cache = self.runs_cache.lock().expect("runs cache");
+        if cache.len() >= RUNS_CACHE_CAPACITY && !cache.contains_key(&key) {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(old_key, _)| old_key.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            key,
+            CachedRuns {
+                page,
+                fetched_at: Instant::now(),
+            },
+        );
+    }
+
+    fn store_run_detail(&self, login: &str, repo: &str, run_id: u64, detail: RunDetail) {
+        let key = (login.to_owned(), repo.to_owned(), run_id);
+        let mut cache = self.detail_cache.lock().expect("run detail cache");
+        if cache.len() >= DETAIL_CACHE_CAPACITY && !cache.contains_key(&key) {
+            if let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(old_key, _)| old_key.clone())
+            {
+                cache.remove(&oldest);
+            }
+        }
+        cache.insert(
+            key,
+            CachedDetail {
+                detail,
+                last_used: self.cache_tick.fetch_add(1, Ordering::Relaxed),
+            },
+        );
     }
 
     /// Returns the last successfully fetched repository list for `login` in
@@ -713,7 +805,11 @@ impl GithubClient {
             runs.push(parse_run(value)?);
         }
         let more = (page as u64).saturating_mul(50) < total_count;
-        Ok(RunsPage { runs, more })
+        let result = RunsPage { runs, more };
+        if page == 1 {
+            self.store_runs(login, repo, result.clone());
+        }
+        Ok(result)
     }
 
     /// Fetches one run, its jobs and parsed job logs.
@@ -750,7 +846,9 @@ impl GithubClient {
         }
 
         let jobs = self.fetch_jobs(login, repo, &raw_jobs, &token);
-        Ok(RunDetail { run, jobs })
+        let detail = RunDetail { run, jobs };
+        self.store_run_detail(login, repo, run_id, detail.clone());
+        Ok(detail)
     }
 
     fn fetch_jobs(&self, login: &str, repo: &str, raw_jobs: &[RawJob], token: &str) -> Vec<Job> {
@@ -1120,6 +1218,60 @@ mod tests {
         assert!(validate_repo("owner/repo/extra").is_err());
         assert!(validate_repo("-owner/repo").is_err());
         assert!(validate_repo("owner/repo name").is_err());
+    }
+
+    #[test]
+    fn runs_and_run_details_are_cached_in_memory_until_cleared() {
+        let (client, calls) = mock(
+            |args, token| {
+                if args[0] == "auth" {
+                    return Ok("t".into());
+                }
+                assert_eq!(token, Some("t"));
+                if args[1] == "repos/owner/repo/actions/runs?per_page=50&page=1" {
+                    return Ok(serde_json::json!({
+                        "total_count": 1,
+                        "workflow_runs": [run_json(5)]
+                    })
+                    .to_string());
+                }
+                if args[1] == "repos/owner/repo/actions/runs/5" {
+                    return Ok(run_json(5).to_string());
+                }
+                if args[1] == "--paginate" {
+                    assert_eq!(args[3], "repos/owner/repo/actions/runs/5/jobs?per_page=100");
+                    return Ok(serde_json::json!([
+                        {"jobs": [job_json(51, "build", "in_progress", None)]}
+                    ])
+                    .to_string());
+                }
+                panic!("unexpected gh call: {args:?}");
+            },
+            16,
+        );
+        let page = client.runs("one", "owner/repo", 1).unwrap();
+        let (cached, fresh) = client.cached_runs("one", "owner/repo").unwrap();
+        assert!(fresh);
+        assert_eq!(cached, page);
+        let calls_after_runs = calls.lock().unwrap().len();
+        let (_, _) = client.cached_runs("one", "owner/repo").unwrap();
+        assert_eq!(calls.lock().unwrap().len(), calls_after_runs);
+
+        let detail = client.run_detail("one", "owner/repo", 5).unwrap();
+        assert_eq!(
+            client.cached_run_detail("one", "owner/repo", 5),
+            Some(detail)
+        );
+        let calls_after_detail = calls.lock().unwrap().len();
+        assert!(client.cached_run_detail("one", "owner/repo", 5).is_some());
+        assert_eq!(calls.lock().unwrap().len(), calls_after_detail);
+        assert!(client.cached_runs("one", "other/repo").is_none());
+        assert!(client.cached_run_detail("one", "owner/repo", 6).is_none());
+        assert!(client.cached_runs("../bad", "owner/repo").is_none());
+
+        client.clear_ci_cache();
+        assert!(client.cached_runs("one", "owner/repo").is_none());
+        assert!(client.cached_run_detail("one", "owner/repo", 5).is_none());
     }
 
     #[test]

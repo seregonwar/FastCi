@@ -7150,7 +7150,7 @@ static bool cc_toolset_get(const char *const *parse_argv, size_t parse_argc,
 
     fci_blake3_t kh;
     fci_blake3_init(&kh);
-    hash_str(&kh, "fastci-tools-v3");
+    hash_str(&kh, "fastci-tools-v4");
     hash_str(&kh, resolved);
     if (ci->has_stat) {
         uint8_t meta[16];
@@ -7161,7 +7161,10 @@ static bool cc_toolset_get(const char *const *parse_argv, size_t parse_argc,
     for (size_t i = 1U; i < n; ++i) {
         hash_str(&kh, args[i]);
     }
-    static const char *const k_env[] = {"COMPILER_PATH", "GCC_EXEC_PREFIX"};
+    /* PATH participates in sub-tool lookup (cc1/as/ld fallbacks in
+     * cc_tool_resolve and the driver's own program search): switching PATH to
+     * a directory with a different as/ld must re-probe and invalidate the key. */
+    static const char *const k_env[] = {"COMPILER_PATH", "GCC_EXEC_PREFIX", "PATH"};
     for (size_t i = 0U; i < sizeof(k_env) / sizeof(k_env[0]); ++i) {
         const char *ev = fci_getenv(k_env[i]);
         hash_str(&kh, k_env[i]);
@@ -10846,9 +10849,19 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         hash_str(&prefix_h, cwd);
     }
 
+    const char *cc_outs[3];
+    size_t      cc_out_count = 0U;
+    cc_outs[cc_out_count++] = obj_file;
+    if (dep_file != NULL) {
+        cc_outs[cc_out_count++] = dep_file;
+    }
+    if (mj_file != NULL) {
+        cc_outs[cc_out_count++] = mj_file;
+    }
+
     /* Hook-only cache path for unsupported source languages/tools: the hook
      * supplies the full dependency set (validated/hashed above) and the tool
-     * writes a single declared output (-o / /Fo). */
+     * writes the declared output(s) (-o / /Fo plus any requested depfile/MJ). */
     if (hook_selected && src_lang_unknown && src_file != NULL && obj_file != NULL) {
         fci_blake3_t hh = prefix_h;
         hash_str(&hh, "hook_lang");
@@ -10869,28 +10882,17 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         st_local.scan_ns        = fci_now_ns() - t_scan;
         st_local.headers_hashed = hook_dep_count;
         st_local.cacheable      = true;
-        const char *hook_outs[1] = { obj_file };
         cc_dir_vec_free(&scan_dirs);
         free(heap_argbuf);
         rsp_vec_free(&rsp_expanded);
         fci_status_t hrc = exec_with_blob_cache(opts, argv, argc, "hook", src_file,
-                                                hook_outs, 1U, NULL, false, true,
+                                                cc_outs, cc_out_count, NULL, false, true,
                                                 &obj_key, &cas, t_total, &st_local,
                                                 err);
         if (stats_out != NULL) {
             *stats_out = st_local;
         }
         return hrc;
-    }
-
-    const char *cc_outs[3];
-    size_t      cc_out_count = 0U;
-    cc_outs[cc_out_count++] = obj_file;
-    if (dep_file != NULL) {
-        cc_outs[cc_out_count++] = dep_file;
-    }
-    if (mj_file != NULL) {
-        cc_outs[cc_out_count++] = mj_file;
     }
 
     fci_digest_t man_key;
