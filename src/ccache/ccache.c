@@ -23,6 +23,7 @@
 #include "fastci/os.h"
 #include "fastci/remote_cas.h"
 #include "fastci/statcache.h"
+#include "ccache_internal.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -991,53 +992,6 @@ static bool expand_rsp_argv(const char *const *in_argv, size_t in_argc, rsp_vec_
     return true;
 }
 
-static const char *resolve_cache_dir(const fci_ccache_opts_t *opts) {
-    const char *cdir = (opts != NULL && opts->cache_dir != NULL && opts->cache_dir[0] != '\0')
-                       ? opts->cache_dir
-                       : fci_getenv("FASTCI_CACHE_DIR");
-    return (cdir != NULL && cdir[0] != '\0') ? cdir : ".fastci/cache";
-}
-
-fci_statcache_verify_t fci_ccache_default_verify_mode(void) {
-    /* Compiler-cache default: exact stat identity (size/mtime/ctime/inode plus
-     * the Windows USN) is trusted on POSIX after the 2 s same-tick guard, like
-     * ccache's inode cache; recent files still verify the keyed sample MAC.
-     * Windows automatically upgrades FAST to SAMPLE inside the statcache.
-     * `sample`/`strict` remain available via --verify-inputs/FASTCI_VERIFY_INPUTS. */
-    return FCI_STATCACHE_FAST;
-}
-
-static fci_statcache_verify_t resolve_verify_mode(const fci_ccache_opts_t *opts) {
-    if (opts != NULL && opts->has_verify_inputs) {
-        return opts->verify_inputs;
-    }
-    const char *ev = fci_getenv("FASTCI_VERIFY_INPUTS");
-    fci_statcache_verify_t mode = fci_ccache_default_verify_mode();
-    if (ev != NULL && ev[0] != '\0') {
-        (void)fci_statcache_verify_from_name(ev, &mode);
-    }
-    return mode;
-}
-
-static fci_remote_cas_t *open_remote_cas_if_configured(const fci_ccache_opts_t *opts) {
-    const char *rurl = (opts != NULL && opts->remote_url != NULL && opts->remote_url[0] != '\0')
-                       ? opts->remote_url
-                       : fci_getenv("FASTCI_REMOTE_CACHE");
-    if (rurl == NULL || rurl[0] == '\0') {
-        return NULL;
-    }
-    const char *env_ro = fci_getenv("FASTCI_REMOTE_READ_ONLY");
-    bool        ro     = (opts != NULL && opts->remote_read_only) ||
-                         (env_ro != NULL && (strcmp(env_ro, "1") == 0 ||
-                                             strcmp(env_ro, "true") == 0));
-    fci_remote_cas_opts_t ropts;
-    memset(&ropts, 0, sizeof(ropts));
-    ropts.url          = rurl;
-    ropts.bearer_token = (opts != NULL) ? opts->remote_token : NULL;
-    ropts.signing_key  = (opts != NULL) ? opts->remote_sign_key : NULL;
-    ropts.read_only    = ro;
-    return fci_remote_cas_open(&ropts, NULL);
-}
 
 static fci_status_t run_direct(const char *const *argv, size_t argc,
                                int *exit_code_out, uint64_t *exec_ns_out, fci_err_t *err) {
@@ -1234,7 +1188,7 @@ static bool cc_try_distributed(const fci_ccache_opts_t *opts,
     }
 
     char work_root[FCI_MAX_PATH];
-    const char *cdir = resolve_cache_dir(opts);
+    const char *cdir = ccache_resolve_cache_dir(opts);
     if (cdir == NULL || strlen(cdir) >= sizeof(work_root)) {
         rsp_vec_free(&dist_rsp);
         return false;
@@ -1366,7 +1320,7 @@ static fci_status_t exec_with_blob_cache(const fci_ccache_opts_t *opts,
     const bool want_colors = cc_colors && color_mode == COLOR_UNSET && stderr_tty;
     const bool strip_color = cc_colors && !stderr_tty && color_mode != COLOR_ALWAYS;
 
-    fci_remote_cas_t *rc = open_remote_cas_if_configured(opts);
+    fci_remote_cas_t *rc = ccache_open_remote_cas_if_configured(opts);
 
     bool      all_hit  = true;
     bool      from_rem = false;
@@ -4732,7 +4686,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     resolve.parse_argc = parse_argc;
     resolve.defaults   = &defdirs;
 
-    const char *cdir = resolve_cache_dir(opts);
+    const char *cdir = ccache_resolve_cache_dir(opts);
     fci_cas_t   cas;
     fci_err_t   cerr;
     fci_err_clear(&cerr);
@@ -4745,7 +4699,7 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
         sc = fci_statcache_open(scpath);
         if (sc != NULL) {
-            fci_statcache_set_verify(sc, resolve_verify_mode(opts));
+            fci_statcache_set_verify(sc, ccache_resolve_verify_mode(opts));
         }
     }
 
@@ -6166,7 +6120,7 @@ static bool try_exec_msvc_link_core(const fci_ccache_opts_t *opts,
                                     fci_err_t *err) {
     msvc_link_parse_t p;
     memset(&p, 0, sizeof(p));
-    const char *cdir = resolve_cache_dir(opts);
+    const char *cdir = ccache_resolve_cache_dir(opts);
     const char *stage = "parse";
     bool ok = false;
     fci_cas_t cas;
@@ -6214,7 +6168,7 @@ static bool try_exec_msvc_link_core(const fci_ccache_opts_t *opts,
         char scpath[FCI_MAX_PATH];
         if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
             sc = fci_statcache_open(scpath);
-            if (sc != NULL) fci_statcache_set_verify(sc, resolve_verify_mode(opts));
+            if (sc != NULL) fci_statcache_set_verify(sc, ccache_resolve_verify_mode(opts));
         }
     }
 
@@ -7169,7 +7123,7 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
         return false;
     }
 
-    const char *cdir = resolve_cache_dir(opts);
+    const char *cdir = ccache_resolve_cache_dir(opts);
     fci_cas_t   cas;
     fci_err_t   cerr;
     fci_err_clear(&cerr);
@@ -7184,7 +7138,7 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
     if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
         sc = fci_statcache_open(scpath);
         if (sc != NULL) {
-            fci_statcache_set_verify(sc, resolve_verify_mode(opts));
+            fci_statcache_set_verify(sc, ccache_resolve_verify_mode(opts));
         }
     }
 
@@ -7390,7 +7344,7 @@ static bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
         return false;
     }
 
-    const char *cdir = resolve_cache_dir(opts);
+    const char *cdir = ccache_resolve_cache_dir(opts);
     fci_cas_t   cas;
     fci_err_t   cerr;
     fci_err_clear(&cerr);
@@ -7409,7 +7363,7 @@ static bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
     if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
         sc = fci_statcache_open(scpath);
         if (sc != NULL) {
-            fci_statcache_set_verify(sc, resolve_verify_mode(opts));
+            fci_statcache_set_verify(sc, ccache_resolve_verify_mode(opts));
         }
     }
     const char *entries[1] = {src_file};
@@ -11460,7 +11414,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         goto bail_direct;
     }
 
-    const char *cdir = resolve_cache_dir(opts);
+    const char *cdir = ccache_resolve_cache_dir(opts);
     fci_cas_t   cas;
     fci_err_t   cerr;
     fci_err_clear(&cerr);
@@ -11551,7 +11505,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         cwd[0] = '\0';
     }
 
-    fci_statcache_verify_t vmode = resolve_verify_mode(opts);
+    fci_statcache_verify_t vmode = ccache_resolve_verify_mode(opts);
 
     fci_lang_t src_lang = (x_lang_override != FCI_LANG_AUTO)
                               ? x_lang_override
@@ -11837,7 +11791,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             goto path_c_compiler_exact;
         }
 
-        fci_remote_cas_t *rc_man = open_remote_cas_if_configured(opts);
+        fci_remote_cas_t *rc_man = ccache_open_remote_cas_if_configured(opts);
         if (have_man_path && dres.resolved_files.count == dres.files_scanned) {
             bool man_saved = cc_dep_manifest_save_files(
                 man_path, cwd, src_file, obj_file, dep_file,
@@ -11882,7 +11836,7 @@ path_c_compiler_exact:;
      *   2. Otherwise run the real compiler ONCE (with -MD -MF on GCC/Clang or
      *      /showIncludes on MSVC), parse its exact dependency list, verify
      *      cached safety bits, store outputs + manifest into CAS. */
-    fci_remote_cas_t *rc = open_remote_cas_if_configured(opts);
+    fci_remote_cas_t *rc = ccache_open_remote_cas_if_configured(opts);
     if (sc == NULL) {
         char scpath[FCI_MAX_PATH];
         if (fci_path_join(scpath, sizeof(scpath), cdir, "statcache.bin") == FCI_OK) {
@@ -12414,66 +12368,6 @@ bail_direct:
     }
 }
 
-/* ---- Statistics (`fastci stats`) ----
- * One tab-separated record per call is appended to <cache_dir>/stats.log:
- *   v1 <result> <tool_kind> <exec_ns> <total_ns> <reason>
- * result: hit | rhit | miss | direct | fail. Appends are single OS writes in append mode,
- * so parallel compiles never corrupt each other's records. */
-#define FCI_STATS_FILE "stats.log"
-#define FCI_STATS_MAX_BYTES (256U * 1024U * 1024U)
-
-/* The cap is overridable for tests/operators; values outside [1 KiB, 256 MiB]
- * fall back to the default so a typo cannot disable the bound. */
-static uint64_t stats_max_bytes(void) {
-    const char *ev = fci_getenv("FASTCI_STATS_MAX_BYTES");
-    if (ev != NULL && ev[0] != '\0') {
-        char *end = NULL;
-        unsigned long long v = strtoull(ev, &end, 10);
-        if (end != ev && *end == '\0' && v >= 1024ULL && v <= FCI_STATS_MAX_BYTES) {
-            return (uint64_t)v;
-        }
-    }
-    return FCI_STATS_MAX_BYTES;
-}
-
-const char *fci_ccache_default_cache_dir(void) {
-    return resolve_cache_dir(NULL);
-}
-
-static void stats_record(const fci_ccache_opts_t *opts, const fci_ccache_stats_t *s) {
-    const char *ev = fci_getenv("FASTCI_STATS");
-    if (ev != NULL && strcmp(ev, "0") == 0) {
-        return;
-    }
-    const char *result = s->exit_code != 0 ? "fail"
-                       : !s->cacheable     ? "direct"
-                       : s->remote_hit     ? "rhit"
-                       : s->cache_hit      ? "hit"
-                                           : "miss";
-    char reason[sizeof(s->reason)];
-    (void)snprintf(reason, sizeof(reason), "%s",
-                   (!s->cacheable && s->reason[0] == '\0') ? "unsupported invocation" : s->reason);
-    for (char *p = reason; *p != '\0'; ++p) {
-        if (*p == '\t' || *p == '\n' || *p == '\r') *p = ' ';
-    }
-    char line[256];
-    int  n = snprintf(line, sizeof(line), "v1\t%s\t%s\t%llu\t%llu\t%s\n", result,
-                      s->tool_kind[0] != '\0' ? s->tool_kind : "direct",
-                      (unsigned long long)s->exec_ns, (unsigned long long)s->total_ns, reason);
-    if (n <= 0 || (size_t)n >= sizeof(line)) {
-        return;
-    }
-    char path[FCI_MAX_PATH];
-    if (fci_path_join(path, sizeof(path), resolve_cache_dir(opts), FCI_STATS_FILE) != FCI_OK) {
-        return;
-    }
-    /* Never let the append-only log grow past the cap: the summary reads at
-     * most stats_max_bytes() from the start, so older entries would also hide
-     * every new call. Checking size on the open handle avoids an extra stat(). */
-    fci_err_t e;
-    fci_err_clear(&e);
-    (void)fci_append_file_bounded(path, line, (size_t)n, stats_max_bytes(), &e); /* statistics never fail a build */
-}
 
 fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
                              const char *const *argv, size_t argc,
@@ -12483,7 +12377,7 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     memset(&s, 0, sizeof(s));
     fci_status_t st = ccache_exec_impl(opts, argv, argc, &s, err);
     if (st == FCI_OK) {
-        stats_record(opts, &s);
+        ccache_stats_record(opts, &s);
     }
     if (stats_out != NULL) {
         *stats_out = s;
@@ -12491,202 +12385,3 @@ fci_status_t fci_ccache_exec(const fci_ccache_opts_t *opts,
     return st;
 }
 
-static uint64_t parse_u64(const char *p, const char *end) {
-    uint64_t v = 0;
-    for (; p < end && *p >= '0' && *p <= '9'; ++p) {
-        v = v * 10U + (uint64_t)(*p - '0');
-    }
-    return v;
-}
-
-static void summary_count_reason(const char *r, size_t len,
-                                 char (*names)[64], uint64_t *counts, size_t *used, size_t cap) {
-    if (len == 0U) return;
-    if (len >= 64U) len = 63U;
-    for (size_t i = 0; i < *used; ++i) {
-        if (strlen(names[i]) == len && memcmp(names[i], r, len) == 0) {
-            counts[i]++;
-            return;
-        }
-    }
-    if (*used < cap) {
-        memcpy(names[*used], r, len);
-        names[*used][len] = '\0';
-        counts[*used]     = 1U;
-        (*used)++;
-    }
-}
-
-static fci_ccache_tool_stats_t *summary_tool_entry(fci_ccache_summary_t *out,
-                                                   const char *tool, size_t len) {
-    if (tool == NULL || len == 0U) {
-        tool = "direct";
-        len  = 6U;
-    }
-    if (len >= sizeof(out->tools[0].tool)) {
-        len = sizeof(out->tools[0].tool) - 1U;
-    }
-    for (size_t i = 0U; i < out->tool_count; ++i) {
-        if (strlen(out->tools[i].tool) == len &&
-            memcmp(out->tools[i].tool, tool, len) == 0) {
-            return &out->tools[i];
-        }
-    }
-    if (out->tool_count >= FCI_CCACHE_MAX_TOOLS) {
-        return NULL;
-    }
-    fci_ccache_tool_stats_t *ts = &out->tools[out->tool_count++];
-    memset(ts, 0, sizeof(*ts));
-    memcpy(ts->tool, tool, len);
-    ts->tool[len] = '\0';
-    return ts;
-}
-
-fci_status_t fci_ccache_summary(const char *cache_dir, fci_ccache_summary_t *out, fci_err_t *err) {
-    if (out == NULL) {
-        return fci_err_set(err, FCI_ERR_INVAL, "invalid stats arguments");
-    }
-    memset(out, 0, sizeof(*out));
-    char path[FCI_MAX_PATH];
-    fci_status_t st = fci_path_join(path, sizeof(path),
-                                    cache_dir != NULL ? cache_dir : resolve_cache_dir(NULL),
-                                    FCI_STATS_FILE);
-    if (st != FCI_OK) {
-        return fci_err_set(err, st, "stats path too long");
-    }
-    if (!fci_file_exists(path)) {
-        return FCI_OK; /* nothing recorded yet */
-    }
-    uint8_t *data = NULL;
-    size_t   len  = 0;
-    st = fci_read_file(path, (size_t)stats_max_bytes(), &data, &len, err);
-    if (st != FCI_OK) {
-        return st;
-    }
-
-    enum { REASON_CAP = 64 };
-    char     names[REASON_CAP][64];
-    uint64_t counts[REASON_CAP];
-    size_t   used = 0;
-
-    const char *p   = (const char *)data;
-    const char *end = p + len;
-    while (p < end) {
-        const char *eol = memchr(p, '\n', (size_t)(end - p));
-        if (eol == NULL) break; /* a record still being written */
-        const char *f[6];
-        const char *fe[6];
-        size_t      nf = 0;
-        const char *q  = p;
-        while (nf < 6U && q <= eol) {
-            const char *t = q;
-            while (t < eol && *t != '\t') ++t;
-            f[nf]  = q;
-            fe[nf] = t;
-            ++nf;
-            q = t + 1;
-            if (t == eol) break;
-        }
-        if (nf >= 5U && (size_t)(fe[0] - f[0]) == 2U && memcmp(f[0], "v1", 2U) == 0) {
-            size_t      rl    = (size_t)(fe[1] - f[1]);
-            uint64_t    exec  = parse_u64(f[3], fe[3]);
-            uint64_t    total = parse_u64(f[4], fe[4]);
-            out->calls++;
-            fci_ccache_tool_stats_t *ts =
-                summary_tool_entry(out, f[2], (size_t)(fe[2] - f[2]));
-            if (ts != NULL) {
-                ts->calls++;
-            }
-            if (rl == 3U && memcmp(f[1], "hit", 3U) == 0) {
-                out->hits++;
-                out->hit_total_ns += total;
-                if (ts != NULL) {
-                    ts->hits++;
-                    ts->hit_total_ns += total;
-                }
-            } else if (rl == 4U && memcmp(f[1], "rhit", 4U) == 0) {
-                out->remote_hits++;
-                out->hit_total_ns += total;
-                if (ts != NULL) {
-                    ts->remote_hits++;
-                    ts->hit_total_ns += total;
-                }
-            } else if (rl == 4U && memcmp(f[1], "miss", 4U) == 0) {
-                out->misses++;
-                out->miss_exec_ns += exec;
-                if (ts != NULL) {
-                    ts->misses++;
-                    ts->miss_exec_ns += exec;
-                }
-            } else if (rl == 6U && memcmp(f[1], "direct", 6U) == 0) {
-                out->uncacheable++;
-                out->direct_exec_ns += exec;
-                if (ts != NULL) {
-                    ts->uncacheable++;
-                    ts->direct_exec_ns += exec;
-                }
-                if (nf >= 6U) {
-                    summary_count_reason(f[5], (size_t)(fe[5] - f[5]), names, counts,
-                                         &used, REASON_CAP);
-                }
-            } else if (rl == 4U && memcmp(f[1], "fail", 4U) == 0) {
-                out->failed++;
-                if (ts != NULL) {
-                    ts->failed++;
-                }
-            }
-        }
-        p = eol + 1;
-    }
-    free(data);
-
-    /* Keep the most frequent reasons, highest first. */
-    size_t keep = sizeof(out->top_reason_counts) / sizeof(out->top_reason_counts[0]);
-    for (size_t k = 0; k < keep && k < used; ++k) {
-        size_t best = k;
-        for (size_t i = k + 1U; i < used; ++i) {
-            if (counts[i] > counts[best]) best = i;
-        }
-        if (best != k) {
-            char     tn[64];
-            uint64_t tc = counts[k];
-            memcpy(tn, names[k], sizeof(tn));
-            memcpy(names[k], names[best], sizeof(tn));
-            memcpy(names[best], tn, sizeof(tn));
-            counts[k]    = counts[best];
-            counts[best] = tc;
-        }
-        memcpy(out->top_reasons[k], names[k], sizeof(out->top_reasons[k]));
-        out->top_reason_counts[k] = counts[k];
-        out->top_reason_count     = k + 1U;
-    }
-
-    /* Deterministic per-tool order: calls descending, then tool name ascending. */
-    for (size_t i = 1U; i < out->tool_count; ++i) {
-        fci_ccache_tool_stats_t key = out->tools[i];
-        size_t j = i;
-        while (j > 0U &&
-               (out->tools[j - 1U].calls < key.calls ||
-                (out->tools[j - 1U].calls == key.calls &&
-                 strcmp(out->tools[j - 1U].tool, key.tool) > 0))) {
-            out->tools[j] = out->tools[j - 1U];
-            --j;
-        }
-        out->tools[j] = key;
-    }
-    return FCI_OK;
-}
-
-fci_status_t fci_ccache_stats_zero(const char *cache_dir, fci_err_t *err) {
-    char path[FCI_MAX_PATH];
-    fci_status_t st = fci_path_join(path, sizeof(path),
-                                    cache_dir != NULL ? cache_dir : resolve_cache_dir(NULL),
-                                    FCI_STATS_FILE);
-    if (st != FCI_OK) {
-        return fci_err_set(err, st, "stats path too long");
-    }
-    if (fci_file_exists(path) && fci_remove_file(path) != FCI_OK) {
-        return fci_err_set(err, FCI_ERR_IO, "cannot reset %s", path);
-    }
-    return FCI_OK;
-}

@@ -163,6 +163,8 @@ set(FASTCI_LIB_SOURCES
   src/cas/remote_backends.c
   src/sched/sched.c
   src/ccache/ccache.c
+  src/ccache/ccache_config.c
+  src/ccache/ccache_stats.c
   src/dist/dist_archive.c
   src/dist/dist_sched.c
   src/dist/dist_http.c
