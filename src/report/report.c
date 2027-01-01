@@ -1319,6 +1319,7 @@ typedef struct {
     size_t                 count;
     size_t                 cap;
     uint64_t               hashed_bytes;
+    bool                   truncated;
 } report_digest_cache_t;
 
 static void report_digest_cache_free(report_digest_cache_t *c) {
@@ -1374,6 +1375,11 @@ static bool report_current_digest(const char *path, const fci_stat_t *st,
         return true;
     }
     if (st->size > (uint64_t)REPORT_NEAR_MAX_FILE_BYTES) return false;
+    if (cache->hashed_bytes >= (uint64_t)REPORT_MAX_HASH_BYTES ||
+        st->size > (uint64_t)REPORT_MAX_HASH_BYTES - cache->hashed_bytes) {
+        cache->truncated = true;
+        return false;
+    }
     uint8_t *data = NULL;
     size_t   len  = 0U;
     fci_err_t rerr;
@@ -1468,6 +1474,7 @@ static fci_status_t report_scan_near_hits(fci_report_snapshot_t *out,
         uint32_t unchanged = 0U, changed = 0U, missing = 0U;
         char first_changed[FCI_MAX_PATH];
         first_changed[0] = '\0';
+        bool aborted = false;
         for (uint32_t f = 0U; f < man.file_count; ++f) {
             const char *ipath = man.paths[f];
             fci_stat_t fst;
@@ -1476,6 +1483,10 @@ static fci_status_t report_scan_near_hits(fci_report_snapshot_t *out,
             bool avail = false;
             if (fci_stat(ipath, &fst) == FCI_OK && fst.exists && !fst.is_dir) {
                 avail = report_current_digest(ipath, &fst, &dcache, cur);
+                if (dcache.truncated) {
+                    aborted = true;
+                    break;
+                }
             }
             if (!avail) {
                 missing++;
@@ -1486,6 +1497,11 @@ static fci_status_t report_scan_near_hits(fci_report_snapshot_t *out,
                 changed++;
                 report_note_changed_path(first_changed, sizeof(first_changed), ipath);
             }
+        }
+        if (aborted) {
+            report_manifest_free(&man);
+            out->near_scan_truncated = true;
+            break;
         }
         uint32_t total = man.file_count;
         bool has_diff = (changed + missing) > 0U;

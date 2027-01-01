@@ -1024,10 +1024,19 @@ static BOOL CALLBACK win_env_tls_init(PINIT_ONCE once, PVOID param, PVOID *ctx) 
     return g_win_env_tls != TLS_OUT_OF_INDEXES;
 }
 
-enum { WIN_ENV_CACHE_SLOTS = 64U };
+/* Per-thread cache of UTF-8 copies of environment values. Entries are keyed
+ * by variable name and never evicted: callers may hold a returned pointer
+ * across other fci_getenv() calls (getenv semantics), so a fixed ring that
+ * freed the oldest slot after 64 lookups caused use-after-free reads. */
 typedef struct {
-    char  *bufs[WIN_ENV_CACHE_SLOTS];
-    size_t next;
+    char  *name;
+    char  *value;
+} win_env_entry_t;
+
+typedef struct {
+    win_env_entry_t *entries;
+    size_t           count;
+    size_t           cap;
 } win_env_cache_t;
 
 static win_env_cache_t *win_env_tls_slot(void) {
@@ -1108,10 +1117,38 @@ const char *fci_getenv(const char *name) {
         return NULL;
     }
     if (wval != stack_val) free(wval);
-    size_t idx = slot->next % WIN_ENV_CACHE_SLOTS;
-    slot->next++;
-    free(slot->bufs[idx]);
-    slot->bufs[idx] = buf;
+    for (size_t i = 0U; i < slot->count; ++i) {
+        if (strcmp(slot->entries[i].name, name) == 0) {
+            if (strcmp(slot->entries[i].value, buf) == 0) {
+                free(buf);
+                return slot->entries[i].value;
+            }
+            free(slot->entries[i].value);
+            slot->entries[i].value = buf;
+            return buf;
+        }
+    }
+    if (slot->count == slot->cap) {
+        size_t ncap = (slot->cap == 0U) ? 32U : (slot->cap * 2U);
+        win_env_entry_t *ne = (win_env_entry_t *)realloc(
+            slot->entries, ncap * sizeof(win_env_entry_t));
+        if (ne == NULL) {
+            free(buf);
+            return NULL;
+        }
+        slot->entries = ne;
+        slot->cap     = ncap;
+    }
+    size_t nlen = strlen(name);
+    char  *name_copy = (char *)malloc(nlen + 1U);
+    if (name_copy == NULL) {
+        free(buf);
+        return NULL;
+    }
+    memcpy(name_copy, name, nlen + 1U);
+    slot->entries[slot->count].name  = name_copy;
+    slot->entries[slot->count].value = buf;
+    slot->count++;
     return buf;
 #else
     return getenv(name);
@@ -3797,8 +3834,48 @@ typedef enum {
 static win_cmd_resolve_t win_resolve_child_command(const fci_env_kv_t *env, size_t env_count,
                                                    const char *cwd, const char *cmd,
                                                    char *out, size_t out_cap) {
-    if (env == NULL || env_count == 0U || cmd == NULL || cmd[0] == '\0' ||
-        out == NULL || out_cap == 0U) {
+    if (cmd == NULL || cmd[0] == '\0' || out == NULL || out_cap == 0U) {
+        return WIN_CMD_UNSPECIFIED;
+    }
+    /* Qualified paths with a directory separator: CreateProcessW resolves a
+     * relative lpApplicationName against the PARENT cwd, not lpCurrentDirectory.
+     * Resolve relative paths ("./tool", "sub\\tool.exe") against the child cwd
+     * so manifest jobs with a cwd work identically to POSIX. */
+    if (strpbrk(cmd, "\\/:") != NULL) {
+        size_t clen = strlen(cmd);
+        bool has_drive = (clen >= 2U &&
+                          ((cmd[0] >= 'A' && cmd[0] <= 'Z') ||
+                           (cmd[0] >= 'a' && cmd[0] <= 'z')) &&
+                          cmd[1] == ':');
+        bool root_rel  = (cmd[0] == '\\' || cmd[0] == '/');
+        bool drive_abs = has_drive && clen >= 3U &&
+                         (cmd[2] == '\\' || cmd[2] == '/');
+        if (has_drive || root_rel || drive_abs || cwd == NULL || cwd[0] == '\0') {
+            return WIN_CMD_UNSPECIFIED;
+        }
+        char joined[FCI_MAX_PATH];
+        if (fci_path_join(joined, sizeof(joined), cwd, cmd) != FCI_OK) {
+            return WIN_CMD_NOT_FOUND;
+        }
+        for (char *p = joined; *p != '\0'; ++p) {
+            if (*p == '/') *p = '\\';
+        }
+        if (win_is_regular_file(joined)) {
+            size_t jl = strlen(joined);
+            if (jl + 1U > out_cap) return WIN_CMD_NOT_FOUND;
+            memcpy(out, joined, jl + 1U);
+            return WIN_CMD_RESOLVED;
+        }
+        char exe_path[FCI_MAX_PATH + 8U];
+        int  en = snprintf(exe_path, sizeof(exe_path), "%s.exe", joined);
+        if (en > 0 && (size_t)en < sizeof(exe_path) && win_is_regular_file(exe_path)) {
+            if ((size_t)en + 1U > out_cap) return WIN_CMD_NOT_FOUND;
+            memcpy(out, exe_path, (size_t)en + 1U);
+            return WIN_CMD_RESOLVED;
+        }
+        return WIN_CMD_NOT_FOUND;
+    }
+    if (env == NULL || env_count == 0U) {
         return WIN_CMD_UNSPECIFIED;
     }
     const char *path_override = NULL;
@@ -3808,10 +3885,6 @@ static win_cmd_resolve_t win_resolve_child_command(const fci_env_kv_t *env, size
         }
     }
     if (path_override == NULL) {
-        return WIN_CMD_UNSPECIFIED;
-    }
-    /* Let CreateProcess handle qualified/relative paths. */
-    if (strpbrk(cmd, "\\/:") != NULL) {
         return WIN_CMD_UNSPECIFIED;
     }
     if (path_override[0] == '\0') {
@@ -4986,9 +5059,31 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
 #endif
     }
 
+    int devnull_fd = -1;
+    if (!spec->inherit_stdio) {
+        devnull_fd = open("/dev/null", O_RDONLY);
+        if (devnull_fd < 0 ||
+            os_move_fd_above_stdio(&devnull_fd) != 0 ||
+            fcntl(devnull_fd, F_SETFD, FD_CLOEXEC) < 0) {
+            int saved_errno = errno;
+            if (devnull_fd >= 0) close(devnull_fd);
+            if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
+            if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+            if (status_pipe[0] >= 0) { close(status_pipe[0]); close(status_pipe[1]); }
+            (void)pthread_mutex_unlock(&g_posix_spawn_mu);
+            for (size_t i = 0; i < spec->argc; ++i) free(child_argv[i]);
+            free(child_argv);
+            free_posix_env(child_env);
+            return fci_err_set(err, FCI_ERR_SPAWN,
+                               "redirect stdin to /dev/null failed: %s",
+                               strerror(saved_errno));
+        }
+    }
+
     pid_t pid = fork();
     if (pid < 0) {
         int saved_errno = errno;
+        if (devnull_fd >= 0) close(devnull_fd);
         if (out_pipe[0] >= 0) { close(out_pipe[0]); close(out_pipe[1]); }
         if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
         if (status_pipe[0] >= 0) { close(status_pipe[0]); close(status_pipe[1]); }
@@ -5011,6 +5106,17 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
         if (err_pipe[0] >= 0) close(err_pipe[0]);
         if (status_pipe[0] >= 0) close(status_pipe[0]);
         if (!spec->inherit_stdio) {
+            /* Captured children must not consume the parent's stdin (or block
+             * reading an interactive terminal): mirror Windows' NUL stdin. */
+            if (devnull_fd >= 0) {
+                if (dup2(devnull_fd, STDIN_FILENO) < 0) {
+                    int dup_errno = errno;
+                    posix_child_report_status(status_pipe[1], POSIX_SPAWN_STAGE_STDIO,
+                                              dup_errno);
+                    _exit(126);
+                }
+                if (devnull_fd > STDIN_FILENO) close(devnull_fd);
+            }
             if (dup2(out_pipe[1], STDOUT_FILENO) < 0) {
                 int dup_errno = errno;
                 posix_child_report_status(status_pipe[1], POSIX_SPAWN_STAGE_STDIO, dup_errno);
@@ -5076,6 +5182,7 @@ fci_status_t fci_proc_run(const fci_proc_spec_t *spec, fci_proc_result_t *res, f
 
     /* Parent: close our write ends before releasing the spawn lock so a
      * concurrent fork cannot inherit them. */
+    if (devnull_fd >= 0) close(devnull_fd);
     bool own_pgid = !spec->inherit_stdio;
     if (own_pgid) {
         (void)setpgid(pid, pid);

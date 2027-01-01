@@ -223,10 +223,23 @@ fci_net_io_result_t fci_sock_send_all_deadline(fci_sock_t s, const uint8_t *buf,
                                                uint64_t deadline_ns) {
     if (s == FCI_INVALID_SOCK || (buf == NULL && len > 0U)) return FCI_NET_IO_ERROR;
     size_t sent = 0U;
+    fci_net_io_result_t rc = FCI_NET_IO_OK;
+    /* Sending on a blocking socket after poll() can still block up to
+     * SO_SNDTIMEO when the send buffer fills mid-transfer, overshooting the
+     * absolute deadline. Switch to nonblocking mode for the send loop and
+     * retry via poll (MSG_DONTWAIT alone is not honored consistently across
+     * platforms/options) then restore blocking mode. */
+    bool toggled_nonblock = fci_sock_set_nonblock(s, true);
     while (sent < len) {
         int ready = fci_sock_wait_ready(s, true, deadline_ns);
-        if (ready == 0) return FCI_NET_IO_TIMEOUT;
-        if (ready < 0) return FCI_NET_IO_ERROR;
+        if (ready == 0) {
+            rc = FCI_NET_IO_TIMEOUT;
+            break;
+        }
+        if (ready < 0) {
+            rc = FCI_NET_IO_ERROR;
+            break;
+        }
         size_t rem = len - sent;
         if (rem > 1048576U) rem = 1048576U;
 #if defined(FCI_OS_WINDOWS)
@@ -239,15 +252,19 @@ fci_net_io_result_t fci_sock_send_all_deadline(fci_sock_t s, const uint8_t *buf,
             int we = WSAGetLastError();
             if (we == WSAEINTR) continue;
             if (we == WSAEWOULDBLOCK || we == WSAETIMEDOUT) {
-                if (fci_now_ns() >= deadline_ns) return FCI_NET_IO_TIMEOUT;
+                if (fci_now_ns() >= deadline_ns) {
+                    rc = FCI_NET_IO_TIMEOUT;
+                    break;
+                }
                 continue;
             }
         }
-        return FCI_NET_IO_ERROR;
+        rc = FCI_NET_IO_ERROR;
+        break;
 #else
         int flags = 0;
 #  if defined(MSG_NOSIGNAL)
-        flags = MSG_NOSIGNAL;
+        flags |= MSG_NOSIGNAL;
 #  endif
         ssize_t n = send(s, buf + sent, rem, flags);
         if (n > 0) {
@@ -257,14 +274,21 @@ fci_net_io_result_t fci_sock_send_all_deadline(fci_sock_t s, const uint8_t *buf,
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (fci_now_ns() >= deadline_ns) return FCI_NET_IO_TIMEOUT;
+                if (fci_now_ns() >= deadline_ns) {
+                    rc = FCI_NET_IO_TIMEOUT;
+                    break;
+                }
                 continue;
             }
         }
-        return FCI_NET_IO_ERROR;
+        rc = FCI_NET_IO_ERROR;
+        break;
 #endif
     }
-    return FCI_NET_IO_OK;
+    if (toggled_nonblock) {
+        (void)fci_sock_set_nonblock(s, false);
+    }
+    return rc;
 }
 
 bool fci_sock_connect_timed(fci_sock_t s, const struct sockaddr *addr,
