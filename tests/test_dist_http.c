@@ -156,6 +156,26 @@ static uint64_t json_u64_field(const char *body, const char *key) {
     return strtoull(p, NULL, 10);
 }
 
+static bool json_str_field(const char *body, const char *key,
+                           char *out, size_t cap) {
+    if (out == NULL || cap == 0U) return false;
+    out[0] = '\0';
+    if (body == NULL) return false;
+    char pattern[48];
+    (void)snprintf(pattern, sizeof(pattern), "\"%s\":\"", key);
+    const char *p = strstr(body, pattern);
+    if (p == NULL) return false;
+    p += strlen(pattern);
+    size_t n = 0U;
+    while (p[n] != '\0' && p[n] != '"' && n + 1U < cap) {
+        out[n] = p[n];
+        n++;
+    }
+    if (p[n] != '"') return false;
+    out[n] = '\0';
+    return true;
+}
+
 static uint64_t json_job_id(const char *body) {
     return json_u64_field(body, "job_id");
 }
@@ -403,8 +423,9 @@ static int result_job(const fci_dist_http_client_t *client, uint64_t id,
     (void)snprintf(path, sizeof(path), "/dist/jobs/%llu/result",
                    (unsigned long long)id);
     (void)snprintf(body, sizeof(body),
-                   "{\"worker_id\":\"%s\",\"object_key\":\"%s\",\"exit_code\":0}",
-                   worker, s->obj);
+                   "{\"worker_id\":\"%s\",\"request_key\":\"%s\","
+                   "\"object_key\":\"%s\",\"exit_code\":0}",
+                   worker, s->req, s->obj);
     char *resp = NULL;
     int st = call_http(client, "POST", path, body, &resp);
     free(resp);
@@ -583,7 +604,7 @@ static void test_failure_and_expiry(svc_fixture_t *f) {
                    (unsigned long long)id);
     char body[512];
     (void)snprintf(body, sizeof(body),
-                   "{\"worker_id\":\"w1\",\"exit_code\":1}");
+                   "{\"worker_id\":\"w1\",\"request_key\":\"%s\",\"exit_code\":1}", s.req);
     char *resp = NULL;
     EXPECT_STATUS(call_http(&c, "POST", path, body, &resp), 200);
     free(resp);
@@ -673,8 +694,13 @@ static void worker_main(void *arg) {
         int st = next_job(w->client, w->worker, &id, NULL, 0U);
         if (st == 200) {
             job_strings_t js;
+            memset(&js, 0, sizeof(js));
+            char *view = NULL;
+            bool got_view = get_job(w->client, id, &view) == 200 &&
+                            json_str_field(view, "request_key", js.req, sizeof(js.req));
+            free(view);
             make_object(js.obj, id);
-            int rst = result_job(w->client, id, w->worker, &js);
+            int rst = got_view ? result_job(w->client, id, w->worker, &js) : 400;
             if (rst == 200) {
                 fci_mutex_lock(w->mu);
                 (*w->done)++;
@@ -1040,8 +1066,9 @@ static void test_audit_regressions_128_http(void) {
     char rpath[64];
     (void)snprintf(rpath, sizeof(rpath), "/dist/jobs/%llu/result", (unsigned long long)jid);
     (void)snprintf(body, sizeof(body),
-                   "{\"worker_id\":\"w2\",\"object_key\":\"%s\",\"stderr_key\":\"%s\","
-                   "\"exit_code\":0}", ok, sk);
+                   "{\"worker_id\":\"w2\",\"request_key\":\"%s\","
+                   "\"object_key\":\"%s\",\"stderr_key\":\"%s\","
+                   "\"exit_code\":0}", rk, ok, sk);
     resp = NULL;
     EXPECT_STATUS(call_http(&c, "POST", rpath, body, &resp), 200);
     free(resp);

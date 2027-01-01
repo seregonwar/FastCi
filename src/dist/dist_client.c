@@ -579,7 +579,8 @@ static bool dc_parse_submit_id(const char *body, uint64_t *id_out) {
     return ok;
 }
 
-static bool dc_parse_view(const char *body, char *state, size_t state_cap,
+static bool dc_parse_view(const char *body, const char *expected_request_key,
+                          char *state, size_t state_cap,
                           char *object_key, size_t key_cap,
                           char *stderr_key, size_t stderr_cap) {
     if (body == NULL || state == NULL || object_key == NULL) return false;
@@ -618,6 +619,15 @@ static bool dc_parse_view(const char *body, char *state, size_t state_cap,
         memcpy(stderr_key, s, n);
         stderr_key[n] = '\0';
     }
+    if (ok && expected_request_key != NULL) {
+        const char *rk = NULL;
+        uint32_t    rn = 0U;
+        ok = json_obj_get(root, "request_key", &v) == JSON_OK && json_is_string(v) &&
+             json_get_string(v, &rk, &rn) == JSON_OK && rk != NULL && rn == 64U &&
+             memchr(rk, '\0', (size_t)rn) == NULL &&
+             strlen(expected_request_key) == 64U &&
+             memcmp(rk, expected_request_key, 64U) == 0;
+    }
     json_arena_destroy(ja);
     return ok;
 }
@@ -640,10 +650,10 @@ static bool dc_http_call(const fci_dist_http_client_t *client, const char *metho
 static bool dc_has_workers(const fci_dist_http_client_t *client) {
     int   status = 0;
     char *body = NULL;
-    bool  ok = true;
     if (!dc_http_call(client, "GET", "/healthz", NULL, &status, &body)) {
         return false; /* scheduler unreachable: fall back fast without preprocessing */
     }
+    bool ok = false;
     if (status == 200 && body != NULL) {
         JsonArena *ja = json_arena_create(NULL, 1024U);
         if (ja != NULL) {
@@ -1316,26 +1326,28 @@ fci_status_t fci_dist_client_compile(const fci_dist_client_opts_t *opts,
         }
         uint64_t rem_ns  = budget_ns - (now_ns - start_ns);
         uint32_t wait_ms = (rem_ns >= 250000000ULL) ? 250U : (uint32_t)(rem_ns / 1000000ULL);
-        char path[96];
+        char path[256];
         if (wait_ms > 0U) {
-            (void)snprintf(path, sizeof(path), "/dist/jobs/%llu?wait_ms=%u",
-                           (unsigned long long)job_id, (unsigned)wait_ms);
+            (void)snprintf(path, sizeof(path),
+                           "/dist/jobs/%llu?wait_ms=%u&request_key=%s",
+                           (unsigned long long)job_id, (unsigned)wait_ms,
+                           request_key);
         } else {
-            (void)snprintf(path, sizeof(path), "/dist/jobs/%llu",
-                           (unsigned long long)job_id);
+            (void)snprintf(path, sizeof(path), "/dist/jobs/%llu?request_key=%s",
+                           (unsigned long long)job_id, request_key);
         }
         resp = NULL;
         uint64_t req_t0 = fci_now_ns();
         bool call_ok = dc_http_call(&sched, "GET", path, NULL, &status, &resp);
         if (call_ok) {
-            if (status == 404 || status == 401 || status == 403) {
+            if (status == 404 || status == 401 || status == 403 || status == 409) {
                 free(resp);
                 fci_remote_cas_close(remote);
                 return fci_err_set(err, FCI_ERR_IO,
-                                   "dist client: job lost or unauthorized");
+                                   "dist client: job lost, unauthorized or identity mismatch");
             }
             char state[16];
-            if (status == 200 && dc_parse_view(resp, state, sizeof(state),
+            if (status == 200 && dc_parse_view(resp, request_key, state, sizeof(state),
                                                object_key, sizeof(object_key),
                                                stderr_key, sizeof(stderr_key))) {
                 if (strcmp(state, "done") == 0) {

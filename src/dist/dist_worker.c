@@ -36,6 +36,7 @@ enum {
 
 typedef struct {
     uint64_t id;
+    char     request_key[FCI_DIST_KEY_CAP];
     char     input_key[FCI_DIST_KEY_CAP];
     char     lang[FCI_DIST_LANG_CAP];
     char     input_mode[FCI_DIST_INPUT_MODE_CAP];
@@ -1866,9 +1867,11 @@ static bool dw_parse_job(const char *body, size_t len, dw_job_t *job) {
     bool ok = json_obj_get(root, "timeout_ms", &v) == JSON_OK && json_is_integer(v) &&
               json_get_int(v, &timeout) == JSON_OK && timeout > 0 &&
               (uint64_t)timeout <= FCI_DIST_MAX_JOB_TTL_MS &&
+              dw_str_field(root, "request_key", job->request_key, sizeof(job->request_key)) &&
               dw_str_field(root, "input_key", job->input_key, sizeof(job->input_key)) &&
               dw_str_field(root, "lang", job->lang, sizeof(job->lang)) &&
-              fci_is_hex64(job->input_key) && dw_lang_ok(job->lang);
+              fci_is_hex64(job->request_key) && fci_is_hex64(job->input_key) &&
+              dw_lang_ok(job->lang);
     if (ok && json_obj_get(root, "input_mode", &v) == JSON_OK) {
         ok = dw_str_field(root, "input_mode", job->input_mode, sizeof(job->input_mode));
     }
@@ -2011,23 +2014,27 @@ static bool dw_ensure_registered(dw_ctx_t *ctx) {
     return reg || dw_register(ctx);
 }
 
-static void dw_report(dw_ctx_t *ctx, uint64_t job_id, bool success,
+static void dw_report(dw_ctx_t *ctx, const dw_job_t *job, bool success,
                       const char *object_key, const char *stderr_key,
                       int exit_code, const char *reason) {
+    uint64_t job_id = job->id;
     char path[64];
-    char body[640];
+    char body[768];
     (void)snprintf(path, sizeof(path), "/dist/jobs/%llu/result",
                    (unsigned long long)job_id);
     if (success) {
         if (stderr_key != NULL && stderr_key[0] != '\0') {
             (void)snprintf(body, sizeof(body),
-                           "{\"worker_id\":\"%s\",\"object_key\":\"%s\","
+                           "{\"worker_id\":\"%s\",\"request_key\":\"%s\","
+                           "\"object_key\":\"%s\","
                            "\"stderr_key\":\"%s\",\"exit_code\":%d}",
-                           ctx->worker_id, object_key, stderr_key, exit_code);
+                           ctx->worker_id, job->request_key, object_key, stderr_key,
+                           exit_code);
         } else {
             (void)snprintf(body, sizeof(body),
-                           "{\"worker_id\":\"%s\",\"object_key\":\"%s\",\"exit_code\":%d}",
-                           ctx->worker_id, object_key, exit_code);
+                           "{\"worker_id\":\"%s\",\"request_key\":\"%s\","
+                           "\"object_key\":\"%s\",\"exit_code\":%d}",
+                           ctx->worker_id, job->request_key, object_key, exit_code);
         }
     } else {
         char clean[FCI_DIST_ERROR_CAP];
@@ -2040,8 +2047,8 @@ static void dw_report(dw_ctx_t *ctx, uint64_t job_id, bool success,
         }
         clean[n] = '\0';
         (void)snprintf(body, sizeof(body),
-                       "{\"worker_id\":\"%s\",\"error\":\"%s\"}",
-                       ctx->worker_id, clean);
+                       "{\"worker_id\":\"%s\",\"request_key\":\"%s\",\"error\":\"%s\"}",
+                       ctx->worker_id, job->request_key, clean);
     }
     static const uint32_t k_backoff_ms[3] = { 100U, 250U, 500U };
     for (unsigned attempt = 0U; attempt < 4U; ++attempt) {
@@ -2089,7 +2096,8 @@ static bool dw_fetch_input(dw_ctx_t *ctx, const dw_job_t *job, const char *path)
     fci_err_t err;
     fci_err_clear(&err);
     bool hit = false;
-    if (fci_remote_cas_fetch_blob(ctx->remote, &ctx->cas, &digest, &hit) != FCI_OK ||
+    if (fci_remote_cas_fetch_blob_bounded(ctx->remote, &ctx->cas, &digest,
+                                          ctx->max_input, &hit) != FCI_OK ||
         !hit) {
         return false;
     }
@@ -2380,14 +2388,14 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     int n = snprintf(job_dir, sizeof(job_dir), "%s/jobs/%llu_%llu", ctx->work_root,
                      (unsigned long long)job->id, (unsigned long long)seq);
     if (n <= 0 || (size_t)n >= sizeof(job_dir)) {
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "job path too long");
+        dw_report(ctx, job, false, NULL, NULL, 0, "job path too long");
         return;
     }
     (void)fci_remove_tree(job_dir, NULL);
     fci_err_t err;
     fci_err_clear(&err);
     if (fci_mkdir_p(job_dir, &err) != FCI_OK) {
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "job directory failed");
+        dw_report(ctx, job, false, NULL, NULL, 0, "job directory failed");
         return;
     }
     const char *in_name = archive_mode ? "input.fcia" : "input.i";
@@ -2396,13 +2404,13 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
         fci_path_join(in_path, sizeof(in_path), job_dir, in_name) != FCI_OK ||
         fci_path_join(out_path, sizeof(out_path), job_dir, "output.o") != FCI_OK ||
         fci_mkdir_p(job_tmp, &err) != FCI_OK) {
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "job path too long");
+        dw_report(ctx, job, false, NULL, NULL, 0, "job path too long");
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
 
     if (!dw_fetch_input(ctx, job, in_path)) {
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "input blob unavailable");
+        dw_report(ctx, job, false, NULL, NULL, 0, "input blob unavailable");
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
@@ -2414,7 +2422,7 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     size_t   in_len = 0U;
     if (fci_read_file(in_path, (size_t)ctx->max_input, &in_buf, &in_len, &err) != FCI_OK) {
         free(in_buf);
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "cannot read job input");
+        dw_report(ctx, job, false, NULL, NULL, 0, "cannot read job input");
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
@@ -2424,7 +2432,7 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
                                              sizeof(canon_entry))) {
 
             free(in_buf);
-            dw_report(ctx, job->id, false, NULL, NULL, 0, "unsafe archive entry path");
+            dw_report(ctx, job, false, NULL, NULL, 0, "unsafe archive entry path");
             (void)fci_remove_tree(job_dir, NULL);
             return;
         }
@@ -2436,7 +2444,7 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
                                    dw_archive_entry_check, &scan_ctx, &err) != FCI_OK ||
             !scan_ctx.found_entry) {
             free(in_buf);
-            dw_report(ctx, job->id, false, NULL, NULL, 0,
+            dw_report(ctx, job, false, NULL, NULL, 0,
                       "archive rejected or entry missing");
             (void)fci_remove_tree(job_dir, NULL);
             return;
@@ -2444,14 +2452,14 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
         if (fci_dist_archive_unpack(in_buf, in_len, src_dir, ctx->max_input,
                                     NULL, &err) != FCI_OK) {
             free(in_buf);
-            dw_report(ctx, job->id, false, NULL, NULL, 0, "archive unpack failed");
+            dw_report(ctx, job, false, NULL, NULL, 0, "archive unpack failed");
             (void)fci_remove_tree(job_dir, NULL);
             return;
         }
     } else {
         if (!fci_dist_worker_input_safe(in_buf, in_len)) {
             free(in_buf);
-            dw_report(ctx, job->id, false, NULL, NULL, 0, "input contains disallowed directive");
+            dw_report(ctx, job, false, NULL, NULL, 0, "input contains disallowed directive");
             (void)fci_remove_tree(job_dir, NULL);
             return;
         }
@@ -2466,7 +2474,7 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     if (archive_mode && canon_entry[0] == '-') {
         int an = snprintf(entry_arg_buf, sizeof(entry_arg_buf), "./%s", canon_entry);
         if (an <= 0 || (size_t)an >= sizeof(entry_arg_buf)) {
-            dw_report(ctx, job->id, false, NULL, NULL, 0, "archive entry path too long");
+            dw_report(ctx, job, false, NULL, NULL, 0, "archive entry path too long");
             (void)fci_remove_tree(job_dir, NULL);
             return;
         }
@@ -2484,7 +2492,7 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     if (!dw_build_argv(ctx, job, archive_mode, exec_in, exec_out,
                        msvc_in_buf, msvc_out_buf, cc_argv,
                        sizeof(cc_argv) / sizeof(cc_argv[0]), &cc_argc)) {
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "cannot build compiler argv");
+        dw_report(ctx, job, false, NULL, NULL, 0, "cannot build compiler argv");
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
@@ -2517,7 +2525,7 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
             bok = dw_bwrap_push(final_argv, fcap, &final_argc, cc_argv[i]);
         }
         if (!bok) {
-            dw_report(ctx, job->id, false, NULL, NULL, 0, "bwrap argv overflow");
+            dw_report(ctx, job, false, NULL, NULL, 0, "bwrap argv overflow");
             (void)fci_remove_tree(job_dir, NULL);
             return;
         }
@@ -2570,13 +2578,13 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     fci_status_t st = fci_proc_run(&spec, &res, &err);
 
     if (st != FCI_OK) {
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "compiler spawn failed");
+        dw_report(ctx, job, false, NULL, NULL, 0, "compiler spawn failed");
         fci_proc_result_free(&res);
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
     if (res.timed_out) {
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "compiler timed out");
+        dw_report(ctx, job, false, NULL, NULL, 0, "compiler timed out");
         fci_proc_result_free(&res);
         (void)fci_remove_tree(job_dir, NULL);
         return;
@@ -2588,7 +2596,7 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
             (void)fprintf(stderr, "fastci dist-worker: job %llu: %s\n%s",
                           (unsigned long long)job->id, reason, res.stderr_buf);
         }
-        dw_report(ctx, job->id, false, NULL, NULL, res.exit_code, reason);
+        dw_report(ctx, job, false, NULL, NULL, res.exit_code, reason);
         fci_proc_result_free(&res);
         (void)fci_remove_tree(job_dir, NULL);
         return;
@@ -2614,7 +2622,7 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     if (fci_stat(out_path, &fst) != FCI_OK || !fst.exists || fst.is_dir ||
         fst.is_symlink || !fci_is_regular_file(out_path) ||
         fst.size == 0U || fst.size > ctx->max_object) {
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "invalid compiler output");
+        dw_report(ctx, job, false, NULL, NULL, 0, "invalid compiler output");
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
@@ -2622,23 +2630,23 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     uint64_t     obj_bytes = 0U;
     if (fci_blake3_file(out_path, &obj_dig, &obj_bytes, &err) != FCI_OK ||
         obj_bytes == 0U || obj_bytes > ctx->max_object) {
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "cannot hash compiler output");
+        dw_report(ctx, job, false, NULL, NULL, 0, "cannot hash compiler output");
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
     char obj_hex[FCI_DIST_KEY_CAP];
     fci_digest_to_hex(&obj_dig, obj_hex);
     if (fci_cas_put_blob(&ctx->cas, &obj_dig, out_path, &err) != FCI_OK) {
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "cannot store object in CAS");
+        dw_report(ctx, job, false, NULL, NULL, 0, "cannot store object in CAS");
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
     if (fci_remote_cas_push_blob_checked(ctx->remote, &ctx->cas, &obj_dig) != FCI_OK) {
-        dw_report(ctx, job->id, false, NULL, NULL, 0, "object upload failed");
+        dw_report(ctx, job, false, NULL, NULL, 0, "object upload failed");
         (void)fci_remove_tree(job_dir, NULL);
         return;
     }
-    dw_report(ctx, job->id, true, obj_hex, stderr_hex[0] != '\0' ? stderr_hex : NULL, 0, NULL);
+    dw_report(ctx, job, true, obj_hex, stderr_hex[0] != '\0' ? stderr_hex : NULL, 0, NULL);
     (void)fci_remove_tree(job_dir, NULL);
 }
 
@@ -2698,7 +2706,7 @@ static void dw_worker_main(void *arg) {
         free(body);
         if (!parsed) {
             if (job.id != 0U) {
-                dw_report(ctx, job.id, false, NULL, NULL, 0, "invalid job payload");
+                dw_report(ctx, &job, false, NULL, NULL, 0, "invalid job payload");
             }
             dw_job_free(&job);
             continue;

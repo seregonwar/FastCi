@@ -709,7 +709,8 @@ static bool sock_drain_exact(fci_sock_t s, size_t already_have, int64_t content_
 }
 
 static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
-                             const char *dest_tmp, http_resp_info_t *info_out) {
+                             const char *dest_tmp, uint64_t max_bytes,
+                             http_resp_info_t *info_out) {
     memset(info_out, 0, sizeof(*info_out));
 
     char host_hdr[320];
@@ -799,7 +800,7 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
             return true; /* cleanly received HTTP status */
         }
 
-        if (info_out->content_length > (int64_t)RC_MAX_BODY_BYTES) {
+        if (info_out->content_length > (int64_t)max_bytes) {
             fci_sock_close(s);
             return false;
         }
@@ -855,7 +856,7 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
                 break;
             }
             if (n == 0) break;
-            if (total + (uint64_t)n > (uint64_t)RC_MAX_BODY_BYTES) {
+            if (total + (uint64_t)n > max_bytes) {
                 io_ok = false;
                 break;
             }
@@ -890,10 +891,10 @@ static bool http_get_to_file(fci_remote_cas_t *rc, const char *rel_uri,
 static bool http_put_from_file(fci_remote_cas_t *rc, const char *rel_uri,
                                const char *src_path, const char *content_type,
                                const char *blake3_hex, const char *action_mac,
-                               uint64_t *bytes_sent_out) {
+                               uint64_t max_bytes, uint64_t *bytes_sent_out) {
     fci_stat_t fst;
     if (fci_stat(src_path, &fst) != FCI_OK || !fst.exists || fst.is_dir ||
-        !fci_is_regular_file(src_path) || fst.size > (uint64_t)RC_MAX_BODY_BYTES) {
+        !fci_is_regular_file(src_path) || fst.size > max_bytes) {
         return false;
     }
 
@@ -1223,12 +1224,14 @@ static fci_status_t file_remote_path(const fci_remote_cas_t *rc, const char *kin
 static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
                             const char *kind, const char *hex, const char *ext,
                             const char *dest_tmp, char exp_blake3_out[65],
-                            char action_mac_out[65],
+                            char action_mac_out[65], uint64_t max_bytes,
                             uint64_t *bytes_out, bool *was_error) {
     if (exp_blake3_out != NULL) exp_blake3_out[0] = '\0';
     if (action_mac_out != NULL) action_mac_out[0] = '\0';
     if (bytes_out != NULL)      *bytes_out = 0;
     if (was_error != NULL)      *was_error = false;
+    uint64_t kind_cap = rc_kind_size_cap(kind);
+    uint64_t read_cap = (max_bytes > 0U && max_bytes < kind_cap) ? max_bytes : kind_cap;
 
     if (rc->scheme == FCI_REMOTE_FILE) {
         char rpath[FCI_MAX_PATH + 128U];
@@ -1239,7 +1242,7 @@ static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
         if (!fci_file_exists(rpath)) {
             return false; /* clean miss */
         }
-        uint64_t cap = rc_kind_size_cap(kind);
+        uint64_t cap = read_cap;
         if (!rc_check_regular_bounded(rpath, cap, NULL)) {
             if (was_error != NULL) *was_error = true;
             return false;
@@ -1296,7 +1299,7 @@ static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
         obj.hex       = hex;
         obj.ext       = ext;
         obj.dest_path = dest_tmp;
-        obj.max_bytes = rc_kind_size_cap(kind);
+        obj.max_bytes = read_cap;
         char tdir[FCI_MAX_PATH + 32U];
         if (local_cas != NULL) {
             (void)snprintf(tdir, sizeof(tdir), "%s/tmp", local_cas->root_dir);
@@ -1320,7 +1323,7 @@ static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
 
     if (rc->scheme == FCI_REMOTE_HTTP) {
         http_resp_info_t info;
-        if (!http_get_to_file(rc, uri, dest_tmp, &info)) {
+        if (!http_get_to_file(rc, uri, dest_tmp, read_cap, &info)) {
             if (was_error != NULL) *was_error = true;
             return false;
         }
@@ -1343,10 +1346,9 @@ static bool remote_get_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
     if (rc->scheme == FCI_REMOTE_HTTPS) {
         char tdir[FCI_MAX_PATH + 32U];
         (void)snprintf(tdir, sizeof(tdir), "%s/tmp", local_cas->root_dir);
-        uint64_t cap = rc_kind_size_cap(kind);
         return https_curl_transfer(rc, false, uri, dest_tmp, NULL, NULL,
                                    rc->has_sign_key ? action_mac_out : NULL,
-                                   tdir, cap, bytes_out);
+                                   tdir, read_cap, bytes_out);
     }
 
     return false;
@@ -1432,7 +1434,8 @@ static bool remote_put_file(fci_remote_cas_t *rc, const fci_cas_t *local_cas,
     (void)snprintf(uri, sizeof(uri), "%s/%s", kind, hex);
 
     if (rc->scheme == FCI_REMOTE_HTTP) {
-        return http_put_from_file(rc, uri, src_path, content_type, blake3_hex, action_mac, bytes_out);
+        return http_put_from_file(rc, uri, src_path, content_type, blake3_hex, action_mac,
+                                  rc_kind_size_cap(kind), bytes_out);
     }
     if (rc->scheme == FCI_REMOTE_HTTPS) {
         char tdir[FCI_MAX_PATH + 32U];
@@ -1477,7 +1480,7 @@ fci_status_t fci_remote_cas_fetch_action(fci_remote_cas_t *rc,
     char     got_mac[65];
     got_mac[0] = '\0';
     if (!remote_get_file(rc, local_cas, "ac", hex, ".json", tmp_meta, NULL,
-                         rc->has_sign_key ? got_mac : NULL, &meta_rx, &had_err)) {
+                         rc->has_sign_key ? got_mac : NULL, 0U, &meta_rx, &had_err)) {
         (void)fci_remove_file(tmp_meta);
         fci_mutex_lock(rc->mu);
         rc->stats.misses++;
@@ -1557,7 +1560,8 @@ fci_status_t fci_remote_cas_fetch_action(fci_remote_cas_t *rc,
             return FCI_OK;
         }
         bool oerr = false;
-        if (!remote_get_file(rc, local_cas, "cas", hex, ".slz", tmp_obj, NULL, NULL, &obj_rx, &oerr)) {
+        if (!remote_get_file(rc, local_cas, "cas", hex, ".slz", tmp_obj, NULL, NULL,
+                             0U, &obj_rx, &oerr)) {
             (void)fci_remove_file(tmp_obj);
             (void)fci_remove_file(tmp_meta);
             fci_mutex_lock(rc->mu);
@@ -1680,9 +1684,10 @@ void fci_remote_cas_push_action(fci_remote_cas_t *rc,
     }
 }
 
-fci_status_t fci_remote_cas_fetch_blob(fci_remote_cas_t *rc,
+static fci_status_t fetch_blob_bounded(fci_remote_cas_t *rc,
                                        const fci_cas_t *local_cas,
                                        const fci_digest_t *key,
+                                       uint64_t max_bytes,
                                        bool *hit_out) {
     if (hit_out != NULL) *hit_out = false;
     if (rc == NULL || local_cas == NULL || key == NULL) {
@@ -1701,11 +1706,22 @@ fci_status_t fci_remote_cas_fetch_blob(fci_remote_cas_t *rc,
 
     uint64_t rx      = 0;
     bool     had_err = false;
-    if (!remote_get_file(rc, local_cas, "blobs", hex, ".blob", tpath, NULL, NULL, &rx, &had_err)) {
+    if (!remote_get_file(rc, local_cas, "blobs", hex, ".blob", tpath, NULL, NULL,
+                         max_bytes, &rx, &had_err)) {
         (void)fci_remove_file(tpath);
         fci_mutex_lock(rc->mu);
         rc->stats.misses++;
         if (had_err) rc->stats.errors++;
+        fci_mutex_unlock(rc->mu);
+        return FCI_OK;
+    }
+    fci_stat_t tst;
+    uint64_t effective_cap = (max_bytes > 0U) ? max_bytes : rc_kind_size_cap("blobs");
+    if (fci_stat(tpath, &tst) != FCI_OK || !tst.exists || tst.is_dir ||
+        tst.size > effective_cap || (max_bytes > 0U && rx > max_bytes)) {
+        (void)fci_remove_file(tpath);
+        fci_mutex_lock(rc->mu);
+        rc->stats.misses++;
         fci_mutex_unlock(rc->mu);
         return FCI_OK;
     }
@@ -1740,6 +1756,21 @@ fci_status_t fci_remote_cas_fetch_blob(fci_remote_cas_t *rc,
     fci_mutex_unlock(rc->mu);
     if (hit_out != NULL) *hit_out = true;
     return FCI_OK;
+}
+
+fci_status_t fci_remote_cas_fetch_blob(fci_remote_cas_t *rc,
+                                       const fci_cas_t *local_cas,
+                                       const fci_digest_t *key,
+                                       bool *hit_out) {
+    return fetch_blob_bounded(rc, local_cas, key, 0U, hit_out);
+}
+
+fci_status_t fci_remote_cas_fetch_blob_bounded(fci_remote_cas_t *rc,
+                                               const fci_cas_t *local_cas,
+                                               const fci_digest_t *key,
+                                               uint64_t max_bytes,
+                                               bool *hit_out) {
+    return fetch_blob_bounded(rc, local_cas, key, max_bytes, hit_out);
 }
 
 static bool push_blob_internal(fci_remote_cas_t *rc,
@@ -1841,7 +1872,7 @@ static bool cc_fetch_content_blob_staged(fci_remote_cas_t *rc,
     char exp_b3[65];
     bool had_err = false;
     if (!remote_get_file(rc, local_cas, "blobs", content_hex, ".blob", tmp_out,
-                         exp_b3, NULL, rx_out, &had_err)) {
+                         exp_b3, NULL, 0U, rx_out, &had_err)) {
         (void)fci_remove_file(tmp_out);
         tmp_out[0] = '\0';
         *was_error = had_err;
@@ -1902,7 +1933,7 @@ fci_status_t fci_remote_cas_fetch_cc_action(fci_remote_cas_t *rc,
     got_mac[0] = '\0';
     if (!remote_get_file(rc, local_cas, "ac", ac_hex, ".json", tmp_meta,
                          exp_meta_b3, rc->has_sign_key ? got_mac : NULL,
-                         &meta_rx, &had_err)) {
+                         0U, &meta_rx, &had_err)) {
         (void)fci_remove_file(tmp_meta);
         fci_mutex_lock(rc->mu);
         rc->stats.misses++;
@@ -3586,7 +3617,10 @@ static void srv_handle_connection(fci_sock_t c, srv_ctx_t *ctx) {
                                 "{\"error\":\"missing action manifest signature\"}", false);
                 return;
             }
-            if (content_len > (uint64_t)RC_MAX_BODY_BYTES) {
+            uint64_t push_cap = (strcmp(route_kind, "ac") == 0)
+                                    ? (uint64_t)RC_MAX_META_BYTES
+                                    : (uint64_t)RC_MAX_BODY_BYTES;
+            if (content_len > push_cap) {
                 srv_count_error(ctx);
                 srv_send_simple(c, 413, "Payload Too Large", "{\"error\":\"body exceeds limit\"}", false);
                 return;

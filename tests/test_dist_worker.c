@@ -575,6 +575,34 @@ static void test_client_flow(const char *url) {
     EXPECT_TRUE(fci_dist_client_compile(&o, &r, &err) != FCI_OK);
 }
 
+typedef struct {
+    fci_dist_http_opts_t opts;
+    fci_dist_http_ctl_t *ctl;
+    fci_thread_t        *thread;
+    int                  requests;
+} bad_health_srv_t;
+
+static void test_bad_health_handler(const fci_dist_http_req_t *req,
+                                    fci_dist_http_resp_t *resp, void *user) {
+    (void)req;
+    int *requests = (int *)user;
+    (*requests)++;
+    const char *body = "{\"error\":\"down\"}";
+    resp->status = 500;
+    resp->body = (char *)malloc(strlen(body) + 1U);
+    if (resp->body != NULL) {
+        memcpy(resp->body, body, strlen(body) + 1U);
+        resp->body_len = strlen(body);
+    }
+}
+
+void test_bad_health_srv_main(void *arg) {
+    bad_health_srv_t *s = (bad_health_srv_t *)arg;
+    fci_err_t err;
+    fci_err_clear(&err);
+    (void)fci_dist_http_serve(&s->opts, test_bad_health_handler, &s->requests, &err);
+}
+
 static void test_client_fallbacks(const char *url) {
     char src[FCI_MAX_PATH];
     char obj[FCI_MAX_PATH];
@@ -610,6 +638,41 @@ static void test_client_fallbacks(const char *url) {
     fci_err_clear(&err);
     EXPECT_TRUE(fci_dist_client_compile(&o, &r, &err) != FCI_OK);
     EXPECT_TRUE(!fci_file_exists(obj));
+
+    /* A 5xx /healthz response must also mean "no usable scheduler" and stop the
+     * client before it preprocesses/uploads/submits anything. */
+    {
+        bad_health_srv_t srv;
+        memset(&srv, 0, sizeof(srv));
+        srv.ctl = fci_dist_http_ctl_create();
+        EXPECT_TRUE(srv.ctl != NULL);
+        srv.opts.bind_host = "127.0.0.1";
+        srv.opts.port      = 0U;
+        srv.opts.ctl       = srv.ctl;
+        srv.opts.quiet     = true;
+        srv.thread = fci_thread_create(test_bad_health_srv_main, &srv);
+        EXPECT_TRUE(srv.thread != NULL);
+        for (uint32_t i = 0U; i < 500U && !fci_dist_http_ctl_ready(srv.ctl); ++i) {
+            fci_sleep_ms(10U);
+        }
+        char bad_url[64];
+        (void)snprintf(bad_url, sizeof(bad_url), "http://127.0.0.1:%u",
+                       (unsigned)fci_dist_http_ctl_port(srv.ctl));
+        char work_bad[FCI_MAX_PATH];
+        EXPECT_TRUE(fci_path_join(work_bad, sizeof(work_bad), g_root, "bad-health-work") ==
+                      FCI_OK);
+        o.scheduler_url   = bad_url;
+        o.scheduler_token = "worker-test-token";
+        o.work_root       = work_bad;
+        (void)fci_remove_file(obj);
+        fci_err_clear(&err);
+        EXPECT_TRUE(fci_dist_client_compile(&o, &r, &err) != FCI_OK);
+        EXPECT_TRUE(!fci_file_exists(obj));
+        EXPECT_EQ_U64(srv.requests, 1);
+        fci_dist_http_ctl_stop(srv.ctl);
+        fci_thread_join(srv.thread);
+        fci_dist_http_ctl_destroy(srv.ctl);
+    }
 
     /* A scheduler without workers must fail quickly and leave the output absent. */
     svc_fixture_t empty;
@@ -921,6 +984,75 @@ static void test_worker_flow(svc_fixture_t *svc, worker_fixture_t *worker) {
     }
 
     (void)worker;
+}
+
+static bool upload_bytes(const uint8_t *buf, size_t len,
+                         char out_hex[FCI_DIST_KEY_CAP]);
+
+static void test_oversized_input_not_committed_to_worker_cas(void) {
+    svc_fixture_t svc;
+    if (!start_service(&svc)) {
+        EXPECT_TRUE(false);
+        return;
+    }
+    char url[64];
+    (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u",
+                   (unsigned)fci_dist_http_ctl_port(svc.ctl));
+
+    worker_fixture_t w;
+    memset(&w, 0, sizeof(w));
+    w.ctl = fci_dist_http_ctl_create();
+    EXPECT_TRUE(w.ctl != NULL);
+    if (w.ctl == NULL) {
+        stop_service(&svc);
+        return;
+    }
+    EXPECT_TRUE(fci_path_join(w.work_root, sizeof(w.work_root), g_root,
+                              "oversize_worker") == FCI_OK);
+    w.opts.scheduler_url    = url;
+    w.opts.scheduler_token  = "worker-test-token";
+    w.opts.cas_url          = g_remote_url;
+    w.opts.worker_id        = "worker-oversize";
+    w.opts.compiler_path    = FASTCI_FAKE_CC;
+    w.opts.compiler_id      = g_compiler_id;
+    w.opts.work_root        = w.work_root;
+    w.opts.slots            = 1U;
+    w.opts.poll_interval_ms = 20U;
+    w.opts.http_timeout_ms  = 3000U;
+    w.opts.max_input_bytes  = 16U;
+    w.opts.ctl              = w.ctl;
+    w.opts.quiet            = true;
+    w.thread = fci_thread_create(worker_thread_main, &w);
+    EXPECT_TRUE(w.thread != NULL);
+    if (w.thread == NULL) {
+        fci_dist_http_ctl_destroy(w.ctl);
+        stop_service(&svc);
+        return;
+    }
+
+    fci_dist_http_client_t c;
+    EXPECT_TRUE(make_client(&svc, &c));
+    char big[33];
+    memset(big, 'B', 32U);
+    big[32] = '\0';
+    char input_hex[FCI_DIST_KEY_CAP];
+    EXPECT_TRUE(upload_bytes((const uint8_t *)big, 32U, input_hex));
+    uint64_t id = 0U;
+    EXPECT_STATUS(submit_job(&svc, &c, input_hex, "c", NULL, 0U, 10000U, &id), 200);
+    char *body = wait_state(&c, id, "failed", 30000U);
+    EXPECT_TRUE(body != NULL);
+    if (body != NULL) {
+        EXPECT_TRUE(json_has(body, "input blob unavailable"));
+        free(body);
+    }
+    char blob_path[FCI_MAX_PATH + 128U];
+    char shard[3] = { input_hex[0], input_hex[1], '\0' };
+    (void)snprintf(blob_path, sizeof(blob_path), "%s/cas/blobs/%s/%s.blob",
+                   w.work_root, shard, input_hex);
+    EXPECT_TRUE(!fci_file_exists(blob_path));
+
+    stop_worker(&w);
+    stop_service(&svc);
 }
 
 static void test_set_env_var(const char *k, const char *v) {
@@ -1516,6 +1648,7 @@ int main(void) {
     test_ccache_hook(url);
     test_phase2_archive_msvc_and_rust_e2e(&svc, url);
     stop_worker(&worker);
+    test_oversized_input_not_committed_to_worker_cas();
     test_phase3_sandbox_modes(url);
     stop_service(&svc);
     test_set_env_var("FASTCI_DIST_TOKEN",     NULL);

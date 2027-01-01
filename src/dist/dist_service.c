@@ -282,14 +282,50 @@ static bool svc_query_next(const char *query, char out[FCI_DIST_WORKER_ID_CAP],
     return true;
 }
 
-static bool svc_query_wait_ms(const char *query, uint32_t *wait_ms_out) {
+static bool svc_query_get(const char *query, uint32_t *wait_ms_out,
+                          char request_key[FCI_DIST_KEY_CAP],
+                          bool *has_request_key_out) {
     static const char wait_pfx[] = "wait_ms=";
+    static const char key_pfx[]  = "request_key=";
     if (wait_ms_out != NULL) *wait_ms_out = 0U;
+    if (request_key != NULL) request_key[0] = '\0';
+    if (has_request_key_out != NULL) *has_request_key_out = false;
     if (query == NULL || query[0] == '\0') return true;
-    if (strncmp(query, wait_pfx, sizeof(wait_pfx) - 1U) != 0) return false;
-    uint32_t w = 0U;
-    if (!svc_parse_wait_ms_val(query + sizeof(wait_pfx) - 1U, &w)) return false;
-    if (wait_ms_out != NULL) *wait_ms_out = w;
+    bool saw_wait = false;
+    bool saw_key  = false;
+    const char *p = query;
+    while (*p != '\0') {
+        const char *amp = strchr(p, '&');
+        size_t len = (amp != NULL) ? (size_t)(amp - p) : strlen(p);
+        if (len == 0U) return false;
+        if (len > sizeof(wait_pfx) - 1U &&
+            strncmp(p, wait_pfx, sizeof(wait_pfx) - 1U) == 0) {
+            if (saw_wait) return false;
+            char val[16];
+            size_t vlen = len - (sizeof(wait_pfx) - 1U);
+            if (vlen == 0U || vlen >= sizeof(val)) return false;
+            memcpy(val, p + sizeof(wait_pfx) - 1U, vlen);
+            val[vlen] = '\0';
+            uint32_t w = 0U;
+            if (!svc_parse_wait_ms_val(val, &w)) return false;
+            if (wait_ms_out != NULL) *wait_ms_out = w;
+            saw_wait = true;
+        } else if (len > sizeof(key_pfx) - 1U &&
+                   strncmp(p, key_pfx, sizeof(key_pfx) - 1U) == 0) {
+            if (saw_key || request_key == NULL) return false;
+            size_t vlen = len - (sizeof(key_pfx) - 1U);
+            if (vlen != 64U || vlen >= (size_t)FCI_DIST_KEY_CAP) return false;
+            memcpy(request_key, p + sizeof(key_pfx) - 1U, vlen);
+            request_key[vlen] = '\0';
+            if (!fci_is_hex64(request_key)) return false;
+            if (has_request_key_out != NULL) *has_request_key_out = true;
+            saw_key = true;
+        } else {
+            return false;
+        }
+        if (amp == NULL) break;
+        p = amp + 1U;
+    }
     return true;
 }
 
@@ -630,6 +666,14 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
         svc_error(resp, 400, "invalid worker_id");
         return;
     }
+    char result_request_key[FCI_DIST_KEY_CAP];
+    if (!svc_get_str(root, "request_key", result_request_key,
+                     sizeof(result_request_key), false) ||
+        !fci_is_hex64(result_request_key)) {
+        json_arena_destroy(ja);
+        svc_error(resp, 400, "invalid request_key");
+        return;
+    }
 
     char reason[SVC_MAX_REASON];
     JsonValue *err_v = NULL;
@@ -651,8 +695,8 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
                 return;
             }
         }
-        rc = fci_dist_sched_fail(ctx->sched, worker_id, job_id, reason,
-                                 svc_now_ms());
+        rc = fci_dist_sched_fail_key(ctx->sched, worker_id, job_id,
+                                     result_request_key, reason, svc_now_ms());
     } else {
         int64_t exit_code = 0;
         if (!svc_get_i64(root, "exit_code", &exit_code) ||
@@ -664,8 +708,8 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
         if (exit_code != 0) {
             char msg[64];
             (void)snprintf(msg, sizeof(msg), "compiler exited %d", (int)exit_code);
-            rc = fci_dist_sched_fail(ctx->sched, worker_id, job_id, msg,
-                                     svc_now_ms());
+            rc = fci_dist_sched_fail_key(ctx->sched, worker_id, job_id,
+                                         result_request_key, msg, svc_now_ms());
         } else {
             char object_key[FCI_DIST_KEY_CAP];
             char stderr_key[FCI_DIST_KEY_CAP];
@@ -685,9 +729,10 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
                     return;
                 }
             }
-            rc = fci_dist_sched_complete_ex(ctx->sched, worker_id, job_id, object_key,
-                                            stderr_key[0] != '\0' ? stderr_key : NULL,
-                                            0, svc_now_ms());
+            rc = fci_dist_sched_complete_key(ctx->sched, worker_id, job_id,
+                                             result_request_key, object_key,
+                                             stderr_key[0] != '\0' ? stderr_key : NULL,
+                                             0, svc_now_ms());
         }
     }
     json_arena_destroy(ja);
@@ -711,7 +756,10 @@ static void svc_handle_result(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
 static void svc_handle_get(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
                            uint64_t job_id, fci_dist_http_resp_t *resp) {
     uint32_t wait_ms = 0U;
-    if (!svc_query_wait_ms(req->query, &wait_ms)) {
+    char     query_request_key[FCI_DIST_KEY_CAP];
+    bool     has_query_request_key = false;
+    if (!svc_query_get(req->query, &wait_ms, query_request_key,
+                       &has_query_request_key)) {
         svc_error(resp, 400, "invalid query");
         return;
     }
@@ -733,6 +781,11 @@ static void svc_handle_get(svc_ctx_t *ctx, const fci_dist_http_req_t *req,
         rc = fci_dist_sched_get(ctx->sched, job_id, svc_now_ms(), &view);
         if (rc != FCI_DIST_OK) {
             svc_error(resp, 404, "job not found");
+            return;
+        }
+        if (has_query_request_key &&
+            strcmp(view.request_key, query_request_key) != 0) {
+            svc_error(resp, 409, "job request key mismatch");
             return;
         }
         bool terminal = (view.state == FCI_DIST_JOB_DONE ||
@@ -1222,6 +1275,20 @@ fci_status_t fci_dist_service_serve(const fci_dist_service_opts_t *opts,
             return st;
         }
     }
+
+    /* Seed the id high-water mark from wall-clock time + randomness so a
+     * restarted service never immediately hands out ids from a previous run
+     * (even when no state file survived). IDs stay positive int64 values. */
+    uint8_t rnd[8];
+    fci_random_bytes(rnd, sizeof(rnd));
+    uint64_t r = 0U;
+    for (size_t ri = 0U; ri < sizeof(rnd); ++ri) {
+        r = (r << 8) | (uint64_t)rnd[ri];
+    }
+    uint64_t id_seed = ((uint64_t)fci_wall_time_ms() << 19) ^ (r & ((1ULL << 19) - 1ULL));
+    id_seed &= 0x7FFFFFFFFFFFFFFFULL;
+    if (id_seed < 1024U) id_seed = 1024U;
+    fci_dist_sched_seed_ids(ctx.sched, id_seed);
 
     fci_dist_http_ctl_t *owned_ctl = NULL;
     fci_dist_http_ctl_t *ctl = opts->ctl;

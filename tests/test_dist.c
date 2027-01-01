@@ -1206,6 +1206,140 @@ static void test_audit_regressions_128(void) {
     (void)fci_remove_tree(root, NULL);
 }
 
+static void test_audit_state_keys_and_size(void) {
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *k_comp =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *k_in =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const char *k_obj =
+        "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    fci_dist_caps_t caps;
+    make_caps(&caps, "linux", "x86_64", k_comp);
+
+    /* Request-key bound completion/failure rejects stale results. */
+    fci_dist_sched_t *s = make_sched(16U, 2U, 60000U, 60000U);
+    EXPECT_TRUE(s != NULL);
+    if (s != NULL) {
+        char req[FCI_DIST_KEY_CAP], wrong[FCI_DIST_KEY_CAP];
+        make_key(req, 'a');
+        make_key(wrong, 'f');
+        uint64_t id = 0U;
+        EXPECT_RC(fci_dist_sched_register_worker(s, "w1", &caps, 1U, 0), FCI_DIST_OK);
+        EXPECT_RC(fci_dist_sched_submit(s, &caps, req, k_in, 5000U, 0, &id), FCI_DIST_OK);
+        fci_dist_job_view_t v;
+        EXPECT_RC(fci_dist_sched_next_job(s, "w1", 1, &v), FCI_DIST_OK);
+        EXPECT_TRUE(strcmp(v.request_key, req) == 0);
+        EXPECT_RC(fci_dist_sched_complete_key(s, "w1", id, wrong, k_obj, NULL, 0, 2),
+                  FCI_DIST_BAD_STATE);
+        EXPECT_RC(fci_dist_sched_fail_key(s, "w1", id, wrong, "stale", 2),
+                  FCI_DIST_BAD_STATE);
+        EXPECT_RC(fci_dist_sched_get(s, id, 2, &v), FCI_DIST_OK);
+        EXPECT_EQ_U64(v.state, FCI_DIST_JOB_RUNNING);
+        EXPECT_RC(fci_dist_sched_complete_key(s, "w1", id, req, k_obj, NULL, 0, 3),
+                  FCI_DIST_OK);
+        EXPECT_RC(fci_dist_sched_get(s, id, 3, &v), FCI_DIST_OK);
+        EXPECT_EQ_U64(v.state, FCI_DIST_JOB_DONE);
+        fci_dist_sched_destroy(s);
+    }
+
+    /* Seeding raises the id high-water mark past old ids. */
+    fci_dist_sched_t *s_seed = make_sched(8U, 1U, 60000U, 60000U);
+    EXPECT_TRUE(s_seed != NULL);
+    if (s_seed != NULL) {
+        char req[FCI_DIST_KEY_CAP];
+        make_key(req, '1');
+        uint64_t id = 0U;
+        fci_dist_sched_seed_ids(s_seed, 5000000000ULL);
+        EXPECT_RC(fci_dist_sched_submit(s_seed, &caps, req, k_in, 5000U, 0, &id),
+                  FCI_DIST_OK);
+        EXPECT_TRUE(id >= 5000000000ULL);
+        fci_dist_sched_destroy(s_seed);
+    }
+
+    /* Loading state with a fresh and an already-expired duplicate-key job must
+     * not reject the whole snapshot. */
+    char root[FCI_MAX_PATH], snap[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_dist_audit_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_TRUE(fci_mkdir_p(root, &err) == FCI_OK);
+    EXPECT_TRUE(fci_path_join(snap, sizeof(snap), root, "dup.json") == FCI_OK);
+    char json[4096];
+    (void)snprintf(json, sizeof(json),
+        "{\"version\":1,\"next_job_id\":3,\"jobs\":["
+        "{\"id\":1,\"state\":\"pending\",\"os\":\"linux\",\"arch\":\"x86_64\","
+        "\"compiler_id\":\"%s\",\"request_key\":\"%s\",\"input_key\":\"%s\","
+        "\"object_key\":\"\",\"lang\":\"c\",\"input_mode\":\"preproc\","
+        "\"entry_path\":\"\",\"args\":[],\"exit_code\":0,\"error\":\"\","
+        "\"timeout_ms\":5000,\"remaining_ms\":1000,\"age_ms\":0},"
+        "{\"id\":2,\"state\":\"pending\",\"os\":\"linux\",\"arch\":\"x86_64\","
+        "\"compiler_id\":\"%s\",\"request_key\":\"%s\",\"input_key\":\"%s\","
+        "\"object_key\":\"\",\"lang\":\"c\",\"input_mode\":\"preproc\","
+        "\"entry_path\":\"\",\"args\":[],\"exit_code\":0,\"error\":\"\","
+        "\"timeout_ms\":5000,\"remaining_ms\":0,\"age_ms\":0}]}",
+        k_comp, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        k_in, k_comp,
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", k_in);
+    EXPECT_TRUE(fci_write_file_atomic(snap, json, strlen(json), 0644U, &err) == FCI_OK);
+    fci_dist_sched_t *s_dup = make_sched(8U, 1U, 60000U, 60000U);
+    EXPECT_TRUE(s_dup != NULL);
+    if (s_dup != NULL) {
+        EXPECT_RC(fci_dist_sched_load(s_dup, snap, 100, &err), FCI_OK);
+        fci_dist_job_view_t v1, v2;
+        EXPECT_RC(fci_dist_sched_get(s_dup, 1U, 100, &v1), FCI_DIST_OK);
+        EXPECT_RC(fci_dist_sched_get(s_dup, 2U, 100, &v2), FCI_DIST_OK);
+        EXPECT_EQ_U64(v1.state, FCI_DIST_JOB_PENDING);
+        EXPECT_EQ_U64(v2.state, FCI_DIST_JOB_EXPIRED);
+        fci_dist_sched_destroy(s_dup);
+    }
+    (void)fci_remove_tree(root, NULL);
+
+    /* A state exceeding the loader's 16 MiB cap must fail without replacing a
+     * previously valid snapshot. */
+    char root2[FCI_MAX_PATH], state_path[FCI_MAX_PATH];
+    (void)snprintf(root2, sizeof(root2), ".fastci_t_dist_bigstate_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_TRUE(fci_mkdir_p(root2, &err) == FCI_OK);
+    EXPECT_TRUE(fci_path_join(state_path, sizeof(state_path), root2, "state.json") == FCI_OK);
+    static const char k_prev[] = "previous-valid-state";
+    EXPECT_TRUE(fci_write_file_atomic(state_path, k_prev, sizeof(k_prev) - 1U, 0600U, &err) ==
+                  FCI_OK);
+    fci_dist_sched_t *s_big = make_sched(FCI_DIST_MAX_JOBS, 1U, 60000U, 60000U);
+    EXPECT_TRUE(s_big != NULL);
+    if (s_big != NULL) {
+        char     arg[480];
+        memset(arg, 'X', sizeof(arg) - 1U);
+        arg[sizeof(arg) - 1U] = '\0';
+        const char *args[16];
+        for (size_t ai = 0; ai < 16U; ++ai) args[ai] = arg;
+        uint32_t submitted = 0U;
+        for (uint32_t i = 0U; i < 2400U; ++i) {
+            char inhex[FCI_DIST_KEY_CAP];
+            char req[FCI_DIST_KEY_CAP];
+            (void)snprintf(inhex, sizeof(inhex), "%064llx", (unsigned long long)(i + 1U));
+            fci_dist_request_key(&caps, "c", inhex, args, 16U, req);
+            uint64_t id = 0U;
+            if (fci_dist_sched_submit_ex(s_big, &caps, "c", req, inhex, args, 16U,
+                                         60000U, 0, &id) != FCI_DIST_OK) {
+                break;
+            }
+            submitted++;
+        }
+        EXPECT_TRUE(submitted >= 2200U);
+        fci_err_clear(&err);
+        EXPECT_TRUE(fci_dist_sched_save(s_big, state_path, 1, &err) != FCI_OK);
+        uint8_t *cur = NULL;
+        size_t   cur_len = 0U;
+        EXPECT_EQ_U64(fci_read_file(state_path, 64U, &cur, &cur_len, &err), FCI_OK);
+        EXPECT_TRUE(cur != NULL && cur_len == sizeof(k_prev) - 1U &&
+                    memcmp(cur, k_prev, cur_len) == 0);
+        free(cur);
+        fci_dist_sched_destroy(s_big);
+    }
+    (void)fci_remove_tree(root2, NULL);
+}
+
 int main(void) {
     test_lifecycle();
     test_capability_mismatch();
@@ -1226,6 +1360,7 @@ int main(void) {
     test_dist_archive();
     test_v3_keys_quotas_stats_and_persistence();
     test_audit_regressions_128();
+    test_audit_state_keys_and_size();
     if (g_failures != 0) {
         fprintf(stderr, "dist scheduler tests: %d failure(s)\n", g_failures);
         return 1;

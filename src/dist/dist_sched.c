@@ -447,6 +447,13 @@ void fci_dist_sched_destroy(fci_dist_sched_t *s) {
     free(s);
 }
 
+void fci_dist_sched_seed_ids(fci_dist_sched_t *s, uint64_t next_id) {
+    if (s == NULL || next_id == 0U) return;
+    fci_mutex_lock(s->mu);
+    if (next_id > s->next_job_id) s->next_job_id = next_id;
+    fci_mutex_unlock(s->mu);
+}
+
 fci_dist_rc_t fci_dist_sched_set_quotas(fci_dist_sched_t *s,
                                         const fci_dist_quotas_t *quotas) {
     if (s == NULL || quotas == NULL) return FCI_DIST_INVAL;
@@ -716,12 +723,14 @@ fci_dist_rc_t fci_dist_sched_next_job(fci_dist_sched_t *s, const char *worker_id
     return FCI_DIST_OK;
 }
 
-fci_dist_rc_t fci_dist_sched_complete_ex(fci_dist_sched_t *s, const char *worker_id,
-                                         uint64_t job_id, const char *object_key,
-                                         const char *stderr_key, int exit_code,
-                                         int64_t now_ms) {
+static fci_dist_rc_t dist_complete_checked(fci_dist_sched_t *s, const char *worker_id,
+                                           uint64_t job_id, const char *request_key,
+                                           bool require_key, const char *object_key,
+                                           const char *stderr_key, int exit_code,
+                                           int64_t now_ms) {
     if (s == NULL || worker_id == NULL || worker_id[0] == '\0' ||
         !fci_is_hex64(object_key) ||
+        (require_key && (request_key == NULL || !fci_is_hex64(request_key))) ||
         (stderr_key != NULL && stderr_key[0] != '\0' && !fci_is_hex64(stderr_key))) {
         return FCI_DIST_INVAL;
     }
@@ -732,6 +741,10 @@ fci_dist_rc_t fci_dist_sched_complete_ex(fci_dist_sched_t *s, const char *worker
         return FCI_DIST_NOT_FOUND;
     }
     dist_job_t *j = &s->jobs[idx];
+    if (require_key && strcmp(j->request_key, request_key) != 0) {
+        fci_mutex_unlock(s->mu);
+        return FCI_DIST_BAD_STATE;
+    }
     if (j->state == FCI_DIST_JOB_DONE) {
         fci_mutex_unlock(s->mu);
         return FCI_DIST_DUPLICATE;
@@ -782,6 +795,22 @@ fci_dist_rc_t fci_dist_sched_complete_ex(fci_dist_sched_t *s, const char *worker
     return FCI_DIST_OK;
 }
 
+fci_dist_rc_t fci_dist_sched_complete_ex(fci_dist_sched_t *s, const char *worker_id,
+                                         uint64_t job_id, const char *object_key,
+                                         const char *stderr_key, int exit_code,
+                                         int64_t now_ms) {
+    return dist_complete_checked(s, worker_id, job_id, NULL, false, object_key,
+                                 stderr_key, exit_code, now_ms);
+}
+
+fci_dist_rc_t fci_dist_sched_complete_key(fci_dist_sched_t *s, const char *worker_id,
+                                          uint64_t job_id, const char *request_key,
+                                          const char *object_key, const char *stderr_key,
+                                          int exit_code, int64_t now_ms) {
+    return dist_complete_checked(s, worker_id, job_id, request_key, true, object_key,
+                                 stderr_key, exit_code, now_ms);
+}
+
 fci_dist_rc_t fci_dist_sched_complete(fci_dist_sched_t *s, const char *worker_id,
                                       uint64_t job_id, const char *object_key,
                                       int exit_code, int64_t now_ms) {
@@ -789,9 +818,12 @@ fci_dist_rc_t fci_dist_sched_complete(fci_dist_sched_t *s, const char *worker_id
                                       exit_code, now_ms);
 }
 
-fci_dist_rc_t fci_dist_sched_fail(fci_dist_sched_t *s, const char *worker_id,
-                                  uint64_t job_id, const char *reason, int64_t now_ms) {
-    if (s == NULL || worker_id == NULL || worker_id[0] == '\0') {
+static fci_dist_rc_t dist_fail_checked(fci_dist_sched_t *s, const char *worker_id,
+                                       uint64_t job_id, const char *request_key,
+                                       bool require_key, const char *reason,
+                                       int64_t now_ms) {
+    if (s == NULL || worker_id == NULL || worker_id[0] == '\0' ||
+        (require_key && (request_key == NULL || !fci_is_hex64(request_key)))) {
         return FCI_DIST_INVAL;
     }
     fci_mutex_lock(s->mu);
@@ -801,6 +833,10 @@ fci_dist_rc_t fci_dist_sched_fail(fci_dist_sched_t *s, const char *worker_id,
         return FCI_DIST_NOT_FOUND;
     }
     dist_job_t *j = &s->jobs[idx];
+    if (require_key && strcmp(j->request_key, request_key) != 0) {
+        fci_mutex_unlock(s->mu);
+        return FCI_DIST_BAD_STATE;
+    }
     if (j->state != FCI_DIST_JOB_RUNNING || !j->has_worker ||
         j->worker_idx >= s->max_workers ||
         !s->workers[j->worker_idx].active ||
@@ -818,6 +854,17 @@ fci_dist_rc_t fci_dist_sched_fail(fci_dist_sched_t *s, const char *worker_id,
                          reason != NULL ? reason : "worker failure", now_ms);
     fci_mutex_unlock(s->mu);
     return FCI_DIST_OK;
+}
+
+fci_dist_rc_t fci_dist_sched_fail(fci_dist_sched_t *s, const char *worker_id,
+                                  uint64_t job_id, const char *reason, int64_t now_ms) {
+    return dist_fail_checked(s, worker_id, job_id, NULL, false, reason, now_ms);
+}
+
+fci_dist_rc_t fci_dist_sched_fail_key(fci_dist_sched_t *s, const char *worker_id,
+                                      uint64_t job_id, const char *request_key,
+                                      const char *reason, int64_t now_ms) {
+    return dist_fail_checked(s, worker_id, job_id, request_key, true, reason, now_ms);
 }
 
 fci_dist_rc_t fci_dist_sched_get(const fci_dist_sched_t *s, uint64_t job_id,
@@ -1134,6 +1181,12 @@ fci_status_t fci_dist_sched_save(const fci_dist_sched_t *s, const char *path,
     if (copy == NULL) {
         return fci_err_set(err, FCI_ERR_NOMEM, "dist_sched_save: serialize failed");
     }
+    /* Never replace a loadable snapshot with one the loader would reject. */
+    if (out_len > 16U * 1024U * 1024U) {
+        free(copy);
+        return fci_err_set(err, FCI_ERR_LIMIT,
+                           "dist_sched_save: state exceeds maximum size");
+    }
     fci_status_t wst = fci_write_file_atomic(path, copy, out_len, 0600U, err);
     free(copy);
     return wst;
@@ -1329,9 +1382,32 @@ fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
             break;
         }
 
-        bool tmp_active_key = (jst == FCI_DIST_JOB_PENDING ||
-                               jst == FCI_DIST_JOB_RUNNING ||
-                               jst == FCI_DIST_JOB_DONE);
+        /* Compute the post-restart state before duplicate-key validation so an
+         * already-expired job does not conflict with a fresh job for the same
+         * request_key. */
+        fci_dist_job_state_t eff_state = jst;
+        if (jst == FCI_DIST_JOB_PENDING || jst == FCI_DIST_JOB_RUNNING) {
+            if (rem_ms <= 0 || rem_ms > (int64_t)FCI_DIST_MAX_JOB_TTL_MS ||
+                now_ms > INT64_MAX - rem_ms) {
+                eff_state = FCI_DIST_JOB_EXPIRED;
+            } else {
+                eff_state = FCI_DIST_JOB_PENDING;
+            }
+        }
+
+        /* Persisted terminal jobs past TTL are pruned during reload; jobs that
+         * just expired because of restart downtime are retained for their
+         * normal error reporting/lookup path. */
+        if ((jst == FCI_DIST_JOB_DONE || jst == FCI_DIST_JOB_FAILED ||
+             jst == FCI_DIST_JOB_EXPIRED) &&
+            (uint64_t)age_ms > s->job_ttl_ms) {
+            dist_free_job_args(&tmp);
+            continue;
+        }
+
+        bool tmp_active_key = (eff_state == FCI_DIST_JOB_PENDING ||
+                               eff_state == FCI_DIST_JOB_RUNNING ||
+                               eff_state == FCI_DIST_JOB_DONE);
         for (uint32_t prev = 0U; prev < loaded_count; ++prev) {
             if (loaded[prev].id == (uint64_t)id) {
                 dist_free_job_args(&tmp);
@@ -1350,14 +1426,6 @@ fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
         }
         if (!parse_ok) break;
 
-        /* Terminal jobs past TTL are pruned during reload. */
-        if ((jst == FCI_DIST_JOB_DONE || jst == FCI_DIST_JOB_FAILED ||
-             jst == FCI_DIST_JOB_EXPIRED) &&
-            (uint64_t)age_ms > s->job_ttl_ms) {
-            dist_free_job_args(&tmp);
-            continue;
-        }
-
         tmp.used       = true;
         tmp.id         = (uint64_t)id;
         tmp.exit_code  = (int)exit_code;
@@ -1366,8 +1434,7 @@ fci_status_t fci_dist_sched_load(fci_dist_sched_t *s, const char *path,
 
         if (jst == FCI_DIST_JOB_PENDING || jst == FCI_DIST_JOB_RUNNING) {
             /* Re-queue interrupted RUNNING jobs as PENDING with remaining budget. */
-            if (rem_ms <= 0 || rem_ms > (int64_t)FCI_DIST_MAX_JOB_TTL_MS ||
-                now_ms > INT64_MAX - rem_ms) {
+            if (eff_state == FCI_DIST_JOB_EXPIRED) {
                 tmp.state        = FCI_DIST_JOB_EXPIRED;
                 tmp.submitted_ms = now_ms;
                 tmp.deadline_ms  = now_ms;
