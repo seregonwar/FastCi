@@ -1146,4 +1146,45 @@ mod tests {
         assert_eq!(graph.total_jobs, MAX_GRAPH_JOBS + 5);
         assert_eq!(graph.nodes.len(), MAX_GRAPH_JOBS);
     }
+
+    #[test]
+    fn max_schema_manifest_is_parsed_and_graphed_within_bounds() {
+        let mut jobs = Vec::with_capacity(1024);
+        for index in 0..1024 {
+            let mut job = serde_json::json!({
+                "id": format!("job-{index:04}"),
+                "cmd": ["cc", "-c", format!("src/{index}.c")],
+                "inputs": [format!("src/{index}.c")],
+                "outputs": [format!("out/{index}.o")]
+            });
+            if index > 0 {
+                job["needs"] = serde_json::json!([format!("job-{:04}", index - 1)]);
+            }
+            jobs.push(job);
+        }
+        let text = serde_json::json!({"name": "huge", "jobs": jobs}).to_string();
+        let started = std::time::Instant::now();
+        let manifest = parse_manifest(&text).unwrap();
+        assert_eq!(manifest.jobs.len(), 1024);
+        let graph = build_graph(&manifest, Path::new("."));
+        let elapsed = started.elapsed();
+        assert!(graph.truncated);
+        assert_eq!(graph.total_jobs, 1024);
+        assert_eq!(
+            graph.nodes.iter().filter(|node| node.is_job()).count(),
+            MAX_GRAPH_JOBS
+        );
+        assert!(graph.nodes.len() <= MAX_GRAPH_JOBS + MAX_GRAPH_FILES);
+        assert_eq!(graph.nodes.len(), MAX_GRAPH_JOBS + MAX_GRAPH_FILES);
+        assert!(graph.edges.len() < 2000);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "parsing + graphing 1024 jobs took {elapsed:?}"
+        );
+        eprintln!(
+            "1024-job manifest parsed and graphed in {elapsed:?}: {} nodes, {} edges",
+            graph.nodes.len(),
+            graph.edges.len()
+        );
+    }
 }

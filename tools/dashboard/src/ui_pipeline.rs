@@ -190,7 +190,7 @@ pub(crate) fn render_graph(
                 .as_ref()
                 .map(|local| local.path.display().to_string())
                 .unwrap_or_default();
-            let init = app.fastci_init.as_ref().filter(|init| init.repo == repo);
+            let init = app.fastci_init_status(&repo);
             let mut body = vec![paragraph(
                 "This clone has no fastci.json manifest yet. Add one describing the jobs, inputs and outputs to see its real build graph here.",
                 palette.ink2,
@@ -210,7 +210,7 @@ pub(crate) fn render_graph(
                 palette.ink3,
             ));
             let mut actions: Vec<AnyElement> = Vec::new();
-            match init.map(|init| &init.status) {
+            match init {
                 Some(FastCiInitStatus::Running) => {
                     body.push(
                         div()
@@ -284,8 +284,12 @@ pub(crate) fn render_graph(
             let selected = pipeline.selected_node.as_deref();
             let connected = selected.map(|id| graph.connected_to(id));
             let mut children: Vec<AnyElement> = Vec::new();
-            if let Some(notice) = &app.pipeline_notice {
-                children.push(render_pipeline_notice(notice, palette, cx));
+            if let Some(notice) = app
+                .pipeline_notice
+                .as_ref()
+                .filter(|notice| notice.repo == repo)
+            {
+                children.push(render_pipeline_notice(&notice.message, palette, cx));
             }
             children.push(render_graph_header(
                 graph,
@@ -914,5 +918,70 @@ pub(crate) fn graph_header_subtitle(app: &DashboardApp) -> String {
     match app.state.current_scope() {
         Some((_login, repo)) => format!("{repo} · fastci.json pipeline"),
         None => "Select a local project".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_stays_finite_and_bounded_for_max_size_graphs() {
+        let mut nodes = Vec::new();
+        for row in 0..256 {
+            nodes.push(PipelineNode {
+                id: format!("file:{row}"),
+                kind: PipelineNodeKind::File { produced: false },
+                label: format!("file-{row}.c"),
+                subtitle: "input · present".into(),
+                detail: Vec::new(),
+                column: 0,
+                row,
+                exists: Some(true),
+                missing_inputs: 0,
+            });
+        }
+        for row in 0..160 {
+            nodes.push(PipelineNode {
+                id: format!("job:{row}"),
+                kind: PipelineNodeKind::Job { cacheable: true },
+                label: format!("job-{row}"),
+                subtitle: "cacheable".into(),
+                detail: Vec::new(),
+                column: 1,
+                row,
+                exists: None,
+                missing_inputs: 0,
+            });
+        }
+        let graph = PipelineGraph {
+            name: Some("huge".into()),
+            cache_dir: None,
+            remote_cache: None,
+            verify_inputs: None,
+            nodes,
+            edges: Vec::new(),
+            columns: 2,
+            total_jobs: 1024,
+            cacheable_jobs: 160,
+            uncached_jobs: 0,
+            file_count: 256,
+            present_files: 256,
+            missing_files: 0,
+            missing_inputs: 0,
+            truncated: true,
+        };
+        let layout = layout_graph(&graph);
+        assert_eq!(layout.positions.len(), 416);
+        assert!(layout.width.is_finite() && layout.width > 0.0);
+        assert!(layout.width < 1000.0);
+        assert!(layout.height.is_finite() && layout.height > 0.0);
+        assert!(layout.height > 256.0 * NODE_HEIGHT * 0.9);
+        for node in &graph.nodes {
+            let &(x, y) = layout.positions.get(&node.id).unwrap();
+            assert!(x >= 0.0 && y >= 0.0);
+            assert!(x + NODE_WIDTH <= layout.width);
+            assert!(y + NODE_HEIGHT <= layout.height);
+        }
     }
 }

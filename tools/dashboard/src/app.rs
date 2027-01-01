@@ -56,9 +56,9 @@ pub(crate) enum FastCiInitStatus {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct FastCiInitView {
+pub(crate) struct PipelineNotice {
     pub repo: String,
-    pub status: FastCiInitStatus,
+    pub message: String,
 }
 
 pub(crate) type FastCiInitRunner = Arc<dyn Fn(&Path) -> Result<String, String> + Send + Sync>;
@@ -105,8 +105,8 @@ pub struct DashboardApp {
     pub(crate) fleet_activity_open: bool,
     pub(crate) pipeline: Option<PipelineView>,
     pipeline_generation: u64,
-    pub(crate) fastci_init: Option<FastCiInitView>,
-    pub(crate) pipeline_notice: Option<String>,
+    pub(crate) fastci_init: HashMap<String, FastCiInitStatus>,
+    pub(crate) pipeline_notice: Option<PipelineNotice>,
     fastci_init_runner: FastCiInitRunner,
     pub(crate) fleet_program_input: Entity<FilterInput>,
     pub(crate) fleet_args_input: Entity<FilterInput>,
@@ -193,7 +193,7 @@ impl DashboardApp {
             fleet_activity_open: false,
             pipeline: None,
             pipeline_generation: 0,
-            fastci_init: None,
+            fastci_init: HashMap::new(),
             pipeline_notice: None,
             fastci_init_runner: Arc::new(crate::fastci_cli::run_init),
             fleet_program_input,
@@ -378,6 +378,10 @@ impl DashboardApp {
         }
     }
 
+    pub(crate) fn fastci_init_status(&self, repo: &str) -> Option<&FastCiInitStatus> {
+        self.fastci_init.get(&repo.to_lowercase())
+    }
+
     #[cfg(test)]
     pub(crate) fn set_fastci_init_runner(&mut self, runner: FastCiInitRunner) {
         self.fastci_init_runner = runner;
@@ -396,16 +400,19 @@ impl DashboardApp {
             self.reload_pipeline(cx);
             return;
         }
-        if self.fastci_init.as_ref().is_some_and(|init| {
-            init.repo == repo && matches!(init.status, FastCiInitStatus::Running)
-        }) {
+        let key = repo.to_lowercase();
+        if matches!(self.fastci_init.get(&key), Some(FastCiInitStatus::Running)) {
             return;
         }
-        self.pipeline_notice = None;
-        self.fastci_init = Some(FastCiInitView {
-            repo: repo.clone(),
-            status: FastCiInitStatus::Running,
-        });
+        if self
+            .pipeline_notice
+            .as_ref()
+            .is_some_and(|notice| notice.repo == repo)
+        {
+            self.pipeline_notice = None;
+        }
+        self.fastci_init
+            .insert(key.clone(), FastCiInitStatus::Running);
         cx.notify();
         let runner = self.fastci_init_runner.clone();
         let project = local.path.clone();
@@ -418,11 +425,14 @@ impl DashboardApp {
             this.update(cx, |app, cx| {
                 match result {
                     Ok(report) => {
-                        app.fastci_init = None;
-                        if let Some(local) = app.local_repos.get_mut(&repo.to_lowercase()) {
+                        app.fastci_init.remove(&key);
+                        if let Some(local) = app.local_repos.get_mut(&key) {
                             local.has_fastci_config = true;
                         }
-                        app.pipeline_notice = Some(clamp_report(&report));
+                        app.pipeline_notice = Some(PipelineNotice {
+                            repo: repo.clone(),
+                            message: clamp_report(&report),
+                        });
                         if app.view == AppView::Graph
                             && app.state.current_scope().map(|(_, current)| current)
                                 == Some(repo.clone())
@@ -432,10 +442,8 @@ impl DashboardApp {
                         }
                     }
                     Err(error) => {
-                        app.fastci_init = Some(FastCiInitView {
-                            repo: repo.clone(),
-                            status: FastCiInitStatus::Failed(clamp_report(&error)),
-                        });
+                        app.fastci_init
+                            .insert(key.clone(), FastCiInitStatus::Failed(clamp_report(&error)));
                     }
                 }
                 cx.notify();
@@ -633,7 +641,7 @@ impl DashboardApp {
         self.last_live_refresh = Instant::now();
         self.pipeline = None;
         self.pipeline_generation = self.pipeline_generation.wrapping_add(1);
-        self.fastci_init = None;
+        self.fastci_init.clear();
         self.pipeline_notice = None;
         let epoch = self.state.begin_refresh();
         self.start_local_repo_scan(cx);
@@ -1176,7 +1184,7 @@ impl DashboardApp {
         self.reset_detail_view_state();
         self.pipeline = None;
         self.pipeline_generation = self.pipeline_generation.wrapping_add(1);
-        self.fastci_init = None;
+        self.fastci_init.clear();
         self.pipeline_notice = None;
         if let Some(current) = self.state.current_login() {
             self.start_repos_load(cx, epoch, current);
@@ -1198,8 +1206,6 @@ impl DashboardApp {
         }
         self.pipeline = None;
         self.pipeline_generation = self.pipeline_generation.wrapping_add(1);
-        self.fastci_init = None;
-        self.pipeline_notice = None;
         if self.view == AppView::Graph {
             self.ensure_pipeline_loaded(cx);
         }
@@ -1932,7 +1938,7 @@ mod tests {
         });
         visual_cx.run_until_parked();
         assert!(app.read_with(&visual_cx, |app, _| matches!(
-            app.fastci_init.as_ref().map(|init| &init.status),
+            app.fastci_init_status("octo/demo"),
             Some(FastCiInitStatus::Failed(message)) if message.contains("not found")
         )));
         visual_cx.run_until_parked();
@@ -1952,11 +1958,12 @@ mod tests {
         });
         visual_cx.run_until_parked();
         app.update_in(&mut visual_cx, |app, _window, _cx| {
-            assert!(app.fastci_init.is_none());
+            assert!(app.fastci_init_status("octo/demo").is_none());
             assert!(app
                 .pipeline_notice
-                .as_deref()
-                .is_some_and(|notice| notice.contains("Generated fastci.json")));
+                .as_ref()
+                .is_some_and(|notice| notice.repo == "octo/demo"
+                    && notice.message.contains("Generated fastci.json")));
             assert!(app
                 .local_repo("octo/demo")
                 .is_some_and(|local| local.has_fastci_config));

@@ -96,11 +96,14 @@ project data:
 
 When a local clone has no `fastci.json`, the Graph view offers **Add FastCi**.
 It runs the existing FastCi CLI (`fastci init`) in the clone root, shows
-progress/errors inline (with retry), reloads the generated manifest graph and
-displays the CLI report as a dismissible notice. The CLI is resolved from
-`FASTCI_BIN`, next to the dashboard executable, `%LOCALAPPDATA%\FastCi\bin`,
-`~/.local/bin`, `build-native/` or `PATH`; the 60-second subprocess has a
-timeout and never overwrites an existing manifest.
+progress/errors inline (with retry), validates that the generated manifest
+parses, reloads the graph and displays the CLI report as a dismissible notice
+keyed to that project. The CLI is resolved from `FASTCI_BIN`, next to the
+dashboard executable, `%LOCALAPPDATA%\FastCi\bin`, `~/.local/bin`,
+`build-native/` or `PATH`. The subprocess has a 300-second default timeout
+(configurable with `FASTCI_INIT_TIMEOUT_SECS`, clamped to 5–3600), kills the
+whole process tree on timeout, caps captured stdout/stderr at 256 KiB, and
+never overwrites an existing manifest.
 
 ## CI runs cache and live updates
 
