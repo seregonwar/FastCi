@@ -3059,11 +3059,14 @@ static void test_link_cache_shared_preferred_over_static(void) {
     fci_ccache_opts_t copts;
     memset(&copts, 0, sizeof(copts));
     copts.cache_dir = cdir;
-    const char *link_argv[7] = {cc, main_obj, "-L", root, "-ldep", "-o", app};
+    char rpath_arg[FCI_MAX_PATH + 16U];
+    (void)snprintf(rpath_arg, sizeof(rpath_arg), "-Wl,-rpath,%s", root);
+    const char *link_argv[9] = {cc, main_obj, "-L", root, "-ldep", "-o", app,
+                                rpath_arg, NULL};
     const char *run_app[2] = {app, NULL};
     fci_ccache_stats_t st1, st2, st3;
     int code = -1;
-    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 7U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 8U, &st1, &err), FCI_OK);
     EXPECT_EQ_U64(st1.exit_code, 0);
     EXPECT_TRUE(st1.cacheable && !st1.cache_hit);
     EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 0);
@@ -3074,7 +3077,7 @@ static void test_link_cache_shared_preferred_over_static(void) {
     EXPECT_TRUE(link_test_run(cc_dep, 5U));
     EXPECT_TRUE(link_test_run(ar_argv, 4U));
     EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
-    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 7U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 8U, &st2, &err), FCI_OK);
     EXPECT_EQ_U64(st2.exit_code, 0);
     EXPECT_TRUE(st2.cacheable && st2.cache_hit && fci_file_exists(app));
     EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 0);
@@ -3083,10 +3086,84 @@ static void test_link_cache_shared_preferred_over_static(void) {
     EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep_sh2, strlen(dep_sh2), 0644U, &err), FCI_OK);
     EXPECT_TRUE(link_test_run(sh_argv, 6U));
     EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
-    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 7U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 8U, &st3, &err), FCI_OK);
     EXPECT_EQ_U64(st3.exit_code, 0);
     EXPECT_TRUE(st3.cacheable && !st3.cache_hit && fci_file_exists(app));
     EXPECT_TRUE(link_test_exit(run_app, 1U, &code) && code == 1);
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
+/* ---- 8g5. ld64 -lto_library stops -l parsing and hashes LTO library metadata ---- */
+static void test_link_cache_lto_library_option(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe_cc[2] = {cc, "--version"};
+    if (!link_test_run(probe_cc, 2U)) {
+        return;
+    }
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    char main_obj[FCI_MAX_PATH], extra_src[FCI_MAX_PATH], extra_obj[FCI_MAX_PATH];
+    char app[FCI_MAX_PATH], lto[FCI_MAX_PATH], driver[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_lto_%llu", (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "main.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), root, "main.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(extra_src, sizeof(extra_src), root, "extra.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(extra_obj, sizeof(extra_obj), root, "extra.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(lto, sizeof(lto), root, "libLTO.dylib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(driver, sizeof(driver), root, "clang"), FCI_OK);
+
+    fci_err_t err;
+    fci_err_clear(&err);
+    const char *main_text = "int main(void) { return 0; }\n";
+    const char *extra_text = "int extra_sym(void) { return 1; }\n";
+    const char *script_fmt =
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"-###\" ]; then\n"
+        "    printf '%%s\\n' \"-lto_library %s %s\" >&2\n"
+        "    exit 0\n"
+        "  fi\n"
+        "done\n"
+        "exec \"%s\" \"$@\"\n";
+    char script[4U * FCI_MAX_PATH + 1024U];
+    (void)snprintf(script, sizeof(script), script_fmt, lto, extra_obj, cc);
+    EXPECT_EQ_U64(fci_write_file_atomic(src, main_text, strlen(main_text), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(extra_src, extra_text, strlen(extra_text), 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(lto, "lto-v1", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(driver, script, strlen(script), 0755U, &err), FCI_OK);
+#if !defined(FCI_OS_WINDOWS)
+    EXPECT_EQ_U64((uint64_t)chmod(driver, 0755), 0U);
+#endif
+    const char *cc_main[5] = {cc, "-c", src, "-o", main_obj};
+    const char *cc_extra[5] = {cc, "-c", extra_src, "-o", extra_obj};
+    EXPECT_TRUE(link_test_run(cc_main, 5U));
+    EXPECT_TRUE(link_test_run(cc_extra, 5U));
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+    const char *link_argv[5] = {driver, main_obj, "-o", app, NULL};
+    fci_ccache_stats_t st1, st2, st3;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st1, &err), FCI_OK);
+    EXPECT_EQ_U64(st1.exit_code, 0);
+    EXPECT_TRUE(st1.cacheable && !st1.cache_hit && fci_file_exists(app));
+
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st2, &err), FCI_OK);
+    EXPECT_EQ_U64(st2.exit_code, 0);
+    EXPECT_TRUE(st2.cacheable && st2.cache_hit && fci_file_exists(app));
+
+    /* A changed LTO library metadata must invalidate the cached link. */
+    EXPECT_EQ_U64(fci_write_file_atomic(lto, "lto-v2-longer", 13U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 4U, &st3, &err), FCI_OK);
+    EXPECT_EQ_U64(st3.exit_code, 0);
+    EXPECT_TRUE(st3.cacheable && !st3.cache_hit && fci_file_exists(app));
 
     (void)fci_remove_tree(root, NULL);
 #endif
@@ -28095,6 +28172,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_link_cache_thin_archive);
     RUN_TEST(test_link_cache_archive_metadata_ignored);
     RUN_TEST(test_link_cache_shared_preferred_over_static);
+    RUN_TEST(test_link_cache_lto_library_option);
     RUN_TEST(test_link_filelist_not_cached);
     RUN_TEST(test_link_sanitizer_not_cached);
     RUN_TEST(test_link_script_attached_not_cached);

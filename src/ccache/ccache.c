@@ -2946,11 +2946,21 @@ static bool link_hash_linker_file(const char *path, fci_statcache_t *sc,
     return false;
 }
 
+static uint64_t g_link_trace_hash_calls;
+static uint64_t g_link_trace_hash_bytes;
+static uint64_t g_link_trace_hash_ns;
+
 static bool link_hash_candidate(const char *path, fci_statcache_t *sc,
                                 fci_blake3_t *acc, bool *hash_error, unsigned depth,
                                 const link_resolve_t *resolve) {
     fci_digest_t fd;
-    if (fci_statcache_hash_file(sc, path, &fd, NULL, NULL, NULL) != FCI_OK) {
+    uint64_t     nbytes = 0U;
+    uint64_t     h0 = fci_now_ns();
+    fci_status_t hst = fci_statcache_hash_file(sc, path, &fd, &nbytes, NULL, NULL);
+    g_link_trace_hash_ns += fci_now_ns() - h0;
+    g_link_trace_hash_calls++;
+    g_link_trace_hash_bytes += nbytes;
+    if (hst != FCI_OK) {
         *hash_error = true;
         return false;
     }
@@ -3804,14 +3814,18 @@ static bool link_implicit_driver_lib(const char *const *base_args, size_t base_a
             }
             line[llen] = '\0';
             fci_proc_result_free(&res);
-            if (llen == 0U || strcmp(line, opt) == 0) {
-                if (use_cache) {
+            fci_stat_t pst;
+            bool line_exists = (llen != 0U && strcmp(line, opt) != 0 &&
+                                fci_stat(line, &pst) == FCI_OK && pst.exists && !pst.is_dir);
+            if (use_cache) {
+                if (line_exists) {
+                    link_probe_cache_store(cache_path, line, llen);
+                } else {
                     link_probe_cache_store(cache_path, NULL, 0U);
                 }
-                continue;
             }
-            if (use_cache) {
-                link_probe_cache_store(cache_path, line, llen);
+            if (!line_exists) {
+                continue;
             }
         }
         fci_stat_t st;
@@ -4189,6 +4203,41 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
             continue;
         }
         if (strncmp(tok, "-L", 2U) == 0 && tok[2] != '\0') {
+            continue;
+        }
+        /* ld64 options that begin with "-l" are not -l<library> shorthands.
+         * In particular Apple clang prints "-lto_library <path>"; treating it
+         * as lib name "to_library" made every Darwin link uncacheable and
+         * hashed the whole libLTO.dylib instead of its metadata. */
+        if (strcmp(tok, "-lto_library") == 0) {
+            if (!link_implicit_token(text, len, &pos, tok, sizeof(tok), &trunc) ||
+                trunc) {
+                herr = true;
+                continue;
+            }
+            fci_stat_t lst;
+            if (fci_stat(tok, &lst) == FCI_OK && lst.exists && !lst.is_dir) {
+                hash_str(h, "implicit-lto-lib");
+                hash_str(h, tok);
+                uint8_t meta[16];
+                fci_store_le64(meta, lst.size);
+                fci_store_le64(meta + 8U, (uint64_t)lst.mtime_ns);
+                fci_blake3_update(h, meta, 16U);
+            }
+            continue;
+        }
+        if (strcmp(tok, "-ld_classic") == 0 || strcmp(tok, "-ld_new") == 0 ||
+            strcmp(tok, "-ld_no_deduplicate") == 0) {
+            continue;
+        }
+        if (strcmp(tok, "-lazy_library") == 0 || strcmp(tok, "-lazy_framework") == 0 ||
+            strcmp(tok, "-reexport_library") == 0 ||
+            strcmp(tok, "-reexported_library") == 0 ||
+            strcmp(tok, "-weak_library") == 0 || strcmp(tok, "-upward_library") == 0) {
+            /* Lazy/reexport library options read files whose dependencies are
+             * not modeled here; fail closed rather than building an incomplete key. */
+            (void)link_implicit_token(text, len, &pos, tok, sizeof(tok), &trunc);
+            herr = true;
             continue;
         }
         const char *libname = NULL;
@@ -4716,6 +4765,9 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     }
 
     uint64_t     t_scan = fci_now_ns();
+    g_link_trace_hash_calls = 0U;
+    g_link_trace_hash_bytes = 0U;
+    g_link_trace_hash_ns    = 0U;
     uint64_t     t_phase_ident = 0U, t_phase_toolset = 0U, t_phase_implicit = 0U, t_phase_argv = 0U;
     fci_blake3_t lh;
     fci_blake3_init(&lh);
@@ -4953,10 +5005,13 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
 
     st_local->cacheable     = true;
     st_local->scan_ns       = fci_now_ns() - t_scan;
-    link_trace_printf("scan total=%.2fms ident=%.2f toolset=%.2f implicit=%.2f argv=%.2f flush=%.2f\n",
+    link_trace_printf("scan total=%.2fms ident=%.2f toolset=%.2f implicit=%.2f argv=%.2f flush=%.2f hash=%.2fms calls=%llu bytes=%llu\n",
                       (double)st_local->scan_ns / 1e6, (double)t_phase_ident / 1e6,
                       (double)t_phase_toolset / 1e6, (double)t_phase_implicit / 1e6,
-                      (double)t_phase_argv / 1e6, (double)t_flush / 1e6);
+                      (double)t_phase_argv / 1e6, (double)t_flush / 1e6,
+                      (double)g_link_trace_hash_ns / 1e6,
+                      (unsigned long long)g_link_trace_hash_calls,
+                      (unsigned long long)g_link_trace_hash_bytes);
     st_local->headers_hashed = input_count;
 
     *rc_out = exec_with_blob_cache(opts, argv, argc, "link", link_out,
