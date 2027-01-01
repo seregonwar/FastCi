@@ -1910,7 +1910,9 @@ static int link_ld_opt_kind(const char *tok) {
         "-no_dead_strip_inits_and_terms", "-flat_namespace",
         "-two_levelnamespace", "-single_module", "-multi_module",
         "-no_weak_imports", "-bind_at_load", "-dynamic", "-dylib",
-        "-bundle", "-execute", "-preload", "-all_load", "-ObjC"
+        "-bundle", "-execute", "-preload", "-all_load", "-ObjC",
+        "-search_paths_first", "-headerpad_max_install_names",
+        "-no_implicit_dylibs", "-no_pie"
     };
     static const char *const k_value[] = {
         "-e", "--entry", "-u", "--undefined", "--require-defined",
@@ -3591,12 +3593,14 @@ static void link_implicit_hash(fci_blake3_t *h, const char *const *parse_argv,
         if (trunc) {
             continue;
         }
-        if (strcmp(tok, "-o") == 0 || strcmp(tok, "--out-implib") == 0) {
+        if (strcmp(tok, "-o") == 0 || strcmp(tok, "--out-implib") == 0 ||
+            strcmp(tok, "--dependency-file") == 0) {
             (void)link_implicit_token(text, len, &pos, tok, sizeof(tok), &trunc);
             continue;
         }
         if ((strncmp(tok, "-o", 2U) == 0 && tok[2] != '\0') ||
-            strncmp(tok, "--out-implib=", 13U) == 0) {
+            strncmp(tok, "--out-implib=", 13U) == 0 ||
+            strncmp(tok, "--dependency-file=", 18U) == 0) {
             continue;
         }
         if (strcmp(tok, "-L") == 0 || strcmp(tok, "-syslibroot") == 0) {
@@ -3864,6 +3868,9 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     size_t            input_count = 0U;
     bool              has_object  = false;
     bool              bad         = false;
+    bool              has_link_depfile = false;
+    char              link_depfile[FCI_MAX_PATH];
+    link_depfile[0] = '\0';
 
     link_ld_state_t ld_state;
     memset(&ld_state, 0, sizeof(ld_state));
@@ -3904,6 +3911,28 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
                 memcpy(extra_buf[extra_count], tmp, n + 1U);
                 extra_outs[extra_count] = extra_buf[extra_count];
                 ++extra_count;
+                continue;
+            }
+            /* CMake 3.31+ emits -Wl,--dependency-file=<path> for Ninja; the
+             * linker writes a Make depfile there. Cache and restore it as a side
+             * output like the primary artifact; its key includes both raw paths
+             * because the depfile can embed absolute output paths. */
+            m = link_wl_output(a, "--dependency-file", tmp, sizeof(tmp));
+            if (m != 0) {
+                if (m < 0 || has_link_depfile || extra_count >= 3U) {
+                    bad = true;
+                    break;
+                }
+                size_t n = strlen(tmp);
+                if (n == 0U || n >= sizeof(link_depfile) ||
+                    n >= sizeof(extra_buf[0])) {
+                    return false;
+                }
+                memcpy(link_depfile, tmp, n + 1U);
+                memcpy(extra_buf[extra_count], tmp, n + 1U);
+                extra_outs[extra_count] = extra_buf[extra_count];
+                ++extra_count;
+                has_link_depfile = true;
                 continue;
             }
             if (link_wl_unsupported(a) || a[4] == '\0') {
@@ -4117,6 +4146,13 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
     tool_basename(link_out, out_base, sizeof(out_base));
     hash_str(&lh, "output");
     hash_str(&lh, out_base);
+    if (has_link_depfile) {
+        /* The linker depfile embeds the exact output path spelling (target
+         * line) and is restored as a side output; bind its spelling too. */
+        hash_str(&lh, "link-depfile");
+        hash_str(&lh, link_depfile);
+        hash_str(&lh, link_out);
+    }
 
     static const char *const k_link_env[] = {
         "LIBRARY_PATH", "LD_LIBRARY_PATH", "LD_RUN_PATH", "COMPILER_PATH",
@@ -4156,6 +4192,10 @@ static bool try_exec_link(const fci_ccache_opts_t *opts,
             char tmp[FCI_MAX_PATH];
             if (link_wl_output(a, "--out-implib", tmp, sizeof(tmp)) == 1) {
                 hash_str(&lh, "out-implib");
+                continue;
+            }
+            if (link_wl_output(a, "--dependency-file", tmp, sizeof(tmp)) == 1) {
+                hash_str(&lh, "link-depfile");
                 continue;
             }
             if (a[4] == '\0') {

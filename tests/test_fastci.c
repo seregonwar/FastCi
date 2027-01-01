@@ -2263,6 +2263,95 @@ static void test_link_cache(void) {
 #endif
 }
 
+/* CMake 3.31+ passes -Wl,--dependency-file=<path> for Ninja; Apple ld uses
+ * -Wl,-search_paths_first/-headerpad_max_install_names. Both must stay
+ * cacheable and the linker depfile must be restored byte-for-byte with the
+ * executable on a hit. */
+static void test_link_cache_cmake_link_flags(void) {
+#if !defined(FCI_OS_WINDOWS)
+    const char *cc = fci_getenv("CC");
+    if (cc == NULL || cc[0] == '\0') cc = "cc";
+    const char *probe[2] = {cc, "--version"};
+    if (!link_test_run(probe, 2U)) return;
+
+    char root[FCI_MAX_PATH], cdir[FCI_MAX_PATH], src[FCI_MAX_PATH];
+    char obj[FCI_MAX_PATH], app[FCI_MAX_PATH], deps[FCI_MAX_PATH], dep[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_linkdep_%llu",
+                   (unsigned long long)fci_now_ns());
+    EXPECT_EQ_U64(fci_path_join(cdir, sizeof(cdir), root, "cas"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "unit.c"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "unit.o"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(app, sizeof(app), root, "app"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(deps, sizeof(deps), root, "deps"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(dep, sizeof(dep), deps, "link.d"), FCI_OK);
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(deps, &err), FCI_OK);
+    const char *src_text = "int main(void) { return 0; }\n";
+    EXPECT_EQ_U64(fci_write_file_atomic(src, src_text, strlen(src_text), 0644U, &err), FCI_OK);
+    const char *cc_argv[6] = {cc, "-O0", "-c", src, "-o", obj};
+    if (!link_test_run(cc_argv, 6U)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+
+    fci_ccache_opts_t copts;
+    memset(&copts, 0, sizeof(copts));
+    copts.cache_dir = cdir;
+
+#if defined(__APPLE__)
+    const char *apple_argv[8] = {cc, obj, "-o", app,
+                                 "-Wl,-search_paths_first",
+                                 "-Wl,-headerpad_max_install_names", NULL, NULL};
+    fci_ccache_stats_t sa1, sa2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, apple_argv, 6U, &sa1, &err), FCI_OK);
+    EXPECT_TRUE(sa1.exit_code == 0 && sa1.cacheable && !sa1.cache_hit);
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, apple_argv, 6U, &sa2, &err), FCI_OK);
+    EXPECT_TRUE(sa2.exit_code == 0 && sa2.cacheable && sa2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app));
+#else
+    char dep_opt[FCI_MAX_PATH + 32U];
+    int  dn = snprintf(dep_opt, sizeof(dep_opt), "-Wl,--dependency-file=%s", dep);
+    EXPECT_TRUE(dn > 0 && (size_t)dn < sizeof(dep_opt));
+    /* Probe whether the real linker supports --dependency-file. */
+    char probe_app[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(probe_app, sizeof(probe_app), root, "app-probe"), FCI_OK);
+    const char *probe_link[6] = {cc, obj, "-o", probe_app, dep_opt, NULL};
+    if (!link_test_run(probe_link, 5U) || !fci_file_exists(dep)) {
+        (void)fci_remove_tree(root, NULL);
+        return;
+    }
+    (void)fci_remove_file(probe_app);
+    (void)fci_remove_file(dep);
+    const char *link_argv[5] = {cc, obj, "-o", app, dep_opt};
+    fci_ccache_stats_t st1, st2;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st1, &err), FCI_OK);
+    EXPECT_TRUE(st1.exit_code == 0 && st1.cacheable && !st1.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app) && fci_file_exists(dep));
+    uint8_t *dep_bytes = NULL;
+    size_t   dep_len   = 0U;
+    EXPECT_EQ_U64(fci_read_file(dep, 1024U * 1024U, &dep_bytes, &dep_len, NULL), FCI_OK);
+    EXPECT_TRUE(dep_bytes != NULL && dep_len > 0U);
+    EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(dep), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 5U, &st2, &err), FCI_OK);
+    EXPECT_TRUE(st2.exit_code == 0 && st2.cacheable && st2.cache_hit);
+    EXPECT_TRUE(fci_file_exists(app) && fci_file_exists(dep));
+    uint8_t *dep2 = NULL;
+    size_t   dep2_len = 0U;
+    EXPECT_EQ_U64(fci_read_file(dep, 1024U * 1024U, &dep2, &dep2_len, NULL), FCI_OK);
+    EXPECT_TRUE(dep2 != NULL && dep2_len == dep_len &&
+                memcmp(dep2, dep_bytes, dep_len) == 0);
+    free(dep2);
+    free(dep_bytes);
+    const char *run_app[1] = {app};
+    EXPECT_TRUE(link_test_run(run_app, 1U));
+#endif
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8b2. Linker file inputs in -Wl, segments and -Xlinker values ---- */
 static void test_link_cache_linker_arg_inputs(void) {
 #if !defined(FCI_OS_WINDOWS)
@@ -27819,6 +27908,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_ccache_mj_side_output);
     RUN_TEST(test_preprocessed_computed_include_cache);
     RUN_TEST(test_link_cache);
+    RUN_TEST(test_link_cache_cmake_link_flags);
     RUN_TEST(test_link_cache_linker_arg_inputs);
     RUN_TEST(test_link_cache_env_key);
 #if defined(FCI_OS_WINDOWS) && !defined(_MSC_VER)
