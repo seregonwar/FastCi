@@ -2117,6 +2117,8 @@ static bool cc_is_abs_path(const char *p) {
 #endif
 }
 
+static bool cc_norm_abs_path(const char *cwd, const char *path, char *out, size_t cap);
+
 static bool cc_contains_bytes(const uint8_t *hay, size_t hay_len, const char *needle) {
     size_t nlen = strlen(needle);
     if (nlen == 0U || hay_len < nlen) {
@@ -3063,34 +3065,40 @@ static int link_target_family(const char *const *argv, size_t argc) {
  * -Xlinker) change which archive/import candidate the linker picks; when any
  * of them is present, hash every matching candidate instead of just the
  * dynamic winner. */
+static bool link_arg_is_static_switch(const char *p, size_t len) {
+    if (p == NULL) return false;
+    return (len == 7U && memcmp(p, "-static", 7U) == 0) ||
+           (len == 8U && memcmp(p, "--static", 8U) == 0) ||
+           (len == 11U && memcmp(p, "-static-pie", 11U) == 0) ||
+           (len == 12U && memcmp(p, "--static-pie", 12U) == 0) ||
+           (len == 8U && memcmp(p, "-Bstatic", 8U) == 0) ||
+           (len == 9U && memcmp(p, "--Bstatic", 9U) == 0) ||
+           (len == 3U && memcmp(p, "-dn", 3U) == 0) ||
+           (len == 11U && memcmp(p, "-non_shared", 11U) == 0);
+}
+
 static bool link_args_need_all_candidates(const char *const *argv, size_t argc) {
     for (size_t i = 1U; i < argc; ++i) {
         const char *a = argv[i];
-        if (strcmp(a, "-static") == 0 || strcmp(a, "-static-pie") == 0 ||
-            strcmp(a, "-Bstatic") == 0 || strcmp(a, "-dn") == 0 ||
-            strcmp(a, "-non_shared") == 0) {
+        if (link_arg_is_static_switch(a, strlen(a))) {
             return true;
         }
         const char *p = NULL;
         if (strncmp(a, "-Wl,", 4U) == 0) {
             p = a + 4U;
         } else if (strcmp(a, "-Xlinker") == 0 && i + 1U < argc) {
-            p = argv[i + 1U];
-            if (strcmp(p, "-Bstatic") == 0 || strcmp(p, "--Bstatic") == 0 ||
-                strcmp(p, "-static") == 0 || strcmp(p, "-dn") == 0 ||
-                strcmp(p, "-non_shared") == 0) {
-                return true;
-            }
+            const char *x = argv[i + 1U];
+            if (link_arg_is_static_switch(x, strlen(x))) return true;
+            continue;
+        } else if (strncmp(a, "-Xlinker=", 9U) == 0) {
+            const char *x = a + 9U;
+            if (link_arg_is_static_switch(x, strlen(x))) return true;
             continue;
         }
         while (p != NULL && *p != '\0') {
             const char *end = strchr(p, ',');
             size_t      len = end != NULL ? (size_t)(end - p) : strlen(p);
-            if ((len == 8U && memcmp(p, "-Bstatic", 8U) == 0) ||
-                (len == 9U && memcmp(p, "--Bstatic", 9U) == 0) ||
-                (len == 7U && memcmp(p, "-static", 7U) == 0) ||
-                (len == 3U && memcmp(p, "-dn", 3U) == 0) ||
-                (len == 11U && memcmp(p, "-non_shared", 11U) == 0)) {
+            if (link_arg_is_static_switch(p, len)) {
                 return true;
             }
             p = (end != NULL) ? end + 1 : NULL;
@@ -6431,8 +6439,11 @@ static void cc_hash_diag_and_codegen_env(fci_blake3_t *h) {
     static const char *const k_codegen_env[] = {
         "GCC_COMPARE_DEBUG", "I_MPI_CC", "I_MPI_CXX", "CCC_OVERRIDE_OPTIONS",
         "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
+        "TVOS_DEPLOYMENT_TARGET", "WATCHOS_DEPLOYMENT_TARGET",
+        "XROS_DEPLOYMENT_TARGET", "DRIVERKIT_DEPLOYMENT_TARGET",
         "DEVELOPER_DIR", "SDKROOT", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE",
-        "CLANG_CONFIG_FILE_SYSTEM_DIR", "CLANG_CONFIG_FILE_USER_DIR"
+        "CLANG_CONFIG_FILE_SYSTEM_DIR", "CLANG_CONFIG_FILE_USER_DIR",
+        "ZIG_LIB_DIR", "RUST_TARGET_PATH"
     };
     for (size_t i = 0; i < sizeof(k_codegen_env) / sizeof(k_codegen_env[0]); ++i) {
         const char *ev      = fci_getenv(k_codegen_env[i]);
@@ -6591,7 +6602,67 @@ static void rustc_hash_std_dir(fci_blake3_t *h, const char *dir, const char *rel
     fci_str_list_free(&names);
 }
 
-static void rustc_sysroot_hash(fci_blake3_t *h, const char *cmd, const char *cdir) {
+/* `--target <name>` is usually a built-in triple (covered by the compiler and
+ * sysroot identity), but it can also name a custom target-spec JSON file either
+ * directly or via RUST_TARGET_PATH. Hash that file's contents so editing it
+ * invalidates cached objects. */
+static bool rustc_hash_target_input(fci_blake3_t *h, fci_statcache_t *sc,
+                                    const char *cwd, const char *target) {
+    char path[FCI_MAX_PATH];
+    path[0] = '\0';
+    bool found = false;
+    if (cc_norm_abs_path(cwd, target, path, sizeof(path)) && fci_is_regular_file(path)) {
+        found = true;
+    }
+    if (!found) {
+        const char *rtp = fci_getenv("RUST_TARGET_PATH");
+        if (rtp != NULL && rtp[0] != '\0') {
+#if defined(FCI_OS_WINDOWS)
+            const char sep = ';';
+#else
+            const char sep = ':';
+#endif
+            const char *p = rtp;
+            while (*p != '\0' && !found) {
+                const char *end = strchr(p, sep);
+                size_t      len = end != NULL ? (size_t)(end - p) : strlen(p);
+                if (len > 0U && len < FCI_MAX_PATH - 64U) {
+                    char dir[FCI_MAX_PATH];
+                    memcpy(dir, p, len);
+                    dir[len] = '\0';
+                    char name[FCI_MAX_PATH];
+                    int  nn = snprintf(name, sizeof(name), "%s.json", target);
+                    if (nn > 0 && (size_t)nn < sizeof(name)) {
+                        char cand[FCI_MAX_PATH];
+                        if (fci_path_join(cand, sizeof(cand), dir, name) == FCI_OK &&
+                            fci_is_regular_file(cand)) {
+                            (void)snprintf(path, sizeof(path), "%s", cand);
+                            found = true;
+                        }
+                    }
+                }
+                p = (end != NULL) ? end + 1 : NULL;
+            }
+        }
+    }
+    if (!found) {
+        return true;
+    }
+    fci_digest_t dig;
+    fci_status_t st = (sc != NULL)
+                          ? fci_statcache_hash_file(sc, path, &dig, NULL, NULL, NULL)
+                          : fci_blake3_file(path, &dig, NULL, NULL);
+    if (st != FCI_OK) {
+        return false;
+    }
+    hash_str(h, "rust-target-file");
+    hash_str(h, path);
+    fci_blake3_update(h, dig.bytes, 32U);
+    return true;
+}
+
+static void rustc_sysroot_hash(fci_blake3_t *h, const char *cmd, const char *cdir,
+                               const char *cwd, const char *sysroot_override) {
     if (h == NULL || cmd == NULL) {
         return;
     }
@@ -6602,11 +6673,21 @@ static void rustc_sysroot_hash(fci_blake3_t *h, const char *cmd, const char *cdi
     char sysroot[FCI_MAX_PATH];
     bool have_sysroot = false;
 
+    if (sysroot_override != NULL && sysroot_override[0] != '\0') {
+        if (!cc_norm_abs_path(cwd, sysroot_override, sysroot, sizeof(sysroot)) ||
+            !fci_is_dir(sysroot)) {
+            hash_str(h, "rustc-sysroot-override-unresolved");
+            hash_str(h, sysroot_override);
+            return;
+        }
+        have_sysroot = true;
+    }
+
     /* Cache `rustc --print sysroot` per driver stat + rustup env in <cdir>/toolchains/. */
     char sr_cache_file[FCI_MAX_PATH + 96U];
     bool have_sr_cache_path = false;
     fci_stat_t dst;
-    if (cdir != NULL && cdir[0] != '\0' &&
+    if (!have_sysroot && cdir != NULL && cdir[0] != '\0' &&
         fci_stat(resolved, &dst) == FCI_OK && dst.exists) {
         fci_blake3_t sk;
         fci_blake3_init(&sk);
@@ -6815,6 +6896,8 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
     const char  *crate_name     = NULL;
     const char  *crate_type     = NULL;
     const char  *extra_filename = "";
+    const char  *sysroot_arg    = NULL;
+    const char  *target_arg     = NULL;
     bool         wants_dep_info = false;
     bool         wants_metadata = false;
     bool         wants_link     = true;
@@ -6968,6 +7051,22 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
                    strcmp(a, "--error-format=json") == 0) {
             json_stderr              = true;
             norm_flags[flag_count++] = a;
+        } else if (strcmp(a, "--sysroot") == 0) {
+            if (i + 1U >= argc) { bail = true; break; }
+            sysroot_arg              = argv[++i];
+            norm_flags[flag_count++] = a;
+            norm_flags[flag_count++] = sysroot_arg;
+        } else if (strncmp(a, "--sysroot=", 10U) == 0 && a[10] != '\0') {
+            sysroot_arg              = a + 10;
+            norm_flags[flag_count++] = a;
+        } else if (strcmp(a, "--target") == 0) {
+            if (i + 1U >= argc) { bail = true; break; }
+            target_arg               = argv[++i];
+            norm_flags[flag_count++] = a;
+            norm_flags[flag_count++] = target_arg;
+        } else if (strncmp(a, "--target=", 9U) == 0 && a[9] != '\0') {
+            target_arg               = a + 9;
+            norm_flags[flag_count++] = a;
         } else if (a[0] == '-') {
             norm_flags[flag_count++] = a;
         } else if (has_ext(a, ".rs")) {
@@ -7115,7 +7214,8 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
     hash_str(&h, FCI_ARCH_NAME);
     hash_str(&h, fci_os_arch_name());
     hash_compiler_identity(&h, argv[0], cdir, "rustc");
-    rustc_sysroot_hash(&h, argv[0], cdir);
+    cc_hash_diag_and_codegen_env(&h);
+    rustc_sysroot_hash(&h, argv[0], cdir, cwd, sysroot_arg);
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
     }
@@ -7152,6 +7252,10 @@ static bool try_exec_rustc(const fci_ccache_opts_t *opts,
     }
     /* Hash all --extern dependency crates via statcache */
     bool ext_ok = true;
+    if (target_arg != NULL && target_arg[0] != '\0' &&
+        !rustc_hash_target_input(&h, sc, cwd, target_arg)) {
+        ext_ok = false;
+    }
     for (size_t i = 0; i < extern_count; ++i) {
         fci_digest_t edig;
         fci_status_t est = (sc != NULL)
@@ -7332,6 +7436,7 @@ static bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
     hash_str(&h, FCI_ARCH_NAME);
     hash_str(&h, fci_os_arch_name());
     hash_compiler_identity(&h, argv[0], cdir, tool_kind);
+    cc_hash_diag_and_codegen_env(&h);
     for (size_t i = 0; i < flag_count; ++i) {
         hash_str(&h, norm_flags[i]);
     }
@@ -7359,11 +7464,39 @@ static bool try_exec_simple_lang(const fci_ccache_opts_t *opts,
  * editing one of them could restore a stale object. Ask the driver once per
  * toolchain/dialect/search flags and cache the list under <cache>/incdirs. */
 
+static bool cc_driver_basename_is(const char *path, const char *name) {
+    if (path == NULL || name == NULL) return false;
+    const char *base = path;
+    for (const char *p = path; *p != '\0'; ++p) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    size_t blen = strlen(base);
+    if (blen > 4U && cc_ascii_ieq(base + blen - 4U, ".exe")) {
+        blen -= 4U;
+    }
+    size_t nlen = strlen(name);
+    if (blen != nlen) return false;
+    for (size_t i = 0U; i < nlen; ++i) {
+        char c = base[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+        if (c != name[i]) return false;
+    }
+    return true;
+}
+
 static void cc_incdirs_collect_args(const char *const *parse_argv, size_t parse_argc,
                                     const char **args, size_t *count) {
     size_t n = *count;
     for (size_t i = 1U; i < parse_argc; ++i) {
         const char *a = parse_argv[i];
+        /* `zig cc` / `zig c++` require the language subcommand before flags in
+         * every driver probe; without it the probe inspects the wrong driver
+         * or fails, dropping Zig's implicit include directories from the key. */
+        if (i == 1U && (strcmp(a, "cc") == 0 || strcmp(a, "c++") == 0) &&
+            cc_driver_basename_is(parse_argv[0], "zig")) {
+            args[n++] = a;
+            continue;
+        }
         if (strcmp(a, "-B") == 0 || strcmp(a, "--sysroot") == 0 ||
             strcmp(a, "-isysroot") == 0 || strcmp(a, "-target") == 0 ||
             strcmp(a, "--target") == 0 || strcmp(a, "--gcc-toolchain") == 0 ||
@@ -7429,7 +7562,7 @@ static bool cc_incdirs_parse(const char *text, size_t len, cc_pathvec_t *out) {
 }
 
 static bool cc_implicit_incdirs(const char *const *parse_argv, size_t parse_argc,
-                                const char *src_file, bool cpp_driver,
+                                cc_dialect_t dialect,
                                 const char *cdir, const cc_compiler_info_t *cinfo,
                                 cc_pathvec_t *out) {
     if (cdir == NULL || cdir[0] == '\0' || parse_argc < 2U) {
@@ -7446,11 +7579,10 @@ static bool cc_implicit_incdirs(const char *const *parse_argv, size_t parse_argc
     }
     const char *resolved = ci->path;
 
-    cc_dialect_t dialect = cc_detect_dialect(src_file, cpp_driver);
-    const char  *xlang   = dialect == CC_DIALECT_CPP    ? "c++"
-                           : dialect == CC_DIALECT_OBJC ? "objective-c"
-                           : dialect == CC_DIALECT_OBJCPP ? "objective-c++"
-                                                          : "c";
+    const char *xlang   = dialect == CC_DIALECT_CPP    ? "c++"
+                          : dialect == CC_DIALECT_OBJC ? "objective-c"
+                          : dialect == CC_DIALECT_OBJCPP ? "objective-c++"
+                                                         : "c";
 
     const char **args = (const char **)calloc(parse_argc + 8U, sizeof(const char *));
     if (args == NULL) {
@@ -9451,23 +9583,9 @@ static bool cc_hash_dep_files_and_check_safety(const fci_str_list_t *deps,
     return true;
 }
 
-/* True if `dir` is an immutable compiler-builtin resource directory (such as
- * `/usr/lib/gcc/<triple>/<ver>/include`, passed by Linux kernel Kbuild with
- * `-nostdinc -isystem`). Already covered by compiler/toolset identity. */
-static bool cc_dir_is_compiler_owned(const char *dir) {
-    if (dir == NULL || dir[0] == '\0') {
-        return false;
-    }
-    return (strstr(dir, "/lib/gcc/") != NULL ||
-            strstr(dir, "/lib64/gcc/") != NULL ||
-            strstr(dir, "/lib/clang/") != NULL ||
-            strstr(dir, "/lib/llvm-") != NULL ||
-            strstr(dir, "/lib64/clang/") != NULL);
-}
-
-/* For the rare case `-MMD` + non-compiler `-isystem`/`-idirafter`, run a fast
- * preprocessor-only `-M -MF <tmp_dep>` pass after a successful compile so
- * `-isystem` headers are tracked without modifying the user's `-MMD` depfile. */
+/* Run a preprocessor-only `-M -MF <tmp_dep>` pass after a successful compile
+ * so `-MMD` invocations track system headers (and `.gch`/forced includes)
+ * without modifying the user's `-MMD` depfile. */
 static bool cc_run_m_probe(const char *const *parse_argv, size_t parse_argc,
                            const char *tmp_dep, const char *cwd,
                            fci_str_list_t *deps_out) {
@@ -10140,9 +10258,10 @@ static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
         return false;
     }
 
-    size_t off = (size_t)CC_MAN_HEADER_BYTES;
-    char   pbuf[FCI_MAX_PATH];
-    char   norm[FCI_MAX_PATH];
+    int64_t now_wall_ns = fci_wall_time_ms() * 1000000LL;
+    size_t  off         = (size_t)CC_MAN_HEADER_BYTES;
+    char    pbuf[FCI_MAX_PATH];
+    char    norm[FCI_MAX_PATH];
 
     for (uint32_t i = 0U; i < dir_count; ++i) {
         if (off + (size_t)CC_MAN_DIR_FIXED > len) {
@@ -10151,6 +10270,7 @@ static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
         uint32_t plen       = fci_load_le32(data + off + 0U);
         uint8_t  rec_exists = data[off + 4U];
         uint8_t  rec_has_nh = data[off + 5U];
+        int64_t  rec_mtime  = (int64_t)fci_load_le64(data + off + 8U);
         uint64_t rec_nh     = fci_load_le64(data + off + 16U);
         off += (size_t)CC_MAN_DIR_FIXED;
         if (plen == 0U || plen >= FCI_MAX_PATH || off + (size_t)plen > len ||
@@ -10174,10 +10294,23 @@ static bool cc_dep_manifest_try_remote_hit(const uint8_t *data, size_t len,
             }
             continue;
         }
-        if (!dst.exists || !dst.is_dir) {
+        if (!dst.exists || !dst.is_dir || dst.mtime_ns == 0) {
             return false;
         }
-        if ((rec_has_nh & 0x01U) != 0U) {
+        /* Mirror local manifest verification: a changed or hot directory
+         * without a stored name hash cannot be validated, so reject the
+         * remote manifest instead of trusting a partial watched-dir set. */
+        bool mtime_changed = (dst.mtime_ns != rec_mtime);
+        bool was_hot       = (rec_has_nh & 0x02U) != 0U;
+        bool has_nh        = (rec_has_nh & 0x01U) != 0U;
+        bool is_hot        = (dst.mtime_ns > now_wall_ns) ||
+                             ((now_wall_ns - dst.mtime_ns) < CC_MAN_HOT_NS);
+        if (mtime_changed || was_hot || is_hot) {
+            if (!has_nh) {
+                return false;
+            }
+        }
+        if (has_nh) {
             uint64_t cur_nh = 0U;
             if (!cc_dir_name_hash(norm, skip_outs, skip_out_count, &cur_nh) ||
                 cur_nh != rec_nh) {
@@ -10360,7 +10493,8 @@ static void cc_store_cold_outputs(fci_cas_t *cas, fci_remote_cas_t *rc,
 static bool cc_complete_dep_list(fci_str_list_t *deps, const char *cwd, const char *src_file,
                                  bool is_msvc,
                                  const char *const *iquote_dirs, size_t iquote_count,
-                                 const char *const *i_dirs, size_t i_count,
+                                 const char *const *scan_dirs, size_t scan_count,
+                                 const char *const *forced_incs, size_t forced_count,
                                  const char **bail_reason, const char **stage) {
     char norm_src[FCI_MAX_PATH];
     norm_src[0] = '\0';
@@ -10383,8 +10517,13 @@ static bool cc_complete_dep_list(fci_str_list_t *deps, const char *cwd, const ch
             deps_ok = cc_collect_dir_gch_files(gch_dir, deps, bail_reason);
         }
     }
-    for (size_t i = 0U; i < i_count && deps_ok && *bail_reason == NULL; ++i) {
-        if (cc_norm_abs_path(cwd, i_dirs[i], gch_dir, sizeof(gch_dir))) {
+    for (size_t i = 0U; i < scan_count && deps_ok && *bail_reason == NULL; ++i) {
+        if (cc_norm_abs_path(cwd, scan_dirs[i], gch_dir, sizeof(gch_dir))) {
+            deps_ok = cc_collect_dir_gch_files(gch_dir, deps, bail_reason);
+        }
+    }
+    for (size_t i = 0U; i < forced_count && deps_ok && *bail_reason == NULL; ++i) {
+        if (cc_norm_parent_dir(cwd, forced_incs[i], gch_dir, sizeof(gch_dir))) {
             deps_ok = cc_collect_dir_gch_files(gch_dir, deps, bail_reason);
         }
     }
@@ -10886,6 +11025,8 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
 
     const char *bail_arg = NULL; /* the argument that made the call uncacheable */
     fci_lang_t  x_lang_override = FCI_LANG_AUTO;
+    cc_dialect_t x_dialect_override = CC_DIALECT_C;
+    bool         has_x_dialect      = false;
     for (size_t i = arg_start; i < parse_argc && !bail; ++i) {
         const char *a      = parse_argv[i];
         const char *wp_dep = NULL;
@@ -10903,10 +11044,22 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
                 strcmp(xl, "c++") == 0 || strcmp(xl, "objective-c++") == 0) {
                 /* One scanner covers C, C++, Objective-C and Objective-C++. */
                 x_lang_override = FCI_LANG_C;
+                has_x_dialect   = true;
+                if (strcmp(xl, "c") == 0) {
+                    x_dialect_override = CC_DIALECT_C;
+                } else if (strcmp(xl, "c++") == 0) {
+                    x_dialect_override = CC_DIALECT_CPP;
+                } else if (strcmp(xl, "objective-c") == 0) {
+                    x_dialect_override = CC_DIALECT_OBJC;
+                } else {
+                    x_dialect_override = CC_DIALECT_OBJCPP;
+                }
             } else if (strcmp(xl, "assembler-with-cpp") == 0) {
                 x_lang_override = FCI_LANG_ASM;
+                has_x_dialect   = false;
             } else if (strcmp(xl, "none") == 0) {
                 x_lang_override = FCI_LANG_AUTO;
+                has_x_dialect   = false;
             } else {
                 bail = true;
             }
@@ -11319,6 +11472,12 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     cc_compiler_info_t cinfo;
     cc_compiler_info_resolve(parse_argv[0], &cinfo);
 
+    /* `-x c++` / `-x objective-c` override the source extension for both the
+     * implicit include-directory probe and the language include-path env var. */
+    cc_dialect_t dialect_eff = (has_x_dialect) ? x_dialect_override
+                                               : cc_detect_dialect(src_file, cpp_driver);
+    bool cpp_dialect_eff = (dialect_eff == CC_DIALECT_CPP || dialect_eff == CC_DIALECT_OBJCPP);
+
     /* Assemble compiler-ordered include search directories including env vars:
      *   GCC/Clang: -I -> CPATH -> -isystem -> lang C*_INCLUDE_PATH -> compiler
      *              defaults -> -idirafter
@@ -11350,21 +11509,20 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
             dirs_ok = cc_dir_vec_push_ref(&scan_dirs, isystem_dirs[i]);
         }
         if (dirs_ok && !no_std_inc) {
-            cc_dialect_t dialect = cc_detect_dialect(src_file, cpp_driver);
-            if (dialect == CC_DIALECT_C) {
+            if (dialect_eff == CC_DIALECT_C) {
                 dirs_ok = cc_dir_vec_append_env(&scan_dirs, "C_INCLUDE_PATH", posix_sep, true, false);
-            } else if (dialect == CC_DIALECT_CPP && !no_std_inc_pp) {
+            } else if (dialect_eff == CC_DIALECT_CPP && !no_std_inc_pp) {
                 dirs_ok = cc_dir_vec_append_env(&scan_dirs, "CPLUS_INCLUDE_PATH", posix_sep, true, false);
-            } else if (dialect == CC_DIALECT_OBJC) {
+            } else if (dialect_eff == CC_DIALECT_OBJC) {
                 dirs_ok = cc_dir_vec_append_env(&scan_dirs, "OBJC_INCLUDE_PATH", posix_sep, true, false);
-            } else if (dialect == CC_DIALECT_OBJCPP && !no_std_inc_pp) {
+            } else if (dialect_eff == CC_DIALECT_OBJCPP && !no_std_inc_pp) {
                 dirs_ok = cc_dir_vec_append_env(&scan_dirs, "OBJCPLUS_INCLUDE_PATH", posix_sep, true, false);
             }
         }
         if (dirs_ok && !no_std_inc) {
             cc_pathvec_t implicit_dirs;
             memset(&implicit_dirs, 0, sizeof(implicit_dirs));
-            if (cc_implicit_incdirs(parse_argv, parse_argc, src_file, cpp_driver,
+            if (cc_implicit_incdirs(parse_argv, parse_argc, dialect_eff,
                                     cdir, &cinfo, &implicit_dirs)) {
                 for (size_t i = 0U; i < implicit_dirs.count && dirs_ok; ++i) {
                     dirs_ok = cc_dir_vec_push_copy(&scan_dirs, implicit_dirs.items[i],
@@ -11565,7 +11723,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
     char         man_path[FCI_MAX_PATH + 96U];
     man_path[0] = '\0';
     cc_dep_manifest_key(&prefix_digest, src_lang, is_msvc, no_std_inc, no_std_inc_pp,
-                        cpp_driver, cwd, src_file,
+                        cpp_dialect_eff, cwd, src_file,
                         iquote_dirs, iquote_count,
                         scan_dirs.items, scan_dirs.count,
                         forced_incs, forced_count,
@@ -11632,7 +11790,7 @@ static fci_status_t ccache_exec_impl(const fci_ccache_opts_t *opts,
         copts.msvc_includer_dirs        = is_msvc;
         copts.no_std_inc                = no_std_inc;
         copts.no_std_inc_pp             = no_std_inc_pp;
-        copts.force_cpp                 = cpp_driver;
+        copts.force_cpp                 = cpp_dialect_eff;
 
         const char           *entries[1] = {src_file};
         fci_dep_scan_result_t dres;
@@ -11880,7 +12038,9 @@ path_c_compiler_exact:;
         bool         probe_exist_complete = false;
         if (probe_ok) {
             probe_ok = cc_complete_dep_list(&pdeps, cwd, src_file, is_msvc,
-                                            iquote_dirs, iquote_count, i_dirs, i_count,
+                                            iquote_dirs, iquote_count,
+                                            scan_dirs.items, scan_dirs.count,
+                                            forced_incs, forced_count,
                                             &probe_bail, &probe_stage) &&
                        probe_bail == NULL &&
                        cc_hash_dep_files_and_check_safety(&pdeps, cwd, is_msvc, &sdirs, sc,
@@ -12142,16 +12302,13 @@ path_c_compiler_exact:;
                                                 iquote_dirs, iquote_count,
                                                 forced_incs, forced_count);
         if (deps_ok && user_has_mmd) {
-            for (size_t i = 0U; i < isystem_count && !need_m_probe; ++i) {
-                if (!cc_dir_is_compiler_owned(isystem_dirs[i])) {
-                    need_m_probe = true;
-                }
-            }
-            for (size_t i = 0U; i < idirafter_count && !need_m_probe; ++i) {
-                if (!cc_dir_is_compiler_owned(idirafter_dirs[i])) {
-                    need_m_probe = true;
-                }
-            }
+            /* The user's -MMD/-Wp,-MMD depfile intentionally omits system
+             * headers (implicit driver dirs, SDKs, CPATH, -isystem, ...).
+             * Without a full -M probe those headers would be absent from the
+             * object key and manifest, so editing a system header could serve
+             * a stale object. The probe reuses the user depfile only as a
+             * fallback; here we always generate the complete list. */
+            need_m_probe = true;
         }
         if (deps_ok && need_m_probe) {
             char probe_dep[FCI_MAX_PATH];
@@ -12166,7 +12323,9 @@ path_c_compiler_exact:;
     const char *bail_reason = NULL;
     if (deps_ok) {
         deps_ok = cc_complete_dep_list(&deps, cwd, src_file, is_msvc,
-                                       iquote_dirs, iquote_count, i_dirs, i_count,
+                                       iquote_dirs, iquote_count,
+                                       scan_dirs.items, scan_dirs.count,
+                                       forced_incs, forced_count,
                                        &bail_reason, &deps_stage);
     }
 
