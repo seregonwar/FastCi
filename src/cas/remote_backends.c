@@ -1680,7 +1680,12 @@ static bool rb_curl_run(const char *const *argv, size_t argc, uint32_t timeout_m
     spec.timeout_ms       = (uint64_t)timeout_ms + 2000ULL;
     spec.max_output_bytes = 65536U;
     fci_status_t st = fci_proc_run(&spec, res, NULL);
-    if (st != FCI_OK || res->timed_out) {
+    /* curl exits 0 for any completed HTTP exchange (including 4xx/5xx) unless
+     * --fail is used. A non-zero exit means the transfer itself failed, was
+     * truncated, or was aborted by --max-time/--max-filesize, even if curl
+     * already emitted an HTTP status code to stdout. Never treat that as a
+     * successful transfer. */
+    if (st != FCI_OK || res->timed_out || res->exit_code != 0) {
         fci_proc_result_free(res);
         memset(res, 0, sizeof(*res));
         return false;
