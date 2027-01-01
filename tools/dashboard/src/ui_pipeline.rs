@@ -10,11 +10,13 @@ use gpui::{
     Role,
 };
 
-use crate::app::{AppView, DashboardApp, PipelineLoad};
+use crate::app::{AppView, DashboardApp, FastCiInitStatus, PipelineLoad};
 use crate::icons;
 use crate::pipeline::{PipelineEdgeKind, PipelineGraph, PipelineNode, PipelineNodeKind};
 use crate::theme::Palette;
-use crate::ui::{color, icon, mono_font, paragraph, secondary_button, state_panel};
+use crate::ui::{
+    callout, color, icon, mono_font, paragraph, primary_button, secondary_button, state_panel,
+};
 
 const NODE_WIDTH: f32 = 160.0;
 const NODE_HEIGHT: f32 = 56.0;
@@ -188,6 +190,7 @@ pub(crate) fn render_graph(
                 .as_ref()
                 .map(|local| local.path.display().to_string())
                 .unwrap_or_default();
+            let init = app.fastci_init.as_ref().filter(|init| init.repo == repo);
             let mut body = vec![paragraph(
                 "This clone has no fastci.json manifest yet. Add one describing the jobs, inputs and outputs to see its real build graph here.",
                 palette.ink2,
@@ -202,13 +205,58 @@ pub(crate) fn render_graph(
                         .into_any_element(),
                 );
             }
+            body.push(paragraph(
+                "The dashboard runs the existing FastCi CLI (`fastci init`) in the clone root to detect the build system and generate fastci.json. Set FASTCI_BIN if FastCi is installed in a custom location.",
+                palette.ink3,
+            ));
+            let mut actions: Vec<AnyElement> = Vec::new();
+            match init.map(|init| &init.status) {
+                Some(FastCiInitStatus::Running) => {
+                    body.push(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(13.))
+                            .text_color(color(palette.warn))
+                            .child("Running fastci init…")
+                            .into_any_element(),
+                    );
+                }
+                Some(FastCiInitStatus::Failed(error)) => {
+                    body.push(callout(
+                        palette,
+                        "bad",
+                        vec![div().child(error.clone()).into_any_element()],
+                    ));
+                    actions.push(primary_button(
+                        "init-fastci-project",
+                        "Try Add FastCi again",
+                        Some(icons::PLUS),
+                        palette,
+                        cx,
+                        |app, cx| app.initialize_fastci_project(cx),
+                    ));
+                }
+                None => {
+                    actions.push(primary_button(
+                        "init-fastci-project",
+                        "Add FastCi",
+                        Some(icons::PLUS),
+                        palette,
+                        cx,
+                        |app, cx| app.initialize_fastci_project(cx),
+                    ));
+                }
+            }
             state_panel(
                 palette,
                 icons::GRAPH,
                 palette.ink3,
                 "No fastci.json in this project",
                 body,
-                Vec::new(),
+                actions,
             )
         }
         PipelineLoad::Error(error) => state_panel(
@@ -235,19 +283,84 @@ pub(crate) fn render_graph(
         PipelineLoad::Ready(graph) => {
             let selected = pipeline.selected_node.as_deref();
             let connected = selected.map(|id| graph.connected_to(id));
-            let summary = render_graph_header(graph, &repo, local.as_ref(), palette, cx);
-            let area = render_canvas(graph, selected, connected.as_ref(), palette, cx);
-            let inspector = render_inspector(graph, selected, palette, cx);
+            let mut children: Vec<AnyElement> = Vec::new();
+            if let Some(notice) = &app.pipeline_notice {
+                children.push(render_pipeline_notice(notice, palette, cx));
+            }
+            children.push(render_graph_header(
+                graph,
+                &repo,
+                local.as_ref(),
+                palette,
+                cx,
+            ));
+            children.push(render_canvas(
+                graph,
+                selected,
+                connected.as_ref(),
+                palette,
+                cx,
+            ));
+            children.push(render_inspector(graph, selected, palette, cx));
             div()
                 .flex()
                 .flex_col()
                 .gap(px(14.))
-                .child(summary)
-                .child(area)
-                .child(inspector)
+                .children(children)
                 .into_any_element()
         }
     }
+}
+
+fn render_pipeline_notice(
+    notice: &str,
+    palette: Palette,
+    cx: &mut Context<DashboardApp>,
+) -> AnyElement {
+    div()
+        .p(px(12.))
+        .bg(color(palette.ok_bg))
+        .border_1()
+        .border_color(color(palette.ok))
+        .rounded(px(8.))
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(10.))
+        .child(div().mt(px(2.)).child(icon(icons::CHECK, 15., palette.ok)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(palette.ink))
+                        .child("FastCi initialized"),
+                )
+                .child(
+                    div()
+                        .font_family(mono_font())
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(color(palette.ink2))
+                        .whitespace_normal()
+                        .child(notice.to_owned()),
+                ),
+        )
+        .child(secondary_button(
+            "dismiss-pipeline-notice",
+            "Dismiss",
+            Some(icons::X),
+            palette,
+            cx,
+            |app, cx| app.dismiss_pipeline_notice(cx),
+        ))
+        .into_any_element()
 }
 
 fn chip(label: String, palette: Palette) -> AnyElement {

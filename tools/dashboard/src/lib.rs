@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod avatar;
+pub mod fastci_cli;
 pub mod fleet;
 pub mod format;
 pub mod gh;

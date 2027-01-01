@@ -94,6 +94,14 @@ project data:
   visible notice. Projects without a local clone or without `fastci.json` get
   a short guide instead of an empty canvas.
 
+When a local clone has no `fastci.json`, the Graph view offers **Add FastCi**.
+It runs the existing FastCi CLI (`fastci init`) in the clone root, shows
+progress/errors inline (with retry), reloads the generated manifest graph and
+displays the CLI report as a dismissible notice. The CLI is resolved from
+`FASTCI_BIN`, next to the dashboard executable, `%LOCALAPPDATA%\FastCi\bin`,
+`~/.local/bin`, `build-native/` or `PATH`; the 60-second subprocess has a
+timeout and never overwrites an existing manifest.
+
 ## CI runs cache and live updates
 
 - The first page of runs and every opened run detail (including parsed job
