@@ -70,6 +70,18 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
                          fci_cas_restore_t *out,
                          fci_err_t *err);
 
+/* Like fci_cas_get(), but on an archive cache hit removes each declared output
+ * path before restoring the archived snapshot, so files left by earlier runs
+ * that are absent from the archive cannot survive the hit. The workspace root
+ * (".") is never pruned. */
+fci_status_t fci_cas_get_ex(const fci_cas_t *cas,
+                            const fci_digest_t *action_key,
+                            const char *workspace_root,
+                            const char *const *declared_outputs,
+                            size_t declared_output_count,
+                            fci_cas_restore_t *out,
+                            fci_err_t *err);
+
 /* Quarantine an action entry by key after a higher-layer restore/checksum/integrity
  * failure. Moves both metadata and archive (when present) into a unique diagnostic
  * event directory under <root>/quarantine and removes them from active CAS. The key

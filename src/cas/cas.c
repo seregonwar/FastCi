@@ -977,15 +977,27 @@ fci_status_t fci_cas_put(const fci_cas_t *cas,
     return st;
 }
 
-fci_status_t fci_cas_get(const fci_cas_t *cas,
-                         const fci_digest_t *action_key,
-                         const char *workspace_root,
-                         fci_cas_restore_t *out,
-                         fci_err_t *err) {
+fci_status_t fci_cas_get_ex(const fci_cas_t *cas,
+                            const fci_digest_t *action_key,
+                            const char *workspace_root,
+                            const char *const *declared_outputs,
+                            size_t declared_output_count,
+                            fci_cas_restore_t *out,
+                            fci_err_t *err) {
     if (cas == NULL || action_key == NULL || workspace_root == NULL || out == NULL) {
         return fci_err_set(err, FCI_ERR_INVAL, "invalid cas_get arguments");
     }
     memset(out, 0, sizeof(*out));
+    if (declared_outputs != NULL) {
+        for (size_t oi = 0; oi < declared_output_count; ++oi) {
+            const char *rel = declared_outputs[oi];
+            if (rel == NULL || strcmp(rel, ".") == 0) continue;
+            if (!fci_path_is_safe_rel(rel)) {
+                return fci_err_set(err, FCI_ERR_UNSAFE,
+                                   "unsafe declared output path: %s", rel);
+            }
+        }
+    }
 
     char obj_path[FCI_MAX_PATH];
     char meta_path[FCI_MAX_PATH];
@@ -1098,6 +1110,26 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
                         unsafe = true;
                         break;
                     }
+                }
+            }
+            /* Full snapshot restore: drop previous declared outputs before moving
+             * archived files so stale outputs absent from the archive cannot
+             * survive a cache hit. "." is the workspace root and is never pruned. */
+            if (st == FCI_OK && !unsafe && declared_outputs != NULL) {
+                for (size_t oi = 0; oi < declared_output_count; ++oi) {
+                    const char *rel = declared_outputs[oi];
+                    if (rel == NULL || rel[0] == '\0' || strcmp(rel, ".") == 0) {
+                        continue;
+                    }
+                    char target[FCI_MAX_PATH];
+                    st = fci_path_join(target, sizeof(target), workspace_root, rel);
+                    if (st != FCI_OK) break;
+                    st = fci_remove_tree(target, err);
+                    if (st != FCI_OK) break;
+                }
+            }
+            if (st == FCI_OK && !unsafe) {
+                for (size_t i = 0; i < files.count; ++i) {
                     char sfile[FCI_MAX_PATH];
                     char dfile[FCI_MAX_PATH];
                     st = fci_path_join(sfile, sizeof(sfile), payload_dir, files.paths[i]);
@@ -1159,6 +1191,14 @@ fci_status_t fci_cas_get(const fci_cas_t *cas,
 
     json_arena_destroy(ja);
     return FCI_OK;
+}
+
+fci_status_t fci_cas_get(const fci_cas_t *cas,
+                         const fci_digest_t *action_key,
+                         const char *workspace_root,
+                         fci_cas_restore_t *out,
+                         fci_err_t *err) {
+    return fci_cas_get_ex(cas, action_key, workspace_root, NULL, 0U, out, err);
 }
 
 void fci_cas_restore_free(fci_cas_restore_t *r) {
