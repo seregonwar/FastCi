@@ -295,6 +295,33 @@ static int cmp_pack_file_item(const void *a, const void *b) {
     return strcmp(ia->canon_path, ib->canon_path);
 }
 
+/* Every existing parent directory must be a real directory under root_dir,
+ * not a symlink/junction that could redirect reads outside the archive root. */
+static bool pack_parent_dirs_safe(const char *root_dir, const char *canon_rel) {
+    char cur[FCI_MAX_PATH];
+    size_t rlen = strlen(root_dir);
+    if (rlen == 0U || rlen >= sizeof(cur) - 2U) return false;
+    memcpy(cur, root_dir, rlen + 1U);
+    const char *p = canon_rel;
+    while (*p != '\0') {
+        const char *slash = strchr(p, '/');
+        if (slash == NULL) break; /* final component checked by caller */
+        size_t seg_len = (size_t)(slash - p);
+        if (rlen + 1U + seg_len >= sizeof(cur)) return false;
+        cur[rlen++] = '/';
+        memcpy(cur + rlen, p, seg_len);
+        rlen += seg_len;
+        cur[rlen] = '\0';
+        fci_stat_t pst;
+        if (fci_stat(cur, &pst) != FCI_OK || !pst.exists || pst.is_symlink ||
+            !pst.is_dir) {
+            return false;
+        }
+        p = slash + 1;
+    }
+    return true;
+}
+
 fci_status_t fci_dist_archive_pack_files(const char *root_dir,
                                          const char *const *rel_paths,
                                          size_t count,
@@ -329,7 +356,8 @@ fci_status_t fci_dist_archive_pack_files(const char *root_dir,
         }
         fci_status_t st = fci_path_join(items[i].full_path, sizeof(items[i].full_path),
                                         root_dir, items[i].canon_path);
-        if (st != FCI_OK || fci_path_has_parent_ref(items[i].full_path)) {
+        if (st != FCI_OK || fci_path_has_parent_ref(items[i].full_path) ||
+            !pack_parent_dirs_safe(root_dir, items[i].canon_path)) {
             free(items);
             return fci_err_set(err, FCI_ERR_INVAL, "archive pack_files: invalid path");
         }

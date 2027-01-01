@@ -683,11 +683,10 @@ static void dw_skip_splices(dw_scan_t *sc) {
         size_t p = sc->pos;
         if (p < sc->len && sc->buf[p] == '\\') {
             p += 1U;
-        } else if (p + 2U < sc->len && sc->buf[p] == '?' &&
-                   sc->buf[p + 1U] == '?' && sc->buf[p + 2U] == '/') {
-            /* Trigraph ??/ translates to '\' in C translation phase 1. */
-            p += 3U;
         } else {
+            /* Do not treat `??/` as a line splice: Clang/GCC default modes do
+             * not translate trigraphs, so doing so desyncs the scanner from the
+             * compiler. Trigraph sequences are rejected up front instead. */
             break;
         }
         /* GCC/Clang accept trailing horizontal spaces/tabs before the newline. */
@@ -968,6 +967,11 @@ static bool dw_decode_string_literal(dw_scan_t *sc, bool is_raw, dw_buf_t *out) 
                 cp = (cp << 4U) | (uint32_t)hv;
             }
             decoded = (cp <= 0x7FU) ? (uint8_t)cp : (uint8_t)'?';
+        } else if (esc == 'N') {
+            /* C23 `\N{NAME}` named UCN: reject instead of mis-decoding into
+             * literal text that could hide an inline-asm directive. */
+            if (dw_peek(sc) == '{') return false;
+            decoded = (uint8_t)'N';
         } else {
             decoded = (uint8_t)esc;
         }
@@ -1063,7 +1067,6 @@ static bool dw_scan_c_source(const uint8_t *buf, size_t len, bool archive_mode) 
         sc.pos = 3U;
     }
     bool at_line_start = true;
-    bool in_define     = false;
 
     for (;;) {
         int ch = dw_peek(&sc);
@@ -1076,7 +1079,6 @@ static bool dw_scan_c_source(const uint8_t *buf, size_t len, bool archive_mode) 
         if (ch == '\n' || ch == '\r') {
             (void)dw_next(&sc);
             at_line_start = true;
-            in_define     = false;
             continue;
         }
         if (ch == '/') {
@@ -1142,7 +1144,6 @@ static bool dw_scan_c_source(const uint8_t *buf, size_t len, bool archive_mode) 
                         /* Scan macro replacement tokens instead of skipping the line so
                          * macro-aliased `__asm__` or forbidden directives cannot slip by. */
                         at_line_start = false;
-                        in_define     = true;
                         continue;
                     } else if (strcmp(dir, "if") == 0 || strcmp(dir, "elif") == 0) {
                         /* Scan condition tokens so __has_include / __has_embed are checked. */
@@ -1349,8 +1350,11 @@ static bool dw_scan_c_source(const uint8_t *buf, size_t len, bool archive_mode) 
                     }
                     continue;
                 }
-                /* Inside #define, reject bare asm/__asm/__asm__ (blocks `#define A __asm__`). */
-                if (in_define) return false;
+                /* Reject any bare asm/__asm/__asm__ identifier, including
+                 * macro-forwarded forms such as `ID(__asm__)("...")` and
+                 * `#define A __asm__`; legitimate GNU asm is followed by a
+                 * qualifier, `(` or `{` (handled above). */
+                return false;
             }
             continue;
         }
@@ -1360,6 +1364,15 @@ static bool dw_scan_c_source(const uint8_t *buf, size_t len, bool archive_mode) 
 }
 
 bool fci_dist_worker_input_safe(const uint8_t *buf, size_t len) {
+    if (buf != NULL) {
+        for (size_t i = 0U; i + 2U < len; ++i) {
+            if (buf[i] == '?' && buf[i + 1U] == '?' && buf[i + 2U] == '/') {
+                /* Trigraph line splice: Clang/GCC translation differs by mode;
+                 * fail closed rather than risk a scanner/compiler desync. */
+                return false;
+            }
+        }
+    }
     return dw_scan_c_source(buf, len, false);
 }
 
@@ -1574,6 +1587,21 @@ static bool dw_scan_rust_source(const uint8_t *buf, size_t len) {
                             (alen == 17U && memcmp(buf + s, "proc_macro_derive", 17U) == 0) ||
                             (alen == 20U && memcmp(buf + s, "proc_macro_attribute", 20U) == 0)) {
                             return false;
+                        }
+                        /* Compile-time file/env macros are just as dangerous
+                         * inside attribute token streams (`#[doc = include_str!(...)]`). */
+                        if ((alen == 11U && memcmp(buf + s, "include_str", 11U) == 0) ||
+                            (alen == 13U && memcmp(buf + s, "include_bytes", 13U) == 0) ||
+                            (alen == 11U && memcmp(buf + s, "global_asm", 11U) == 0) ||
+                            (alen == 9U && memcmp(buf + s, "naked_asm", 9U) == 0)) {
+                            return false;
+                        }
+                        if ((alen == 3U && memcmp(buf + s, "env", 3U) == 0) ||
+                            (alen == 10U && memcmp(buf + s, "option_env", 10U) == 0) ||
+                            (alen == 7U && memcmp(buf + s, "include", 7U) == 0)) {
+                            size_t probe = pos;
+                            if (!dw_rs_skip_ws_comments(buf, len, &probe)) return false;
+                            if (probe < len && buf[probe] == '!') return false;
                         }
                         continue;
                     }
@@ -2394,6 +2422,7 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     if (archive_mode) {
         if (!fci_dist_archive_canonical_path(job->entry_path, canon_entry,
                                              sizeof(canon_entry))) {
+
             free(in_buf);
             dw_report(ctx, job->id, false, NULL, NULL, 0, "unsafe archive entry path");
             (void)fci_remove_tree(job_dir, NULL);
@@ -2429,7 +2458,21 @@ static void dw_execute(dw_ctx_t *ctx, dw_job_t *job) {
     }
     free(in_buf);
 
-    const char *exec_in  = archive_mode ? canon_entry : (ctx->use_bwrap ? "/work/input.i" : in_path);
+    /* An archive entry named "-foo.c" (or "-include", "-o", ...) would be parsed
+     * as a compiler option when placed directly on the command line; prefix
+     * leading-dash entry paths with "./" so they stay file operands. */
+    char        entry_arg_buf[FCI_DIST_ARCHIVE_PATH_MAX + 4U];
+    const char *entry_arg = canon_entry;
+    if (archive_mode && canon_entry[0] == '-') {
+        int an = snprintf(entry_arg_buf, sizeof(entry_arg_buf), "./%s", canon_entry);
+        if (an <= 0 || (size_t)an >= sizeof(entry_arg_buf)) {
+            dw_report(ctx, job->id, false, NULL, NULL, 0, "archive entry path too long");
+            (void)fci_remove_tree(job_dir, NULL);
+            return;
+        }
+        entry_arg = entry_arg_buf;
+    }
+    const char *exec_in  = archive_mode ? entry_arg : (ctx->use_bwrap ? "/work/input.i" : in_path);
     const char *exec_out = ctx->use_bwrap ? "/work/output.o" : out_path;
     const char *exec_cwd = archive_mode ? src_dir : job_dir;
     const char *env_tmp  = ctx->use_bwrap ? "/work/tmp" : job_tmp;

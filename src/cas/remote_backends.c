@@ -1872,6 +1872,8 @@ static bool rb_s3_https_put(s3_backend_t *sb, const fci_remote_object_t *obj, co
     argv[argc++] = "--silent";
     argv[argc++] = "--max-time";
     argv[argc++] = secs;
+    argv[argc++] = "--max-filesize";
+    argv[argc++] = "1048576"; /* response body is unused; bound disk use */
     if (have_cfg) {
         argv[argc++] = "-K";
         argv[argc++] = cfg;
@@ -1952,6 +1954,8 @@ static fci_status_t rb_s3_https_status(s3_backend_t *sb, const fci_remote_object
     if (is_head) {
         argv[argc++] = "-I";
     } else {
+        argv[argc++] = "--max-filesize";
+        argv[argc++] = "1048576"; /* response body is unused; bound disk use */
         argv[argc++] = "-X";
         argv[argc++] = method;
         argv[argc++] = "-o";
