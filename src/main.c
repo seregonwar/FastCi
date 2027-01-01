@@ -910,13 +910,33 @@ static int cmd_cache(int argc, char **argv) {
     bool        json   = false;
 
     for (int i = 3; i < argc; ++i) {
-        if ((strcmp(argv[i], "--cache-dir") == 0 || strcmp(argv[i], "--cache") == 0) &&
-            i + 1 < argc) {
+        if (strcmp(argv[i], "--cache-dir") == 0 || strcmp(argv[i], "--cache") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "fastci cache: %s requires a directory\n", argv[i]);
+                return 2;
+            }
             cdir = argv[++i];
-        } else if (strcmp(argv[i], "--max-mb") == 0 && i + 1 < argc) {
-            max_mb = (uint64_t)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--max-mb") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "fastci cache: --max-mb requires a value\n");
+                return 2;
+            }
+            uint64_t v = 0U;
+            if (!main_parse_u64_range(argv[i + 1], 0ULL, UINT64_MAX, &v)) {
+                fprintf(stderr, "fastci cache: invalid --max-mb '%s'\n", argv[i + 1]);
+                return 2;
+            }
+            max_mb = v;
+            ++i;
         } else if (strcmp(argv[i], "--json") == 0) {
             json = true;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            fprintf(stdout, "Usage: fastci cache <stats|zero|gc|clear> "
+                            "[--cache-dir DIR] [--max-mb N] [--json]\n");
+            return 0;
+        } else {
+            fprintf(stderr, "fastci cache: unknown option '%s'\n", argv[i]);
+            return 2;
         }
     }
 
