@@ -2714,6 +2714,281 @@ static void test_link_cache_library(void) {
 #endif
 }
 
+/* Regression coverage for compiler-cache key inputs: -MMD system headers,
+ * -x dialect include paths, joined -Xlinker= static selection and zig cc
+ * probe subcommands. */
+static void test_ccache_compiler_key_gaps(void) {
+#if !defined(_MSC_VER)
+    const char *cc = FASTCI_TEST_CC;
+    const char *probe_argv[2] = {cc, "--version"};
+    fci_proc_spec_t pspec;
+    memset(&pspec, 0, sizeof(pspec));
+    pspec.argv = probe_argv;
+    pspec.argc = 2U;
+    fci_proc_result_t pres;
+    memset(&pres, 0, sizeof(pres));
+    if (fci_proc_run(&pspec, &pres, NULL) != FCI_OK || pres.exit_code != 0) {
+        fci_proc_result_free(&pres);
+        return;
+    }
+    fci_proc_result_free(&pres);
+
+    char root[FCI_MAX_PATH];
+    (void)snprintf(root, sizeof(root), ".fastci_t_ccgap_%llu",
+                   (unsigned long long)fci_now_ns());
+    fci_err_t err;
+    fci_err_clear(&err);
+    EXPECT_EQ_U64(fci_mkdir_p(root, &err), FCI_OK);
+
+    /* A) -MMD omits system headers; a compiler-owned-looking -isystem dir must
+     * still be probed so editing its header invalidates the cache. */
+    {
+        char cache[FCI_MAX_PATH], inc[FCI_MAX_PATH], hdr[FCI_MAX_PATH];
+        char src[FCI_MAX_PATH], obj[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache_mmd"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(inc, sizeof(inc), root, "lib/gcc/probeinc"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(hdr, sizeof(hdr), inc, "priv_probe.h"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(src, sizeof(src), root, "mmd.c"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(obj, sizeof(obj), root, "mmd.o"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(inc, &err), FCI_OK);
+        const char *h1 = "#define PRIV_PROBE 1\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(hdr, h1, strlen(h1), 0644U, &err), FCI_OK);
+        const char *src_t =
+            "#include <priv_probe.h>\nint mmd_probe_fn(void) { return PRIV_PROBE; }\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(src, src_t, strlen(src_t), 0644U, &err),
+                      FCI_OK);
+        fci_ccache_opts_t copts;
+        memset(&copts, 0, sizeof(copts));
+        copts.cache_dir = cache;
+        const char *argv[8] = {cc, "-isystem", inc, "-MMD", "-c", src, "-o", obj};
+        fci_ccache_stats_t s1, s2, s3;
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 8U, &s1, &err), FCI_OK);
+        EXPECT_EQ_U64(s1.exit_code, 0);
+        EXPECT_TRUE(s1.cacheable && !s1.cache_hit);
+        EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 8U, &s2, &err), FCI_OK);
+        EXPECT_TRUE(s2.cache_hit);
+        const char *h2 = "#define PRIV_PROBE 2 /* longer */\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(hdr, h2, strlen(h2), 0644U, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_remove_file(obj), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&copts, argv, 8U, &s3, &err), FCI_OK);
+        EXPECT_EQ_U64(s3.exit_code, 0);
+        EXPECT_TRUE(!s3.cache_hit);
+    }
+
+    /* B) -x c++ must select and watch CPLUS_INCLUDE_PATH directories. */
+    {
+        char work[FCI_MAX_PATH], inc_a[FCI_MAX_PATH], inc_b[FCI_MAX_PATH];
+        char hdr_b[FCI_MAX_PATH], hdr_a[FCI_MAX_PATH], src[FCI_MAX_PATH];
+        char cache[FCI_MAX_PATH], env_inc[FCI_MAX_PATH * 2U];
+        EXPECT_EQ_U64(fci_path_join(work, sizeof(work), root, "cxxwork"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(inc_a, sizeof(inc_a), work, "incA"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(inc_b, sizeof(inc_b), work, "incB"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(hdr_b, sizeof(hdr_b), inc_b, "choice_probe.h"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(hdr_a, sizeof(hdr_a), inc_a, "choice_probe.h"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(src, sizeof(src), work, "unit.c"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), root, "cache_cxx"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(inc_a, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(inc_b, &err), FCI_OK);
+        const char *h1 = "#define CHOICE_PROBE 1\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(hdr_b, h1, strlen(h1), 0644U, &err), FCI_OK);
+        const char *src_t =
+            "#include <choice_probe.h>\nint choice_probe_fn(void) { return CHOICE_PROBE; }\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(src, src_t, strlen(src_t), 0644U, &err),
+                      FCI_OK);
+#if defined(FCI_OS_WINDOWS)
+        (void)snprintf(env_inc, sizeof(env_inc), "cxxwork/incA;cxxwork/incB");
+#else
+        (void)snprintf(env_inc, sizeof(env_inc), "cxxwork/incA:cxxwork/incB");
+#endif
+        const char *argv[10] = {FASTCI_TEST_BIN, "cc", cc, "-x", "c++",
+                                "-MD", "-c", "cxxwork/unit.c", "-o", "cxxwork/unit.o"};
+        fci_env_kv_t env[2] = {
+            {"FASTCI_CACHE_DIR", "cache_cxx"},
+            {"CPLUS_INCLUDE_PATH", env_inc}
+        };
+        fci_proc_spec_t spec;
+        fci_proc_result_t res;
+        memset(&spec, 0, sizeof(spec));
+        spec.argv             = argv;
+        spec.argc             = 10U;
+        spec.cwd              = root;
+        spec.env              = env;
+        spec.env_count        = 2U;
+        spec.timeout_ms       = 120000U;
+        spec.max_output_bytes = 256U * 1024U;
+        memset(&res, 0, sizeof(res));
+        EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+        EXPECT_EQ_U64(res.exit_code, 0);
+        fci_proc_result_free(&res);
+        /* A shadowing header added to the earlier CPLUS_INCLUDE_PATH dir must
+         * invalidate the manifest; the source and chosen header are unchanged. */
+        const char *h2 = "#define CHOICE_PROBE 2\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(hdr_a, h2, strlen(h2), 0644U, &err), FCI_OK);
+        memset(&res, 0, sizeof(res));
+        EXPECT_EQ_U64(fci_proc_run(&spec, &res, &err), FCI_OK);
+        EXPECT_EQ_U64(res.exit_code, 0);
+        fci_proc_result_free(&res);
+        fci_ccache_summary_t sum;
+        memset(&sum, 0, sizeof(sum));
+        EXPECT_EQ_U64(fci_ccache_summary(cache, &sum, &err), FCI_OK);
+        EXPECT_EQ_U64(sum.hits, 0U);
+        EXPECT_EQ_U64(sum.misses, 2U);
+    }
+
+#if !defined(FCI_OS_WINDOWS) && !defined(FCI_OS_MACOS)
+    /* C) --static linker selection must hash every library candidate,
+     * including the static archive the linker now selects. Fil-C needs its
+     * runtime libraries, so the -nostdlib link is skipped there. */
+    {
+        const char *ar = fci_getenv("AR");
+        if (ar == NULL || ar[0] == '\0') ar = "ar";
+        const char *probe_ar[2] = {ar, "--version"};
+        memset(&pres, 0, sizeof(pres));
+        bool have_ar = (fci_proc_run(&(fci_proc_spec_t){
+            .argv = probe_ar, .argc = 2U}, &pres, NULL) == FCI_OK &&
+            pres.exit_code == 0);
+        fci_proc_result_free(&pres);
+        if (have_ar && !FCI_IS_FILC) {
+            char work[FCI_MAX_PATH], libdir[FCI_MAX_PATH], dep_src[FCI_MAX_PATH];
+            char dep_obj[FCI_MAX_PATH], dep_pic[FCI_MAX_PATH], lib_so[FCI_MAX_PATH];
+            char lib_a[FCI_MAX_PATH], main_src[FCI_MAX_PATH], main_obj[FCI_MAX_PATH];
+            char app[FCI_MAX_PATH], cache[FCI_MAX_PATH];
+            EXPECT_EQ_U64(fci_path_join(work, sizeof(work), root, "staticlink"), FCI_OK);
+            EXPECT_EQ_U64(fci_path_join(libdir, sizeof(libdir), work, "lib"), FCI_OK);
+            EXPECT_EQ_U64(fci_path_join(dep_src, sizeof(dep_src), work, "dep.c"), FCI_OK);
+            EXPECT_EQ_U64(fci_path_join(dep_obj, sizeof(dep_obj), work, "dep.o"), FCI_OK);
+            EXPECT_EQ_U64(fci_path_join(dep_pic, sizeof(dep_pic), work, "dep_pic.o"), FCI_OK);
+            EXPECT_EQ_U64(fci_path_join(lib_so, sizeof(lib_so), libdir, "libdep.so"), FCI_OK);
+            EXPECT_EQ_U64(fci_path_join(lib_a, sizeof(lib_a), libdir, "libdep.a"), FCI_OK);
+            EXPECT_EQ_U64(fci_path_join(main_src, sizeof(main_src), work, "main.c"), FCI_OK);
+            EXPECT_EQ_U64(fci_path_join(main_obj, sizeof(main_obj), work, "main.o"), FCI_OK);
+            EXPECT_EQ_U64(fci_path_join(app, sizeof(app), work, "app"), FCI_OK);
+            EXPECT_EQ_U64(fci_path_join(cache, sizeof(cache), work, "cache"), FCI_OK);
+            EXPECT_EQ_U64(fci_mkdir_p(libdir, &err), FCI_OK);
+            const char *dep1 = "int dep(void) { return 1; }\n";
+            const char *main_t = "int dep(void); int main(void) { return dep(); }\n";
+            EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep1, strlen(dep1), 0644U, &err),
+                          FCI_OK);
+            EXPECT_EQ_U64(fci_write_file_atomic(main_src, main_t, strlen(main_t), 0644U,
+                                                &err), FCI_OK);
+            const char *cc_pic[7] = {cc, "-fPIC", "-c", dep_src, "-o", dep_pic, NULL};
+            const char *mk_so[7] = {cc, "-shared", dep_pic, "-o", lib_so, NULL, NULL};
+            const char *cc_dep[5] = {cc, "-c", dep_src, "-o", dep_obj};
+            const char *cc_main[5] = {cc, "-c", main_src, "-o", main_obj};
+            if (link_test_run(cc_pic, 6U) && link_test_run(mk_so, 5U) &&
+                link_test_run(cc_dep, 5U) && link_test_run(cc_main, 5U)) {
+                const char *ar_a[5] = {ar, "rcs", lib_a, dep_obj};
+                EXPECT_TRUE(link_test_run(ar_a, 4U));
+                fci_ccache_opts_t copts;
+                memset(&copts, 0, sizeof(copts));
+                copts.cache_dir = cache;
+                const char *link_argv[10] = {
+                    cc, main_obj, "-nostdlib", "-Wl,-e,main", "-L", libdir,
+                    "-Wl,--static", "-ldep", "-o", app
+                };
+                fci_ccache_stats_t s1, s2;
+                EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 10U, &s1, &err), FCI_OK);
+                EXPECT_EQ_U64(s1.exit_code, 0);
+                EXPECT_TRUE(s1.cacheable && !s1.cache_hit);
+                EXPECT_TRUE(fci_file_exists(app));
+                const char *dep2 = "int dep(void) { return 2; }\n";
+                EXPECT_EQ_U64(fci_write_file_atomic(dep_src, dep2, strlen(dep2), 0644U,
+                                                    &err), FCI_OK);
+                EXPECT_TRUE(link_test_run(cc_dep, 5U));
+                EXPECT_TRUE(link_test_run(ar_a, 4U));
+                EXPECT_EQ_U64(fci_remove_file(app), FCI_OK);
+                EXPECT_EQ_U64(fci_ccache_exec(&copts, link_argv, 10U, &s2, &err), FCI_OK);
+                EXPECT_EQ_U64(s2.exit_code, 0);
+                EXPECT_TRUE(!s2.cache_hit);
+                EXPECT_TRUE(fci_file_exists(app));
+            }
+        }
+    }
+#endif
+
+#if !defined(FCI_OS_WINDOWS)
+    /* D) `zig cc` probes must preserve the `cc` subcommand; otherwise the
+     * implicit include-directory probe fails and the cache lacks its dirs. */
+    {
+        char zbin[FCI_MAX_PATH], fake_zig[FCI_MAX_PATH], zinc[FCI_MAX_PATH];
+        char zsrc[FCI_MAX_PATH], zobj[FCI_MAX_PATH], zcache[FCI_MAX_PATH];
+        char zscript[8192];
+        EXPECT_EQ_U64(fci_path_join(zbin, sizeof(zbin), root, "zbin"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(fake_zig, sizeof(fake_zig), zbin, "zig"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(zinc, sizeof(zinc), root, "zinc"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(zsrc, sizeof(zsrc), root, "zigsrc/main.c"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(zobj, sizeof(zobj), root, "zigsrc/main.o"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(zcache, sizeof(zcache), root, "cache_zig"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(zbin, &err), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(zinc, &err), FCI_OK);
+        char zname[FCI_MAX_PATH], zdir[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(zname, sizeof(zname), root, "zigsrc"), FCI_OK);
+        EXPECT_EQ_U64(fci_path_join(zdir, sizeof(zdir), root, "zigsrc"), FCI_OK);
+        EXPECT_EQ_U64(fci_mkdir_p(zdir, &err), FCI_OK);
+        (void)snprintf(zscript, sizeof(zscript),
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"--version\" ] || [ \"$1\" = \"version\" ] || [ \"$1\" = \"-vV\" ]; then\n"
+            "  echo 'zig 0.13.0-mock'; exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = \"cc\" ]; then\n"
+            "  shift\n"
+            "  out=''; mf=''; src=''; prev=''\n"
+            "  for a in \"$@\"; do\n"
+            "    if [ \"$a\" = \"-E\" ]; then\n"
+            "      echo '#include <...> search starts here:' >&2\n"
+            "      echo '  %s' >&2\n"
+            "      echo 'End of search list.' >&2\n"
+            "      exit 0\n"
+            "    fi\n"
+            "    if [ \"$a\" = \"-print-search-dirs\" ]; then\n"
+            "      echo 'programs: =/nonexistent'\n"
+            "      echo 'libraries: =/nonexistent'\n"
+            "      exit 0\n"
+            "    fi\n"
+            "    if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n"
+            "    if [ \"$prev\" = \"-MF\" ]; then mf=\"$a\"; fi\n"
+            "    if [ \"$prev\" = \"-c\" ]; then src=\"$a\"; fi\n"
+            "    prev=\"$a\"\n"
+            "  done\n"
+            "  if [ -n \"$out\" ]; then printf 'ZIGOBJ' > \"$out\"; fi\n"
+            "  if [ -n \"$mf\" ]; then printf '%%s: %%s\\n' \"$out\" \"$src\" > \"$mf\"; fi\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 9\n", zinc);
+        EXPECT_EQ_U64(fci_write_file_atomic(fake_zig, zscript, strlen(zscript), 0755U,
+                                            &err), FCI_OK);
+        const char *zsrc_t = "int zig_probe_fn(void) { return 1; }\n";
+        EXPECT_EQ_U64(fci_write_file_atomic(zsrc, zsrc_t, strlen(zsrc_t), 0644U, &err),
+                      FCI_OK);
+        fci_ccache_opts_t zopts;
+        memset(&zopts, 0, sizeof(zopts));
+        zopts.cache_dir = zcache;
+        const char *zargv[6] = {fake_zig, "cc", "-c", zsrc, "-o", zobj};
+        fci_ccache_stats_t z1, z2;
+        EXPECT_EQ_U64(fci_ccache_exec(&zopts, zargv, 6U, &z1, &err), FCI_OK);
+        EXPECT_EQ_U64(z1.exit_code, 0);
+        EXPECT_TRUE(z1.cacheable && !z1.cache_hit);
+        char zidir[FCI_MAX_PATH];
+        EXPECT_EQ_U64(fci_path_join(zidir, sizeof(zidir), zcache, "incdirs"), FCI_OK);
+        EXPECT_TRUE(fci_is_dir(zidir));
+        if (fci_is_dir(zidir)) {
+            fci_str_list_t il;
+            memset(&il, 0, sizeof(il));
+            EXPECT_EQ_U64(fci_walk_files(zidir, false, &il, &err), FCI_OK);
+            EXPECT_TRUE(il.count >= 1U);
+            fci_str_list_free(&il);
+        }
+        EXPECT_EQ_U64(fci_remove_file(zobj), FCI_OK);
+        EXPECT_EQ_U64(fci_ccache_exec(&zopts, zargv, 6U, &z2, &err), FCI_OK);
+        EXPECT_TRUE(z2.cache_hit && fci_file_exists(zobj));
+    }
+#endif
+
+    (void)fci_remove_tree(root, NULL);
+#endif
+}
+
 /* ---- 8g. GNU ld script inputs must hash relatively referenced archives ---- */
 static void test_link_cache_ld_script(void) {
 #if !defined(FCI_OS_WINDOWS)
@@ -8712,8 +8987,13 @@ static void test_multilang_wrap_cache(void) {
     memset(&copts, 0, sizeof(copts));
     copts.cache_dir = cdir;
 
-    test_env_slot_t env_saved[1] = {{"FASTCI_RUST_ENV_PROBE", false, NULL}};
-    test_env_save_all(env_saved, 1U);
+    test_env_slot_t env_saved[4] = {
+        {"FASTCI_RUST_ENV_PROBE", false, NULL},
+        {"MACOSX_DEPLOYMENT_TARGET", false, NULL},
+        {"SOURCE_DATE_EPOCH", false, NULL},
+        {"RUST_TARGET_PATH", false, NULL}
+    };
+    test_env_save_all(env_saved, 4U);
     test_env_set_var("FASTCI_RUST_ENV_PROBE", "one");
 
     /* Rust Cargo RUSTC_WRAPPER style invocation. Cargo always passes
@@ -8761,13 +9041,95 @@ static void test_multilang_wrap_cache(void) {
     test_env_set_var("FASTCI_RUST_ENV_PROBE", "two");
     EXPECT_EQ_U64(fci_ccache_exec(&copts, r_argv, 14U, &r6, &err), FCI_OK);
     EXPECT_TRUE(!r6.cache_hit);
-    test_env_restore_all(env_saved, 1U);
+
+    /* Custom --sysroot contents and --target JSON file must be in the key. */
+    char sysroot_dir[FCI_MAX_PATH], sysroot_lib[FCI_MAX_PATH], sysroot_std[FCI_MAX_PATH];
+    char target_json[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(sysroot_dir, sizeof(sysroot_dir), root, "sysroot"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(sysroot_lib, sizeof(sysroot_lib), sysroot_dir,
+                                "lib/rustlib/x86_64-mock/lib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(sysroot_std, sizeof(sysroot_std), sysroot_lib,
+                                "libstd-mock.rlib"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(target_json, sizeof(target_json), root, "target.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(sysroot_lib, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(sysroot_std, "STD-V1", 6U, 0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_write_file_atomic(target_json, "{\"llvm-target\":\"mock-v1\"}",
+                                        25U, 0644U, &err), FCI_OK);
+    const char *r_sys_argv[17] = {
+        fake_rustc, "--crate-name", "demo", "--crate-type", "rlib",
+        "--emit=dep-info,link", "--out-dir", out_dir, "--extern", ext_arg,
+        "-L", deps_arg, "--sysroot", sysroot_dir, "--target", target_json, rs_src
+    };
+    fci_ccache_stats_t r7, r8, r9, r10, r11, r12;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_sys_argv, 17U, &r7, &err), FCI_OK);
+    EXPECT_EQ_U64(r7.exit_code, 0);
+    EXPECT_TRUE(r7.cacheable && !r7.cache_hit);
+    EXPECT_EQ_U64(fci_remove_file(out_rlib), FCI_OK);
+    EXPECT_EQ_U64(fci_remove_file(out_dep), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_sys_argv, 17U, &r8, &err), FCI_OK);
+    EXPECT_TRUE(r8.cache_hit);
+    /* Mutating a std rlib under the custom sysroot must invalidate. */
+    EXPECT_EQ_U64(fci_write_file_atomic(sysroot_std, "STD-V2-LONGER", 13U, 0644U, &err),
+                  FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_sys_argv, 17U, &r9, &err), FCI_OK);
+    EXPECT_EQ_U64(r9.exit_code, 0);
+    EXPECT_TRUE(!r9.cache_hit);
+    /* Editing the custom target-spec JSON must invalidate. */
+    const char *target_v2 = "{\"llvm-target\":\"mock-v2-longer\"}";
+    EXPECT_EQ_U64(fci_write_file_atomic(target_json, target_v2, strlen(target_v2), 0644U,
+                                        &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_sys_argv, 17U, &r10, &err), FCI_OK);
+    EXPECT_EQ_U64(r10.exit_code, 0);
+    EXPECT_TRUE(!r10.cache_hit);
+    /* Codegen/deployment env participates in the rustc key too. */
+    test_env_set_var("MACOSX_DEPLOYMENT_TARGET", "13.0");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_sys_argv, 17U, &r11, &err), FCI_OK);
+    EXPECT_EQ_U64(r11.exit_code, 0);
+    EXPECT_TRUE(!r11.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_sys_argv, 17U, &r12, &err), FCI_OK);
+    EXPECT_TRUE(r12.cache_hit);
+
+    /* RUST_TARGET_PATH resolution: a target JSON found there is hashed, and a
+     * single-path search with no matching JSON must not crash or fail. */
+    char target_dir[FCI_MAX_PATH], tgt_env_json[FCI_MAX_PATH];
+    EXPECT_EQ_U64(fci_path_join(target_dir, sizeof(target_dir), root, "targets"), FCI_OK);
+    EXPECT_EQ_U64(fci_path_join(tgt_env_json, sizeof(tgt_env_json), target_dir,
+                                "custom-target.json"), FCI_OK);
+    EXPECT_EQ_U64(fci_mkdir_p(target_dir, &err), FCI_OK);
+    static const char k_tgt_v1[] = "{\"llvm-target\":\"env-v1\"}";
+    static const char k_tgt_v2[] = "{\"llvm-target\":\"env-v2-longer\"}";
+    EXPECT_EQ_U64(fci_write_file_atomic(tgt_env_json, k_tgt_v1, sizeof(k_tgt_v1) - 1U,
+                                        0644U, &err), FCI_OK);
+    test_env_set_var("RUST_TARGET_PATH", target_dir);
+    const char *r_tgt_argv[17] = {
+        fake_rustc, "--crate-name", "demo", "--crate-type", "rlib",
+        "--emit=dep-info,link", "--out-dir", out_dir, "--extern", ext_arg,
+        "-L", deps_arg, "--sysroot", sysroot_dir, "--target", "custom-target", rs_src
+    };
+    fci_ccache_stats_t r13, r14, r15, r16;
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_tgt_argv, 17U, &r13, &err), FCI_OK);
+    EXPECT_TRUE(r13.exit_code == 0 && r13.cacheable && !r13.cache_hit);
+    EXPECT_EQ_U64(fci_remove_file(out_rlib), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_tgt_argv, 17U, &r14, &err), FCI_OK);
+    EXPECT_TRUE(r14.cache_hit);
+    EXPECT_EQ_U64(fci_write_file_atomic(tgt_env_json, k_tgt_v2, sizeof(k_tgt_v2) - 1U,
+                                        0644U, &err), FCI_OK);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_tgt_argv, 17U, &r15, &err), FCI_OK);
+    EXPECT_TRUE(!r15.cache_hit);
+    const char *r_missing_argv[17] = {
+        fake_rustc, "--crate-name", "demo", "--crate-type", "rlib",
+        "--emit=dep-info,link", "--out-dir", out_dir, "--extern", ext_arg,
+        "-L", deps_arg, "--sysroot", sysroot_dir, "--target", "missing-target", rs_src
+    };
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, r_missing_argv, 17U, &r16, &err), FCI_OK);
+    EXPECT_TRUE(r16.exit_code == 0 && r16.cacheable);
+    test_env_restore_all(env_saved, 4U);
 
     /* esbuild single-outfile caching + TS transitive dependency invalidation */
     char of_arg[FCI_MAX_PATH + 16U];
     (void)snprintf(of_arg, sizeof(of_arg), "--outfile=%s", js_out);
     const char *e_argv[4] = {fake_esb, ts_entry, "--bundle", of_arg};
-    fci_ccache_stats_t e1, e2, e3;
+    fci_ccache_stats_t e1, e2, e3, e4, e5, e6;
     EXPECT_EQ_U64(fci_ccache_exec(&copts, e_argv, 4U, &e1, &err), FCI_OK);
     EXPECT_EQ_U64(e1.exit_code, 0);
     EXPECT_TRUE(e1.cacheable && !e1.cache_hit);
@@ -8783,6 +9145,18 @@ static void test_multilang_wrap_cache(void) {
     EXPECT_EQ_U64(fci_ccache_exec(&copts, e_argv, 4U, &e3, &err), FCI_OK);
     EXPECT_EQ_U64(e3.exit_code, 0);
     EXPECT_TRUE(!e3.cache_hit);
+
+    /* Simple-language keys include codegen env (SOURCE_DATE_EPOCH, ...). */
+    test_env_set_var("SOURCE_DATE_EPOCH", "1700000000");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, e_argv, 4U, &e4, &err), FCI_OK);
+    EXPECT_EQ_U64(e4.exit_code, 0);
+    EXPECT_TRUE(!e4.cache_hit);
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, e_argv, 4U, &e5, &err), FCI_OK);
+    EXPECT_TRUE(e5.cache_hit);
+    test_env_set_var("SOURCE_DATE_EPOCH", "1700000001");
+    EXPECT_EQ_U64(fci_ccache_exec(&copts, e_argv, 4U, &e6, &err), FCI_OK);
+    EXPECT_EQ_U64(e6.exit_code, 0);
+    EXPECT_TRUE(!e6.cache_hit);
 
     (void)fci_remove_tree(root, NULL);
 #endif
@@ -29372,6 +29746,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_dep_scan_issue211_stale_cache_fixes);
     RUN_TEST(test_dep_scan_audit_regressions);
     RUN_TEST(test_ccache_audit_regressions);
+    RUN_TEST(test_ccache_compiler_key_gaps);
     RUN_TEST(test_sched_remote_report_bench_audit);
     RUN_TEST(test_metrics_native_export_render);
     RUN_TEST(test_metrics_cli_export);
