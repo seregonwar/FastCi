@@ -168,6 +168,8 @@ set(FASTCI_LIB_SOURCES
   src/ccache/ccache_rsp.c
   src/ccache/ccache_link.c
   src/ccache/ccache_rust.c
+  src/ccache/ccache_lang.c
+  src/ccache/ccache_toolchain.c
   src/dist/dist_archive.c
   src/dist/dist_sched.c
   src/dist/dist_http.c
