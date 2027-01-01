@@ -312,7 +312,19 @@ endif()
 # ---- Unit & Integration Tests ----
 if(FASTCI_TESTS AND NOT FASTCI_FUZZ)
   enable_testing()
-  add_executable(fastci_tests tests/test_fastci.c ${FCI_WIN_MANIFEST_RC})
+  add_executable(fastci_tests
+    tests/test_main.c
+    tests/test_support.c
+    tests/test_cases_core.c
+    tests/test_cases_report.c
+    tests/test_cases_pipeline.c
+    tests/test_cases_ccache.c
+    tests/test_cases_link.c
+    tests/test_cases_cas.c
+    tests/test_cases_remote.c
+    tests/test_cases_platform.c
+    tests/test_cases_dist.c
+    ${FCI_WIN_MANIFEST_RC})
   target_link_libraries(fastci_tests PRIVATE fastci_core)
   # The compiler-parity test drives the real launcher binary.
   add_dependencies(fastci_tests fastci)

@@ -287,7 +287,7 @@ remain compatible; new symbols may be added. Any layout or semantic change to
 existing structs/fields requires a new ABI version.
 
 64-bit (LP64 and LLP64) frozen layout contract (also statically asserted in
-`tests/test_ffi.c` and `tests/test_fastci.c`):
+`tests/test_ffi.c` and `tests/test_cases_*.c`):
 
 | Type | Size | Key offsets |
 | --- | ---: | --- |
