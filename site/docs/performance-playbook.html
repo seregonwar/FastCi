@@ -127,13 +127,13 @@
           <tbody>
             <tr>
               <td><code>"fast"</code></td>
-              <td>Trusts exact statcache identity <code>(size, mtime_ns, ctime_ns, inode_id, change_id)</code> on POSIX; recently modified files verify the keyed BLAKE3-256 sample MAC, and Windows upgrades <code>fast</code> to <code>sample</code>.</td>
+              <td>Trusts exact statcache identity <code>(size, mtime_ns, ctime_ns, inode_id, change_id)</code> on POSIX; recently modified files verify the keyed BLAKE3-256 sample MAC, and Windows upgrades <code>fast</code> to <code>sample</code>. Default for the compiler wrapper (<code>fastci cc</code>/<code>wrap</code>) on POSIX.</td>
               <td>Local developer workstations and large monorepos (10k+ files).</td>
             </tr>
             <tr>
               <td><code>"sample"</code></td>
               <td>Validates exact identity plus a per-file keyed BLAKE3-256 sample MAC for normal <code>inputs</code> (full coverage up to 4 KiB; 4 x 1 KiB head/mid/tail/secret-interior windows above 4 KiB), and strictly hashes every <code>critical_inputs</code> entry.</td>
-              <td><strong>Recommended CI default</strong> — near-<code>fast</code> speed with strong tamper/clock-skew protection.</td>
+              <td><strong>Default for <code>fastci run</code> manifests and the GitHub Action</strong> - near-<code>fast</code> speed with strong tamper/clock-skew protection.</td>
             </tr>
             <tr>
               <td><code>"strict"</code></td>

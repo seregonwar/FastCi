@@ -42,6 +42,13 @@ IS_WIN = platform.system().lower() == "windows"
 EXE_EXT = ".exe" if IS_WIN else ""
 
 
+def tmp_workdir(prefix):
+    base = os.environ.get("RUNNER_TEMP")
+    if not base or not os.path.isdir(base):
+        base = None
+    return tempfile.mkdtemp(prefix=prefix, dir=base)
+
+
 def run_cmd(cmd, cwd=None, env=None, check=True):
     t0 = time.perf_counter()
     proc = subprocess.run(
@@ -190,7 +197,7 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
         return {"status": "skipped", "reason": "cmake or ninja not found"}
 
     num_tus = 32
-    work = tempfile.mkdtemp(prefix="fci_real_cmake_")
+    work = tmp_workdir("fci_real_cmake_")
     try:
         src_dir = os.path.join(work, "proj")
         create_cmake_project(src_dir, num_tus=num_tus)
@@ -214,18 +221,7 @@ def bench_cmake_ninja(fastci_bin, c_compiler=None, linker_launcher=None):
                 cmd.append(f"-DCMAKE_C_COMPILER_LAUNCHER={launcher}")
             if linker:
                 cmd.append(f"-DCMAKE_C_LINKER_LAUNCHER={linker}")
-            if os.environ.get("FASTCI_BENCH_DEBUG"):
-                sys.stderr.write("[real_builds] configure: " + " ".join(cmd) + "\n")
             _, _, cfg_ms, _ = run_cmd(cmd, env=env)
-            if os.environ.get("FASTCI_BENCH_DEBUG"):
-                cache_txt = os.path.join(bdir, "CMakeCache.txt")
-                try:
-                    with open(cache_txt, "r", encoding="utf-8") as f:
-                        for line in f:
-                            if line.startswith("CMAKE_BUILD_TYPE"):
-                                sys.stderr.write("[real_builds] cache: " + line)
-                except OSError:
-                    pass
             return cfg_ms
 
         def build(bdir, env=None):
@@ -648,7 +644,7 @@ def bench_cargo(fastci_bin):
     rver_out, _, _, _ = run_cmd([rustc, "--version"])
     rustc_ver = rver_out.strip()
 
-    work = tempfile.mkdtemp(prefix="fci_real_cargo_")
+    work = tmp_workdir("fci_real_cargo_")
     try:
         ws = os.path.join(work, "ws")
         create_cargo_workspace(ws)
@@ -905,7 +901,7 @@ def bench_gradle(fastci_bin):
     if not gradle or not java:
         return {"status": "skipped", "reason": "gradle or java not found"}
 
-    work = tempfile.mkdtemp(prefix="fci_real_gradle_")
+    work = tmp_workdir("fci_real_gradle_")
     try:
         proj = os.path.join(work, "proj")
         ghome = os.path.join(work, "gradle-home")
